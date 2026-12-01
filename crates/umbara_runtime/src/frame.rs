@@ -98,6 +98,9 @@ pub struct FrameState {
     /// Lines' and trails' ribbons, by entity: what they were made from (hashed), and the
     /// mesh (made again only when that changes).
     ribbons: HashMap<Entity, (u64, Arc<MeshData>)>,
+    /// Ribbons' own materials, tinted by their colours (vertex colours on), by the material's
+    /// address: the material and its tinted copy.
+    tinted_ribbons: HashMap<usize, (Arc<Material>, Arc<Material>)>,
     /// Mesh renderers as resolved, by entity: drawn again as they were while the component
     /// and the assets stay the same (only where they are changes).
     renderers: EntityMap<Resolved>,
@@ -116,6 +119,9 @@ pub struct FrameState {
     occlusion_culled: usize,
     /// A free view (the editor's Scene view) culled as a camera there would be.
     occlusion_preview: bool,
+    /// Seconds the particle systems are drawn as they were that long ago (a capture
+    /// replaying their last moments, which its views never simulated).
+    particles_back: f64,
 }
 
 /// A scene's baked occlusion culling, read: the data (none if it couldn't be read) and each
@@ -202,6 +208,12 @@ impl FrameState {
     pub fn reset(&mut self) {
         self.prev.clear();
         self.batches.made = false;
+    }
+
+    /// The particle systems drawn as they were `seconds` ago (their births spread evenly over
+    /// their run): 0 draws them as they are.
+    pub fn set_particles_back(&mut self, seconds: f64) {
+        self.particles_back = seconds.max(0.0);
     }
 
     /// Static batching on (as a game plays) or off (the editor's views, editing).
@@ -1696,7 +1708,7 @@ pub fn ribbon_draws(
         }
         let m = pass.matrix(e);
         // Points, each with where it is along the ribbon (0 to 1), and how it looks.
-        let (points, along, width, wcurve, gradient, material, facing, mode, shadows) =
+        let (points, along, width, wcurve, gradient, intensity, material, facing, mode, shadows) =
             if let Some(l) = scene.get_ref::<LineRenderer>(e).filter(|l| l.enabled) {
                 let mut pts: Vec<Vec3> = if l.world_space {
                     l.points.clone()
@@ -1720,6 +1732,7 @@ pub fn ribbon_draws(
                     l.width,
                     l.width_curve.clone(),
                     l.color.clone(),
+                    l.intensity.max(0.0),
                     l.material.0.clone(),
                     facing,
                     l.texture_mode,
@@ -1741,6 +1754,7 @@ pub fn ribbon_draws(
                     t.width,
                     t.width_curve.clone(),
                     t.color.clone(),
+                    t.intensity.max(0.0),
                     t.material.0.clone(),
                     facing,
                     t.texture_mode,
@@ -1765,6 +1779,7 @@ pub fn ribbon_draws(
             a.to_bits().hash(&mut h);
         }
         width.to_bits().hash(&mut h);
+        intensity.to_bits().hash(&mut h);
         format!("{wcurve:?}{gradient:?}{mode:?}").hash(&mut h);
         facing.map(bits).hash(&mut h);
         if facing.is_none() {
@@ -1783,7 +1798,7 @@ pub fn ribbon_draws(
                         let (c, a) = gradient.evaluate(t);
                         (
                             width * wcurve.evaluate(t),
-                            linear(c).extend(a.clamp(0.0, 1.0)).to_array(),
+                            (linear(c) * intensity).extend(a.clamp(0.0, 1.0)).to_array(),
                         )
                     },
                     mode == LineTextureMode::Tile,
@@ -1797,7 +1812,21 @@ pub fn ribbon_draws(
         let material = if material.is_empty() {
             ribbon_material()
         } else {
-            resolved_material(src, cache, state, &material, "")
+            // Its own material, tinted by the ribbon's colours (kept: the same one each frame).
+            let own = resolved_material(src, cache, state, &material, "");
+            let at = Arc::as_ptr(&own) as usize;
+            match state.tinted_ribbons.get(&at) {
+                Some((was, tinted)) if Arc::ptr_eq(was, &own) => tinted.clone(),
+                _ => {
+                    let tinted = Arc::new(Material {
+                        key: format!("{}+vertex colours", own.key),
+                        vertex_colors: true,
+                        ..(*own).clone()
+                    });
+                    state.tinted_ribbons.insert(at, (own, tinted.clone()));
+                    tinted
+                }
+            }
         };
         out.push(DrawItem {
             mesh_key: format!("ribbon@{}", e.to_bits()).into(),
@@ -1944,6 +1973,46 @@ pub fn decal_draws(
         });
     }
     out
+}
+
+/// `draws` as they were `back` seconds ago: run that much less, with as many fewer births as
+/// an even rate would have had, and none of the scripts' emissions (those are now).
+pub fn rewind_particles(draws: &mut [umbara_render::ParticleDraw], back: f64) {
+    if back <= 0.0 {
+        return;
+    }
+    for d in draws {
+        let then = (d.time - back).max(0.0);
+        d.born = if d.time > 0.0 {
+            (d.born as f64 * then / d.time).floor() as u64
+        } else {
+            0
+        };
+        d.time = then;
+        d.emissions.clear();
+    }
+}
+
+/// How long a capture at the end of a scene's run replays its particle systems for, so their
+/// particles are there as the game had them: their longest life, at most `limit` seconds and
+/// no longer than they've run.
+pub fn particles_replay(scene: &Scene, limit: f64) -> f64 {
+    use umbara_scene::particles::{ParticleSystem, Particles};
+    let mut longest = 0.0f64;
+    for e in scene.active_with::<ParticleSystem>() {
+        let (Some(s), Some(st)) = (
+            scene.get_ref::<ParticleSystem>(e),
+            scene.get_ref::<Particles>(e),
+        ) else {
+            continue;
+        };
+        if !s.enabled {
+            continue;
+        }
+        let life = f64::from(s.lifetime_min.max(s.lifetime_max));
+        longest = longest.max(life.min(st.run_time));
+    }
+    longest.min(limit)
 }
 
 /// The particle systems a view simulates and draws (on the GPU): each enabled system on an
@@ -2737,6 +2806,7 @@ pub fn cameras(
         view.particles = particle_draws(scene, &pass, src, cache, &|p| {
             cam.culling_mask & (1u32 << (scene.layer(p) & 31)) != 0
         });
+        rewind_particles(&mut view.particles, state.particles_back);
         view.planar = planar_reflection(scene, &pass, cam.culling_mask, &view);
         // Realtime light probes, traced with the first camera's view.
         if out.is_empty() {
@@ -3199,6 +3269,53 @@ mod tests {
 
     /// A particle system that has run shows as one mesh of quads facing the camera, in the
     /// world, with room for its most particles; additive ones get an additive material.
+    /// A capture replays particle systems' last moments: drawn as they were a while ago, with
+    /// as many fewer births as their rate had then, for as long as their particles live.
+    #[test]
+    fn captures_replay_particles_as_they_were() {
+        use umbara_scene::particles::{self, ParticleSystem};
+        let mut scene = Scene::default_3d("t");
+        let e = scene.spawn("Smoke", None);
+        scene.insert(
+            e,
+            ParticleSystem {
+                rate: 10.0,
+                lifetime_min: 1.0,
+                lifetime_max: 2.0,
+                ..Default::default()
+            },
+        );
+        for _ in 0..180 {
+            particles::step_all(&mut scene, 1.0 / 60.0, Vec3::ZERO);
+        }
+        assert!(
+            (particles_replay(&scene, 4.0) - 2.0).abs() < 1e-6,
+            "its longest life"
+        );
+        assert!(
+            (particles_replay(&scene, 0.5) - 0.5).abs() < 1e-6,
+            "at most the limit"
+        );
+        let mut state = FrameState::default();
+        let now = frame(&scene, &mut state)[0].view.particles[0].clone();
+        assert!(
+            now.born >= 29 && now.time > 2.9,
+            "{} at {}",
+            now.born,
+            now.time
+        );
+        state.set_particles_back(1.5);
+        let then = frame(&scene, &mut state)[0].view.particles[0].clone();
+        assert!((then.time - (now.time - 1.5)).abs() < 1e-9);
+        assert_eq!(
+            then.born,
+            (now.born as f64 * then.time / now.time).floor() as u64
+        );
+        state.set_particles_back(10.0);
+        let start = frame(&scene, &mut state)[0].view.particles[0].clone();
+        assert_eq!((start.born, start.time), (0, 0.0), "not before it started");
+    }
+
     #[test]
     fn particle_systems_go_to_the_gpu() {
         use umbara_scene::particles::{self, ParticleBlend, ParticleSystem};
@@ -4021,6 +4138,47 @@ fn surface(in: SurfaceInput) -> Surface {
         assert!((m.smoothness - 0.2).abs() < 1e-6);
         assert_eq!(m.metallic, plain.metallic);
         assert!(Arc::ptr_eq(&m, &draw(&scene, &mut cache)), "made once");
+    }
+
+    /// A ribbon's colours brighter than white glow (its intensity); one with a material of
+    /// its own is tinted by them (vertex colours on), its material made once.
+    #[test]
+    fn ribbons_glow_and_tint_their_own_materials() {
+        use umbara_scene::lines::LineRenderer;
+        let mut scene = Scene::default_3d("t");
+        let line = scene.spawn("Neon", None);
+        scene.insert(
+            line,
+            LineRenderer {
+                intensity: 3.0,
+                material: umbara_scene::components::MaterialRef::new("neon"),
+                ..Default::default()
+            },
+        );
+        let src = NoAssets;
+        let mut cache = AssetCache::default();
+        let mut state = FrameState::default();
+        let mut draw = || {
+            ribbon_draws(
+                &scene,
+                &scene.world_pass(),
+                &src,
+                &mut cache,
+                &mut state,
+                Vec3::new(0.0, 1.0, 10.0),
+                &|_| true,
+            )
+        };
+        let first = draw();
+        assert_eq!(first.len(), 1);
+        let c = first[0].mesh.colors[0];
+        assert!((c[0] - 3.0).abs() < 1e-4, "brighter than white: {c:?}");
+        assert!(first[0].material.vertex_colors, "tinted by its colours");
+        let second = draw();
+        assert!(
+            Arc::ptr_eq(&first[0].material, &second[0].material),
+            "the same material each frame"
+        );
     }
 
     #[test]

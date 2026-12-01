@@ -451,6 +451,16 @@ impl umbara_script::ScriptSource for ProjectSource<'_> {
             .collect()
     }
 
+    fn scripts(&self) -> Vec<(String, umbara_script::ScriptCode)> {
+        self.0
+            .of_kind(umbara_assets::AssetKind::Script)
+            .filter_map(|a| {
+                let code = umbara_script::ScriptCode::read(&a.path, self.0.root()).ok()?;
+                Some((a.guid.clone(), code))
+            })
+            .collect()
+    }
+
     fn data_files(&self) -> Vec<umbara_script::data::DataFile> {
         let assets = self.0.root();
         self.0

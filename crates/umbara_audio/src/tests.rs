@@ -561,3 +561,36 @@ fn synths_are_drawn_and_previewed() {
     p.stop();
     assert_eq!(p.position(), None);
 }
+
+/// Another scene in place of the last: after `reset`, a source on an entity with the same
+/// number as one of the last scene's (a new world numbers its entities from the start again)
+/// is a new one: it plays on start, its own clip.
+#[test]
+fn sources_of_another_scene_start_as_new() {
+    let (scene, e) = scene_with_source(true, true);
+    let mut a = audio();
+    let other = synth_file(None);
+    let mut clips = |g: &str| match g {
+        "beep" => Some(beep(5.0)),
+        "hum" => Some(other.clone()),
+        _ => None,
+    };
+    a.update(&scene, Vec::new(), &mut clips);
+    assert!(a.is_playing(e));
+    // The next scene: its first source on the same entity, another clip, not looping.
+    let mut next = Scene::default_3d("next");
+    let f = next.spawn("Synth", None);
+    assert_eq!(f, e, "the same number in the new world");
+    next.insert(
+        f,
+        AudioSource {
+            clip: AudioClipRef::new("hum"),
+            play_on_start: true,
+            ..Default::default()
+        },
+    );
+    a.reset();
+    a.update(&next, Vec::new(), &mut clips);
+    assert!(a.is_playing(f), "plays on start");
+    assert!(synth_of(&a, f).is_some(), "its own clip (the synth)");
+}

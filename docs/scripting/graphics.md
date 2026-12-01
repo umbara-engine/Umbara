@@ -7,7 +7,7 @@ menu, or settings picked by device. Changes apply from the next frame.
 | Setting | Values |
 |---|---|
 | `Graphics.render_scale` | `number`, 0.25 to 1 (kept within). |
-| `Graphics.upscaler` | `"Bilinear"`, `"DittoSR"` |
+| `Graphics.upscaler` | `"Bilinear"`, `"DittoSR"`, `"Point"` (square pixels, unblurred) |
 | `Graphics.sharpness` | `number`, 0 to 1: DittoSR's sharpening. |
 | `Graphics.shadows` | `"Off"`, `"Low"`, `"Medium"`, `"High"` |
 | `Graphics.shadow_distance` | `number`, meters. |
@@ -61,3 +61,23 @@ return Options
 
 In the editor, changes made by scripts last until Stop; the project's settings stay as they
 were.
+
+## The scene's lighting
+
+`Lighting` is the scene's own sky, ambient light, reflections and fog (*Window > Lighting*),
+read and changed while the game runs; the next frame shows the change:
+
+```lua
+Lighting.fog = not Lighting.fog
+Lighting.fog_color = Color(0.55, 0.6, 0.7)
+Lighting.sky = "Gradient"            -- "Procedural", "Gradient", "Hdri", "Color"
+Lighting.ambient_intensity = 0.6
+```
+
+Its settings are the Lighting window's, by their names: `sky`, `sky_tint`, `ground_color`,
+`atmosphere`, `sun_size`, `gradient_top`, `gradient_horizon`, `gradient_bottom`, `hdri`,
+`hdri_rotation`, `hdri_exposure`, `sky_color`, `ambient` (`"Sky"`, `"Gradient"`, `"Color"`),
+`ambient_intensity`, `ambient_color`, `reflection_intensity`, `fog`, `fog_mode` (`"Linear"`,
+`"Exponential"`, `"ExponentialSquared"`), `fog_color`, `fog_density`, `fog_start` and
+`fog_end`. One it doesn't have, or a value it can't take, is an error. A scene loaded again
+starts with its own.

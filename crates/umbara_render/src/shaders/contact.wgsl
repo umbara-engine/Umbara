@@ -2,6 +2,12 @@
 // depth image; a surface in front of the ray (by less than its thickness) shadows the pixel
 // from that light. Each light's result goes in a channel (r, g, b, a). They catch what the
 // shadow maps are too coarse for: where objects touch the ground, small details, folds.
+//
+// A surface doesn't shadow itself: each pixel's normal is worked out from the depth around
+// it; one facing away from a light isn't marched (its lighting darkens it already), the ray
+// starts a little off the surface, and what's on the surface's own plane is no occluder. (Rays
+// starting on the surface, and what was found read where the ray was rather than where its
+// depth was taken, made a floor at a grazing angle shadow itself in bands and arcs.)
 
 struct Params {
     proj: mat4x4<f32>,
@@ -33,8 +39,31 @@ fn view_pos(uv: vec2<f32>, d: f32) -> vec3<f32> {
     return v.xyz / v.w;
 }
 
-// How lit `pos` is from light `k`: 1 unless something near is in the way.
-fn march(k: u32, pos: vec3<f32>, jitter: f32, size: vec2<u32>) -> f32 {
+// The view-space point at pixel `q` (clamped to the image).
+fn pos_at(q: vec2<i32>, size: vec2<u32>) -> vec3<f32> {
+    let c = clamp(q, vec2<i32>(0), vec2<i32>(size) - vec2<i32>(1));
+    let uv = (vec2<f32>(c) + 0.5) * p.size.zw;
+    return view_pos(uv, textureLoad(depth_tex, c, 0));
+}
+
+// The surface's normal at pixel `px` (at `pos`), facing the camera, from its neighbours: on
+// each axis the nearer one in depth (not across an object's edge).
+fn normal_at(px: vec2<i32>, pos: vec3<f32>, size: vec2<u32>) -> vec3<f32> {
+    let r = pos_at(px + vec2<i32>(1, 0), size) - pos;
+    let l = pos - pos_at(px - vec2<i32>(1, 0), size);
+    let d = pos_at(px + vec2<i32>(0, 1), size) - pos;
+    let u = pos - pos_at(px - vec2<i32>(0, 1), size);
+    let dx = select(l, r, abs(r.z) < abs(l.z));
+    let dy = select(u, d, abs(d.z) < abs(u.z));
+    var n = normalize(cross(dx, dy));
+    if (dot(n, -pos) < 0.0) {
+        n = -n;
+    }
+    return n;
+}
+
+// How lit `pos` (its normal `n`) is from light `k`: 1 unless something near is in the way.
+fn march(k: u32, pos: vec3<f32>, n: vec3<f32>, jitter: f32, size: vec2<u32>) -> f32 {
     let kind = p.kinds[k];
     if (kind < 0.5) {
         return 1.0;
@@ -53,13 +82,21 @@ fn march(k: u32, pos: vec3<f32>, jitter: f32, size: vec2<u32>) -> f32 {
         reach = min(reach, dist * 0.9);
     }
     dir = normalize(dir);
+    // Facing away from the light: its own lighting has it dark.
+    if (dot(n, dir) <= 0.0) {
+        return 1.0;
+    }
     let steps = max(i32(p.opts.x), 1);
     let step = reach / f32(steps);
     // Thicker far away, where depth is coarser.
     let thick = max(l.w * 0.25, 0.02) * max(1.0, -pos.z * 0.05);
+    // Off the surface by a little more the further it is, and nothing on its own plane counts
+    // (within as much).
+    let lift = 0.002 + 0.002 * -pos.z;
+    let origin = pos + n * lift;
     var lit = 1.0;
     for (var i = 0; i < steps; i++) {
-        let q = pos + dir * step * (f32(i) + 0.5 + 0.5 * jitter);
+        let q = origin + dir * step * (f32(i) + 0.5 + 0.5 * jitter);
         let clip = p.proj * vec4<f32>(q, 1.0);
         if (clip.w <= 0.0) {
             break;
@@ -71,10 +108,18 @@ fn march(k: u32, pos: vec3<f32>, jitter: f32, size: vec2<u32>) -> f32 {
         }
         let sp = min(vec2<i32>(suv * p.size.xy), vec2<i32>(size) - vec2<i32>(1));
         let sd = textureLoad(depth_tex, sp, 0);
-        let scene_z = view_pos(suv, sd).z;
-        // The scene in front of the ray's point, but not by more than a surface is thick.
+        // Where the depth was taken: its pixel's centre (with the ray's own place on screen
+        // and that depth, a floor at a grazing angle seemed to stand in front of the ray: its
+        // depth changes a lot across one pixel).
+        let scene = view_pos((vec2<f32>(sp) + 0.5) * p.size.zw, sd);
+        let scene_z = scene.z;
+        // The scene in front of the ray's point, but not by more than a surface is thick, and
+        // not the surface the ray left (its plane, extended).
         let diff = scene_z - q.z;
-        if (diff > thick * 0.02 && diff < thick) {
+        // (The normal, from the depth, is a little off: the plane's allowance grows with the
+        // distance from the pixel.)
+        let off_plane = dot(scene - pos, n) > lift * 2.0 + distance(scene, pos) * 0.08;
+        if (diff > thick * 0.02 && diff < thick && off_plane) {
             // Softer towards the ray's end, and near the screen's edges.
             let along = f32(i + 1) / f32(steps);
             let edge = min(min(suv.x, 1.0 - suv.x), min(suv.y, 1.0 - suv.y));
@@ -98,6 +143,7 @@ fn cs_contact(@builtin(global_invocation_id) id: vec3<u32>) {
     if (d < 1.0) {
         let uv = (vec2<f32>(id.xy) + 0.5) * p.size.zw;
         let pos = view_pos(uv, d);
+        let n = normal_at(px, pos, size);
         // Interleaved gradient noise: the steps' start differs pixel to pixel (and frame to
         // frame with TAA), so steps don't show as bands.
         var jitter = 0.5;
@@ -106,10 +152,10 @@ fn cs_contact(@builtin(global_invocation_id) id: vec3<u32>) {
             jitter = fract(52.9829189 * fract(dot(q, vec2<f32>(0.06711056, 0.00583715))));
         }
         lit = vec4<f32>(
-            march(0u, pos, jitter, size),
-            march(1u, pos, jitter, size),
-            march(2u, pos, jitter, size),
-            march(3u, pos, jitter, size),
+            march(0u, pos, n, jitter, size),
+            march(1u, pos, n, jitter, size),
+            march(2u, pos, n, jitter, size),
+            march(3u, pos, n, jitter, size),
         );
     }
     textureStore(out_tex, px, lit);

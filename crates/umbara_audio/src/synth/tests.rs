@@ -291,6 +291,52 @@ fn envelopes_follow_gates_and_triggers() {
 }
 
 #[test]
+fn envelope_times_and_sustain_follow_parameters() {
+    // A synth's knobs: its envelope's attack, sustain and release set by scripts.
+    let p = program(
+        r#"Synth(
+            params: [
+                (name: "held", value: 0),
+                (name: "attack", value: 0.1, smooth: 0),
+                (name: "sustain", value: 0.5, smooth: 0),
+                (name: "release", value: 0.02, smooth: 0),
+            ],
+            nodes: [("e", Envelope(attack: "attack", decay: 0.01, sustain: "sustain", release: "release * 2", gate: "held"))],
+            output: "e",
+        )"#,
+    );
+    let mut v = Voice::new(p);
+    v.jump(0, 1.0);
+    v.render(RATE, 0.01);
+    assert!(
+        (v.outs[0] - 0.1).abs() < 0.01,
+        "a slow attack: {}",
+        v.outs[0]
+    );
+    // Quicker now: the rest of the way in a hundredth of a second.
+    v.jump(1, 0.01);
+    v.render(RATE, 0.1);
+    assert!((v.outs[0] - 0.5).abs() < 1e-4, "sustained: {}", v.outs[0]);
+    v.jump(2, 0.8);
+    v.render(RATE, 0.001);
+    assert!(
+        (v.outs[0] - 0.8).abs() < 1e-4,
+        "a new sustain: {}",
+        v.outs[0]
+    );
+    // Released over twice the parameter's 0.02 s.
+    v.jump(0, 0.0);
+    v.render(RATE, 0.02);
+    assert!(
+        (v.outs[0] - 0.4).abs() < 0.02,
+        "half released: {}",
+        v.outs[0]
+    );
+    v.render(RATE, 0.03);
+    assert_eq!(v.outs[0], 0.0, "released");
+}
+
+#[test]
 fn a_synth_with_a_length_ends_or_starts_over() {
     let p = program(text_with_length());
     let mut v = Voice::new(p);

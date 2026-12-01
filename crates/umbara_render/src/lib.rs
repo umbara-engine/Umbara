@@ -5029,6 +5029,77 @@ fn surface(in: SurfaceInput) -> Surface { return default_surface(); }
         assert_eq!(shade(false, 3.0), hard, "off, the softness doesn't matter");
     }
 
+    /// A flat floor seen at a grazing angle, the sun and a point light low over it: contact
+    /// shadows darken none of it (nothing stands on it). Rays leaving the floor used to find
+    /// the floor itself in front of them (the depth is coarse at grazing angles): bands and
+    /// arcs of shadow over open ground.
+    #[test]
+    fn flat_floors_dont_shadow_themselves() {
+        let Some((device, queue, _gpu)) = device() else {
+            return;
+        };
+        let mut renderer = Renderer::new(&device, &queue);
+        let mut target = Target::new(&device, [160, 90]);
+        let (mut view, items) = red_cube_view();
+        let eye = Vec3::new(0.0, 1.0, 6.0);
+        view.view = glam::camera::rh::view::look_at_mat4(eye, Vec3::new(0.0, 0.2, -10.0), Vec3::Y);
+        view.eye = eye;
+        view.proj = glam::camera::rh::proj::directx::perspective(1.0, 16.0 / 9.0, 0.1, 200.0);
+        view.quality.shadow_resolution = 512;
+        // Each frame as the last (no jitter between them): only the contact shadows differ.
+        view.quality.anti_aliasing = AntiAliasing::None;
+        view.lights[0].direction = Vec3::new(1.0, -0.25, -0.3).normalize();
+        view.lights[0].color = Vec3::splat(2.0);
+        view.lights.push(Light {
+            kind: LightKind::Point,
+            position: Vec3::new(-1.6, -0.2, 0.4),
+            direction: Vec3::NEG_Y,
+            color: Vec3::splat(8.0),
+            range: 8.0,
+            inner_cos: 1.0,
+            outer_cos: 1.0,
+            right: Vec3::X,
+            size: glam::Vec2::ZERO,
+            shadow: None,
+        });
+        let mut floor = items[0].clone();
+        floor.model = Mat4::from_scale_rotation_translation(
+            Vec3::new(60.0, 0.1, 60.0),
+            glam::Quat::IDENTITY,
+            Vec3::new(0.0, -0.55, 0.0),
+        );
+        floor.id = 8;
+        let items = vec![floor];
+        let shadow = |contact: f32| {
+            Some(LightShadow {
+                filter: ShadowFilter::Soft,
+                strength: 1.0,
+                bias: 0.02,
+                normal_bias: 0.02,
+                size: 0.0,
+                contact,
+            })
+        };
+        let mut shade = |contact: f32| -> Vec<u8> {
+            view.lights[0].shadow = shadow(contact);
+            view.lights[1].shadow = shadow(contact);
+            renderer.render(&mut target, &view, &items);
+            let Some(img) = renderer.read_pixels(&target) else {
+                unreachable!()
+            };
+            img.rgba
+        };
+        let without = shade(0.0);
+        let with = shade(0.6);
+        let darker = without
+            .iter()
+            .zip(&with)
+            .step_by(4)
+            .filter(|(x, y)| u32::from(**y) + 8 < u32::from(**x))
+            .count();
+        assert!(darker < 10, "{darker} pixels of open floor shadowed");
+    }
+
     /// A point light and the sun each get contact shadows of their own (a channel each),
     /// and a light without them gets none.
     #[test]
@@ -5048,7 +5119,7 @@ fn surface(in: SurfaceInput) -> Surface { return default_surface(); }
         view.lights[0].color = Vec3::splat(2.0);
         view.lights.push(Light {
             kind: LightKind::Point,
-            position: Vec3::new(-1.6, -0.2, 0.4),
+            position: Vec3::new(-1.6, 0.9, 0.4),
             direction: Vec3::NEG_Y,
             color: Vec3::splat(8.0),
             range: 8.0,
@@ -5065,7 +5136,14 @@ fn surface(in: SurfaceInput) -> Surface { return default_surface(); }
             Vec3::new(0.0, -0.55, 0.0),
         );
         floor.id = 8;
-        let items = vec![items[0].clone(), floor];
+        // A low plank on the floor: what shadow maps are too coarse for, contact shadows catch.
+        let mut plank = items[0].clone();
+        plank.model = Mat4::from_scale_rotation_translation(
+            Vec3::new(1.0, 0.08, 1.0),
+            glam::Quat::IDENTITY,
+            Vec3::new(0.0, -0.46, 0.0),
+        );
+        let items = vec![plank, floor];
         let shadow = |contact: f32| {
             Some(LightShadow {
                 filter: ShadowFilter::Soft,

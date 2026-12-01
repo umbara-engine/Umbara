@@ -27,7 +27,7 @@ about nine times), with the same results. In the browser they're interpreted.
 | [Network](network.md) | HTTP requests; TCP, UDP and WebSocket connections; WebRTC between browsers. |
 | [Data files](data.md) | Reading JSON, CSV and text files from the project: levels, dialogue, tables of stats. |
 | [Application and screen](application.md) | Quitting, the platform and language, the frame rate, full screen and resolutions, focus and pause. |
-| [Graphics](graphics.md) | Changing the graphics settings at run time (an options menu). |
+| [Graphics](graphics.md) | Changing the graphics settings at run time (an options menu), and the scene's lighting (sky, ambient light, fog). |
 | [Layers, Log and helpers](layers-and-log.md) | Layer masks, logging, debug lines, `wait`, colours. |
 | [WebAssembly modules](webassembly.md) | Scripts in other languages (Rust, C, Zig…) compiled to WebAssembly: their lifecycle and what they can call. |
 

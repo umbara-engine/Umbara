@@ -183,6 +183,12 @@ pub trait ScriptSource {
     fn modules(&self) -> Vec<ScriptCode> {
         Vec::new()
     }
+
+    /// Every script of the game, by GUID: what `add_component` can add by name, though no
+    /// entity of the scene has it yet.
+    fn scripts(&self) -> Vec<(String, ScriptCode)> {
+        Vec::new()
+    }
 }
 
 impl<F: Fn(&str) -> Result<ScriptCode, String>> ScriptSource for F {
@@ -676,9 +682,10 @@ fn declared_kind(t: &Table) -> Option<FieldKind> {
     })
 }
 
-const UPSCALERS: [(Upscaler, &str); 2] = [
+const UPSCALERS: [(Upscaler, &str); 3] = [
     (Upscaler::Bilinear, "Bilinear"),
     (Upscaler::DittoSr, "DittoSR"),
+    (Upscaler::Point, "Point"),
 ];
 const SHADOWS: [(ShadowQuality, &str); 4] = [
     (ShadowQuality::Off, "Off"),
@@ -828,6 +835,7 @@ fn new_state() -> mlua::Result<(Lua, Table, Table, ModuleSet)> {
         "GameScript",
         "Layers",
         "Graphics",
+        "Lighting",
         "Physics",
         "Terrain",
         "Screen",
@@ -875,8 +883,9 @@ fn new_state() -> mlua::Result<(Lua, Table, Table, ModuleSet)> {
 }
 
 /// Loads a script (source or bytecode): evaluates it and checks it returns a table.
-fn load_class(lua: &Lua, api: &Table, code: &[u8], chunk_name: &str) -> Result<Table, String> {
-    // Loaded with the live tables answering nil, so their fields are read when they run.
+/// A script's code compiled, not run yet: what running it returns is its class.
+fn compile_class(lua: &Lua, api: &Table, code: &[u8], chunk_name: &str) -> mlua::Result<Function> {
+    // Compiled with the live tables answering nil, so their fields are read when they run.
     let set_loading = api.get::<Function>("set_loading").ok();
     let loading = |on: bool| {
         if let Some(f) = &set_loading {
@@ -889,11 +898,49 @@ fn load_class(lua: &Lua, api: &Table, code: &[u8], chunk_name: &str) -> Result<T
         .set_name(format!("@{chunk_name}"))
         .into_function();
     loading(false);
+    function
+}
+
+fn load_class(lua: &Lua, api: &Table, code: &[u8], chunk_name: &str) -> Result<Table, String> {
+    let function = compile_class(lua, api, code, chunk_name);
     match function.and_then(|f| f.call::<Value>(())) {
         Ok(Value::Table(t)) => Ok(t),
         Ok(_) => Err(format!("{chunk_name}: the script must return a table")),
         Err(e) => Err(e.to_string()),
     }
+}
+
+/// The functions the engine calls on a script by name, as its life goes.
+const LIFECYCLE: [&str; 8] = [
+    "init",
+    "start",
+    "update",
+    "physics_update",
+    "post_update",
+    "on_enable",
+    "on_disable",
+    "on_destroy",
+];
+
+/// What `class` (the script `name`) sets where a function of its life is called for: a field
+/// called `start` (`Follower.start = 0`) instead of the function, which then never runs.
+fn lifecycle_taken(class: &Table, name: &str) -> Vec<String> {
+    LIFECYCLE
+        .iter()
+        .filter_map(|&f| match class.raw_get::<Value>(f) {
+            Ok(Value::Function(_) | Value::Nil) | Err(_) => None,
+            Ok(v) => {
+                let kind = match v {
+                    Value::Integer(_) | Value::Number(_) => "number",
+                    other => other.type_name(),
+                };
+                Some(format!(
+                    "{}: {f} is a {kind} where a function goes: {f}() won't run (give the field                      another name)",
+                    class_name(name),
+                ))
+            }
+        })
+        .collect()
 }
 
 /// The fields a script shows in the inspector, in the order the file sets them: its table's
@@ -903,16 +950,6 @@ fn load_class(lua: &Lua, api: &Table, code: &[u8], chunk_name: &str) -> Result<T
 /// The functions a script's class has that an interface event can call (in the file's order;
 /// not its lifecycle's own: `init`, `start`, `update`…, nor those starting with `_`).
 pub fn script_functions(path: &Path) -> Result<Vec<String>, String> {
-    const OWN: [&str; 8] = [
-        "init",
-        "start",
-        "update",
-        "physics_update",
-        "post_update",
-        "on_enable",
-        "on_disable",
-        "on_destroy",
-    ];
     let (lua, _, api, modules) = new_state().map_err(|e| e.to_string())?;
     modules.borrow_mut().disk = path.parent().map(Path::to_owned);
     let name = path
@@ -930,7 +967,7 @@ pub fn script_functions(path: &Path) -> Result<Vec<String>, String> {
             continue;
         };
         let k = k.to_string_lossy();
-        if k.starts_with('_') || OWN.contains(&k.as_str()) {
+        if k.starts_with('_') || LIFECYCLE.contains(&k.as_str()) {
             continue;
         }
         let at = [format!(":{k}("), format!(".{k}("), format!(".{k} =")]
@@ -1046,6 +1083,7 @@ impl Runtime {
         data::register(&rt.lua, &rt.engine, &files).map_err(|e| e.to_string())?;
         rt.set_layers(&umbara_scene::tags::TagsAndLayers::default().layers);
         rt.load_scripts(scene, &scene.walk(), source);
+        rt.know_scripts(source);
         // The meshes its colliders are made from, asked for now: the host provides them
         // before the first frame, and they're there for its first step.
         rt.physics.borrow_mut().ask_meshes(scene);
@@ -1574,6 +1612,23 @@ impl Runtime {
         self.time
     }
 
+    /// The game's scripts no entity has yet, compiled (not run) for `add_component` to add
+    /// by name: run, and their class known, the first time one is added. (Those that don't
+    /// compile are left out: the scene's own are told when they load.)
+    fn know_scripts(&self, source: &dyn ScriptSource) {
+        let Ok(lazy) = self.api.get::<Function>("set_lazy_class") else {
+            return;
+        };
+        for (guid, code) in source.scripts() {
+            if self.classes.contains_key(&guid) || wasm::is_module(&code.code) {
+                continue;
+            }
+            if let Ok(f) = compile_class(&self.lua, &self.api, &code.code, &code.name) {
+                let _ = lazy.call::<()>((class_name(&code.name), guid, f));
+            }
+        }
+    }
+
     /// Makes `class` known to the Lua side, for `add_component`.
     fn register_class(&self, guid: &str, chunk: &str, class: &Table) {
         if let Ok(f) = self.api.get::<Function>("register_class") {
@@ -1602,6 +1657,9 @@ impl Runtime {
             .map_err(Clone::clone);
         if let Ok(c) = &loaded {
             self.register_class(guid, &c.name, &c.table);
+            for w in lifecycle_taken(&c.table, &c.name) {
+                self.log(Level::Warning, w);
+            }
         }
         self.classes.insert(guid.to_owned(), loaded);
         result
@@ -1749,6 +1807,9 @@ impl Runtime {
             match load_class(&self.lua, &self.api, &code, &name) {
                 Ok(table) => {
                     self.register_class(&guid, &name, &table);
+                    for w in lifecycle_taken(&table, &name) {
+                        self.log(Level::Warning, w);
+                    }
                     let rebind: Option<Function> = self.api.get("rebind").ok();
                     for inst in self.instances.iter_mut().filter(|i| i.guid == guid) {
                         if let Some(f) = &rebind {
@@ -2232,6 +2293,16 @@ impl Runtime {
                             fail(inst, e);
                         }
                     }
+                }
+                // Then the function given when a script made the element (UI.button's
+                // `on_click`…).
+                if let Ok(handler) = api.get::<Function>("ui_handler")
+                    && let Err(e) = handler.call::<()>((id.0 as f64, *name, to_value(arg)?))
+                {
+                    logs.borrow_mut().push(LogLine {
+                        level: Level::Error,
+                        text: e.to_string(),
+                    });
                 }
             }
             let updating = profile::scope("Scripts: Update");
@@ -2782,6 +2853,53 @@ local function f(n: number): number local s = 0 for i = 1, n do                 
         );
     }
 
+    /// A field named as a function of a script's life (`start`, `update`…) takes its place:
+    /// the script is told so, once, and the rest of it runs.
+    #[test]
+    fn fields_named_as_lifecycle_functions_are_told() {
+        let dir = temp("lifecycle");
+        let path = write(
+            &dir,
+            "follower.luau",
+            r#"local Follower = GameScript()
+Follower.start = 0
+function Follower:update()
+    Log.info("updated")
+end
+return Follower
+"#,
+        );
+        let mut scene = Scene::new("t");
+        let e = scene.spawn("Follower", None);
+        scene.insert(
+            e,
+            Scripts {
+                slots: vec![ScriptSlot::new(ScriptRef::new("f"))],
+            },
+        );
+        let source = |_: &str| ScriptCode::read(&path, &dir);
+        let rt = Runtime::new(&scene, &source);
+        let Ok(mut rt) = rt else {
+            unreachable!("{:?}", rt.err());
+        };
+        rt.update(&mut scene, 0.1, &Input::default());
+        rt.update(&mut scene, 0.1, &Input::default());
+        let logs = rt.take_logs();
+        let warnings: Vec<&LogLine> = logs.iter().filter(|l| l.level == Level::Warning).collect();
+        assert_eq!(warnings.len(), 1, "{logs:?}");
+        assert!(
+            warnings[0].text.contains("start is a number")
+                && warnings[0].text.contains("start() won't run"),
+            "{}",
+            warnings[0].text
+        );
+        assert_eq!(
+            logs.iter().filter(|l| l.text == "updated").count(),
+            2,
+            "the rest runs"
+        );
+    }
+
     #[test]
     fn scripts_change_the_graphics_settings() {
         let dir = temp("graphics");
@@ -2794,6 +2912,8 @@ function Options:start()
     Log.info(Graphics.shadows, Graphics.render_scale)
     Graphics.render_scale = 0.1
     Graphics.upscaler = "DittoSR"
+    Log.info(Graphics.upscaler)
+    Graphics.upscaler = "Point"
     Graphics.shadow_filtering = "PCSS"
     Graphics.shadow_cascades = 2
     Graphics.shadow_softness = 9
@@ -2826,12 +2946,12 @@ return Options
         assert!(rt.take_graphics().is_none(), "nothing changed yet");
         rt.update(&mut scene, 0.1, &Input::default());
         let texts: Vec<String> = rt.take_logs().into_iter().map(|l| l.text).collect();
-        assert_eq!(texts, ["High  1", "false"]);
+        assert_eq!(texts, ["High  1", "DittoSR", "false"]);
         let Some(g) = rt.take_graphics() else {
             unreachable!("the script changed them");
         };
         assert_eq!(g.render_scale, 0.25, "kept within its range");
-        assert_eq!(g.upscaler, Upscaler::DittoSr);
+        assert_eq!(g.upscaler, Upscaler::Point, "every upscaler, Point too");
         assert_eq!(
             g.shadow_filtering,
             umbara_scene::settings::ShadowFiltering::Pcss
@@ -6707,6 +6827,138 @@ return P
         rt.take_logs().into_iter().map(|l| l.text).collect()
     }
 
+    /// A dropdown's options are read as a list of texts and set as a whole (a resolution
+    /// menu filled while the game runs).
+    #[test]
+    fn dropdown_options_are_read_and_set() {
+        let (mut scene, e, mut rt) = probe(
+            "dropdown",
+            r#"local P = {}
+function P:start()
+    local d = self.entity:get_component("UI Dropdown")
+    print(#d.options, d.options[1])
+    d.options = { "1280 x 720", "1920 x 1080", 2560 }
+    print(#d.options, d.options[3])
+end
+return P
+"#,
+        );
+        scene.insert(
+            e,
+            umbara_scene::components::UiDropdown {
+                options: vec!["Low".into(), "High".into()],
+                ..Default::default()
+            },
+        );
+        rt.update(&mut scene, 0.1, &Input::default());
+        assert_eq!(texts(&mut rt), ["2  Low", "3  2560"]);
+        assert_eq!(
+            scene
+                .get::<umbara_scene::components::UiDropdown>(e)
+                .map(|d| d.options),
+            Some(vec![
+                "1280 x 720".into(),
+                "1920 x 1080".into(),
+                "2560".into()
+            ])
+        );
+    }
+
+    /// Buttons, toggles, sliders and dropdowns made from a script, as the editor makes them
+    /// (a button's label, a toggle's), their functions called when they're used.
+    #[test]
+    fn scripts_make_controls_that_call_back() {
+        let (mut scene, _, mut rt) = probe(
+            "controls",
+            r#"local P = {}
+function P:start()
+    local canvas = UI.canvas()
+    UI.button(canvas, { name = "Play", text = "Play", on_click = function() print("clicked") end })
+    UI.toggle(canvas, { name = "Vsync", text = "VSync", is_on = true,
+        on_value_changed = function(on) print("toggled", on) end })
+    UI.slider(canvas, { name = "Volume", min = 0, max = 10, value = 4,
+        on_value_changed = function(v) print("slid", v) end })
+    UI.dropdown(canvas, { name = "Quality", options = { "Low", "High" }, value = 2,
+        on_value_changed = function(i) print("chose", i) end })
+    local ok, err = pcall(UI.button, canvas, { on_click = 3 })
+    print(ok)
+end
+return P
+"#,
+        );
+        rt.update(&mut scene, 0.1, &Input::default());
+        assert_eq!(texts(&mut rt), ["false"], "on_click must be a function");
+        let find = |n: &str| scene.find(n).map(|e| scene.id(e));
+        let (Some(play), Some(vsync), Some(volume), Some(quality)) =
+            (find("Play"), find("Vsync"), find("Volume"), find("Quality"))
+        else {
+            unreachable!("made")
+        };
+        let label = scene
+            .entity(play)
+            .and_then(|e| scene.children(e).first().copied())
+            .and_then(|l| scene.get::<umbara_scene::components::UiText>(l));
+        assert_eq!(label.map(|t| t.text), Some("Play".to_owned()));
+        assert_eq!(
+            scene
+                .entity(volume)
+                .and_then(|e| scene.get::<umbara_scene::components::UiSlider>(e))
+                .map(|s| (s.min, s.max, s.value)),
+            Some((0.0, 10.0, 4.0))
+        );
+        assert_eq!(
+            scene
+                .entity(quality)
+                .and_then(|e| scene.get::<umbara_scene::components::UiDropdown>(e))
+                .map(|d| (d.options.len(), d.value)),
+            Some((2, 2))
+        );
+        rt.ui_event(play, "on_click", UiArg::None);
+        rt.ui_event(vsync, "on_value_changed", UiArg::Bool(false));
+        rt.ui_event(volume, "on_value_changed", UiArg::Number(7.0));
+        rt.ui_event(quality, "on_value_changed", UiArg::Number(1.0));
+        rt.update(&mut scene, 0.1, &Input::default());
+        assert_eq!(
+            texts(&mut rt),
+            ["clicked", "toggled  false", "slid  7", "chose  1"]
+        );
+    }
+
+    /// Scripts read and change the scene's own lighting: its fog, sky, ambient light; what
+    /// it doesn't have, or can't take, is an error.
+    #[test]
+    fn scripts_read_and_change_the_scenes_lighting() {
+        let (mut scene, _, mut rt) = probe(
+            "lighting",
+            r#"local P = {}
+function P:start()
+    print(Lighting.fog, Lighting.sky, Lighting.fog_density)
+    Lighting.fog = false
+    Lighting.sky = "Gradient"
+    Lighting.fog_density = 0.05
+    Lighting.ambient_color = Color(0.2, 0.4, 0.6)
+    print(pcall(function() Lighting.weather = 1 end))
+    print(pcall(function() Lighting.sky = "Stormy" end))
+end
+return P
+"#,
+        );
+        scene.settings.lighting.fog = true;
+        let density = scene.settings.lighting.fog_density;
+        rt.update(&mut scene, 0.1, &Input::default());
+        let logs = texts(&mut rt);
+        assert_eq!(logs[0], format!("true  Procedural  {}", f64::from(density)));
+        assert!(
+            logs[1].starts_with("false") && logs[2].starts_with("false"),
+            "{logs:?}"
+        );
+        let l = &scene.settings.lighting;
+        assert!(!l.fog);
+        assert_eq!(l.sky, umbara_scene::settings::SkyMode::Gradient);
+        assert_eq!(l.fog_density, 0.05);
+        assert!((l.ambient_color.g - 0.4).abs() < 1e-6);
+    }
+
     #[test]
     fn the_lifecycle_runs_in_order() {
         let (mut scene, e, mut rt) = probe(
@@ -7192,6 +7444,75 @@ return P
         };
         rt.update(&mut scene, 0.5, &Input::default());
         assert_eq!(scene.get::<Scripts>(e).map(|s| s.slots.len()), Some(2));
+        rt.update(&mut scene, 0.5, &Input::default());
+        assert!(
+            transform_of(&scene, e).position.x > 0.9,
+            "the mover moved it"
+        );
+    }
+
+    /// A script no entity of the scene has is added by name all the same: the game's
+    /// scripts are known (compiled, run the first time one is added).
+    #[test]
+    fn scripts_the_scene_doesnt_have_are_added_by_name() {
+        struct Source {
+            dir: std::path::PathBuf,
+            probe: std::path::PathBuf,
+            mover: std::path::PathBuf,
+        }
+        impl ScriptSource for Source {
+            fn script(&self, guid: &str) -> Result<ScriptCode, String> {
+                match guid {
+                    "probe" => ScriptCode::read(&self.probe, &self.dir),
+                    "mover" => ScriptCode::read(&self.mover, &self.dir),
+                    _ => Err(format!("no script {guid}")),
+                }
+            }
+            fn scripts(&self) -> Vec<(String, ScriptCode)> {
+                ["probe", "mover"]
+                    .into_iter()
+                    .filter_map(|g| Some((g.to_owned(), self.script(g).ok()?)))
+                    .collect()
+            }
+        }
+        let dir = temp("add-unused");
+        let probe = write(
+            &dir,
+            "Probe.luau",
+            "local P = {}
+function P:start() self.entity:add_component(\"Mover\") end
+return P
+",
+        );
+        let mover = write(&dir, "Mover.luau", MOVER);
+        let mut scene = Scene::new("t");
+        let e = scene.spawn("Box", None);
+        scene.insert(
+            e,
+            Scripts {
+                slots: vec![ScriptSlot::new(ScriptRef::new("probe"))],
+            },
+        );
+        let source = Source { dir, probe, mover };
+        let Ok(mut rt) = Runtime::new(&scene, &source) else {
+            unreachable!()
+        };
+        rt.update(&mut scene, 0.5, &Input::default());
+        let errors: Vec<String> = rt
+            .take_logs()
+            .into_iter()
+            .filter(|l| l.level == Level::Error)
+            .map(|l| l.text)
+            .collect();
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(
+            scene.get::<Scripts>(e).map(|s| s
+                .slots
+                .iter()
+                .map(|x| x.script.guid().to_owned())
+                .collect::<Vec<_>>()),
+            Some(vec!["probe".to_owned(), "mover".to_owned()])
+        );
         rt.update(&mut scene, 0.5, &Input::default());
         assert!(
             transform_of(&scene, e).position.x > 0.9,

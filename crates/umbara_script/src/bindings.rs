@@ -171,6 +171,14 @@ fn field_to_lua(lua: &Lua, f: &dyn PartialReflect) -> mlua::Result<Value> {
         }
         return Ok(Value::Table(t));
     }
+    // Texts (a dropdown's options): a copy, set again as a whole.
+    if let Some(list) = f.try_downcast_ref::<Vec<String>>() {
+        let t = lua.create_table()?;
+        for (i, v) in list.iter().enumerate() {
+            t.set(i + 1, v.as_str())?;
+        }
+        return Ok(Value::Table(t));
+    }
     // Points (a Line Renderer's), curves and gradients.
     // A UI Line's points: vectors with z 0.
     if let Some(list) = f.try_downcast_ref::<Vec<glam::Vec2>>() {
@@ -269,6 +277,22 @@ fn field_from_lua(f: &mut dyn PartialReflect, v: &Value) -> bool {
         return number
             .map(|n| *x = n.round().clamp(0.0, 65535.0) as u16)
             .is_some();
+    }
+    if let Some(x) = f.try_downcast_mut::<Vec<String>>() {
+        let Value::Table(t) = v else {
+            return false;
+        };
+        let read: Option<Vec<String>> = t
+            .clone()
+            .sequence_values::<Value>()
+            .map(|p| match p {
+                Ok(Value::String(s)) => Some(s.to_string_lossy()),
+                Ok(Value::Number(n)) => Some(n.to_string()),
+                Ok(Value::Integer(n)) => Some(n.to_string()),
+                _ => None,
+            })
+            .collect();
+        return read.map(|l| *x = l).is_some();
     }
     if let Some(x) = f.try_downcast_mut::<Vec<glam::Vec2>>() {
         let Value::Table(t) = v else {
@@ -974,6 +998,27 @@ pub(crate) fn register<'scope, 'env: 'scope>(
                 }
             });
             out
+        })?,
+    )?;
+    // The scene's own lighting (`Lighting.fog`, `Lighting.sky`…): read, or set (false when
+    // it has no such setting or can't take that value).
+    engine.set(
+        "lighting",
+        scope.create_function(|lua, (op, key, v): (String, String, Value)| {
+            use bevy_reflect::GetPath;
+            let mut s = scene.borrow_mut();
+            let lighting = &mut s.settings.lighting;
+            if op == "get" {
+                return match lighting.reflect_path(key.as_str()) {
+                    Ok(f) => field_to_lua(lua, f.as_partial_reflect()),
+                    Err(_) => Ok(Value::Nil),
+                };
+            }
+            let ok = match lighting.reflect_path_mut(key.as_str()) {
+                Ok(f) => field_from_lua(f.as_partial_reflect_mut(), &v),
+                Err(_) => false,
+            };
+            Ok(Value::Boolean(ok))
         })?,
     )?;
     // Material properties: a mesh renderer's own (`id`), or every material's (`id` nil).

@@ -1,7 +1,8 @@
 //! Editing a scene from the command line: placing a model or a prefab, adding an entity with
 //! its components, changing or removing an entity's components. Components are written as
 //! `dump` prints them (RON; fields left out keep their defaults), and assets can be named
-//! by path: `"path:Models/Soldier.glb#m0"` is that model's first mesh.
+//! by path: `"path:Models/Soldier.glb#m0"` is that model's first mesh, and entities by name:
+//! `"entity:Anchor"` (or a `Parent/Child` path) is that entity.
 
 use glam::{Quat, Vec3};
 use umbara_assets::AssetKind;
@@ -64,6 +65,25 @@ fn entity(scene: &Scene, name: &str) -> Result<Entity, String> {
         .ok_or_else(|| format!("no entity {name:?}"))
 }
 
+/// `"entity:Name"` (or a `Parent/Child` path) → `(ID)`, the entity's id as an entity field
+/// holds it, for every such string: a joint's `connected`, a script's `Entity()` field.
+pub fn resolve_entities(scene: &Scene, text: &str) -> Result<String, String> {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find("\"entity:") {
+        out.push_str(&rest[..i]);
+        rest = &rest[i + 8..];
+        let end = rest
+            .find('"')
+            .ok_or_else(|| "an \"entity:…\" without its closing quote".to_owned())?;
+        let e = entity(scene, &rest[..end])?;
+        out.push_str(&format!("({})", scene.id(e).0));
+        rest = &rest[end + 1..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
 fn vec3(v: &str) -> Result<Vec3, String> {
     let p: Vec<f32> = v
         .split(',')
@@ -94,7 +114,7 @@ fn place(args: &Args, mut t: Transform) -> Result<Transform, String> {
 /// `--component RON` (repeatable), `--tag`, `--layer`, `--active` onto `e`.
 fn apply(s: &Session, scene: &mut Scene, e: Entity, args: &Args) -> Result<(), String> {
     for c in args.all("component") {
-        let text = resolve_paths(s, c)?;
+        let text = resolve_entities(scene, &resolve_paths(s, c)?)?;
         let data: ComponentData = ron::from_str(&text).map_err(|err| format!("{c}: {err}"))?;
         data.insert(scene.world_mut(), e);
     }
@@ -708,4 +728,38 @@ fn import(s: &mut Session, args: &Args) -> Result<String, String> {
         out.push_str(&format!("material {from} -> {path}\n"));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Entities named in a component's RON become their ids: by name, by path; one that
+    /// isn't there is an error.
+    #[test]
+    fn entities_are_named_by_name_or_path() {
+        let mut scene = Scene::new("t");
+        let rig = scene.spawn("Rig", None);
+        let anchor = scene.spawn("Anchor", Some(rig));
+        let id = scene.id(anchor).0;
+        assert_eq!(
+            resolve_entities(
+                &scene,
+                r#"Joint((connected: "entity:Anchor", kind: Hinge))"#
+            ),
+            Ok(format!("Joint((connected: ({id}), kind: Hinge))"))
+        );
+        assert_eq!(
+            resolve_entities(&scene, r#"Entity(Some("entity:Rig/Anchor"))"#),
+            Ok(format!("Entity(Some(({id})))"))
+        );
+        let made = resolve_entities(&scene, r#"Joint((connected: "entity:Anchor"))"#)
+            .and_then(|t| ron::from_str::<ComponentData>(&t).map_err(|e| e.to_string()));
+        let Ok(ComponentData::Joint(j)) = made else {
+            unreachable!("{made:?}")
+        };
+        assert_eq!(j.connected.0, id);
+        assert!(resolve_entities(&scene, r#""entity:Nobody""#).is_err());
+        assert_eq!(resolve_entities(&scene, "(a: 1)"), Ok("(a: 1)".to_owned()));
+    }
 }

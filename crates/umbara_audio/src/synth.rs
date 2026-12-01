@@ -185,14 +185,14 @@ enum NodeFile {
         resonance: Input,
     },
     Envelope {
-        #[serde(default)]
-        attack: f32,
-        #[serde(default)]
-        decay: f32,
-        #[serde(default = "one")]
-        sustain: f32,
-        #[serde(default)]
-        release: f32,
+        #[serde(default = "n0")]
+        attack: Input,
+        #[serde(default = "n0")]
+        decay: Input,
+        #[serde(default = "n1")]
+        sustain: Input,
+        #[serde(default = "n0")]
+        release: Input,
         #[serde(default)]
         gate: Option<Input>,
         #[serde(default)]
@@ -770,10 +770,10 @@ enum Unit {
         ic2: f32,
     },
     Envelope {
-        attack: f32,
-        decay: f32,
-        sustain: f32,
-        release: f32,
+        attack: Expr,
+        decay: Expr,
+        sustain: Expr,
+        release: Expr,
         gate: Option<Expr>,
         trigger: Option<usize>,
         stage: Stage,
@@ -1014,6 +1014,11 @@ impl Unit {
                 on,
                 from,
             } => {
+                // Its times and level can follow parameters (a synth's knobs): read each sample.
+                let attack = &attack.eval(c).max(0.0);
+                let decay = &decay.eval(c).max(0.0);
+                let sustain = &sustain.eval(c);
+                let release = &release.eval(c).max(0.0);
                 if trigger.is_some_and(|t| triggered.get(t).copied().unwrap_or(false)) {
                     // A trigger: from the attack again, held open through it and the decay
                     // (a sample at least: at its top, however short).
@@ -1340,10 +1345,10 @@ impl Program {
                         None => None,
                     };
                     Unit::Envelope {
-                        attack: attack.max(0.0),
-                        decay: decay.max(0.0),
-                        sustain: sustain.clamp(0.0, 1.0),
-                        release: release.max(0.0),
+                        attack: scope.compile(attack, &at("attack"))?,
+                        decay: scope.compile(decay, &at("decay"))?,
+                        sustain: scope.compile(sustain, &at("sustain"))?,
+                        release: scope.compile(release, &at("release"))?,
                         gate: gate
                             .as_ref()
                             .map(|g| scope.compile(g, &at("gate")))

@@ -2,9 +2,10 @@
 # pushed. Run it by hand (Actions › Release › Run workflow) to only build and download the
 # packages.
 #
-# Each platform builds its editor, its command line and its game player; then every package
-# gets the players of all three (in `templates/<platform>/`, where the editor looks for
-# them), so any of them builds games for Windows, Linux and macOS.
+# Each platform builds its editor, its command line and its game player, and the browser's
+# player is built once; then every package gets all four players (in `templates/<platform>/`,
+# where the editor looks for them), so any of them builds games for every platform. Windows
+# also gets an installer.
 name: Release
 
 on:
@@ -82,13 +83,55 @@ jobs:
           name: bin-${{ matrix.platform }}
           path: bin-${{ matrix.platform }}.tar
 
+  # The browser's player (WebAssembly and WebGPU), as scripts/build-web.ps1 builds it: Luau and
+  # the other C and C++ compiled with the WASI SDK, then wasm-bindgen's glue.
+  web:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target/wasm"
+
+      - name: Tools
+        shell: bash
+        run: |
+          mkdir -p tools
+          curl -fsSL -o wasi-sdk.tar.gz \
+            https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-34/wasi-sdk-34.0-x86_64-windows.tar.gz
+          tar xzf wasi-sdk.tar.gz -C tools
+          mv tools/wasi-sdk-34.0-x86_64-windows tools/wasi-sdk
+          # wasm-bindgen's tool, the version Cargo.lock has.
+          v="$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"/\1/p')"
+          curl -fsSL -o wasm-bindgen.tar.gz \
+            "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/$v/wasm-bindgen-$v-x86_64-pc-windows-msvc.tar.gz"
+          tar xzf wasm-bindgen.tar.gz -C tools
+          mv "tools/wasm-bindgen-$v-x86_64-pc-windows-msvc" tools/wasm-bindgen
+
+      - name: Build
+        shell: pwsh
+        run: ./scripts/build-web.ps1 -Out bin/web
+
+      - name: Stage
+        shell: bash
+        run: tar cf bin-web.tar -C bin web
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-web
+          path: bin-web.tar
+
   package:
-    needs: build
+    needs: [build, web]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
+          pattern: bin-*
           path: artifacts
           merge-multiple: true
 
@@ -103,11 +146,13 @@ jobs:
             ext=""
             if [ "$platform" = "windows" ]; then ext=".exe"; fi
             dir="umbara-$version-$platform"
-            mkdir -p "$dir/templates/windows" "$dir/templates/linux" "$dir/templates/macos"
+            mkdir -p "$dir/templates/windows" "$dir/templates/linux" "$dir/templates/macos" "$dir/templates/web"
             cp "bin/$platform/umbara$ext" "bin/$platform/umbara-cli$ext" "$dir/"
             cp bin/windows/umbara_player.exe "$dir/templates/windows/"
             cp bin/linux/umbara_player "$dir/templates/linux/"
             cp bin/macos/umbara_player "$dir/templates/macos/"
+            cp -r bin/web/. "$dir/templates/web/"
+            test -f "$dir/templates/web/umbara_player_bg.wasm"
             cp README.md ATTRIBUTION.md LICENSE "$dir/"
             chmod +x "$dir/templates/linux/umbara_player" "$dir/templates/macos/umbara_player"
             if [ "$platform" = "windows" ]; then
@@ -124,8 +169,46 @@ jobs:
           name: umbara-packages
           path: dist/*
 
+  # The Windows package as an installer (Inno Setup): per user, with a Start menu entry.
+  installer:
+    needs: package
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: umbara-packages
+          path: packages
+
+      - name: Installer
+        shell: pwsh
+        run: |
+          choco install innosetup --no-progress -y
+          $zip = Get-ChildItem packages\umbara-*-windows.zip | Select-Object -First 1
+          Expand-Archive $zip.FullName -DestinationPath unpacked
+          $package = (Get-ChildItem unpacked -Directory | Select-Object -First 1).FullName
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          $name = $zip.BaseName + "-setup"
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Qp "/DAppVersion=$version" "/DPackage=$package" "/DOutputName=$name" packaging\windows\umbara.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-ChildItem dist\*.exe
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: umbara-installer
+          path: dist/*-setup.exe
+
+  release:
+    needs: [package, installer]
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: umbara-*
+          path: dist
+          merge-multiple: true
       - uses: softprops/action-gh-release@v2
-        if: startsWith(github.ref, 'refs/tags/')
         with:
           files: dist/*
           generate_release_notes: true

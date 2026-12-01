@@ -43,8 +43,29 @@ pub fn capture_at(
 ) -> Option<ImageData> {
     let size = [size[0].max(1), size[1].max(1)];
     let mut target = Target::new(device, size);
+    // The particle systems' last moments first (the capture's views have never simulated
+    // them): their particles as the game had them, not as if they'd just started.
+    let replay = frame::particles_replay(scene, 4.0);
+    let steps = (replay * 30.0).ceil() as u32;
     // The last of the frames drawn is at `time`.
-    let mut state = FrameState::at((time - 8.0 / 60.0).max(0.0));
+    let mut state = FrameState::at((time - 8.0 / 60.0 - replay as f32).max(0.0));
+    for i in 0..steps {
+        state.set_particles_back(replay * f64::from(steps - i) / f64::from(steps));
+        let cams = frame::cameras(
+            scene,
+            src,
+            cache,
+            &mut state,
+            graphics,
+            FrameInput {
+                size,
+                dt: (replay / f64::from(steps)) as f32,
+            },
+            &|_| false,
+        );
+        frame::draw(renderer, &mut target, &mut state, &cams);
+    }
+    state.set_particles_back(0.0);
     for _ in 0..8 {
         let cams = frame::cameras(
             scene,
@@ -129,6 +150,113 @@ pub fn scaled(size: [u32; 2], scale: f32, max: u32) -> [u32; 2] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// No assets: the engine's font is all the text needs.
+    struct NoAssets;
+
+    impl AssetSource for NoAssets {
+        fn load_model(&self, g: &str) -> Result<umbara_assets::ModelData, String> {
+            Err(g.to_owned())
+        }
+        fn load_image(&self, g: &str) -> Result<ImageData, String> {
+            Err(g.to_owned())
+        }
+        fn load_material(&self, g: &str) -> Result<umbara_assets::MaterialData, String> {
+            Err(g.to_owned())
+        }
+        fn texture_import(&self, _: &str) -> umbara_assets::TextureImport {
+            Default::default()
+        }
+        fn load_render_texture(&self, g: &str) -> Result<umbara_assets::RenderTextureData, String> {
+            Err(g.to_owned())
+        }
+        fn load_probe(&self, g: &str) -> Result<Vec<u8>, String> {
+            Err(g.to_owned())
+        }
+        fn load_text(&self, g: &str) -> Result<String, String> {
+            Err(g.to_owned())
+        }
+    }
+
+    /// Small text keeps its thin strokes wherever they fall between pixels: a hyphen at 11
+    /// pixels, moved down a tenth of a pixel at a time, is always there (drawn on the GPU;
+    /// skipped without one).
+    #[test]
+    fn small_text_keeps_its_thin_strokes() {
+        use umbara_scene::components::{Canvas, UiRect, UiText};
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+            return;
+        };
+        let Ok((device, queue)) = pollster::block_on(adapter.request_device(&Default::default()))
+        else {
+            return;
+        };
+        let mut renderer = Renderer::new(&device, &queue);
+        let (w, h) = (240u32, 60u32);
+        let mut scene = Scene::new("t");
+        let canvas = scene.spawn("Canvas", None);
+        scene.insert(
+            canvas,
+            Canvas {
+                reference_width: w as f32,
+                reference_height: h as f32,
+                ..Default::default()
+            },
+        );
+        for k in 0..10 {
+            let e = scene.spawn("Hyphen", Some(canvas));
+            scene.insert(
+                e,
+                UiRect {
+                    anchor_min: glam::Vec2::ZERO,
+                    anchor_max: glam::Vec2::ZERO,
+                    pivot: glam::Vec2::splat(0.5),
+                    position: glam::Vec2::new(24.0 * k as f32 + 12.0, 30.0 + 0.1 * k as f32),
+                    size: glam::Vec2::new(24.0, 24.0),
+                },
+            );
+            scene.insert(
+                e,
+                UiText {
+                    text: "-".to_owned(),
+                    font_size: 11.0,
+                    align: umbara_scene::components::TextAlign::Center,
+                    vertical_align: umbara_scene::components::TextVAlign::Middle,
+                    ..Default::default()
+                },
+            );
+        }
+        let mut cache = AssetCache::default();
+        let Some(img) = capture_ui(
+            &mut renderer,
+            &device,
+            &queue,
+            &scene,
+            &NoAssets,
+            &mut cache,
+            [w, h],
+            [0.0, 0.0, 0.0, 1.0],
+        ) else {
+            unreachable!("readback works")
+        };
+        for k in 0..10u32 {
+            let brightest = (24 * k..24 * k + 24)
+                .flat_map(|x| (0..h).map(move |y| (x, y)))
+                .map(|(x, y)| img.rgba[((y * w + x) * 4) as usize])
+                .max()
+                .unwrap_or(0);
+            assert!(brightest > 110, "hyphen {k}: at most {brightest}");
+        }
+    }
+
+    /// The text shader knows how far the atlas' field reaches.
+    #[test]
+    fn the_text_shader_knows_the_fields_reach() {
+        let shader = include_str!("ui/ui_text.wgsl");
+        let range = crate::text::atlas::RANGE;
+        assert!(shader.contains(&format!("const RANGE: f32 = {range:.1};")));
+    }
 
     #[test]
     fn scaled_sizes_stay_within_the_gpus_limit() {

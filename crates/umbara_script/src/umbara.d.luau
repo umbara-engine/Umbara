@@ -569,6 +569,8 @@ declare extern type LineRenderer with
 	width: number
 	width_curve: Curve
 	color: Gradient
+	-- Its colour's brightness: above 1 it glows (with bloom).
+	intensity: number
 	material: string | Asset
 	exists: boolean
 	-- One point (from 1), set or read.
@@ -585,6 +587,8 @@ declare extern type TrailRenderer with
 	width: number
 	width_curve: Curve
 	color: Gradient
+	-- Its colour's brightness: above 1 it glows (with bloom).
+	intensity: number
 	material: string | Asset
 	exists: boolean
 	-- Every point gone at once (a teleport).
@@ -882,10 +886,37 @@ declare Scene: {
 	name: string,
 }
 
+-- The scene's own lighting (Window > Lighting), read and changed while the game runs.
+declare Lighting: {
+	sky: "Procedural" | "Gradient" | "Hdri" | "Color",
+	sky_tint: vector,
+	ground_color: vector,
+	atmosphere: number,
+	sun_size: number,
+	gradient_top: vector,
+	gradient_horizon: vector,
+	gradient_bottom: vector,
+	hdri: any,
+	hdri_rotation: number,
+	hdri_exposure: number,
+	sky_color: vector,
+	ambient: "Sky" | "Gradient" | "Color",
+	ambient_intensity: number,
+	ambient_color: vector,
+	reflection_intensity: number,
+	fog: boolean,
+	fog_mode: "Linear" | "Exponential" | "ExponentialSquared",
+	fog_color: vector,
+	fog_density: number,
+	fog_start: number,
+	fog_end: number,
+	[string]: any,
+}
+
 declare Graphics: {
 	-- The share of the screen's resolution the 3D view is drawn at (0.25 to 1).
 	render_scale: number,
-	upscaler: "Bilinear" | "DittoSR",
+	upscaler: "Bilinear" | "DittoSR" | "Point",
 	-- DittoSR's sharpening (0 to 1).
 	sharpness: number,
 	shadows: "Off" | "Low" | "Medium" | "High",
@@ -1135,6 +1166,14 @@ declare UI: {
 	image: (parent: Entity, props: { [string]: any }?) -> Entity,
 	text: (parent: Entity, props: { [string]: any }?) -> Entity,
 	line: (parent: Entity, props: { [string]: any }?) -> Entity,
+	-- A button with `text` in it; `on_click` (a function) when it's clicked.
+	button: (parent: Entity, props: { [string]: any }?) -> Entity,
+	-- A checkbox with `text` beside it; `on_value_changed(is_on)`.
+	toggle: (parent: Entity, props: { [string]: any }?) -> Entity,
+	-- A slider (`min`, `max`, `value`); `on_value_changed(value)`.
+	slider: (parent: Entity, props: { [string]: any }?) -> Entity,
+	-- A choice from `options` (`value` from 1); `on_value_changed(index)`.
+	dropdown: (parent: Entity, props: { [string]: any }?) -> Entity,
 	-- Points along an arc (degrees, 0 to the right, clockwise as y goes down), round a
 	-- circle; a point added to a UI Line's, keeping at most `max`.
 	arc: (center: vector, radius: number | vector, from: number, to: number, segments: number?) -> { vector },

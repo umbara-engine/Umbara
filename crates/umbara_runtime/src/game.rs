@@ -73,6 +73,16 @@ impl ScriptSource for PakSource<'_> {
             .collect()
     }
 
+    fn scripts(&self) -> Vec<(String, ScriptCode)> {
+        self.0
+            .manifest()
+            .assets
+            .iter()
+            .filter(|a| a.kind == "script")
+            .filter_map(|a| Some((a.guid.clone(), self.script(&a.guid).ok()?)))
+            .collect()
+    }
+
     fn data_files(&self) -> Vec<umbara_script::data::DataFile> {
         self.0
             .manifest()
@@ -440,6 +450,9 @@ impl Game {
         } else {
             self.runtime.change_scene(&mut self.scene, next, &source);
             self.frame.reset();
+            // The last scene's sounds stop, and the new one's sources are new (its entities
+            // may have the same numbers as the last one's: they'd be taken for them).
+            self.audio.reset();
         }
         self.prewarm = true;
     }

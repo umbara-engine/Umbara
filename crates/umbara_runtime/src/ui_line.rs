@@ -26,6 +26,9 @@ pub struct LineShape {
     pub markers: Vec<Pos2>,
     pub marker_radius: f32,
     pub marker_color: Color32,
+    /// Drawn only inside this rectangle: a chart's (Data space), whose points past its range
+    /// would otherwise be drawn past its edges as it scrolls.
+    pub clip: Option<Rect>,
 }
 
 /// How many colours a gradient is sampled into.
@@ -156,6 +159,7 @@ pub fn shape(
         markers: if line.markers { given } else { Vec::new() },
         marker_radius: (line.marker_size * scale * 0.5).max(0.0),
         marker_color: color32(line.marker_color),
+        clip: (line.space == UiLineSpace::Data).then_some(rect),
     }
 }
 
@@ -353,6 +357,15 @@ pub fn paint(
     map: impl Fn(Pos2) -> Pos2,
     to_points: f32,
 ) {
+    let clipped;
+    let painter = match line.clip {
+        Some(r) => {
+            let r = Rect::from_two_pos(map(r.min), map(r.max));
+            clipped = painter.with_clip_rect(painter.clip_rect().intersect(r));
+            &clipped
+        }
+        None => painter,
+    };
     if !line.fill.is_empty() && line.fill_color.a() > 0 {
         let mut mesh = egui::epaint::Mesh::default();
         for (i, p) in line.fill.iter().enumerate() {
@@ -449,6 +462,37 @@ mod tests {
             pos2(100.0, 150.0),
             "bottom left"
         );
+    }
+
+    /// A chart (Data space) is drawn only inside its rectangle: its points past its range
+    /// (a scrolling chart's oldest) are cut at its edges. Other lines aren't cut.
+    #[test]
+    fn charts_are_cut_at_their_rectangle() {
+        let r = rect();
+        let mut l = UiLine {
+            space: UiLineSpace::Data,
+            data_min: Vec2::new(10.0, 0.0),
+            data_max: Vec2::new(20.0, 1.0),
+            points: vec![
+                Vec2::new(0.0, 0.5),
+                Vec2::new(15.0, 1.0),
+                Vec2::new(30.0, 0.0),
+            ],
+            ..UiLine::default()
+        };
+        let chart = shape(&l, r, 1.0, white);
+        assert_eq!(chart.clip, Some(r));
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            paint(ui.painter(), &chart, |q| q, 1.0);
+        });
+        out.textures_delta.clear();
+        assert!(!out.shapes.is_empty());
+        for s in &out.shapes {
+            assert!(r.contains_rect(s.clip_rect), "{:?} past {r:?}", s.clip_rect);
+        }
+        l.space = UiLineSpace::Normalized;
+        assert_eq!(shape(&l, r, 1.0, white).clip, None);
     }
 
     /// Trimmed, half of it is drawn; dashed, it's in pieces with gaps; closed and whole, one

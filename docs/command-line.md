@@ -69,7 +69,8 @@ Actions bound to those keys and buttons follow, as they do in the game.
 
 `--watch NAME` (as many as wanted) prints where that entity is each second and at the end.
 `--dump` prints the scene's tree when the run ends, `--shot PNG` captures the game's view
-then (at `--size`, 1280 × 720 by default), and `--quiet` leaves out the scripts' info
+then (at `--size`, 1280 × 720 by default; particle systems with the particles they had,
+their last seconds replayed for the capture), and `--quiet` leaves out the scripts' info
 lines. A scene a script loads (`Scene.load`) takes over, as in the game. `run` exits with 1
 when a script failed. `--edit` changes a copy of the scene first, as for `shot`.
 
@@ -163,7 +164,9 @@ umbara-cli set . Level "Main Camera" \
 An asset can be named by its path instead of its GUID, `"path:Scripts/Follow.luau"`, and a
 part of it after `#`: `"path:Models/Soldier.glb#m0"` (`info` lists a model's parts). The
 built-in meshes are `builtin:cube`, `builtin:sphere`, `builtin:capsule`, `builtin:cylinder`
-and `builtin:plane`. An entity field is `Entity(Some((ID)))`, the id `dump` prints.
+and `builtin:plane`. An entity field is `Entity(Some((ID)))`, the id `dump` prints, or the
+entity by name (or by a `Parent/Child` path) in quotes after `entity:`:
+`Joint((connected: "entity:Anchor"))`, `Entity(Some("entity:Rig/Target"))`.
 
 ## sync
 

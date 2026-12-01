@@ -747,6 +747,9 @@ local class_guids = {}
 local classes_by_guid = {}
 -- Scripts added by add_component this frame, for Rust to run.
 local added = {}
+-- The game's scripts no entity has yet, by name: their code compiled, run (and their class
+-- known) the first time add_component adds one.
+local lazy_classes = {}
 
 make_entity = function(id)
 	local methods = {}
@@ -800,6 +803,16 @@ make_entity = function(id)
 	end
 	function methods:add_component(name)
 		local class = classes[name]
+		local lazy = lazy_classes[name]
+		if class == nil and lazy then
+			lazy_classes[name] = nil
+			local ok, made = pcall(lazy.fn)
+			if not ok or type(made) ~= "table" then
+				error(`the script {name} couldn't be loaded: {made}`, 2)
+			end
+			api.register_class(name, lazy.guid, made)
+			class = made
+		end
 		if class then
 			local slot = engine.add_script_slot(id, class_guids[name])
 			if slot == nil then
@@ -1299,7 +1312,7 @@ local graphics = {
 }
 local graphics_changed = false
 local graphics_choices = {
-	upscaler = { "Bilinear", "DittoSR" },
+	upscaler = { "Bilinear", "DittoSR", "Point" },
 	shadows = { "Off", "Low", "Medium", "High" },
 	shadow_filtering = { "PerLight", "Hard", "Soft", "PCSS" },
 }
@@ -1320,6 +1333,22 @@ api.take_graphics = function()
 	end
 	return copy
 end
+-- The scene's own lighting: its sky, ambient light, reflections and fog, read and changed
+-- while the game runs (`Lighting.fog = false`, `Lighting.sky = "Gradient"`).
+api.Lighting = setmetatable({}, {
+	__index = function(_, k)
+		if loading then
+			return nil
+		end
+		return engine.lighting("get", k)
+	end,
+	__newindex = function(_, k, v)
+		if not engine.lighting("set", k, asset_guid(v)) then
+			error(`Lighting.{tostring(k)} can't be set to {tostring(v)}`, 2)
+		end
+	end,
+})
+
 api.Graphics = setmetatable({}, {
 	__index = function(_, k)
 		if loading then
@@ -2108,6 +2137,12 @@ function api.asset_ref(guid)
 end
 
 -- A class Rust loaded, so add_component can make instances of it.
+function api.set_lazy_class(name, guid, fn)
+	if classes[name] == nil then
+		lazy_classes[name] = { guid = guid, fn = fn }
+	end
+end
+
 function api.register_class(name, guid, class)
 	classes[name] = class
 	class_guids[name] = guid
@@ -2680,6 +2715,63 @@ local function ui_fields(id: number, component: string, props, skip, kind: strin
 	end
 end
 
+-- What scripts made elements with, by entity: their events' functions (UI.button's
+-- `on_click`, the others' `on_value_changed`), called after the entity's own scripts.
+local ui_handlers: { [number]: { [string]: (any) -> () } } = {}
+
+function api.ui_handler(id: number, event: string, value: any)
+	local h = ui_handlers[id]
+	local f = h and h[event]
+	if f then
+		f(value)
+	end
+end
+
+local UI_EVENT_KEYS = { on_click = true, on_value_changed = true, on_submit = true }
+
+-- Takes the event functions out of `props` (kept for the element `id`), and what goes to a
+-- label instead of the control.
+local function ui_handlers_of(id: number, props)
+	local plain = {}
+	local handlers = nil
+	for k, v in props do
+		if UI_EVENT_KEYS[k] then
+			if type(v) ~= "function" then
+				error(`UI: {k} must be a function`, 4)
+			end
+			handlers = handlers or {}
+			handlers[k] = v
+		else
+			plain[k] = v
+		end
+	end
+	if handlers then
+		ui_handlers[id] = handlers
+	end
+	return plain
+end
+
+-- A label inside a control: a child stretched over it (`inset` pixels in from the left and
+-- right), its text centred or left.
+local function ui_label(parent_id: number, text: string, props, inset: number, align: string)
+	local id = engine.spawn("Label", nil)
+	engine.set_parent(id, parent_id)
+	engine.add_component(id, "UI Rect")
+	engine.component_set(id, "UI Rect", "anchor_min", vector.zero)
+	engine.component_set(id, "UI Rect", "anchor_max", ui_vec(1, 1))
+	engine.component_set(id, "UI Rect", "pivot", ui_vec(0.5, 0.5))
+	engine.component_set(id, "UI Rect", "position", ui_vec(inset / 2, 0))
+	engine.component_set(id, "UI Rect", "size", ui_vec(-inset, 0))
+	engine.add_component(id, "UI Text")
+	engine.component_set(id, "UI Text", "text", text)
+	engine.component_set(id, "UI Text", "align", align)
+	engine.component_set(id, "UI Text", "font_size", props.font_size or 28)
+	if props.text_color then
+		engine.component_set(id, "UI Text", "color", props.text_color)
+	end
+	return id
+end
+
 local function ui_make(kind: string, parent, props, component: string?, size: vector, defaults)
 	props = props or {}
 	if parent == nil then
@@ -2733,6 +2825,60 @@ for k, v in {
 	end,
 	line = function(parent, props)
 		return ui_make("line", parent, props, "UI Line", ui_vec(320, 160))
+	end,
+	-- A button: an image (its colour changing as it's hovered and pressed) with its `text`
+	-- in the middle; `on_click` is called when it's clicked.
+	button = function(parent, props)
+		props = props or {}
+		local text, font_size, text_color = props.text or "Button", props.font_size, props.text_color
+		local p = table.clone(props)
+		p.text, p.font_size, p.text_color = nil, nil, nil
+		local made = ui_make("button", parent, { name = props.name or "Button" }, nil, ui_vec(320, 80))
+		local id = made.id
+		p = ui_handlers_of(id, p)
+		ui_place(id, p, ui_vec(320, 80), "button")
+		engine.add_component(id, "UI Image")
+		engine.add_component(id, "UI Button")
+		ui_fields(id, "UI Button", p, UI_RECT_KEYS, "button")
+		ui_label(id, text, { font_size = font_size, text_color = text_color }, 0, "Center")
+		return made
+	end,
+	-- A checkbox with its `text` beside it; `on_value_changed(is_on)`.
+	toggle = function(parent, props)
+		props = props or {}
+		local text, font_size, text_color = props.text or "Toggle", props.font_size, props.text_color
+		local p = table.clone(props)
+		p.text, p.font_size, p.text_color = nil, nil, nil
+		local made = ui_make("toggle", parent, { name = props.name or "Toggle" }, nil, ui_vec(240, 40))
+		local id = made.id
+		p = ui_handlers_of(id, p)
+		ui_place(id, p, ui_vec(240, 40), "toggle")
+		engine.add_component(id, "UI Toggle")
+		ui_fields(id, "UI Toggle", p, UI_RECT_KEYS, "toggle")
+		ui_label(id, text, { font_size = font_size, text_color = text_color }, 52, "Left")
+		return made
+	end,
+	-- A slider from `min` to `max` (`value`); `on_value_changed(value)`.
+	slider = function(parent, props)
+		props = props or {}
+		local made = ui_make("slider", parent, { name = props.name or "Slider" }, nil, ui_vec(320, 32))
+		local id = made.id
+		local p = ui_handlers_of(id, props)
+		ui_place(id, p, ui_vec(320, 32), "slider")
+		engine.add_component(id, "UI Slider")
+		ui_fields(id, "UI Slider", p, UI_RECT_KEYS, "slider")
+		return made
+	end,
+	-- A choice from `options` (texts; `value` from 1); `on_value_changed(index)`.
+	dropdown = function(parent, props)
+		props = props or {}
+		local made = ui_make("dropdown", parent, { name = props.name or "Dropdown" }, nil, ui_vec(360, 56))
+		local id = made.id
+		local p = ui_handlers_of(id, props)
+		ui_place(id, p, ui_vec(360, 56), "dropdown")
+		engine.add_component(id, "UI Dropdown")
+		ui_fields(id, "UI Dropdown", p, UI_RECT_KEYS, "dropdown")
+		return made
 	end,
 	-- Points along an arc round `center` (`radius`: a number, or a vector for an ellipse),
 	-- from `from` to `to` degrees (0 to the right, growing clockwise as the screen's y goes

@@ -2922,6 +2922,10 @@ impl App {
             None if !additive => scene = next,
             None => {}
         }
+        // Another scene: its sounds start as new ones (see `Game::enter`).
+        if !additive && let Some(p) = self.playing.as_mut() {
+            p.audio.reset();
+        }
         self.replace_scene(scene, &selected);
         self.drain_script_logs();
     }

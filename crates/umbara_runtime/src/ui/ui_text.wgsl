@@ -127,6 +127,9 @@ fn masked(p: vec2<f32>, mask: vec4<f32>, shape: vec4<f32>) -> f32 {
     return saturate((0.5 * aa - d) / (shape.y + aa));
 }
 
+// Texels the atlas' field reaches out and in from an edge (`text::atlas::RANGE`).
+const RANGE: f32 = 12.0;
+
 fn median(v: vec3<f32>) -> f32 {
     return max(min(v.r, v.g), min(max(v.r, v.g), v.b));
 }
@@ -142,9 +145,12 @@ fn text(in: VsOut) -> vec4<f32> {
     let dilate = fx.q.w + in.bold * 0.06;
     let sd = median(s.rgb) + dilate;
     let true_sd = s.a + dilate;
-    // How much the field changes across a pixel, from the true distance: it's smooth, where
-    // the median jumps as its channels take turns (a jump there would smear a faint mark).
-    let w = max(fwidth(true_sd), 1e-4);
+    // How much the field changes across a pixel: the atlas' texels a pixel covers, over the
+    // field's reach. (Not the field's own change, which stops in the middle of a stroke
+    // thinner than a pixel or two: its edges went hard there, and a stroke falling between
+    // pixels was lost.)
+    let texels = fwidth(in.uv) * vec2<f32>(textureDimensions(atlas));
+    let w = max(0.5 * (texels.x + texels.y), 1e-3) / (2.0 * RANGE);
     let mode = fx.p.w;
     if (mode > 1.5) {
         // The glow: the field's falloff outside, up to its size.

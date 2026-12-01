@@ -159,7 +159,7 @@ through them. Charts and graphs, paths and routes, outlines, a gauge's arc, dash
 |---|---|
 | **Normalized** | Shares of the rectangle: (0, 0) its top left, (1, 1) its bottom right. The line stretches with it. |
 | **Pixels** | Reference pixels from its top left (y down): shapes that keep theirs (a circle stays round). |
-| **Data** | Values between *Data Min* (the rectangle's bottom left) and *Data Max* (its top right), y up: a chart's points as they are (`(time, speed)`), the range its axes show. |
+| **Data** | Values between *Data Min* (the rectangle's bottom left) and *Data Max* (its top right), y up: a chart's points as they are (`(time, speed)`), the range its axes show. A chart is drawn only inside its rectangle: points past its range (a scrolling chart's oldest) are cut at its edges. |
 
 | Field | Meaning |
 |---|---|
@@ -306,6 +306,9 @@ A choice from a list: it shows the option chosen and an arrow; clicked, its list
 it (above it, near the screen's bottom), and the option clicked is its *Value* (from 1; 0 is
 none). The arrows move along the open list and Enter chooses. Its scripts hear
 `on_value_changed(index)`. **Create > UI > Dropdown** makes one; *Options* are its list.
+Scripts read its `options` as a list of texts and set them as a whole
+(`dropdown.options = { "1280 × 720", "1920 × 1080" }`): a resolution menu filled as the game
+starts.
 
 ## Pointer events
 
@@ -353,6 +356,10 @@ canvas or another element.
 | `UI.image(parent, props?)` | An image (it lets clicks through unless `raycast_target = true`). |
 | `UI.text(parent, props?)` | A text. |
 | `UI.line(parent, props?)` | A [UI Line](#ui-line). |
+| `UI.button(parent, props?)` | A [button](#ui-button) with `text` in it (`font_size`, `text_color`); `on_click` is called when it's clicked. |
+| `UI.toggle(parent, props?)` | A [toggle](#ui-toggle-ui-slider-ui-input-field) with `text` beside it; `on_value_changed(is_on)`. |
+| `UI.slider(parent, props?)` | A [slider](#ui-toggle-ui-slider-ui-input-field) (`min`, `max`, `value`…); `on_value_changed(value)`. |
+| `UI.dropdown(parent, props?)` | A [dropdown](#ui-dropdown) of `options` (texts; `value` from 1); `on_value_changed(index)`. |
 
 `props` places it and sets its component's fields:
 

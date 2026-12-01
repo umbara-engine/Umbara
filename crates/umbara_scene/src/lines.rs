@@ -47,7 +47,10 @@ pub struct LineRenderer {
     pub width_curve: Curve,
     /// Its colour and opacity along its length.
     pub color: Gradient,
-    /// Empty: unlit, see-through as its colour says.
+    /// Its colour's brightness: above 1 it glows (with bloom).
+    pub intensity: f32,
+    /// Empty: unlit, see-through as its colour says. A material of its own is tinted by its
+    /// colour too.
     pub material: MaterialRef,
     pub alignment: LineAlignment,
     pub texture_mode: LineTextureMode,
@@ -64,6 +67,7 @@ impl Default for LineRenderer {
             width: 0.1,
             width_curve: Curve::linear(1.0, 1.0),
             color: Gradient::between(Color::WHITE, Color::WHITE),
+            intensity: 1.0,
             material: MaterialRef::default(),
             alignment: LineAlignment::View,
             texture_mode: LineTextureMode::Stretch,
@@ -86,7 +90,10 @@ pub struct TrailRenderer {
     pub width_curve: Curve,
     /// Its colour and opacity over a point's life.
     pub color: Gradient,
-    /// Empty: unlit, see-through as its colour says.
+    /// Its colour's brightness: above 1 it glows (with bloom).
+    pub intensity: f32,
+    /// Empty: unlit, see-through as its colour says. A material of its own is tinted by its
+    /// colour too.
     pub material: MaterialRef,
     /// Adding points (off: what's there fades away; scripts turn it on and off).
     pub emitting: bool,
@@ -110,6 +117,7 @@ impl Default for TrailRenderer {
             width: 0.2,
             width_curve: Curve::linear(1.0, 0.0),
             color,
+            intensity: 1.0,
             material: MaterialRef::default(),
             emitting: true,
             texture_mode: LineTextureMode::Stretch,
