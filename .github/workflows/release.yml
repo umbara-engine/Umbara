@@ -26,8 +26,9 @@ jobs:
           # The oldest supported runner, so the binaries run on older glibc too.
           - os: ubuntu-22.04
             platform: linux
-          # Apple silicon and Intel, joined into universal binaries.
-          - os: macos-latest
+          # Apple silicon and Intel, joined into universal binaries (on an Intel runner: Apple
+          # silicon ones were often not given at all).
+          - os: macos-15-intel
             platform: macos
     runs-on: ${{ matrix.os }}
     steps:
