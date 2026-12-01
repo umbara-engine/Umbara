@@ -1,0 +1,62 @@
+[package]
+name = "umbara_assets"
+description = "Umbara's asset database (GUIDs and .meta files), importers and cache"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+default = ["import"]
+# What the editor needs and a built game doesn't: the encoders that are native code (Intel's
+# ISPC for BC7 and BC6H, libvorbis), the system's trash and packages (zip). Games for the browser are built
+# without it.
+import = ["image_dds/encode", "dep:vorbis_rs", "dep:trash", "dep:zip"]
+
+[dependencies]
+web-time.workspace = true
+glam.workspace = true
+gltf = { version = "1.4", features = [
+    "KHR_lights_punctual",
+    "KHR_materials_emissive_strength",
+    "KHR_materials_unlit",
+    "KHR_texture_transform",
+    "extensions",
+    "extras",
+] }
+# SVG images, drawn into pixels at any size (no text: it's made paths in the drawing tool).
+resvg = { version = "0.45", default-features = false }
+# FBX (binary and ASCII) and OBJ (with its .mtl) models.
+ufbx = "0.11"
+# Paks: entries compressed with zstd, textures with GPU block compression (BC1/BC3).
+zstd = "0.13"
+texpresso = "2"
+# Tangents for normal maps (MikkTSpace, as modelling tools bake them).
+bevy_mikktspace = "1"
+# Levels of detail: meshes simplified by meshoptimizer.
+meshopt = "0.7"
+# HDRI skies come as Radiance .hdr or OpenEXR, kept as half floats.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tga", "bmp", "gif", "webp", "hdr", "exr", "tiff", "qoi"] }
+# DDS files, and BC7 and BC6H (HDR) compression for builds (Intel's ISPC encoders).
+image_dds = { version = "0.7", default-features = false, features = ["ddsfile"] }
+half = "2"
+# Audio clips decoded (the version the audio engine uses: its formats grow with these
+# features) and encoded again as Ogg Vorbis for their import settings.
+symphonia = { version = "0.6", default-features = false, features = ["wav", "pcm", "ogg", "vorbis", "mp3", "flac", "aiff", "isomp4", "aac", "alac"] }
+vorbis_rs = { version = "0.5", default-features = false, optional = true }
+serde.workspace = true
+ron.workspace = true
+toml.workspace = true
+trash = { workspace = true, optional = true }
+# Packages (`.umbarapkg`) are zip archives.
+zip = { version = "3", default-features = false, features = ["deflate-flate2"], optional = true }
+uuid = { version = "1", features = ["v4"] }
+
+# In the browser, new GUIDs take their randomness from it.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+uuid = { version = "1", features = ["v4", "js"] }
+
+[lints]
+workspace = true

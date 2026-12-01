@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Umbara Docs</title>
+    <link rel="icon" type="image/svg+xml" href="viewer/favicon.svg">
+    <link rel="stylesheet" href="viewer/style.css">
+  </head>
+  <body>
+    <header class="topbar">
+      <button class="menu" id="menu" aria-label="Show the pages">
+        <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+          <path d="M4 6h16M4 12h16M4 18h16" stroke="currentColor" stroke-width="2" stroke-linecap="round" fill="none"/>
+        </svg>
+      </button>
+      <a class="brand" href="#">Umbara <span>Docs</span></a>
+      <span class="version" title="The version these docs are for" style="transform: translateY(2px);">0.1.0</span>
+      <div class="search">
+        <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+          <circle cx="11" cy="11" r="7" stroke="currentColor" stroke-width="2" fill="none"/>
+          <path d="m20 20-3.5-3.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+        </svg>
+        <input id="search" type="search" placeholder="Search the docs" autocomplete="off"
+               spellcheck="false" aria-label="Search the docs">
+        <kbd>/</kbd>
+        <div class="results" id="results" role="listbox" hidden></div>
+      </div>
+    </header>
+    <div class="layout">
+      <nav class="sidebar" id="sidebar" aria-label="Pages"></nav>
+      <main>
+        <article class="page" id="page"></article>
+        <nav class="pager" id="pager" aria-label="Previous and next pages"></nav>
+      </main>
+      <aside class="toc" id="toc" aria-label="On this page"></aside>
+    </div>
+    <script src="viewer/markdown.js"></script>
+    <script src="viewer/site.js"></script>
+    <script src="viewer/app.js"></script>
+  </body>
+</html>

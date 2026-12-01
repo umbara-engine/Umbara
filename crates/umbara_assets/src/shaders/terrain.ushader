@@ -1,0 +1,87 @@
+shader "Terrain" {
+    lighting: lit,
+    surface: opaque,
+}
+
+// Up to four layers (grass, earth, rock, sand) painted over a surface: how much of each, by
+// the red, green, blue and alpha of a splat map (or of the mesh's vertex colours). Where a
+// layer's picture has height in its alpha, the higher one shows through at the borders, so
+// they meet like real ground rather than fading.
+
+properties {
+    /// Each layer's share: red the first, green the second, blue the third, alpha the fourth.
+    /// None anywhere: the first layer.
+    splat_map: Texture2D = black,
+    /// Where the shares come from.
+    source: Enum(SplatMap, VertexColor) = SplatMap,
+    /// How the layers' pictures are laid: by the mesh's texture coordinates (`tiling`: how
+    /// many times across), or by the world's (`tiling`: meters a picture spans; the same
+    /// across meshes side by side).
+    projection: Enum(Mesh, World) = Mesh,
+    /// Laid in the world: how much steep slopes take their pictures from the side, so
+    /// cliffs aren't stretched.
+    cliffs: Range(0, 1) = 0,
+    layer1_map: Texture2D = white,
+    layer2_map: Texture2D = white,
+    layer3_map: Texture2D = white,
+    layer4_map: Texture2D = white,
+    layer1_color: Color = (0.45, 0.62, 0.3, 1),
+    layer2_color: Color = (0.5, 0.38, 0.26, 1),
+    layer3_color: Color = (0.55, 0.55, 0.55, 1),
+    layer4_color: Color = (0.85, 0.78, 0.6, 1),
+    /// How many times each layer's picture repeats across the surface (its texture coordinates).
+    tiling: Vector = (20, 20, 20, 20),
+    /// Each layer's smoothness.
+    smoothness: Vector = (0.15, 0.1, 0.3, 0.2),
+    /// How much the layers' heights (their pictures' alpha) sharpen the borders.
+    height_blend: Range(0, 1) = 0.2,
+}
+
+// A layer's picture: by the mesh's texture coordinates, or laid in the world (from above,
+// and on steep slopes from the side).
+fn layer(t: texture_2d<f32>, in: SurfaceInput, tiling: f32) -> vec4<f32> {
+    if (props.projection != PROJECTION_WORLD) {
+        return sample(t, in.uv * tiling);
+    }
+    let w = in.world / max(tiling, 0.001);
+    let top = sample(t, w.xz);
+    let side_x = sample(t, w.zy);
+    let side_z = sample(t, w.xy);
+    var b = pow(abs(in.normal), vec3<f32>(4.0));
+    b = b / max(b.x + b.y + b.z, 1.0e-5);
+    let tri = side_x * b.x + top * b.y + side_z * b.z;
+    return mix(top, tri, props.cliffs);
+}
+
+fn surface(in: SurfaceInput) -> Surface {
+    let splat = sample(splat_map, in.uv);
+    var w = splat;
+    if (props.source == SOURCE_VERTEXCOLOR) {
+        w = in.color;
+    }
+    // Nothing painted: the first layer.
+    let total = w.x + w.y + w.z + w.w;
+    if (total < 0.001) {
+        w = vec4<f32>(1.0, 0.0, 0.0, 0.0);
+    } else {
+        w = w / total;
+    }
+    let c1 = layer(layer1_map, in, props.tiling.x);
+    let c2 = layer(layer2_map, in, props.tiling.y);
+    let c3 = layer(layer3_map, in, props.tiling.z);
+    let c4 = layer(layer4_map, in, props.tiling.w);
+    // Height blending: the share plus the picture's height, kept near the highest.
+    if (props.height_blend > 0.0) {
+        let h = w + vec4<f32>(c1.a, c2.a, c3.a, c4.a) * props.height_blend;
+        let top = max(max(h.x, h.y), max(h.z, h.w)) - props.height_blend;
+        w = max(h - vec4<f32>(top), vec4<f32>(0.0));
+        w = w / max(w.x + w.y + w.z + w.w, 1.0e-5);
+    }
+    var s = default_surface();
+    s.albedo = c1.rgb * props.layer1_color.rgb * w.x
+        + c2.rgb * props.layer2_color.rgb * w.y
+        + c3.rgb * props.layer3_color.rgb * w.z
+        + c4.rgb * props.layer4_color.rgb * w.w;
+    s.smoothness = dot(w, props.smoothness);
+    return s;
+}

@@ -1,0 +1,4595 @@
+//! What the renderer draws for a scene: for each enabled camera, its view (lights, sky,
+//! quality, post-processing) and the meshes it sees. The editor's Game view and the player
+//! share it, so a game looks the same in both.
+
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, OnceLock};
+use umbara_assets::identity::Same;
+
+use glam::{Mat4, Quat, Vec3};
+use umbara_assets::shader::{Lighting as ShaderLighting, Stage};
+use umbara_assets::{
+    AssetCache, AssetSource, ImageData, MaterialData, MeshData, PropertyValue, SurfaceMode,
+};
+use umbara_render::probes::ProbeImage;
+use umbara_render::{
+    AmbientMode, AmbientOcclusion, AntiAliasing, Clear, DrawItem, Environment, Fog, FogMode, Light,
+    LightKind, LightShadow, Material, Post, PostEffect, Probe, Quality, Renderer, Shading,
+    ShadowFilter, Skinning, SkyMode, Surface, Target, Texture, Tonemapper, Upscaler, View,
+    srgb_to_linear,
+};
+use umbara_scene::components::{
+    Camera, CameraTarget, ClearFlags, Color, ColorGradingEffect, DepthOfFieldMode, ExposureMode,
+    Light as LightComponent, LightKind as SceneLightKind, LodGroup, MeshRenderer, PostProfile,
+    ProbeMode, ProbeRefresh, ReflectionProbe, ShadowType, Tonemapper as SceneTonemapper,
+};
+use umbara_scene::settings::{
+    self, GraphicsSettings, Lighting, QualityLevel, ShadowFiltering, ShadowQuality,
+};
+use umbara_scene::{Entity, EntityMap, EntitySet, Scene, WorldPass};
+
+/// A colour in linear light.
+pub fn linear(c: Color) -> Vec3 {
+    Vec3::new(
+        srgb_to_linear(c.r),
+        srgb_to_linear(c.g),
+        srgb_to_linear(c.b),
+    )
+}
+
+/// One camera's part of a frame.
+pub struct CameraDraw {
+    pub view: View,
+    pub items: Vec<DrawItem>,
+    /// Its part of the image: x, y, width, height from 0 to 1, from the top left.
+    pub rect: [f32; 4],
+    /// The render texture it draws into (its GUID and size) instead of the screen.
+    pub texture: Option<(String, [u32; 2])>,
+    pub entity: Entity,
+}
+
+/// A baked probe read: the file's bytes it came from, the image and its number.
+type ReadProbe = (Same<Vec<u8>>, Arc<ProbeImage>, u64);
+
+/// What a scene's frames keep from one to the next: where things were (for motion vectors),
+/// materials and probes already resolved, and the render textures cameras draw into.
+#[derive(Default)]
+pub struct FrameState {
+    /// Seconds of frames drawn: shaders' time.
+    time: f32,
+    prev: EntityMap<Mat4>,
+    /// The realtime light probe groups' light, as the renderer last read it back (by the
+    /// group's entity).
+    gi: HashMap<u64, Vec<f32>>,
+    /// The scene's shader globals as last seen, and a number that goes up when they change:
+    /// what's resolved with them is kept until then.
+    globals: (
+        std::collections::BTreeMap<String, umbara_scene::ShaderValue>,
+        u64,
+    ),
+    materials: HashMap<u64, Arc<Material>>,
+    /// Mesh renderers' materials as resolved, by (material, texture over it); good while the
+    /// asset cache's generation is `resolved_generation`.
+    resolved: HashMap<u64, Vec<(String, String, Arc<Material>)>>,
+    resolved_generation: u64,
+    /// Baked probes read: the file's bytes they came from, the image and its number (which
+    /// tells the renderer one version from another).
+    probes: HashMap<String, ReadProbe>,
+    probes_read: u64,
+    profiles: HashMap<String, (Same<String>, PostProfile)>,
+    /// What's laid along the scene's splines.
+    spline_meshes: crate::splines::SplineMeshes,
+    texts_3d: crate::text3d::Texts3D,
+    terrains: crate::terrain::Terrains,
+    textures: HashMap<String, Option<Target>>,
+    /// Skinned meshes' bone entities, by entity: found by path once, again when the scene's
+    /// hierarchy or the paths change.
+    bone_paths: HashMap<Entity, BonePaths>,
+    /// Skinned meshes' bones last frame, for their motion.
+    last_bones: EntityMap<Vec<Mat4>>,
+    /// Skinned meshes' joints' boxes, by mesh (kept alive, so its address stays its own).
+    joint_bounds: HashMap<usize, (Arc<MeshData>, JointBounds)>,
+    /// Meshes with morph targets as each entity mixes them: the mesh and weights they were
+    /// mixed from, and the result (mixed again only when either changes).
+    morphed: HashMap<Entity, Morphed>,
+    /// Frames drawn, for realtime probes that capture every frame.
+    probe_frame: u64,
+    /// Lines' and trails' ribbons, by entity: what they were made from (hashed), and the
+    /// mesh (made again only when that changes).
+    ribbons: HashMap<Entity, (u64, Arc<MeshData>)>,
+    /// Mesh renderers as resolved, by entity: drawn again as they were while the component
+    /// and the assets stay the same (only where they are changes).
+    renderers: EntityMap<Resolved>,
+    /// Frames gathered (what `renderers` were last seen in).
+    gathered: u64,
+    lod_levels: LodLevels,
+    batches: StaticBatches,
+    /// The scene's baked occlusion culling, as read.
+    occlusion: Option<BakedOcclusion>,
+    lightmap: Option<BakedLightmap>,
+    /// Meshes with lightmap coordinates made for them (by the mesh's address): the mesh,
+    /// unwrapped, and its key.
+    unwrapped: HashMap<usize, Unwrapped>,
+    /// What occlusion culling left out of the last frame's cameras (or drew only the shadow
+    /// of).
+    occlusion_culled: usize,
+    /// A free view (the editor's Scene view) culled as a camera there would be.
+    occlusion_preview: bool,
+}
+
+/// A scene's baked occlusion culling, read: the data (none if it couldn't be read) and each
+/// occludee's bit by entity (found again when the hierarchy changes).
+/// A mesh unwrapped for its lightmap: the mesh it was made from, the result, and its key.
+type Unwrapped = (Same<MeshData>, Arc<MeshData>, Arc<str>);
+
+/// A scene's baked lightmaps, read: its image and where each object's lightmap is in it (by
+/// entity id).
+struct BakedLightmap {
+    guid: String,
+    texture: Option<Texture>,
+    rects: HashMap<u64, [f32; 4]>,
+}
+
+struct BakedOcclusion {
+    guid: String,
+    data: Option<Arc<umbara_assets::occlusion::OcclusionData>>,
+    structure: u64,
+    bits: EntityMap<u32>,
+}
+
+/// Static batching: the meshes of entities marked Static (batching) merged, by material,
+/// layer, how they take shadows and decals and where they are (cells of [`BATCH_CELL`]
+/// meters, so what's out of view is still left out). Made on the first frame and again when
+/// one of them changes (moved, switched off: they promised not to).
+#[derive(Default)]
+struct StaticBatches {
+    on: bool,
+    made: bool,
+    /// What each member was merged as: its renderer and matrix.
+    members: EntityMap<(MeshRenderer, Mat4)>,
+    /// Marked for batching but left out (blended, in a LOD group, skinned…): drawn alone.
+    left_out: EntitySet,
+    /// Each batch: its layer, what draws it and its entities.
+    batches: Vec<(u8, DrawItem, Vec<Entity>)>,
+    /// The asset cache's generation they were made at.
+    generation: u64,
+    /// The shaders' globals they were made with (their number, see `FrameState::globals`).
+    globals: u64,
+    /// Batches made so far: their meshes' keys.
+    made_count: u64,
+}
+
+/// The side of the cells static batches are made by, in meters.
+const BATCH_CELL: f32 = 64.0;
+
+/// A mesh renderer resolved: the component and the asset cache's generation it was resolved
+/// from, the draw item it made, and the frame it was last drawn in.
+struct Resolved {
+    renderer: MeshRenderer,
+    generation: u64,
+    /// The shaders' globals and the renderer's own values it was resolved with.
+    globals: u64,
+    overrides: Option<std::collections::BTreeMap<String, umbara_scene::ShaderValue>>,
+    item: DrawItem,
+    seen: u64,
+}
+
+/// A mesh mixed by morph weights: the mesh and weights, and the result.
+type Morphed = (Arc<MeshData>, Vec<f32>, Arc<MeshData>);
+
+type JointBounds = Arc<Vec<Option<(Vec3, Vec3)>>>;
+
+/// Where a skin's bones were found.
+struct BonePaths {
+    structure: u64,
+    root: Entity,
+    /// The paths' hash, to see when they change.
+    paths: u64,
+    bones: Vec<Option<Entity>>,
+}
+
+impl FrameState {
+    /// A state whose frames start at `time` seconds (shaders' time: wind, scrolling).
+    pub fn at(time: f32) -> FrameState {
+        FrameState {
+            time,
+            ..FrameState::default()
+        }
+    }
+
+    /// Forgets where things were: the next frame shows no motion (after a scene change).
+    pub fn reset(&mut self) {
+        self.prev.clear();
+        self.batches.made = false;
+    }
+
+    /// Static batching on (as a game plays) or off (the editor's views, editing).
+    pub fn set_static_batching(&mut self, on: bool) {
+        if self.batches.on != on {
+            self.batches = StaticBatches {
+                on,
+                ..StaticBatches::default()
+            };
+        }
+    }
+
+    /// What occlusion culling left out of the last frame (or drew only the shadow of).
+    pub fn occlusion_culled(&self) -> usize {
+        self.occlusion_culled
+    }
+
+    /// Reads the scene's occlusion culling again (it was baked again).
+    pub fn forget_occlusion(&mut self) {
+        self.occlusion = None;
+    }
+
+    /// A free view ([`free_view_items`]) culled as a camera where it is would be.
+    pub fn set_occlusion_preview(&mut self, on: bool) {
+        self.occlusion_preview = on;
+    }
+
+    /// The static batches drawn: how many, and how many entities they hold.
+    pub fn static_batches(&self) -> (usize, usize) {
+        (self.batches.batches.len(), self.batches.members.len())
+    }
+}
+
+/// The image's size and the seconds since the last frame: what a frame depends on besides
+/// the scene.
+#[derive(Clone, Copy, Debug)]
+pub struct FrameInput {
+    pub size: [u32; 2],
+    pub dt: f32,
+}
+
+/// The project's graphics settings as the renderer takes them.
+pub fn quality(g: &GraphicsSettings) -> Quality {
+    let shadow_resolution = match g.shadows {
+        ShadowQuality::Off => 0,
+        ShadowQuality::Low => 1024,
+        ShadowQuality::Medium => 2048,
+        ShadowQuality::High => 4096,
+    };
+    Quality {
+        render_scale: g.scale(),
+        upscaler: match g.upscaler {
+            settings::Upscaler::Bilinear => Upscaler::Bilinear,
+            settings::Upscaler::DittoSr => Upscaler::DittoSr,
+            settings::Upscaler::Point => Upscaler::Point,
+        },
+        sharpness: g.dittosr_sharpness.clamp(0.0, 1.0),
+        // The camera's own (`cameras`).
+        anti_aliasing: AntiAliasing::None,
+        msaa: 1,
+        // These come from the post-processing a camera's volumes make (`camera_look`).
+        ambient_occlusion: AmbientOcclusion::Off,
+        ambient_occlusion_quality: 1,
+        shadow_resolution,
+        shadow_cascades: g.cascades(),
+        shadow_distance: g.shadow_distance.max(1.0),
+        cascade_split: g.split(),
+        soft_shadows: g.shadow_filtering != ShadowFiltering::Hard,
+        shadow_softness: g.softness(),
+        ssr: false,
+        reflection_probes: g.reflection_probes,
+        bloom: false,
+        occlusion_culling: g.occlusion_culling,
+        oit: g.order_independent_transparency,
+    }
+}
+
+/// A camera's anti-aliasing as the renderer takes it.
+pub fn anti_aliasing(a: settings::AntiAliasing) -> AntiAliasing {
+    match a {
+        settings::AntiAliasing::None => AntiAliasing::None,
+        settings::AntiAliasing::Fxaa => AntiAliasing::Fxaa,
+        settings::AntiAliasing::Smaa => AntiAliasing::Smaa,
+        settings::AntiAliasing::Taa => AntiAliasing::Taa,
+    }
+}
+
+/// What a profile turns on in a view's quality: its ambient occlusion (method and quality),
+/// screen-space reflections and bloom.
+pub fn profile_quality(q: &mut Quality, p: &PostProfile) {
+    let ao = &p.ambient_occlusion;
+    q.ambient_occlusion = if ao.enabled && ao.intensity > 0.0 {
+        match ao.mode {
+            settings::AmbientOcclusion::Off => AmbientOcclusion::Off,
+            settings::AmbientOcclusion::Gtao => AmbientOcclusion::Gtao,
+            settings::AmbientOcclusion::Cortao => AmbientOcclusion::Cortao,
+        }
+    } else {
+        AmbientOcclusion::Off
+    };
+    q.ambient_occlusion_quality = match ao.quality {
+        QualityLevel::Low => 0,
+        QualityLevel::Medium => 1,
+        QualityLevel::High => 2,
+    };
+    q.ssr = p.reflections.enabled && p.reflections.intensity > 0.0;
+    q.bloom = p.bloom.enabled && p.bloom.intensity > 0.0;
+}
+
+/// A profile with every effect off: what a camera without post-processing shows.
+fn no_effects() -> PostProfile {
+    PostProfile::default()
+}
+
+/// What the volumes make of the image of a camera at `at` that sees the volumes on `mask`'s
+/// layers: the graphics settings' default profile with every volume reaching it blended over
+/// (see [`umbara_scene::volume`]). Without post-processing (`on` false), no effects.
+#[allow(clippy::too_many_arguments)]
+pub fn camera_profile(
+    scene: &Scene,
+    at: Vec3,
+    mask: u32,
+    on: bool,
+    graphics: &GraphicsSettings,
+    src: &dyn AssetSource,
+    cache: &mut AssetCache,
+    state: &mut FrameState,
+) -> PostProfile {
+    if !on {
+        return no_effects();
+    }
+    let base = graphics.post_profile.0.as_str();
+    let mut acc = profile(src, cache, state, base).unwrap_or_default();
+    for (r, w, overrides) in umbara_scene::volume::volumes_at(scene, at, mask) {
+        let guid = if r.is_none() { base } else { r.0.as_str() };
+        if let Some(mut p) = profile(src, cache, state, guid) {
+            // What scripts set on this volume, on its copy of the profile.
+            umbara_scene::volume::apply_overrides(&mut p, &overrides);
+            umbara_scene::volume::blend(&mut acc, &p, w);
+            umbara_scene::volume::blend_effects(&mut acc.custom, &p.custom, w);
+        }
+    }
+    acc
+}
+
+/// A camera's finish: the post-processing its volumes make (see [`camera_profile`]), what
+/// they turn on in `quality`, and the project's post-processing shaders they apply.
+#[allow(clippy::too_many_arguments)]
+pub fn camera_look(
+    scene: &Scene,
+    at: Vec3,
+    mask: u32,
+    on: bool,
+    graphics: &GraphicsSettings,
+    src: &dyn AssetSource,
+    cache: &mut AssetCache,
+    state: &mut FrameState,
+    quality: &mut Quality,
+) -> (Post, Vec<PostEffect>) {
+    let p = camera_profile(scene, at, mask, on, graphics, src, cache, state);
+    profile_quality(quality, &p);
+    let effects = p
+        .custom
+        .iter()
+        .filter(|e| e.enabled && e.intensity > 0.0 && !e.material.0.is_empty())
+        .filter_map(|e| {
+            let data = cache.material(src, &e.material.0)?;
+            let m = material(src, cache, state, &data);
+            m.custom
+                .as_ref()
+                .is_some_and(|c| c.shader.stage == Stage::Post)
+                .then(|| PostEffect {
+                    material: m.clone(),
+                    weight: e.intensity.min(1.0),
+                })
+        })
+        .collect();
+    (post(&p), effects)
+}
+
+/// The key materials find a render texture by.
+fn render_texture_key(guid: &str) -> String {
+    format!("rt:{guid}")
+}
+
+/// A texture reference as the renderer takes it: a render texture (drawn by a camera), an
+/// image file or an image inside a model.
+fn texture(src: &dyn AssetSource, cache: &mut AssetCache, r: &str) -> Option<Texture> {
+    if r.is_empty() {
+        return None;
+    }
+    if cache.render_texture(src, r).is_some() {
+        static PLACEHOLDER: OnceLock<Arc<ImageData>> = OnceLock::new();
+        let image = PLACEHOLDER
+            .get_or_init(|| {
+                Arc::new(ImageData {
+                    width: 1,
+                    height: 1,
+                    rgba: vec![255; 4],
+                    ..Default::default()
+                })
+            })
+            .clone();
+        return Some(Texture {
+            key: render_texture_key(r),
+            image,
+            import: Default::default(),
+        });
+    }
+    let (image, import) = cache.texture(src, r)?;
+    // A sprite frame shares its sheet's texture (the material picks the frame's part).
+    let key = umbara_assets::material::sprite_frame(r).map_or(r, |(guid, _)| guid);
+    Some(Texture {
+        key: key.to_owned(),
+        image,
+        import,
+    })
+}
+
+/// A material as the renderer takes it: its shader resolved, colours in linear light,
+/// textures loaded. The same material (and images) gives the same `Arc`, so the GPU keeps what
+/// it made for it. A shader that can't be read or doesn't compile draws magenta (and the
+/// editor's console says why).
+fn material(
+    src: &dyn AssetSource,
+    cache: &mut AssetCache,
+    state: &mut FrameState,
+    data: &MaterialData,
+) -> Arc<Material> {
+    let decl = cache
+        .shader(src, &data.shader)
+        .ok()
+        .filter(|d| umbara_render::custom::check_cached(d).is_ok());
+    let Some(decl) = decl else {
+        return error_material();
+    };
+    // Every texture property's image (the built-in shaders use theirs by name below).
+    let maps: Vec<Option<Texture>> = decl
+        .textures()
+        .map(|p| texture(src, cache, data.texture(&p.name)))
+        .collect();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    format!("{data:?}").hash(&mut h);
+    // A shader edited while the game runs: the same material, drawn with the new code.
+    if !decl.builtin {
+        umbara_render::custom::shader_key(&decl).hash(&mut h);
+    }
+    for t in maps.iter().flatten() {
+        (Arc::as_ptr(&t.image) as usize).hash(&mut h);
+        t.key.hash(&mut h);
+    }
+    let key = h.finish();
+    if let Some(m) = state.materials.get(&key) {
+        return m.clone();
+    }
+    let surface = match data.surface {
+        SurfaceMode::Opaque => Surface::Opaque,
+        SurfaceMode::Cutout => Surface::Cutout,
+        SurfaceMode::Transparent => Surface::Transparent,
+        SurfaceMode::Fade => Surface::Fade,
+        SurfaceMode::Additive => Surface::Additive,
+    };
+    let unlit = decl.lighting == ShaderLighting::Unlit;
+    let mut m = Material {
+        key: format!("{key:016x}"),
+        shading: if unlit {
+            Shading::Unlit
+        } else {
+            Shading::Standard
+        },
+        surface,
+        cutoff: data.cutoff,
+        double_sided: data.double_sided,
+        same_back_faces: data.double_sided && data.back_faces == umbara_assets::BackFaces::Same,
+        tiling: data.tiling,
+        offset: data.offset,
+        ..Default::default()
+    };
+    // Standard's switches, which every lit shader has (on where a shader lacks them).
+    let toggle = |name: &str| {
+        let value = decl.property(name).map(|p| decl.value(p, &data.properties));
+        !matches!(value, Some(PropertyValue::Bool(false)))
+    };
+    m.specular_highlights = toggle("specular_highlights");
+    m.reflections = toggle("reflections");
+    // Standard's and Unlit's (a project shader reads `in.color` as it likes).
+    m.vertex_colors = toggle("vertex_colors");
+    if decl.builtin {
+        // Standard and Unlit: their properties by name, defaults from the declaration.
+        let value = |name: &str| decl.property(name).map(|p| decl.value(p, &data.properties));
+        let float = |name: &str, d: f32| match value(name) {
+            Some(PropertyValue::Float(f)) => *f,
+            _ => d,
+        };
+        let color = |name: &str, d: [f32; 4]| match value(name) {
+            Some(PropertyValue::Color(c)) => *c,
+            _ => d,
+        };
+        let map = |name: &str| {
+            decl.textures()
+                .position(|p| p.name == name)
+                .and_then(|i| maps.get(i).cloned().flatten())
+        };
+        let c = color("base_color", [1.0; 4]);
+        let e = color("emission", [0.0, 0.0, 0.0, 1.0]);
+        let intensity = float("emission_intensity", 1.0);
+        m.base_color = [
+            srgb_to_linear(c[0]),
+            srgb_to_linear(c[1]),
+            srgb_to_linear(c[2]),
+            c[3],
+        ];
+        m.base_map = map("base_map");
+        // A sprite frame as the main texture: the material's coordinates within its part.
+        let [fx, fy, fw, fh] = cache.frame_rect(src, data.texture("base_map"));
+        if [fx, fy, fw, fh] != [0.0, 0.0, 1.0, 1.0] {
+            m.tiling = [m.tiling[0] * fw, m.tiling[1] * fh];
+            m.offset = [m.offset[0] * fw + fx, m.offset[1] * fh + fy];
+        }
+        m.mask_map = map("mask_map");
+        m.normal_map = map("normal_map");
+        m.emission_map = map("emission_map");
+        m.metallic = float("metallic", 0.0).clamp(0.0, 1.0);
+        m.smoothness = float("smoothness", 0.5).clamp(0.0, 1.0);
+        m.occlusion = float("occlusion", 1.0).clamp(0.0, 1.0);
+        m.normal_scale = float("normal_scale", 1.0);
+        m.emission = [
+            srgb_to_linear(e[0]) * intensity,
+            srgb_to_linear(e[1]) * intensity,
+            srgb_to_linear(e[2]) * intensity,
+        ];
+    } else {
+        m.custom = Some(umbara_render::custom::CustomMaterial::new(
+            decl.clone(),
+            decl.pack(&data.properties),
+            maps,
+            decl.constants(&data.properties),
+        ));
+    }
+    let m = Arc::new(m);
+    if state.materials.len() > 4096 {
+        state.materials.clear();
+    }
+    state.materials.insert(key, m.clone());
+    m
+}
+
+/// What a material whose shader is missing or broken draws: plain magenta, unlit.
+fn error_material() -> Arc<Material> {
+    static ERROR: OnceLock<Arc<Material>> = OnceLock::new();
+    ERROR
+        .get_or_init(|| {
+            Arc::new(Material {
+                key: "shader error".to_owned(),
+                shading: Shading::Unlit,
+                base_color: [1.0, 0.0, 1.0, 1.0],
+                ..Default::default()
+            })
+        })
+        .clone()
+}
+
+/// The scene's sun in linear light (its direction of travel, colour × intensity), or a soft
+/// default when it has none.
+pub fn sun(scene: &Scene) -> (Vec3, Vec3) {
+    sun_in(scene, &scene.world_pass())
+}
+
+fn sun_in(scene: &Scene, pass: &WorldPass) -> (Vec3, Vec3) {
+    scene
+        .pass_with::<LightComponent>(pass)
+        .into_iter()
+        .find_map(|e| {
+            let light = scene.get_ref::<LightComponent>(e)?;
+            (light.enabled && light.kind == SceneLightKind::Directional).then(|| {
+                let dir = pass
+                    .matrix(e)
+                    .transform_vector3(Vec3::NEG_Z)
+                    .normalize_or(Vec3::NEG_Y);
+                (dir, linear(light.color) * light.intensity)
+            })
+        })
+        .unwrap_or((Vec3::new(-0.3, -1.0, -0.4).normalize(), Vec3::splat(0.4)))
+}
+
+/// A scene's lighting settings as the renderer takes them.
+pub fn environment(
+    lighting: &Lighting,
+    sun: (Vec3, Vec3),
+    src: &dyn AssetSource,
+    cache: &mut AssetCache,
+) -> Environment {
+    let l = lighting;
+    Environment {
+        sky: match l.sky {
+            settings::SkyMode::Procedural => SkyMode::Procedural,
+            settings::SkyMode::Gradient => SkyMode::Gradient,
+            settings::SkyMode::Hdri => SkyMode::Hdri,
+            settings::SkyMode::Color => SkyMode::Color,
+        },
+        sky_tint: linear(l.sky_tint),
+        ground: linear(l.ground_color),
+        atmosphere: l.atmosphere.max(0.0),
+        sun_size: l.sun_size.max(0.0),
+        gradient_top: linear(l.gradient_top),
+        gradient_horizon: linear(l.gradient_horizon),
+        gradient_bottom: linear(l.gradient_bottom),
+        hdri: texture(src, cache, &l.hdri.0),
+        hdri_rotation: l.hdri_rotation.to_radians(),
+        hdri_exposure: 2f32.powf(l.hdri_exposure),
+        sky_color: linear(l.sky_color),
+        ambient: match l.ambient {
+            settings::AmbientMode::Sky => AmbientMode::Sky,
+            settings::AmbientMode::Gradient => AmbientMode::Gradient,
+            settings::AmbientMode::Color => AmbientMode::Color,
+        },
+        ambient_intensity: l.ambient_intensity.max(0.0),
+        ambient_color: linear(l.ambient_color),
+        reflection_intensity: l.reflection_intensity.max(0.0),
+        fog: l.fog.then(|| Fog {
+            mode: match l.fog_mode {
+                settings::FogMode::Linear => FogMode::Linear,
+                settings::FogMode::Exponential => FogMode::Exponential,
+                settings::FogMode::ExponentialSquared => FogMode::ExponentialSquared,
+            },
+            color: linear(l.fog_color),
+            density: l.fog_density.max(0.0),
+            start: l.fog_start,
+            end: l.fog_end.max(l.fog_start + 0.01),
+        }),
+        sun,
+    }
+}
+
+/// The scene's enabled lights, their shadows filtered as `filtering` says (each its own, or
+/// all the same).
+pub fn lights(scene: &Scene, filtering: ShadowFiltering) -> Vec<Light> {
+    lights_in(scene, &scene.world_pass(), filtering)
+}
+
+fn lights_in(scene: &Scene, pass: &WorldPass, filtering: ShadowFiltering) -> Vec<Light> {
+    let mut out = Vec::new();
+    for e in scene.pass_with::<LightComponent>(pass) {
+        let Some(l) = scene.get_ref::<LightComponent>(e) else {
+            continue;
+        };
+        if !l.enabled || l.intensity <= 0.0 {
+            continue;
+        }
+        let m = pass.matrix(e);
+        let kind = match l.kind {
+            SceneLightKind::Directional => LightKind::Directional,
+            SceneLightKind::Point => LightKind::Point,
+            SceneLightKind::Spot => LightKind::Spot,
+            SceneLightKind::Area => LightKind::Area,
+        };
+        let spot = l.spot_angle.clamp(1.0, 179.0);
+        let outer = (spot * 0.5).to_radians();
+        let inner = (l.inner_spot_angle.clamp(0.0, spot) * 0.5).to_radians();
+        let filter = match l.shadows {
+            _ if kind == LightKind::Area => None,
+            ShadowType::None => None,
+            _ if filtering == ShadowFiltering::Hard => Some(ShadowFilter::Hard),
+            _ if filtering == ShadowFiltering::Soft => Some(ShadowFilter::Soft),
+            _ if filtering == ShadowFiltering::Pcss => Some(ShadowFilter::Pcss),
+            ShadowType::Hard => Some(ShadowFilter::Hard),
+            ShadowType::Soft => Some(ShadowFilter::Soft),
+            ShadowType::Pcss => Some(ShadowFilter::Pcss),
+        };
+        out.push(Light {
+            kind,
+            position: m.transform_point3(Vec3::ZERO),
+            direction: m.transform_vector3(Vec3::NEG_Z).normalize_or(Vec3::NEG_Z),
+            // Intensity 1: a white surface facing the light shows the light's colour (the
+            // shader's diffuse is albedo / π, physically; game lights count in these units).
+            color: linear(l.color) * l.intensity * std::f32::consts::PI,
+            range: l.range.max(0.01),
+            inner_cos: inner.cos(),
+            outer_cos: outer.cos(),
+            right: m.transform_vector3(Vec3::X).normalize_or(Vec3::X),
+            size: l.area_size.max(glam::Vec2::ZERO),
+            shadow: filter.map(|filter| LightShadow {
+                filter,
+                strength: l.shadow_strength.clamp(0.0, 1.0),
+                bias: l.shadow_bias.max(0.0),
+                normal_bias: l.shadow_normal_bias.max(0.0),
+                size: if kind == LightKind::Directional {
+                    l.light_size.max(0.0).to_radians()
+                } else {
+                    l.light_size.max(0.0)
+                },
+                contact: if l.contact_shadows {
+                    l.contact_shadow_length.max(0.0)
+                } else {
+                    0.0
+                },
+            }),
+        });
+    }
+    out
+}
+
+/// An animation clip (`.uanim`) by GUID, for Animation components.
+pub fn animation_clip(
+    src: &dyn AssetSource,
+    cache: &mut AssetCache,
+    guid: &str,
+) -> Option<umbara_scene::animation::AnimationClip> {
+    // An animation inside a model: `GUID#aN`.
+    if let Some((model, part)) = guid.split_once('#') {
+        let index: usize = part.strip_prefix('a')?.parse().ok()?;
+        let model = cache.model(src, model).ok()?;
+        return model_clip(&model, index);
+    }
+    let text = cache.text(src, guid)?;
+    umbara_scene::animation::AnimationClip::from_ron(&text).ok()
+}
+
+/// An animator controller (`.uanimator`) by GUID, for Animator components.
+pub fn animator(
+    src: &dyn AssetSource,
+    cache: &mut AssetCache,
+    guid: &str,
+) -> Option<umbara_scene::animator::AnimatorController> {
+    let text = cache.text(src, guid)?;
+    umbara_scene::animator::AnimatorController::from_ron(&text).ok()
+}
+
+/// A physics material (`.uphysmat`) by GUID, for colliders.
+pub fn physics_material(
+    src: &dyn AssetSource,
+    cache: &mut AssetCache,
+    guid: &str,
+) -> Option<umbara_scene::components::PhysicsMaterial> {
+    let text = cache.text(src, guid)?;
+    umbara_scene::components::PhysicsMaterial::from_ron(&text).ok()
+}
+
+/// A post-processing profile by GUID, read once (again when its file changes).
+fn profile(
+    src: &dyn AssetSource,
+    cache: &mut AssetCache,
+    state: &mut FrameState,
+    guid: &str,
+) -> Option<PostProfile> {
+    let text = cache.text(src, guid)?;
+    if let Some((same, p)) = state.profiles.get(guid)
+        && same.is(&text)
+    {
+        return Some(p.clone());
+    }
+    let p = PostProfile::from_ron(&text).ok()?;
+    state
+        .profiles
+        .insert(guid.to_owned(), (Same::of(&text), p.clone()));
+    Some(p)
+}
+
+/// A post-processing profile as the renderer takes it: effects that are off leave the image
+/// as it is.
+pub fn post(p: &PostProfile) -> Post {
+    let mut out = Post {
+        tonemapper: Tonemapper::None,
+        auto_exposure: false,
+        exposure: 0.0,
+        bloom_intensity: 0.0,
+        vignette_intensity: 0.0,
+        ao_intensity: 0.0,
+        ssr_intensity: 0.0,
+        ..Post::default()
+    };
+    let t = &p.tonemapping;
+    if t.enabled {
+        out.tonemapper = match t.mode {
+            SceneTonemapper::None => Tonemapper::None,
+            SceneTonemapper::Neutral => Tonemapper::Neutral,
+            SceneTonemapper::Agx => Tonemapper::Agx,
+            SceneTonemapper::Aces => Tonemapper::Aces,
+        };
+    }
+    let e = &p.exposure;
+    if e.enabled {
+        out.auto_exposure = e.mode == ExposureMode::Automatic;
+        out.exposure = e.compensation;
+        out.auto_min = e.min_ev;
+        out.auto_max = e.max_ev.max(e.min_ev);
+        out.adaptation_speed = e.adaptation_speed.max(0.0);
+    }
+    let b = &p.bloom;
+    if b.enabled {
+        out.bloom_intensity = b.intensity.max(0.0);
+        out.bloom_threshold = b.threshold.max(0.0);
+        out.bloom_scatter = b.scatter.clamp(0.0, 1.0);
+        out.bloom_tint = linear(b.tint);
+    }
+    let c = &p.color_adjustments;
+    if c.enabled {
+        out.temperature = c.temperature.clamp(-1.0, 1.0);
+        out.tint = c.tint.clamp(-1.0, 1.0);
+        out.contrast = c.contrast.clamp(-1.0, 1.0);
+        out.saturation = c.saturation.clamp(-1.0, 1.0);
+        out.shadows_tint = linear(c.shadows_tint);
+        out.highlights_tint = linear(c.highlights_tint);
+    }
+    let g = &p.color_grading;
+    if g.enabled {
+        // Curves as they come (straight, or none): not sampled.
+        let plain = ColorGradingEffect::default();
+        let curved = [
+            (&g.master_curve, &plain.master_curve),
+            (&g.red_curve, &plain.red_curve),
+            (&g.green_curve, &plain.green_curve),
+            (&g.blue_curve, &plain.blue_curve),
+            (&g.hue_vs_hue, &plain.hue_vs_hue),
+            (&g.hue_vs_saturation, &plain.hue_vs_saturation),
+            (&g.luminance_vs_saturation, &plain.luminance_vs_saturation),
+        ]
+        .iter()
+        .any(|(c, none)| c != none && !c.keys.is_empty());
+        out.grading = Some(umbara_render::Grading {
+            mixer: [g.red_out, g.green_out, g.blue_out],
+            lift: g.lift,
+            gamma: g.gamma.max(Vec3::splat(0.01)),
+            gain: g.gain.max(Vec3::ZERO),
+            hue_shift: g.hue_shift,
+            curves: curved.then(|| std::sync::Arc::new(g.curve_table())),
+            samples: ColorGradingEffect::CURVE_SAMPLES,
+        });
+    }
+    let v = &p.vignette;
+    if v.enabled {
+        out.vignette_intensity = v.intensity.clamp(0.0, 1.0);
+        out.vignette_smoothness = v.smoothness.clamp(0.01, 1.0);
+        out.vignette_color = linear(v.color);
+        out.vignette_rounded = v.rounded;
+    }
+    let ca = &p.chromatic_aberration;
+    if ca.enabled {
+        out.chromatic_aberration = ca.intensity.clamp(0.0, 1.0);
+    }
+    let ao = &p.ambient_occlusion;
+    if ao.enabled {
+        out.ao_intensity = ao.intensity.max(0.0);
+        out.ao_radius = ao.radius.max(0.01);
+        out.ao_denoise = ao.denoise;
+    }
+    let steps = |q: QualityLevel| match q {
+        QualityLevel::Low => 16,
+        QualityLevel::Medium => 32,
+        QualityLevel::High => 64,
+    };
+    let r = &p.reflections;
+    if r.enabled {
+        out.ssr_intensity = r.intensity.max(0.0);
+        out.ssr_distance = r.distance.max(0.5);
+        out.ssr_steps = steps(r.quality);
+        out.ssr_thickness = r.thickness.max(0.01);
+        out.ssr_max_roughness = r.max_roughness.clamp(0.01, 1.0);
+        out.ssr_blur = r.blur.clamp(0.0, 1.0);
+    }
+    let g = &p.global_illumination;
+    if g.enabled && g.intensity > 0.0 {
+        use umbara_scene::components::GiResolution;
+        out.ssgi = Some(umbara_render::Ssgi {
+            intensity: g.intensity.clamp(0.0, 4.0) * g.diffuse_reflectance.clamp(0.0, 1.0),
+            divisor: match g.resolution {
+                GiResolution::Half => 2,
+                GiResolution::Third => 3,
+                GiResolution::Quarter => 4,
+            },
+            rays: g.rays.clamp(1, 8),
+            steps: g.steps.clamp(4, 32),
+            radius: g.radius.max(0.1),
+            thickness: g.thickness.max(0.01),
+            radiance_clamp: g.radiance_clamp.max(0.1),
+            max_distance: g.max_distance.clamp(1.0, 60000.0),
+            refine: g.refine_hits,
+            hit_rejection: g.hit_rejection.clamp(0.0, 1.0),
+            spatial_radius: g.spatial_radius.clamp(1.0, 2.0),
+            temporal: g
+                .temporal_smoothing
+                .then_some(g.temporal_weight.clamp(0.0, 0.95)),
+            ambient: (g.ambient_override && g.ambient_removal > 0.0 && !g.debug).then_some((
+                g.ambient_removal.clamp(0.0, 1.0),
+                g.ambient_reflectance.clamp(0.0, 1.0),
+            )),
+            debug: g.debug,
+        });
+    }
+    let d = &p.depth_of_field;
+    if d.enabled {
+        out.dof_focus_distance = d.focus_distance.max(0.01);
+        out.dof_samples = steps(d.quality);
+        match d.mode {
+            DepthOfFieldMode::Manual => {
+                out.dof_focus_range = d.focus_range.max(0.0);
+                out.dof_near_transition = d.near_transition.max(0.01);
+                out.dof_far_transition = d.far_transition.max(0.01);
+                out.dof_near_radius = d.near_blur.clamp(0.0, 64.0);
+                out.dof_radius = d.far_blur.clamp(0.0, 64.0);
+            }
+            DepthOfFieldMode::Physical => {
+                out.dof_physical = true;
+                out.dof_focal_length = d.focal_length.clamp(1.0, 2000.0);
+                out.dof_aperture = d.aperture.clamp(0.5, 64.0);
+                out.dof_radius = d.max_blur.clamp(0.0, 64.0);
+            }
+        }
+    }
+    if p.motion_blur.enabled {
+        out.motion_blur = p.motion_blur.intensity.clamp(0.0, 1.0);
+    }
+    if p.sharpening.enabled {
+        out.sharpening = p.sharpening.sharpness.clamp(0.0, 1.0);
+    }
+    let fog = &p.volumetric_fog;
+    if fog.enabled {
+        out.fog_density = fog.density.max(0.0);
+        out.fog_height = fog.base_height;
+        out.fog_falloff = fog.height_falloff.max(0.0);
+        out.fog_anisotropy = fog.anisotropy.clamp(-0.95, 0.95);
+        out.fog_tint = linear(fog.tint);
+        out.fog_ambient = fog.sky_light.max(0.0);
+        out.fog_distance = fog.max_distance.max(1.0);
+        out.fog_steps = match fog.quality {
+            QualityLevel::Low => 16,
+            QualityLevel::Medium => 32,
+            QualityLevel::High => 64,
+        };
+    }
+    let g = &p.god_rays;
+    if g.enabled {
+        out.godrays_intensity = g.intensity.max(0.0);
+        out.godrays_threshold = g.threshold.max(0.0);
+        out.godrays_length = g.ray_length.clamp(0.0, 1.0);
+        out.godrays_decay = g.decay.clamp(0.0, 1.0);
+        out.godrays_samples = match g.quality {
+            QualityLevel::Low => 32,
+            QualityLevel::Medium => 64,
+            QualityLevel::High => 96,
+        };
+        out.godrays_tint = linear(g.tint);
+    }
+    out
+}
+
+/// The scene's baked reflection probes.
+pub fn probes(
+    scene: &Scene,
+    src: &dyn AssetSource,
+    cache: &mut AssetCache,
+    state: &mut FrameState,
+) -> Vec<Probe> {
+    probes_in(scene, &scene.world_pass(), src, cache, state)
+}
+
+fn probes_in(
+    scene: &Scene,
+    pass: &WorldPass,
+    src: &dyn AssetSource,
+    cache: &mut AssetCache,
+    state: &mut FrameState,
+) -> Vec<Probe> {
+    let mut out = Vec::new();
+    state.probe_frame += 1;
+    for e in scene.pass_with::<ReflectionProbe>(pass) {
+        let Some(p) = scene.get::<ReflectionProbe>(e) else {
+            continue;
+        };
+        if !p.enabled {
+            continue;
+        }
+        let (scale, _, center) = pass.matrix(e).to_scale_rotation_translation();
+        let (image, realtime, key) = match p.mode {
+            ProbeMode::Realtime => {
+                let n = match p.refresh {
+                    ProbeRefresh::OnStart => 0,
+                    ProbeRefresh::EveryFrame => state.probe_frame,
+                    ProbeRefresh::ViaScripting => scene
+                        .get::<umbara_scene::components::ProbeRenders>(e)
+                        .map_or(0, |r| r.0),
+                };
+                (None, Some(n), format!("realtime:{}", e.to_bits()))
+            }
+            ProbeMode::Baked => {
+                let guid = &p.baked.0;
+                let Some(bytes) = cache.probe(src, guid) else {
+                    continue;
+                };
+                let (image, id) = match state.probes.get(guid) {
+                    Some((same, img, n)) if same.is(&bytes) => (img.clone(), *n),
+                    _ => {
+                        let Ok(img) = ProbeImage::from_bytes(&bytes) else {
+                            continue;
+                        };
+                        let img = Arc::new(img);
+                        state.probes_read += 1;
+                        let n = state.probes_read;
+                        state
+                            .probes
+                            .insert(guid.clone(), (Same::of(&bytes), img.clone(), n));
+                        (img, n)
+                    }
+                };
+                (Some(image), None, format!("{guid}:{id}"))
+            }
+        };
+        out.push(Probe {
+            image,
+            realtime,
+            blend: p.blend_distance.max(0.0),
+            key,
+            center,
+            half_size: (p.size * scale.abs() * 0.5).max(Vec3::splat(0.01)),
+            box_projection: p.box_projection,
+            importance: p.importance,
+            intensity: p.intensity.max(0.0),
+            culling_mask: p.culling_mask,
+        });
+    }
+    out
+}
+
+/// A drawable mesh renderer, before cameras pick theirs.
+struct Object {
+    entity: Entity,
+    layer: u8,
+    item: DrawItem,
+    /// A static batch: its index (its entity is none of them).
+    batch: Option<usize>,
+}
+
+/// What picking returns for an entity (0 is nothing).
+pub fn entity_id(e: Entity) -> u32 {
+    e.id().wrapping_add(1)
+}
+
+/// Every enabled mesh renderer on an active entity whose mesh can be found, except those
+/// `hidden` says (the editor's hidden ones). Their last positions come from `state`.
+fn objects(
+    scene: &Scene,
+    pass: &WorldPass,
+    src: &dyn AssetSource,
+    cache: &mut AssetCache,
+    state: &mut FrameState,
+    hidden: &dyn Fn(Entity) -> bool,
+) -> Vec<Object> {
+    // What's laid along splines, made (again) before it's drawn.
+    {
+        let _s = umbara_assets::profile::scope("Frame: Spline Meshes");
+        state.spline_meshes.update(scene, src, cache);
+        state.texts_3d.update(scene, src, cache);
+        state.terrains.update(scene, src, cache);
+    }
+    read_lightmap(scene, src, state);
+    // As many as last frame (no growing a vector of thousands, copied each time it does).
+    let mut out = Vec::with_capacity(state.renderers.len() + state.batches.batches.len() + 16);
+    let mut posed = EntityMap::default();
+    let mut morphed = EntitySet::default();
+    state.gathered += 1;
+    let frame = state.gathered;
+    if state.globals.0 != scene.shader_globals {
+        state.globals = (scene.shader_globals.clone(), state.globals.1 + 1);
+    }
+    let globals = state.globals.1;
+    if state.batches.on {
+        let _s = umbara_assets::profile::scope("Frame: Static Batches");
+        if !state.batches.made || !batches_hold(scene, pass, cache, state, hidden) {
+            make_batches(scene, pass, src, cache, state, hidden);
+        }
+    }
+    let walking = umbara_assets::profile::scope("Frame: Renderers");
+    // What draws, in hierarchy order: what has a renderer, a 3D text or a terrain (found by
+    // the component, not by looking at every entity).
+    let drawn = {
+        use umbara_scene::components::{Terrain, Text3D};
+        let world = scene.world();
+        let mut with_renderer = world.query::<(Entity, &MeshRenderer)>();
+        let mut with_text = world.query::<(Entity, &Text3D)>();
+        let mut with_terrain = world.query::<(Entity, &Terrain)>();
+        pass.active_in_order(
+            with_renderer
+                .iter()
+                .map(|(e, _)| e)
+                .chain(with_text.iter().map(|(e, _)| e))
+                .chain(with_terrain.iter().map(|(e, _)| e)),
+        )
+    };
+    // The same for every renderer this frame.
+    let generation = cache.generation();
+    // Splines with a mesh (most scenes have none: then no renderer asks).
+    let splines = scene
+        .world()
+        .query::<&umbara_scene::spline::SplineMesh>()
+        .iter()
+        .next()
+        .is_some();
+    for e in drawn {
+        // A 3D text or a terrain without a renderer of its own: drawn as one, with its mesh.
+        let made;
+        let own = scene.get_ref::<MeshRenderer>(e);
+        let mr: &MeshRenderer = match &own {
+            Some(r) => r,
+            None => match crate::text3d::renderer(scene, e)
+                .or_else(|| crate::terrain::renderer(scene, e))
+            {
+                Some(t) => {
+                    made = t;
+                    &made
+                }
+                None => continue,
+            },
+        };
+        // Along a spline: the mesh made from it.
+        let along;
+        let along_spline = if splines {
+            umbara_scene::spline::renderer_mesh(scene, e)
+        } else {
+            None
+        };
+        let mr: &MeshRenderer = match along_spline {
+            Some(name) => {
+                along = MeshRenderer {
+                    mesh: umbara_scene::components::MeshRef::new(name),
+                    ..mr.clone()
+                };
+                &along
+            }
+            None => mr,
+        };
+        if !mr.enabled || hidden(e) {
+            continue;
+        }
+        if state.batches.on {
+            // Drawn in its batch.
+            if state.batches.members.contains_key(&e) {
+                continue;
+            }
+            // Marked since the batches were made: made again next frame.
+            if !state.batches.left_out.contains(&e) && scene.statics(e).batching {
+                state.batches.made = false;
+            }
+        }
+        let model = pass.matrix(e);
+        let prev_model = state.prev.get(&e).copied().unwrap_or(model);
+        // As it was resolved: the same component, the same assets, the same values set over
+        // its material (the shaders' globals, its own).
+        if let Some(r) = state.renderers.get_mut(&e)
+            && r.generation == generation
+            && r.globals == globals
+            && r.renderer == *mr
+            && match (
+                scene.get_ref::<umbara_scene::MaterialOverrides>(e),
+                &r.overrides,
+            ) {
+                (None, None) => true,
+                (Some(o), Some(m)) => o.0 == *m,
+                _ => false,
+            }
+        {
+            r.seen = frame;
+            let mut item = r.item.clone();
+            item.model = model;
+            item.prev_model = prev_model;
+            out.push(Object {
+                entity: e,
+                layer: scene.layer(e),
+                item,
+                batch: None,
+            });
+            continue;
+        }
+        let Some(mut mesh) = cache.mesh(src, &mr.mesh.0) else {
+            continue;
+        };
+        // Mixed by blend shapes, it changes without the renderer changing.
+        let morphs = mesh.has_morphs();
+        // Morph targets mixed by its Blend Shapes (on the CPU, again only when they change):
+        // a mesh of its own on the GPU.
+        let mut mesh_key = None;
+        if mesh.has_morphs()
+            && let Some(b) = scene.get_ref::<umbara_scene::components::BlendShapes>(e)
+            && b.weights.iter().any(|w| w.abs() > 1e-5)
+        {
+            let fresh = state
+                .morphed
+                .get(&e)
+                .is_some_and(|(base, w, _)| Arc::ptr_eq(base, &mesh) && *w == b.weights);
+            if !fresh {
+                let mut out = state
+                    .morphed
+                    .remove(&e)
+                    .map_or_else(MeshData::default, |(_, _, m)| (*m).clone());
+                mesh.morph_into(&b.weights, &mut out);
+                state
+                    .morphed
+                    .insert(e, (mesh.clone(), b.weights.clone(), Arc::new(out)));
+            }
+            if let Some((_, _, m)) = state.morphed.get(&e) {
+                mesh = m.clone();
+                mesh_key = Some(format!("{}@morph{}", mr.mesh.0, e.to_bits()));
+            }
+        }
+        morphed.insert(e);
+        // Skinned: the GPU poses the bind pose by the bones.
+        let skin = if mesh.is_skinned() {
+            skinning(scene, pass, src, cache, state, e, &mesh)
+        } else {
+            None
+        };
+        if let Some(s) = &skin {
+            posed.insert(e, s.bones.clone());
+        }
+        let overrides = scene
+            .get_ref::<umbara_scene::MaterialOverrides>(e)
+            .map(|o| o.0.clone());
+        // Plain: no morphs, no skin (what changes without the component changing). Kept to
+        // draw again, with the values set over its material it was made with.
+        let plain = !morphs && skin.is_none();
+        let material = if overrides.is_some() || !scene.shader_globals.is_empty() {
+            let own = overrides.clone().unwrap_or_default();
+            changed_material(src, cache, state, mr, &scene.shader_globals, &own)
+        } else {
+            resolved_material(src, cache, state, &mr.material.0, &mr.texture.0)
+        };
+        let item = DrawItem {
+            mesh_key: mesh_key.map_or_else(|| mr.mesh.0.as_str().into(), Into::into),
+            mesh,
+            material,
+            model,
+            prev_model,
+            tint: linear(mr.color).extend(1.0).to_array(),
+            cast_shadows: mr.cast_shadows,
+            receive_shadows: mr.receive_shadows,
+            receive_decals: mr.receive_decals,
+            id: entity_id(e),
+            skin,
+            light: None,
+            lightmap: None,
+            shadow_only: false,
+            layer: scene.layer(e),
+        };
+        if plain {
+            state.renderers.insert(
+                e,
+                Resolved {
+                    renderer: (*mr).clone(),
+                    generation: cache.generation(),
+                    globals,
+                    overrides,
+                    item: item.clone(),
+                    seen: frame,
+                },
+            );
+        } else {
+            state.renderers.remove(&e);
+        }
+        out.push(Object {
+            entity: e,
+            layer: scene.layer(e),
+            item,
+            batch: None,
+        });
+    }
+    state.renderers.retain(|_, r| r.seen == frame);
+    drop(walking);
+    let _s = umbara_assets::profile::scope("Frame: Probes & Lightmaps");
+    for (i, (layer, item, _)) in state.batches.batches.iter().enumerate() {
+        out.push(Object {
+            entity: Entity::DANGLING,
+            layer: *layer,
+            item: item.clone(),
+            batch: Some(i),
+        });
+    }
+    state.last_bones = posed;
+    state
+        .bone_paths
+        .retain(|e, _| state.last_bones.contains_key(e));
+    state.morphed.retain(|e, _| morphed.contains(e));
+    light_from_probes(scene, pass, &state.gi, &mut out);
+    apply_lightmaps(scene, state, &mut out);
+    out
+}
+
+/// The realtime light probe groups' probes, where they are, to trace this frame.
+pub fn gi_requests(scene: &Scene, pass: &WorldPass) -> Vec<umbara_render::GiProbes> {
+    use umbara_scene::components::{LightProbeGroup, LightProbeMode};
+    scene
+        .pass_with::<LightProbeGroup>(pass)
+        .into_iter()
+        .filter_map(|e| {
+            let g = scene
+                .get::<LightProbeGroup>(e)
+                .filter(|g| g.enabled && g.mode == LightProbeMode::Realtime)?;
+            let m = pass.matrix(e);
+            let n = g.grid().iter().product::<u32>() as usize;
+            let positions = (0..n)
+                .map(|i| m.transform_point3(g.probe_position(i)))
+                .collect();
+            Some(umbara_render::GiProbes {
+                key: e.to_bits().get(),
+                positions: Arc::new(positions),
+            })
+        })
+        .collect()
+}
+
+/// The nearest flat mirror (Planar Reflection) a view sees (by `mask`, its layers): its
+/// reflection's view, drawn before the view's own.
+pub fn planar_reflection(
+    scene: &Scene,
+    pass: &WorldPass,
+    mask: u32,
+    view: &View,
+) -> Option<Box<umbara_render::PlanarView>> {
+    use umbara_scene::components::PlanarReflection;
+    let (e, p) = scene
+        .pass_with::<PlanarReflection>(pass)
+        .into_iter()
+        .filter(|&e| {
+            mask & (1u32 << (scene.layer(e) & 31)) != 0
+                && scene.get_ref::<MeshRenderer>(e).is_some_and(|m| m.enabled)
+        })
+        .filter_map(|e| Some((e, scene.get::<PlanarReflection>(e).filter(|p| p.enabled)?)))
+        .min_by(|a, b| {
+            let d = |e: Entity| pass.matrix(e).w_axis.truncate().distance_squared(view.eye);
+            d(a.0).total_cmp(&d(b.0))
+        })?;
+    let m = pass.matrix(e);
+    let mirrored = view.mirrored(
+        m.transform_point3(Vec3::ZERO),
+        m.transform_vector3(Vec3::Y),
+        p.clip_offset,
+    );
+    Some(Box::new(umbara_render::PlanarView {
+        view: mirrored,
+        mirror: entity_id(e),
+        intensity: p.intensity,
+        scale: p.resolution,
+    }))
+}
+
+/// Each object inside a baked light probe group takes its light from the probes round its
+/// centre (the first group it's in, in hierarchy order).
+fn light_from_probes(
+    scene: &Scene,
+    pass: &WorldPass,
+    traced: &HashMap<u64, Vec<f32>>,
+    objects: &mut [Object],
+) {
+    use umbara_scene::components::{LightProbeGroup, LightProbeMode};
+    let groups: Vec<(Mat4, LightProbeGroup, Option<&Vec<f32>>)> = scene
+        .pass_with::<LightProbeGroup>(pass)
+        .into_iter()
+        .filter_map(|e| {
+            let g = scene.get::<LightProbeGroup>(e)?;
+            let data = match g.mode {
+                LightProbeMode::Baked => None,
+                LightProbeMode::Realtime => Some(traced.get(&e.to_bits().get())?),
+            };
+            (g.enabled && (data.is_some() || g.is_baked()))
+                .then(|| (pass.matrix(e).inverse(), g, data))
+        })
+        .collect();
+    if groups.is_empty() {
+        return;
+    }
+    for o in objects {
+        let (lo, hi) = o.item.bounds();
+        let center = o.item.model.transform_point3((lo + hi) * 0.5);
+        o.item.light = groups
+            .iter()
+            .find_map(|(inv, g, data)| {
+                let local = inv.transform_point3(center);
+                match data {
+                    Some(d) => g.sample_with(d, local),
+                    None => g.sample(local),
+                }
+            })
+            .map(Arc::new);
+    }
+}
+
+/// The scene's baked lightmaps read into `state` (again when it's another bake).
+fn read_lightmap(scene: &Scene, src: &dyn AssetSource, state: &mut FrameState) {
+    let guid = scene.settings.lightmaps.data.0.as_str();
+    if guid.is_empty() {
+        state.lightmap = None;
+        return;
+    }
+    if state.lightmap.as_ref().is_some_and(|l| l.guid == guid) {
+        return;
+    }
+    let data = src
+        .load_lightmap(guid)
+        .and_then(|b| umbara_assets::lightmap::LightmapData::from_bytes(&b))
+        .ok();
+    state.lightmap = Some(BakedLightmap {
+        guid: guid.to_owned(),
+        texture: data.as_ref().map(|d| Texture {
+            key: format!("lightmap:{guid}"),
+            image: Arc::new(d.image()),
+            import: umbara_assets::TextureImport {
+                wrap: umbara_assets::TextureWrap::Clamp,
+                mipmaps: false,
+                ..Default::default()
+            },
+        }),
+        rects: data
+            .map(|d| d.objects.into_iter().collect())
+            .unwrap_or_default(),
+    });
+}
+
+/// Objects marked Static Lightmap with a place in the scene's lightmap: lit from it (their
+/// mesh with lightmap coordinates, made if it has none), not by light probes.
+fn apply_lightmaps(scene: &Scene, state: &mut FrameState, objects: &mut [Object]) {
+    let Some(l) = &state.lightmap else {
+        return;
+    };
+    if l.rects.is_empty() || l.texture.is_none() {
+        return;
+    }
+    for o in objects.iter_mut() {
+        if o.batch.is_some() || !scene.statics(o.entity).lightmap {
+            continue;
+        }
+        let Some(rect) = l.rects.get(&scene.id(o.entity).0) else {
+            continue;
+        };
+        o.item.lightmap = Some(*rect);
+        o.item.light = None;
+        if !umbara_assets::lightmap::has_lightmap_uvs(&o.item.mesh) {
+            let key = Arc::as_ptr(&o.item.mesh) as usize;
+            let fresh = state
+                .unwrapped
+                .get(&key)
+                .is_some_and(|(same, _, _)| same.is(&o.item.mesh));
+            if !fresh {
+                let unwrapped = Arc::new(umbara_assets::lightmap::unwrap(&o.item.mesh));
+                let name: Arc<str> = format!("{}@lightmap", o.item.mesh_key).into();
+                state
+                    .unwrapped
+                    .insert(key, (Same::of(&o.item.mesh), unwrapped, name));
+            }
+            if let Some((_, mesh, name)) = state.unwrapped.get(&key) {
+                o.item.mesh = mesh.clone();
+                o.item.mesh_key = name.clone();
+            }
+        }
+    }
+}
+
+/// The scene's realtime global illumination as a view takes it (`update`: that view traces
+/// its probes), when it's on.
+pub fn realtime_gi(scene: &Scene, update: bool) -> Option<umbara_render::RealtimeGi> {
+    let g = &scene.settings.realtime_gi;
+    g.enabled.then(|| umbara_render::RealtimeGi {
+        spacing: g.spacing.max(0.1),
+        intensity: g.intensity.max(0.0),
+        keep: g.smoothing.clamp(0.0, 0.99),
+        update,
+    })
+}
+
+impl FrameState {
+    /// Forgets the lightmap read, so it's read again (baked again under the same name).
+    pub fn forget_lightmap(&mut self) {
+        self.lightmap = None;
+    }
+
+    /// The scene's baked lightmap (its image), when it has one.
+    pub fn lightmap(&self) -> Option<Texture> {
+        self.lightmap.as_ref().and_then(|l| l.texture.clone())
+    }
+}
+
+/// The scene's baked occlusion culling read into `state` (again when it's another bake, and
+/// its occludees found again when the hierarchy changes).
+fn read_occlusion(scene: &Scene, src: &dyn AssetSource, state: &mut FrameState) {
+    let guid = scene.settings.occlusion.data.0.as_str();
+    if guid.is_empty() {
+        state.occlusion = None;
+        return;
+    }
+    if state.occlusion.as_ref().is_none_or(|o| o.guid != guid) {
+        let data = src
+            .load_occlusion(guid)
+            .and_then(|b| umbara_assets::occlusion::OcclusionData::from_bytes(&b))
+            .ok()
+            .map(Arc::new);
+        state.occlusion = Some(BakedOcclusion {
+            guid: guid.to_owned(),
+            data,
+            structure: u64::MAX,
+            bits: EntityMap::default(),
+        });
+    }
+    if let Some(o) = &mut state.occlusion
+        && o.structure != scene.structure()
+    {
+        o.structure = scene.structure();
+        o.bits = o
+            .data
+            .iter()
+            .flat_map(|d| d.occludees.iter().enumerate())
+            .filter_map(|(i, id)| Some((scene.entity(umbara_scene::EntityId(*id))?, i as u32)))
+            .collect();
+    }
+}
+
+/// Whether the static batches still hold: their members active, shown, still marked, where
+/// and as they were merged, from the same assets.
+fn batches_hold(
+    scene: &Scene,
+    pass: &WorldPass,
+    cache: &AssetCache,
+    state: &FrameState,
+    hidden: &dyn Fn(Entity) -> bool,
+) -> bool {
+    let b = &state.batches;
+    b.generation == cache.generation()
+        && b.globals == state.globals.1
+        && b.members.iter().all(|(&e, (renderer, model))| {
+            pass.active(e)
+                && !hidden(e)
+                && scene.statics(e).batching
+                && !scene.has::<umbara_scene::MaterialOverrides>(e)
+                && !(scene.statics(e).lightmap && state.lightmap.is_some())
+                && pass.matrix(e) == *model
+                && scene
+                    .get_ref::<MeshRenderer>(e)
+                    .is_some_and(|mr| *mr == *renderer)
+        })
+}
+
+/// The static batches made again from what's marked for batching now (see [`StaticBatches`]).
+fn make_batches(
+    scene: &Scene,
+    pass: &WorldPass,
+    src: &dyn AssetSource,
+    cache: &mut AssetCache,
+    state: &mut FrameState,
+    hidden: &dyn Fn(Entity) -> bool,
+) {
+    /// What a batch is made by: the material (resolved, by address), layer, shadows and
+    /// decals, tint, and cell.
+    type Key = (usize, u8, [bool; 3], [u32; 4], [i32; 2]);
+    /// A batch's material and its entities' meshes.
+    type Parts = (Arc<Material>, Vec<(Entity, Arc<MeshData>)>);
+    // LOD groups choose what's drawn object by object: theirs are left alone.
+    let in_lods: EntitySet = scene
+        .world()
+        .query::<(Entity, &LodGroup)>()
+        .iter()
+        .flat_map(|(e, _)| scene.subtree(e))
+        .collect();
+    let mut groups: std::collections::BTreeMap<Key, Parts> = std::collections::BTreeMap::new();
+    let mut left_out = EntitySet::default();
+    let mut members = EntityMap::default();
+    for e in pass.active_entities() {
+        if !scene.statics(e).batching || hidden(e) {
+            continue;
+        }
+        let Some(mr) = scene.get::<MeshRenderer>(e) else {
+            continue;
+        };
+        // Along a spline: the mesh made from it.
+        let mesh_ref =
+            umbara_scene::spline::renderer_mesh(scene, e).unwrap_or_else(|| mr.mesh.0.clone());
+        let part = (|| {
+            if !mr.enabled
+                || in_lods.contains(&e)
+                || scene.has::<umbara_scene::MaterialOverrides>(e)
+                || (scene.statics(e).lightmap && state.lightmap.is_some())
+            {
+                return None;
+            }
+            let mesh = cache.mesh(src, &mesh_ref)?;
+            if mesh.is_skinned() || mesh.has_morphs() || mesh.positions.is_empty() {
+                return None;
+            }
+            // With the shaders' globals over it, as each would be drawn alone.
+            let material = if scene.shader_globals.is_empty() {
+                resolved_material(src, cache, state, &mr.material.0, &mr.texture.0)
+            } else {
+                let none = std::collections::BTreeMap::new();
+                changed_material(src, cache, state, &mr, &scene.shader_globals, &none)
+            };
+            // Blended ones are sorted object by object; shaders of their own that move
+            // vertices or read the object's space need it to be the object's.
+            let own_space = material.custom.as_ref().is_some_and(|c| {
+                c.shader.has_vertex
+                    || ["in.local", "in.origin", "in.to_object", "in.eye"]
+                        .iter()
+                        .any(|w| c.shader.code.contains(w))
+            });
+            if material.blended() || own_space {
+                return None;
+            }
+            Some((mesh, material))
+        })();
+        let Some((mesh, material)) = part else {
+            left_out.insert(e);
+            continue;
+        };
+        let model = pass.matrix(e);
+        let center = model.transform_point3((mesh.min + mesh.max) * 0.5);
+        let cell = [
+            (center.x / BATCH_CELL).floor() as i32,
+            (center.z / BATCH_CELL).floor() as i32,
+        ];
+        let tint = linear(mr.color).extend(1.0).to_array().map(f32::to_bits);
+        let key: Key = (
+            Arc::as_ptr(&material) as usize,
+            scene.layer(e),
+            [mr.cast_shadows, mr.receive_shadows, mr.receive_decals],
+            tint,
+            cell,
+        );
+        groups
+            .entry(key)
+            .or_insert_with(|| (material.clone(), Vec::new()))
+            .1
+            .push((e, mesh));
+        members.insert(e, (mr, model));
+    }
+    let mut batches = Vec::with_capacity(groups.len());
+    for ((_, layer, [cast, receive, decals], tint, _), (material, parts)) in groups {
+        let meshes: Vec<(&MeshData, Mat4)> =
+            parts.iter().map(|(e, m)| (&**m, pass.matrix(*e))).collect();
+        state.batches.made_count += 1;
+        batches.push((
+            layer,
+            DrawItem {
+                mesh_key: format!("static-batch:{}", state.batches.made_count).into(),
+                mesh: Arc::new(MeshData::merged(&meshes)),
+                material,
+                model: Mat4::IDENTITY,
+                prev_model: Mat4::IDENTITY,
+                tint: tint.map(f32::from_bits),
+                cast_shadows: cast,
+                receive_shadows: receive,
+                receive_decals: decals,
+                id: 0,
+                skin: None,
+                light: None,
+                lightmap: None,
+                shadow_only: false,
+                layer,
+            },
+            parts.iter().map(|(e, _)| *e).collect(),
+        ));
+    }
+    let b = &mut state.batches;
+    b.members = members;
+    b.left_out = left_out;
+    b.batches = batches;
+    b.generation = cache.generation();
+    b.globals = state.globals.1;
+    b.made = true;
+}
+
+/// What lines and trails a view at `eye` draws: each a ribbon through its points, facing
+/// the eye (or its entity's forward), its width and colour along it. `pass` is the scene's
+/// (shared by everything a frame gathers: it walks every entity).
+pub fn ribbon_draws(
+    scene: &Scene,
+    pass: &WorldPass,
+    src: &dyn AssetSource,
+    cache: &mut AssetCache,
+    state: &mut FrameState,
+    eye: Vec3,
+    shown: &dyn Fn(Entity) -> bool,
+) -> Vec<DrawItem> {
+    use umbara_scene::lines::{
+        LineAlignment, LineRenderer, LineTextureMode, TrailPoints, TrailRenderer,
+    };
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    // Those with either, found by the component (most entities have neither).
+    let with = pass.active_in_order(
+        scene
+            .pass_with::<LineRenderer>(pass)
+            .into_iter()
+            .chain(scene.pass_with::<TrailRenderer>(pass)),
+    );
+    for e in with {
+        if !shown(e) {
+            continue;
+        }
+        let m = pass.matrix(e);
+        // Points, each with where it is along the ribbon (0 to 1), and how it looks.
+        let (points, along, width, wcurve, gradient, material, facing, mode, shadows) =
+            if let Some(l) = scene.get_ref::<LineRenderer>(e).filter(|l| l.enabled) {
+                let mut pts: Vec<Vec3> = if l.world_space {
+                    l.points.clone()
+                } else {
+                    l.points.iter().map(|p| m.transform_point3(*p)).collect()
+                };
+                if l.closed && pts.len() > 2 {
+                    pts.push(pts[0]);
+                }
+                let mut d = vec![0.0f32];
+                for w in pts.windows(2) {
+                    d.push(d.last().copied().unwrap_or(0.0) + w[0].distance(w[1]));
+                }
+                let total = d.last().copied().unwrap_or(0.0).max(1e-6);
+                let along: Vec<f32> = d.iter().map(|x| x / total).collect();
+                let facing = (l.alignment == LineAlignment::TransformZ)
+                    .then(|| m.transform_vector3(Vec3::Z).normalize_or(Vec3::Y));
+                (
+                    pts,
+                    along,
+                    l.width,
+                    l.width_curve.clone(),
+                    l.color.clone(),
+                    l.material.0.clone(),
+                    facing,
+                    l.texture_mode,
+                    l.cast_shadows,
+                )
+            } else if let Some(t) = scene.get_ref::<TrailRenderer>(e).filter(|t| t.enabled) {
+                let Some(tp) = scene.get_ref::<TrailPoints>(e) else {
+                    continue;
+                };
+                let life = t.time.max(1e-3);
+                // Newest first: the ribbon starts at the entity.
+                let pts: Vec<Vec3> = tp.points.iter().rev().map(|p| p.0).collect();
+                let along: Vec<f32> = tp.points.iter().rev().map(|p| p.1 / life).collect();
+                let facing = (t.alignment == LineAlignment::TransformZ)
+                    .then(|| m.transform_vector3(Vec3::Z).normalize_or(Vec3::Y));
+                (
+                    pts,
+                    along,
+                    t.width,
+                    t.width_curve.clone(),
+                    t.color.clone(),
+                    t.material.0.clone(),
+                    facing,
+                    t.texture_mode,
+                    t.cast_shadows,
+                )
+            } else {
+                continue;
+            };
+        if points.len() < 2 {
+            continue;
+        }
+        seen.insert(e);
+        // What the ribbon is made from, by the bits of its numbers (as many points as a
+        // trail has: not written out as text).
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let bits = |v: Vec3| v.to_array().map(f32::to_bits);
+        points.len().hash(&mut h);
+        for p in &points {
+            bits(*p).hash(&mut h);
+        }
+        for a in &along {
+            a.to_bits().hash(&mut h);
+        }
+        width.to_bits().hash(&mut h);
+        format!("{wcurve:?}{gradient:?}{mode:?}").hash(&mut h);
+        facing.map(bits).hash(&mut h);
+        if facing.is_none() {
+            bits(eye).hash(&mut h);
+        }
+        let key = h.finish();
+        let mesh = match state.ribbons.get(&e) {
+            Some((k, mesh)) if *k == key => mesh.clone(),
+            _ => {
+                let mesh = Arc::new(ribbon_mesh(
+                    &points,
+                    &along,
+                    eye,
+                    facing,
+                    |t| {
+                        let (c, a) = gradient.evaluate(t);
+                        (
+                            width * wcurve.evaluate(t),
+                            linear(c).extend(a.clamp(0.0, 1.0)).to_array(),
+                        )
+                    },
+                    mode == LineTextureMode::Tile,
+                    width,
+                    key,
+                ));
+                state.ribbons.insert(e, (key, mesh.clone()));
+                mesh
+            }
+        };
+        let material = if material.is_empty() {
+            ribbon_material()
+        } else {
+            resolved_material(src, cache, state, &material, "")
+        };
+        out.push(DrawItem {
+            mesh_key: format!("ribbon@{}", e.to_bits()).into(),
+            mesh,
+            material,
+            model: Mat4::IDENTITY,
+            prev_model: Mat4::IDENTITY,
+            tint: [1.0; 4],
+            cast_shadows: shadows,
+            receive_shadows: false,
+            receive_decals: false,
+            id: entity_id(e),
+            skin: None,
+            light: None,
+            lightmap: None,
+            shadow_only: false,
+            layer: scene.layer(e),
+        });
+    }
+    state.ribbons.retain(|e, _| seen.contains(e));
+    out
+}
+
+/// A ribbon through `points` (in the world): two vertices at each, across it by its width,
+/// facing `eye` (or `facing`); `look(t)` gives the width and colour at each's `along`.
+#[allow(clippy::too_many_arguments)]
+fn ribbon_mesh(
+    points: &[Vec3],
+    along: &[f32],
+    eye: Vec3,
+    facing: Option<Vec3>,
+    look: impl Fn(f32) -> (f32, [f32; 4]),
+    tile: bool,
+    width: f32,
+    revision: u64,
+) -> MeshData {
+    let n = points.len();
+    let mut m = MeshData {
+        revision,
+        ..Default::default()
+    };
+    let mut dist = 0.0f32;
+    for i in 0..n {
+        let p = points[i];
+        let prev = points[i.saturating_sub(1)];
+        let next = points[(i + 1).min(n - 1)];
+        let tangent = (next - prev).normalize_or(Vec3::Z);
+        let normal = facing.unwrap_or_else(|| (eye - p).normalize_or(Vec3::Y));
+        let side = tangent.cross(normal).normalize_or(Vec3::X);
+        let t = along.get(i).copied().unwrap_or(0.0);
+        let (w, color) = look(t);
+        if i > 0 {
+            dist += p.distance(prev);
+        }
+        let u = if tile { dist / width.max(1e-4) } else { t };
+        for (s, v) in [(-0.5f32, 0.0f32), (0.5, 1.0)] {
+            m.positions.push((p + side * w * s).to_array());
+            m.normals.push(normal.to_array());
+            m.tangents.push([side.x, side.y, side.z, 1.0]);
+            m.uvs.push([u, v]);
+            m.colors.push(color);
+        }
+        if i + 1 < n {
+            let b = (i * 2) as u32;
+            m.indices
+                .extend_from_slice(&[b, b + 1, b + 2, b + 1, b + 3, b + 2]);
+        }
+    }
+    let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+    for p in &m.positions {
+        lo = lo.min(Vec3::from_array(*p));
+        hi = hi.max(Vec3::from_array(*p));
+    }
+    m.min = lo;
+    m.max = hi;
+    m
+}
+
+/// What lines and trails without a material of their own draw with: unlit, see-through as
+/// their colour says, from both sides.
+fn ribbon_material() -> Arc<Material> {
+    static RIBBON: OnceLock<Arc<Material>> = OnceLock::new();
+    RIBBON
+        .get_or_init(|| {
+            Arc::new(Material {
+                key: "ribbon".to_owned(),
+                shading: Shading::Unlit,
+                surface: Surface::Fade,
+                double_sided: true,
+                ..Default::default()
+            })
+        })
+        .clone()
+}
+
+/// The decals a view lays (on the GPU): each enabled one on an active entity `shown`, as its
+/// box, colour and picture (its material's main colour and picture, when it has one).
+pub fn decal_draws(
+    scene: &Scene,
+    pass: &WorldPass,
+    src: &dyn AssetSource,
+    cache: &mut AssetCache,
+    shown: &dyn Fn(Entity) -> bool,
+) -> Vec<umbara_render::DecalDraw> {
+    use umbara_scene::decal::Decal;
+    let mut out = Vec::new();
+    for e in scene.pass_with::<Decal>(pass) {
+        let Some(d) = scene.get_ref::<Decal>(e) else {
+            continue;
+        };
+        if !d.enabled || !shown(e) {
+            continue;
+        }
+        let size = d.size.max(Vec3::splat(1e-3));
+        let c = linear(d.color);
+        let mut color = [c.x, c.y, c.z, d.opacity.clamp(0.0, 1.0)];
+        let mut texture_ref = d.texture.0.clone();
+        // A material of its own: its main colour and picture.
+        if !d.material.0.is_empty()
+            && let Some(m) = cache.material(src, &d.material.0)
+        {
+            if let Some(umbara_assets::shader::PropertyValue::Color(mc)) =
+                m.properties.get("base_color")
+            {
+                let lc = linear(umbara_scene::components::Color::rgb(mc[0], mc[1], mc[2]));
+                color = [
+                    lc.x * color[0],
+                    lc.y * color[1],
+                    lc.z * color[2],
+                    mc[3] * color[3],
+                ];
+            }
+            if let Some(umbara_assets::shader::PropertyValue::Texture(t)) =
+                m.properties.get("base_map")
+                && !t.is_empty()
+            {
+                texture_ref = t.clone();
+            }
+        }
+        out.push(umbara_render::DecalDraw {
+            world: scene.global_matrix(e) * Mat4::from_scale(size),
+            color,
+            texture: texture(src, cache, &texture_ref),
+        });
+    }
+    out
+}
+
+/// The particle systems a view simulates and draws (on the GPU): each enabled system on an
+/// active entity `shown`, its emitter's count of births and run time, and how its particles
+/// move and look.
+pub fn particle_draws(
+    scene: &Scene,
+    pass: &WorldPass,
+    src: &dyn AssetSource,
+    cache: &mut AssetCache,
+    shown: &dyn Fn(Entity) -> bool,
+) -> Vec<umbara_render::ParticleDraw> {
+    use umbara_render::{ParticleDraw, ParticleLook, ParticleSheet, ParticleSubEmitter};
+    use umbara_scene::particles::{
+        EmitShape, ParticleBlend, ParticleRender, ParticleSystem, Particles, SheetMode, SubEmitOn,
+    };
+    let mut out = Vec::new();
+    for e in scene.pass_with::<ParticleSystem>(pass) {
+        let (Some(s), Some(st)) = (
+            scene.get_ref::<ParticleSystem>(e),
+            scene.get_ref::<Particles>(e),
+        ) else {
+            continue;
+        };
+        if !s.enabled || !shown(e) {
+            continue;
+        }
+        let world = scene.global_matrix(e);
+        let pull = st.gravity * s.gravity;
+        let gravity = if s.world_space {
+            pull
+        } else {
+            // In its own space, gravity is turned and scaled as the system is.
+            world.inverse().transform_vector3(pull)
+        };
+        let mut colors = [[0.0f32; 4]; 16];
+        let mut sizes = [0.0f32; 16];
+        let k = s.intensity.max(0.0);
+        for i in 0..16 {
+            let t = i as f32 / 15.0;
+            let (c, a) = s.color_at(t);
+            let raw = if k > 0.0 {
+                umbara_scene::components::Color::rgb(c.r / k, c.g / k, c.b / k)
+            } else {
+                c
+            };
+            let lin = linear(raw) * k;
+            colors[i] = [lin.x, lin.y, lin.z, a];
+            sizes[i] = s.size_at(t).max(0.0);
+        }
+        let look = match s.render {
+            ParticleRender::Billboard => ParticleLook::Billboard,
+            ParticleRender::Stretched => ParticleLook::Stretched(s.stretch.max(0.0)),
+            ParticleRender::Mesh => match cache.mesh(src, &s.mesh.0) {
+                Some(m) => ParticleLook::Mesh(s.mesh.0.clone(), m),
+                None => ParticleLook::Billboard,
+            },
+        };
+        let sub_emitter = s
+            .sub_emitter
+            .enabled
+            .then(|| umbara_scene::particles::sub_emitter_of(scene, e))
+            .flatten()
+            .map(|c| ParticleSubEmitter {
+                target: c.to_bits().get(),
+                count: s.sub_emitter.count,
+                on_collision: s.sub_emitter.on == SubEmitOn::Collision,
+            });
+        out.push(ParticleDraw {
+            emissions: st
+                .emissions
+                .iter()
+                .map(|m| umbara_render::ParticleEmission {
+                    first: m.first,
+                    count: m.count,
+                    position: m.params.position,
+                    velocity: m.params.velocity,
+                    color: m.params.color.map(|(c, a)| linear(c).extend(a).to_array()),
+                    size: m.params.size,
+                    lifetime: m.params.lifetime,
+                })
+                .collect(),
+            id: e.to_bits().get(),
+            world,
+            max: s.max_particles.max(1),
+            born: st.born,
+            time: st.run_time,
+            generation: st.generation,
+            seed: st.seed,
+            world_space: s.world_space,
+            shape: match s.shape {
+                EmitShape::Point => 0,
+                EmitShape::Sphere => 1,
+                EmitShape::Hemisphere => 2,
+                EmitShape::Cone => 3,
+                EmitShape::Box => 4,
+            },
+            radius: s.radius.max(0.0),
+            angle: s.angle.clamp(0.0, 89.0).to_radians(),
+            box_size: s.box_size,
+            lifetime: [s.lifetime_min, s.lifetime_max],
+            speed: [s.speed_min, s.speed_max],
+            size: [s.size_min, s.size_max],
+            spin: [s.spin_min.to_radians(), s.spin_max.to_radians()],
+            gravity,
+            drag: s.drag.max(0.0),
+            colors,
+            sizes,
+            noise: s.noise.enabled.then_some([
+                s.noise.strength,
+                s.noise.frequency,
+                s.noise.scroll_speed,
+            ]),
+            collision: s
+                .collision
+                .enabled
+                .then_some(umbara_render::ParticleCollision {
+                    bounce: s.collision.bounce.clamp(0.0, 1.0),
+                    keep: (1.0 - s.collision.dampen).clamp(0.0, 1.0),
+                    lifetime_loss: s.collision.lifetime_loss.clamp(0.0, 1.0),
+                    kill: s.collision.kill,
+                }),
+            sheet: s.texture_sheet.enabled.then_some(ParticleSheet {
+                columns: s.texture_sheet.columns.max(1),
+                rows: s.texture_sheet.rows.max(1),
+                fps: (s.texture_sheet.mode == SheetMode::Fps).then_some(s.texture_sheet.fps),
+                random_start: s.texture_sheet.random_start,
+            }),
+            trail: s.trails.enabled.then_some((
+                s.trails.points.clamp(2, 32),
+                s.trails.length.max(0.01),
+                s.trails.width.max(0.0),
+            )),
+            sub_emitter,
+            look,
+            additive: s.blend == ParticleBlend::Additive,
+            texture: texture(src, cache, &s.texture.0),
+        });
+    }
+    out
+}
+
+/// A script's value as the property `kind` takes it; `None` if it can't be.
+fn property_value(
+    kind: &umbara_assets::shader::PropertyKind,
+    v: &umbara_scene::ShaderValue,
+) -> Option<PropertyValue> {
+    use umbara_assets::shader::PropertyKind as K;
+    use umbara_scene::ShaderValue as V;
+    Some(match (kind, v) {
+        (K::Float | K::Range(..), V::Number(n)) => PropertyValue::Float(*n),
+        (K::Int, V::Number(n)) => PropertyValue::Int(n.round() as i32),
+        (K::Toggle, V::Number(n)) => PropertyValue::Bool(*n != 0.0),
+        (K::Enum(names), V::Number(n)) => {
+            PropertyValue::Choice(names.get(n.max(0.0) as usize)?.clone())
+        }
+        (K::Color { .. }, V::Color(c) | V::Vector(c)) => PropertyValue::Color(*c),
+        (K::Vector, V::Vector(c) | V::Color(c)) => PropertyValue::Vector(*c),
+        (K::Texture(_), V::Texture(t)) => PropertyValue::Texture(t.clone()),
+        _ => return None,
+    })
+}
+
+/// A mesh renderer's material with what scripts changed: the shaders' global values for
+/// properties the material doesn't set, then the renderer's own values over all.
+fn changed_material(
+    src: &dyn AssetSource,
+    cache: &mut AssetCache,
+    state: &mut FrameState,
+    mr: &umbara_scene::components::MeshRenderer,
+    globals: &std::collections::BTreeMap<String, umbara_scene::ShaderValue>,
+    own: &std::collections::BTreeMap<String, umbara_scene::ShaderValue>,
+) -> Arc<Material> {
+    let mut data = cache
+        .material(src, &mr.material.0)
+        .map(|m| (*m).clone())
+        .unwrap_or_default();
+    if !mr.texture.0.is_empty() {
+        data.set("base_map", PropertyValue::Texture(mr.texture.0.clone()));
+    }
+    if let Ok(decl) = cache.shader(src, &data.shader) {
+        for (name, v) in globals {
+            if !data.properties.contains_key(name)
+                && let Some(p) = decl.property(name)
+                && let Some(v) = property_value(&p.kind, v)
+            {
+                data.set(name, v);
+            }
+        }
+        for (name, v) in own {
+            if let Some(p) = decl.property(name)
+                && let Some(v) = property_value(&p.kind, v)
+            {
+                data.set(name, v);
+            }
+        }
+    }
+    let m = material(src, cache, state, &data);
+    if m.custom
+        .as_ref()
+        .is_some_and(|c| c.shader.stage == Stage::Post)
+    {
+        return error_material();
+    }
+    m
+}
+
+/// A mesh renderer's material (`r`, with `texture` over its main one when set) as the
+/// renderer takes it: resolved once, again when the asset cache changes.
+fn resolved_material(
+    src: &dyn AssetSource,
+    cache: &mut AssetCache,
+    state: &mut FrameState,
+    r: &str,
+    texture: &str,
+) -> Arc<Material> {
+    if state.resolved_generation != cache.generation() {
+        state.resolved.clear();
+        state.resolved_generation = cache.generation();
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (r, texture).hash(&mut h);
+    let key = h.finish();
+    if let Some((_, _, m)) = state
+        .resolved
+        .get(&key)
+        .and_then(|l| l.iter().find(|(a, b, _)| a == r && b == texture))
+    {
+        return m.clone();
+    }
+    let mut data = cache
+        .material(src, r)
+        .map(|m| (*m).clone())
+        .unwrap_or_default();
+    if !texture.is_empty() {
+        // The renderer's texture over the material's main one.
+        data.set("base_map", PropertyValue::Texture(texture.to_owned()));
+    }
+    let mut m = material(src, cache, state, &data);
+    // A post-processing shader doesn't draw meshes.
+    if m.custom
+        .as_ref()
+        .is_some_and(|c| c.shader.stage == Stage::Post)
+    {
+        m = error_material();
+    }
+    // Resolving it read assets: what was resolved before may have changed.
+    if state.resolved_generation != cache.generation() {
+        state.resolved.clear();
+        state.resolved_generation = cache.generation();
+    }
+    state
+        .resolved
+        .entry(key)
+        .or_default()
+        .push((r.to_owned(), texture.to_owned(), m.clone()));
+    m
+}
+
+/// Entity `e`'s skinned `mesh` as its Skin's bones pose it, now and last frame (`None`
+/// without a Skin, or while its skeleton isn't loaded: the mesh as it was bound).
+fn skinning(
+    scene: &Scene,
+    pass: &WorldPass,
+    src: &dyn AssetSource,
+    cache: &mut AssetCache,
+    state: &mut FrameState,
+    e: Entity,
+    mesh: &Arc<MeshData>,
+) -> Option<Arc<Skinning>> {
+    let skin = scene.get_ref::<umbara_scene::components::Skin>(e)?;
+    if !skin.enabled {
+        return None;
+    }
+    let (guid, part) = skin.skin.0.split_once('#')?;
+    let index: usize = part.strip_prefix('s')?.parse().ok()?;
+    let model = cache.model_for_drawing(src, guid)?;
+    let bind = model.skins.get(index)?;
+    let mut root = e;
+    for _ in 0..skin.root_up {
+        root = scene.parent(root)?;
+    }
+    // Its bones' entities: found by path again only when the hierarchy or the paths change.
+    let structure = scene.structure();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    skin.bones.hash(&mut h);
+    let paths = h.finish();
+    let found = state
+        .bone_paths
+        .get(&e)
+        .is_some_and(|b| b.structure == structure && b.root == root && b.paths == paths);
+    if !found {
+        let bones = skin
+            .bones
+            .iter()
+            .map(|p| umbara_scene::animation::find_path(scene, root, p))
+            .collect();
+        state.bone_paths.insert(
+            e,
+            BonePaths {
+                structure,
+                root,
+                paths,
+                bones,
+            },
+        );
+    }
+    let to_mesh = pass.matrix(e).inverse();
+    let bones: Vec<Mat4> = state
+        .bone_paths
+        .get(&e)?
+        .bones
+        .iter()
+        .enumerate()
+        .map(|(i, b)| {
+            let bone = b.map_or(Mat4::IDENTITY, |b| pass.matrix(b));
+            let inverse_bind = bind.inverse_bind.get(i).copied().unwrap_or(Mat4::IDENTITY);
+            to_mesh * bone * inverse_bind
+        })
+        .collect();
+    let prev = state
+        .last_bones
+        .get(&e)
+        .filter(|p| p.len() == bones.len())
+        .cloned()
+        .unwrap_or_else(|| bones.clone());
+    if state.joint_bounds.len() > 1024 {
+        state.joint_bounds.clear();
+    }
+    let joints = state
+        .joint_bounds
+        .entry(Arc::as_ptr(mesh) as usize)
+        .or_insert_with(|| (mesh.clone(), Arc::new(mesh.joint_bounds())))
+        .1
+        .clone();
+    let (min, max) = mesh.posed_bounds(&joints, &bones);
+    Some(Arc::new(Skinning {
+        bones,
+        prev,
+        min,
+        max,
+    }))
+}
+
+/// The path of a model's node from the model's top (names, `/`-separated), as entities placed
+/// from the model are named.
+pub fn node_path(model: &umbara_assets::ModelData, node: usize) -> String {
+    let mut parent = vec![None; model.nodes.len()];
+    for (i, n) in model.nodes.iter().enumerate() {
+        for &c in &n.children {
+            if let Some(p) = parent.get_mut(c) {
+                *p = Some(i);
+            }
+        }
+    }
+    let mut names = Vec::new();
+    let mut at = Some(node);
+    let mut guard = 0;
+    while let Some(i) = at {
+        let Some(n) = model.nodes.get(i) else {
+            break;
+        };
+        names.push(n.name.clone());
+        at = parent[i];
+        guard += 1;
+        if guard > model.nodes.len() {
+            break;
+        }
+    }
+    names.reverse();
+    names.join("/")
+}
+
+/// Animation `index` of a model as a clip for an Animation on the model's top entity.
+pub fn model_clip(
+    model: &umbara_assets::ModelData,
+    index: usize,
+) -> Option<umbara_scene::animation::AnimationClip> {
+    use umbara_assets::ChannelProperty as P;
+    use umbara_scene::animation::{
+        AnimationClip, AnimationTrack, Interpolation, KeyValue, Keyframe,
+    };
+    let anim = model.animations.get(index)?;
+    // Morph weights: a track per target, on the node's mesh entity (its children, one per
+    // mesh, when it has several).
+    let mut weights = Vec::new();
+    for c in &anim.channels {
+        let P::Weight(t) = c.property else {
+            continue;
+        };
+        let keys: Vec<Keyframe> = c
+            .times
+            .iter()
+            .zip(&c.values)
+            .map(|(&time, v)| Keyframe {
+                time,
+                value: KeyValue::Number(v[0]),
+                interpolation: if c.step {
+                    Interpolation::Step
+                } else {
+                    Interpolation::Linear
+                },
+            })
+            .collect();
+        let path = node_path(model, c.node);
+        let meshes = model
+            .nodes
+            .get(c.node)
+            .map_or(&[][..], |n| n.meshes.as_slice());
+        let paths: Vec<String> = match meshes {
+            [_] | [] => vec![path],
+            many => many
+                .iter()
+                .filter_map(|&m| model.meshes.get(m))
+                .map(|m| format!("{path}/{}", m.name))
+                .collect(),
+        };
+        for p in paths {
+            weights.push(AnimationTrack {
+                path: p,
+                property: format!("Blend Shapes.weights[{t}]"),
+                keys: keys.clone(),
+            });
+        }
+    }
+    let tracks = anim
+        .channels
+        .iter()
+        .filter(|c| !matches!(c.property, P::Weight(_)))
+        .map(|c| {
+            let property = match c.property {
+                P::Translation => "Transform.position",
+                P::Rotation => "Transform.rotation",
+                _ => "Transform.scale",
+            };
+            let keys = c
+                .times
+                .iter()
+                .zip(&c.values)
+                .map(|(&time, v)| Keyframe {
+                    time,
+                    value: match c.property {
+                        P::Rotation => KeyValue::Rotation(Quat::from_array(*v).normalize()),
+                        _ => KeyValue::Vector(Vec3::new(v[0], v[1], v[2])),
+                    },
+                    interpolation: if c.step {
+                        Interpolation::Step
+                    } else {
+                        Interpolation::Linear
+                    },
+                })
+                .collect();
+            AnimationTrack {
+                path: node_path(model, c.node),
+                property: property.to_owned(),
+                keys,
+            }
+        })
+        .chain(weights)
+        .collect();
+    // The rest pose of the bones it moves, for playing it on other skeletons.
+    let mut nodes: Vec<usize> = anim.channels.iter().map(|c| c.node).collect();
+    nodes.sort_unstable();
+    nodes.dedup();
+    let rest = nodes
+        .into_iter()
+        .filter_map(|n| {
+            let node = model.nodes.get(n)?;
+            Some(umbara_scene::animation::RestPose {
+                path: node_path(model, n),
+                position: node.position,
+                rotation: node.rotation,
+            })
+        })
+        .collect();
+    Some(AnimationClip {
+        tracks,
+        rest,
+        events: Vec::new(),
+    })
+}
+
+/// A frame's LOD groups (those on, on active entities): how big each is and where, the same
+/// for every camera, and where each entity's object is.
+struct Lods {
+    groups: Vec<LodShape>,
+    /// Each object's index, by its entity.
+    index: EntityMap<usize>,
+}
+
+struct LodShape {
+    entity: Entity,
+    lod: LodGroup,
+    /// Its size (LOD 0's biggest mesh across) and centre, in the world.
+    size: f32,
+    center: Vec3,
+}
+
+/// Each LOD group's levels, by group: the entities under each of its children. Found again
+/// when the scene's hierarchy changes.
+#[derive(Default)]
+struct LodLevels {
+    structure: u64,
+    levels: EntityMap<Vec<Vec<Entity>>>,
+}
+
+fn lod_shapes(scene: &Scene, pass: &WorldPass, objects: &[Object], state: &mut FrameState) -> Lods {
+    let groups: Vec<(Entity, LodGroup)> = scene
+        .world()
+        .query::<(Entity, &LodGroup)>()
+        .iter()
+        .filter(|(e, l)| l.enabled && pass.active(*e))
+        .map(|(e, l)| (e, *l))
+        .collect();
+    if groups.is_empty() {
+        return Lods {
+            groups: Vec::new(),
+            index: EntityMap::default(),
+        };
+    }
+    if state.lod_levels.structure != scene.structure() {
+        state.lod_levels = LodLevels {
+            structure: scene.structure(),
+            levels: EntityMap::default(),
+        };
+    }
+    // Each entity's object, found at once (a scan of every object per group was quadratic:
+    // 37 ms a frame for a thousand trees).
+    let index: EntityMap<usize> = objects
+        .iter()
+        .enumerate()
+        .map(|(i, o)| (o.entity, i))
+        .collect();
+    let mut shapes = Vec::with_capacity(groups.len());
+    for (e, lod) in groups {
+        let levels = state.lod_levels.levels.entry(e).or_insert_with(|| {
+            scene
+                .children(e)
+                .into_iter()
+                .map(|c| scene.subtree(c))
+                .collect()
+        });
+        let Some(lod0) = levels.first() else {
+            continue;
+        };
+        // The group's size: LOD 0's biggest mesh.
+        let mut size = 0.0f32;
+        let mut center = pass.matrix(e).transform_point3(Vec3::ZERO);
+        for o in lod0
+            .iter()
+            .filter_map(|d| index.get(d))
+            .filter_map(|&i| objects.get(i))
+        {
+            let m = &o.item.model;
+            let scale = m
+                .x_axis
+                .truncate()
+                .length()
+                .max(m.y_axis.truncate().length())
+                .max(m.z_axis.truncate().length());
+            let (lo, hi) = o.item.bounds();
+            let r = (hi - lo).length() * 0.5 * scale;
+            if r * 2.0 > size {
+                size = r * 2.0;
+                center = m.transform_point3((lo + hi) * 0.5);
+            }
+        }
+        shapes.push(LodShape {
+            entity: e,
+            lod,
+            size,
+            center,
+        });
+    }
+    Lods {
+        groups: shapes,
+        index,
+    }
+}
+
+/// The objects (by index) LOD groups hide from a camera at `eye` (vertical field of view
+/// `fov` radians, or orthographic with half-height `ortho`).
+fn lod_hidden(
+    lods: &Lods,
+    levels: &LodLevels,
+    count: usize,
+    eye: Vec3,
+    fov: f32,
+    ortho: Option<f32>,
+) -> Vec<bool> {
+    let mut hidden = vec![false; count];
+    for g in &lods.groups {
+        let Some(lv) = levels.levels.get(&g.entity) else {
+            continue;
+        };
+        let height = match ortho {
+            Some(h) => g.size / (2.0 * h.max(1e-3)),
+            None => {
+                g.size / (2.0 * (g.center - eye).length().max(1e-3) * (fov * 0.5).tan().max(1e-3))
+            }
+        };
+        // Past the last level there is: the last.
+        let level = g
+            .lod
+            .level(height)
+            .map(|l| l.min(lv.len().saturating_sub(1)));
+        for (i, sub) in lv.iter().enumerate() {
+            if level == Some(i) {
+                continue;
+            }
+            for d in sub {
+                if let Some(h) = lods.index.get(d).and_then(|&k| hidden.get_mut(k)) {
+                    *h = true;
+                }
+            }
+        }
+    }
+    hidden
+}
+
+/// The frame's cameras, in drawing order: render textures first, then the screen's by
+/// depth. Empty when the scene has none.
+pub fn cameras(
+    scene: &Scene,
+    src: &dyn AssetSource,
+    cache: &mut AssetCache,
+    state: &mut FrameState,
+    graphics: &GraphicsSettings,
+    input: FrameInput,
+    hidden: &dyn Fn(Entity) -> bool,
+) -> Vec<CameraDraw> {
+    let _s = umbara_assets::profile::scope("Render: Build Frame");
+    let pass = {
+        let _s = umbara_assets::profile::scope("Frame: World Pass");
+        scene.world_pass()
+    };
+    let mut cams: Vec<(Entity, Camera)> = scene
+        .pass_with::<Camera>(&pass)
+        .into_iter()
+        .filter_map(|e| {
+            let c = scene.get::<Camera>(e)?;
+            c.enabled.then_some((e, c))
+        })
+        .collect();
+    if cams.is_empty() {
+        return Vec::new();
+    }
+    cams.sort_by(|a, b| a.1.depth.total_cmp(&b.1.depth));
+    state.time += input.dt;
+    let objects = {
+        let _s = umbara_assets::profile::scope("Frame: Objects");
+        objects(scene, &pass, src, cache, state, hidden)
+    };
+    let lods = {
+        let _s = umbara_assets::profile::scope("Frame: LOD Groups");
+        lod_shapes(scene, &pass, &objects, state)
+    };
+    let environment = environment(&scene.settings.lighting, sun_in(scene, &pass), src, cache);
+    let lights = lights_in(scene, &pass, graphics.shadow_filtering);
+    let _s = umbara_assets::profile::scope("Frame: Cameras");
+    let probes = if graphics.reflection_probes {
+        probes_in(scene, &pass, src, cache, state)
+    } else {
+        Vec::new()
+    };
+    let quality = quality(graphics);
+    // Taken out while the cameras are drawn (they need the state too).
+    let occlusion = {
+        let _s = umbara_assets::profile::scope("Frame: Occlusion Culling");
+        read_occlusion(scene, src, state);
+        state.occlusion.take()
+    };
+    state.occlusion_culled = 0;
+    let mut out = Vec::new();
+    for (e, cam) in cams {
+        let texture = scene.get::<CameraTarget>(e).and_then(|t| {
+            cache
+                .render_texture(src, &t.texture.0)
+                .map(|d| (t.texture.0.clone(), d.size()))
+        });
+        let rect = if texture.is_some() {
+            [0.0, 0.0, 1.0, 1.0]
+        } else {
+            umbara_scene::camera::viewport(&cam)
+        };
+        let size = texture
+            .as_ref()
+            .map_or([input.size[0] as f32, input.size[1] as f32], |(_, s)| {
+                [s[0] as f32, s[1] as f32]
+            });
+        // The same view scripts convert the screen through.
+        let Some(cv) = umbara_scene::camera::CameraView::new(&cam, pass.matrix(e), size, rect)
+        else {
+            continue;
+        };
+        let (eye, fov, ortho_h, orthographic) = (cv.eye, cv.fov, cv.ortho_height, cv.orthographic);
+        let mut view = View::new(cv.view, cv.proj, cv.orthographic, cv.near, cv.far);
+        view.clear = match cam.clear_flags {
+            ClearFlags::Skybox => Clear::Sky,
+            ClearFlags::SolidColor => Clear::Color(linear(cam.background)),
+            ClearFlags::DepthOnly => Clear::DepthOnly,
+            ClearFlags::Nothing => Clear::Nothing,
+        };
+        view.environment = environment.clone();
+        view.lightmap = state.lightmap();
+        // Realtime global illumination, traced with the first camera's view.
+        view.realtime_gi = realtime_gi(scene, out.is_empty());
+        view.lights = lights.clone();
+        view.probes = probes.clone();
+        let mut q = quality;
+        (view.post, view.effects) = camera_look(
+            scene,
+            eye,
+            cam.volume_mask,
+            cam.post_processing,
+            graphics,
+            src,
+            cache,
+            state,
+            &mut q,
+        );
+        q.anti_aliasing = anti_aliasing(cam.anti_aliasing);
+        q.msaa = cam.msaa.samples();
+        view.quality = q;
+        view.dt = input.dt;
+        view.time = state.time;
+        let lod = {
+            let _s = umbara_assets::profile::scope("Frame: LOD Levels");
+            lod_hidden(
+                &lods,
+                &state.lod_levels,
+                objects.len(),
+                eye,
+                fov,
+                orthographic.then_some(ortho_h),
+            )
+        };
+        let _s = umbara_assets::profile::scope("Frame: Draw Items");
+        let sees = |o: &Object| cam.culling_mask & (1u32 << (o.layer & 31)) != 0;
+        // What the baked occlusion culling sees from the camera's cell (none outside it).
+        let seen = occlusion
+            .as_ref()
+            .filter(|_| cam.occlusion_culling)
+            .and_then(|o| Some((o, o.data.as_ref()?.seen_from(eye)?)));
+        let culled = |o: &Object| {
+            let Some((occ, set)) = seen else {
+                return false;
+            };
+            let hidden = |e: &Entity| {
+                occ.bits
+                    .get(e)
+                    .is_some_and(|&b| !umbara_assets::occlusion::seen(set, b as usize))
+            };
+            match o.batch {
+                Some(i) => state
+                    .batches
+                    .batches
+                    .get(i)
+                    .is_some_and(|(_, _, members)| members.iter().all(hidden)),
+                None => hidden(&o.entity),
+            }
+        };
+        let mut items: Vec<DrawItem> = Vec::with_capacity(objects.len());
+        let mut left_out = 0;
+        for (o, hid) in objects.iter().zip(&lod) {
+            if !sees(o) || *hid {
+                continue;
+            }
+            if culled(o) {
+                left_out += 1;
+                // Its shadow may still fall where the camera sees.
+                if o.item.cast_shadows {
+                    let mut it = o.item.clone();
+                    it.shadow_only = true;
+                    items.push(it);
+                }
+                continue;
+            }
+            items.push(o.item.clone());
+        }
+        state.occlusion_culled += left_out;
+        // Lines and trails this camera sees, facing it.
+        items.extend(ribbon_draws(scene, &pass, src, cache, state, eye, &|p| {
+            cam.culling_mask & (1u32 << (scene.layer(p) & 31)) != 0
+        }));
+        // Decals this camera sees (by their layer), laid over what it draws.
+        view.decals = decal_draws(scene, &pass, src, cache, &|p| {
+            cam.culling_mask & (1u32 << (scene.layer(p) & 31)) != 0
+        });
+        // Particles this camera sees (by their layer).
+        view.particles = particle_draws(scene, &pass, src, cache, &|p| {
+            cam.culling_mask & (1u32 << (scene.layer(p) & 31)) != 0
+        });
+        view.planar = planar_reflection(scene, &pass, cam.culling_mask, &view);
+        // Realtime light probes, traced with the first camera's view.
+        if out.is_empty() {
+            view.gi = gi_requests(scene, &pass);
+        }
+        out.push(CameraDraw {
+            view,
+            items,
+            rect,
+            texture,
+            entity: e,
+        });
+    }
+    // Render textures first: screen cameras may show them.
+    state.occlusion = occlusion;
+    out.sort_by_key(|c| c.texture.is_none());
+    // Kept, not made again: thousands of entries a frame, without growing a new map.
+    state.prev.clear();
+    state
+        .prev
+        .extend(objects.iter().map(|o| (o.entity, o.item.model)));
+    out
+}
+
+/// What a free camera (the editor's Scene view) at `eye` sees: every layer, each LOD group's
+/// level chosen for it (vertical field of view `fov` radians, or orthographic with
+/// half-height `ortho`).
+#[allow(clippy::too_many_arguments)]
+pub fn free_view_items(
+    scene: &Scene,
+    pass: &WorldPass,
+    src: &dyn AssetSource,
+    cache: &mut AssetCache,
+    state: &mut FrameState,
+    hidden: &dyn Fn(Entity) -> bool,
+    eye: Vec3,
+    fov: f32,
+    ortho: Option<f32>,
+) -> Vec<DrawItem> {
+    let objects = objects(scene, pass, src, cache, state, hidden);
+    let lods = lod_shapes(scene, pass, &objects, state);
+    let mut lod = lod_hidden(&lods, &state.lod_levels, objects.len(), eye, fov, ortho);
+    // Previewing occlusion culling: what a camera here wouldn't see is left out (shadows too).
+    if state.occlusion_preview {
+        read_occlusion(scene, src, state);
+        if let Some(o) = &state.occlusion
+            && let Some(set) = o.data.as_ref().and_then(|d| d.seen_from(eye))
+        {
+            for (o2, hide) in objects.iter().zip(lod.iter_mut()) {
+                if o.bits
+                    .get(&o2.entity)
+                    .is_some_and(|&b| !umbara_assets::occlusion::seen(set, b as usize))
+                {
+                    *hide = true;
+                }
+            }
+        }
+    }
+    // Kept, not made again: thousands of entries a frame, without growing a new map.
+    state.prev.clear();
+    state
+        .prev
+        .extend(objects.iter().map(|o| (o.entity, o.item.model)));
+    let items: Vec<DrawItem> = objects
+        .into_iter()
+        .zip(lod)
+        .filter(|(_, hid)| !hid)
+        .map(|(o, _)| o.item)
+        .collect();
+    items
+}
+
+/// What shows when no camera draws: black.
+pub fn black_view() -> View {
+    let mut view = View::new(Mat4::IDENTITY, Mat4::IDENTITY, false, 0.1, 1.0);
+    view.clear = Clear::Color(Vec3::ZERO);
+    view.quality = Quality {
+        anti_aliasing: AntiAliasing::None,
+        ambient_occlusion: AmbientOcclusion::Off,
+        ssr: false,
+        bloom: false,
+        shadow_resolution: 0,
+        ..Quality::default()
+    };
+    view
+}
+
+/// Draws a frame's cameras into `target`: their render textures first, then the screen's.
+pub fn draw(
+    renderer: &mut Renderer,
+    target: &mut Target,
+    state: &mut FrameState,
+    cams: &[CameraDraw],
+) {
+    // The GPU's time for the whole frame: render textures and screen cameras.
+    let _s = umbara_assets::profile::scope("Render: Submit");
+    renderer.begin_timing(target);
+    draw_cameras(renderer, target, state, cams);
+    renderer.end_timing(target);
+    // What realtime light probes found, for the next frames' objects.
+    if cams.iter().any(|c| !c.view.gi.is_empty()) {
+        state.gi = renderer.gi_results();
+    }
+}
+
+fn draw_cameras(
+    renderer: &mut Renderer,
+    target: &mut Target,
+    state: &mut FrameState,
+    cams: &[CameraDraw],
+) {
+    for c in cams {
+        let Some((guid, size)) = &c.texture else {
+            continue;
+        };
+        let slot = state.textures.entry(guid.clone()).or_default();
+        renderer.fit(slot, *size);
+        let Some(t) = slot.as_mut() else {
+            continue;
+        };
+        renderer.render_camera(
+            t,
+            0,
+            &c.view,
+            &c.items,
+            [0.0, 0.0, size[0] as f32, size[1] as f32],
+        );
+        renderer.bind_render_texture(&render_texture_key(guid), t);
+    }
+    let [w, h] = target.size;
+    let mut drawn = false;
+    for (i, c) in cams.iter().filter(|c| c.texture.is_none()).enumerate() {
+        let r = c.rect;
+        let viewport = [
+            r[0] * w as f32,
+            r[1] * h as f32,
+            r[2] * w as f32,
+            r[3] * h as f32,
+        ];
+        renderer.render_camera(target, i, &c.view, &c.items, viewport);
+        drawn = true;
+    }
+    if !drawn {
+        renderer.render(target, &black_view(), &[]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use umbara_scene::components::Transform;
+
+    struct NoAssets;
+
+    impl AssetSource for NoAssets {
+        fn load_model(&self, g: &str) -> Result<umbara_assets::ModelData, String> {
+            Err(g.to_owned())
+        }
+        fn load_image(&self, g: &str) -> Result<ImageData, String> {
+            Err(g.to_owned())
+        }
+        fn load_material(&self, g: &str) -> Result<MaterialData, String> {
+            Err(g.to_owned())
+        }
+        fn texture_import(&self, _: &str) -> umbara_assets::TextureImport {
+            Default::default()
+        }
+        fn load_render_texture(&self, g: &str) -> Result<umbara_assets::RenderTextureData, String> {
+            Err(g.to_owned())
+        }
+        fn load_probe(&self, g: &str) -> Result<Vec<u8>, String> {
+            Err(g.to_owned())
+        }
+        fn load_text(&self, g: &str) -> Result<String, String> {
+            Err(g.to_owned())
+        }
+    }
+
+    /// A profile's text, changeable (as its file is by an edit, and by undo).
+    struct OneProfile(std::cell::RefCell<String>);
+
+    impl AssetSource for OneProfile {
+        fn load_model(&self, g: &str) -> Result<umbara_assets::ModelData, String> {
+            Err(g.to_owned())
+        }
+        fn load_image(&self, g: &str) -> Result<ImageData, String> {
+            Err(g.to_owned())
+        }
+        fn load_material(&self, g: &str) -> Result<MaterialData, String> {
+            Err(g.to_owned())
+        }
+        fn texture_import(&self, _: &str) -> umbara_assets::TextureImport {
+            Default::default()
+        }
+        fn load_render_texture(&self, g: &str) -> Result<umbara_assets::RenderTextureData, String> {
+            Err(g.to_owned())
+        }
+        fn load_probe(&self, g: &str) -> Result<Vec<u8>, String> {
+            Err(g.to_owned())
+        }
+        fn load_text(&self, _: &str) -> Result<String, String> {
+            Ok(self.0.borrow().clone())
+        }
+    }
+
+    /// The project's shadow settings as the renderer takes them: each light's filter (its own,
+    /// or the project's for every light), the cascades, where they split, how soft.
+    #[test]
+    fn shadow_settings_reach_the_renderer() {
+        // Lights' filters: their own, or every one the project's.
+        let mut scene = Scene::new("t");
+        for (name, shadows) in [("Hard", ShadowType::Hard), ("Pcss", ShadowType::Pcss)] {
+            let e = scene.spawn(name, None);
+            scene.insert(
+                e,
+                LightComponent {
+                    shadows,
+                    ..Default::default()
+                },
+            );
+        }
+        let filters = |f: ShadowFiltering| -> Vec<Option<ShadowFilter>> {
+            lights(&scene, f)
+                .iter()
+                .map(|l| l.shadow.map(|s| s.filter))
+                .collect()
+        };
+        use ShadowFilter as F;
+        assert_eq!(
+            filters(ShadowFiltering::PerLight),
+            [Some(F::Hard), Some(F::Pcss)]
+        );
+        assert_eq!(
+            filters(ShadowFiltering::Soft),
+            [Some(F::Soft), Some(F::Soft)]
+        );
+        assert_eq!(
+            filters(ShadowFiltering::Pcss),
+            [Some(F::Pcss), Some(F::Pcss)]
+        );
+        assert_eq!(
+            filters(ShadowFiltering::Hard),
+            [Some(F::Hard), Some(F::Hard)]
+        );
+        // The settings: the cascades, where they split, how soft.
+        let g = GraphicsSettings {
+            shadows: ShadowQuality::Low,
+            shadow_cascades: 4,
+            cascade_split: 0.25,
+            shadow_filtering: ShadowFiltering::Hard,
+            shadow_softness: 2.0,
+            ..Default::default()
+        };
+        let q = quality(&g);
+        assert_eq!((q.shadow_resolution, q.shadow_cascades), (1024, 4));
+        assert_eq!((q.cascade_split, q.shadow_softness), (0.25, 2.0));
+        assert!(!q.soft_shadows, "hard: every shadow");
+        assert!(quality(&GraphicsSettings::default()).soft_shadows);
+    }
+
+    /// A profile changed and read again is the new one, even when its new text lands where
+    /// the old was (edits and undos that flip a value: texts of the same size, one after
+    /// another).
+    #[test]
+    fn a_profile_read_again_is_the_new_one() {
+        let mut p = PostProfile::default();
+        let src = OneProfile(std::cell::RefCell::new(p.to_ron()));
+        let mut cache = AssetCache::default();
+        let mut state = FrameState::default();
+        let read = |cache: &mut AssetCache, state: &mut FrameState| {
+            profile(&src, cache, state, "p").map(|p| p.vignette.enabled)
+        };
+        assert_eq!(read(&mut cache, &mut state), Some(p.vignette.enabled));
+        for _ in 0..50 {
+            p.vignette.enabled = !p.vignette.enabled;
+            *src.0.borrow_mut() = p.to_ron();
+            cache.invalidate(&["p".to_owned()]);
+            assert_eq!(read(&mut cache, &mut state), Some(p.vignette.enabled));
+        }
+    }
+
+    /// What scripts set on a volume's effects (`volume.bloom.intensity`) changes what that
+    /// volume brings, by its weight: on over its profile's off, off over its profile's on
+    /// (fading out what's under it). The profile asset stays as it is (the default profile,
+    /// the same asset, still has its vignette under a volume at no weight).
+    #[test]
+    fn a_volumes_effects_are_its_own() {
+        use umbara_scene::components::{PostProfileRef, Volume};
+        use umbara_scene::settings::{PostOverride, PostValue};
+        let mut p = PostProfile::default();
+        p.vignette.enabled = true;
+        p.vignette.intensity = 0.3;
+        let src = OneProfile(std::cell::RefCell::new(p.to_ron()));
+        let mut cache = AssetCache::default();
+        let mut state = FrameState::default();
+        let set = |path: &str, value: PostValue| PostOverride {
+            path: path.to_owned(),
+            value,
+        };
+        let graphics = GraphicsSettings {
+            post_profile: PostProfileRef("p".to_owned()),
+            ..Default::default()
+        };
+        let mut scene = Scene::new("t");
+        let e = scene.spawn("Volume", None);
+        let volume = |weight: f32| Volume {
+            profile: PostProfileRef("p".to_owned()),
+            weight,
+            overrides: vec![
+                set("vignette.enabled", PostValue::Bool(false)),
+                set("bloom.enabled", PostValue::Bool(true)),
+                set("bloom.intensity", PostValue::Number(0.75)),
+            ],
+            ..Default::default()
+        };
+        scene.insert(e, volume(1.0));
+        let mut look = |scene: &Scene, on: bool| {
+            camera_profile(
+                scene,
+                Vec3::ZERO,
+                u32::MAX,
+                on,
+                &graphics,
+                &src,
+                &mut cache,
+                &mut state,
+            )
+        };
+        let shown = look(&scene, true);
+        assert!(!shown.vignette.enabled, "off, over its profile's");
+        assert!(
+            shown.bloom.enabled && (shown.bloom.intensity - 0.75).abs() < 1e-6,
+            "on, as set"
+        );
+        let none = look(&scene, false);
+        assert!(!none.bloom.enabled, "no post-processing: none");
+        scene.insert(e, volume(0.0));
+        let under = look(&scene, true);
+        assert!(
+            under.vignette.enabled && !under.bloom.enabled,
+            "the profile itself untouched"
+        );
+    }
+
+    fn frame(scene: &Scene, state: &mut FrameState) -> Vec<CameraDraw> {
+        let mut cache = AssetCache::default();
+        let input = FrameInput {
+            size: [160, 90],
+            dt: 1.0 / 60.0,
+        };
+        cameras(
+            scene,
+            &NoAssets,
+            &mut cache,
+            state,
+            &GraphicsSettings::default(),
+            input,
+            &|_| false,
+        )
+    }
+
+    /// A model's clips carry the rest pose of the bones they move, for other skeletons.
+    #[test]
+    fn model_clips_carry_their_rest_pose() {
+        use umbara_assets::{ChannelProperty, ModelAnimation, ModelChannel, ModelData, ModelNode};
+        let node = |name: &str, y: f32, children: Vec<usize>| ModelNode {
+            name: name.into(),
+            position: Vec3::new(0.0, y, 0.0),
+            rotation: Quat::from_rotation_y(y),
+            scale: Vec3::ONE,
+            meshes: Vec::new(),
+            children,
+            light: None,
+            camera: None,
+            skin: None,
+            hidden: false,
+        };
+        let model = ModelData {
+            nodes: vec![
+                node("Armature", 0.0, vec![1]),
+                node("Hips", 1.0, Vec::new()),
+            ],
+            roots: vec![0],
+            animations: vec![ModelAnimation {
+                name: "Walk".into(),
+                channels: vec![ModelChannel {
+                    node: 1,
+                    property: ChannelProperty::Rotation,
+                    times: vec![0.0, 1.0],
+                    values: vec![[0.0, 0.0, 0.0, 1.0]; 2],
+                    step: false,
+                }],
+            }],
+            ..Default::default()
+        };
+        let Some(clip) = model_clip(&model, 0) else {
+            unreachable!()
+        };
+        assert_eq!(clip.rest.len(), 1);
+        assert_eq!(clip.rest[0].path, "Armature/Hips");
+        assert_eq!(clip.rest[0].position, Vec3::Y);
+        assert!(
+            clip.rest[0]
+                .rotation
+                .abs_diff_eq(Quat::from_rotation_y(1.0), 1e-6)
+        );
+    }
+
+    /// A decal goes to the renderer as its box (turned, placed and sized), with its colour
+    /// and picture; switched off, it doesn't.
+    #[test]
+    fn decals_go_to_the_gpu() {
+        use umbara_scene::decal::Decal;
+        let mut scene = Scene::default_3d("t");
+        let d = scene.spawn("Mark", None);
+        scene.set_transform(d, Transform::from_position(Vec3::new(2.0, 0.1, 2.0)));
+        scene.insert(
+            d,
+            Decal {
+                size: Vec3::new(2.0, 1.0, 0.5),
+                opacity: 0.5,
+                ..Default::default()
+            },
+        );
+        let mut state = FrameState::default();
+        let cams = frame(&scene, &mut state);
+        let Some(g) = cams[0].view.decals.first() else {
+            unreachable!("its box goes to the GPU")
+        };
+        assert!(
+            g.world
+                .transform_point3(Vec3::new(0.5, 0.0, 0.0))
+                .abs_diff_eq(Vec3::new(3.0, 0.1, 2.0), 1e-4)
+        );
+        assert_eq!(g.color[3], 0.5);
+        assert!(
+            cams[0]
+                .items
+                .iter()
+                .all(|i| !i.mesh_key.starts_with("decal:"))
+        );
+        // Mesh renderers say whether they receive decals.
+        let Some(ground) = scene.find("Ground") else {
+            unreachable!()
+        };
+        let mut mr = scene.get::<MeshRenderer>(ground).unwrap_or_default();
+        mr.receive_decals = false;
+        scene.insert(ground, mr);
+        let cams = frame(&scene, &mut state);
+        assert!(cams[0].items.iter().any(|i| !i.receive_decals));
+        scene.insert(
+            d,
+            Decal {
+                enabled: false,
+                ..Default::default()
+            },
+        );
+        assert!(frame(&scene, &mut state)[0].view.decals.is_empty());
+    }
+
+    /// A particle system that has run shows as one mesh of quads facing the camera, in the
+    /// world, with room for its most particles; additive ones get an additive material.
+    #[test]
+    fn particle_systems_go_to_the_gpu() {
+        use umbara_scene::particles::{self, ParticleBlend, ParticleSystem};
+        let mut scene = Scene::default_3d("t");
+        let e = scene.spawn("Sparks", None);
+        scene.set_transform(e, Transform::from_position(Vec3::new(0.0, 1.0, 0.0)));
+        scene.insert(
+            e,
+            ParticleSystem {
+                rate: 0.0,
+                max_particles: 8,
+                blend: ParticleBlend::Additive,
+                ..Default::default()
+            },
+        );
+        let mut state = FrameState::default();
+        assert!(
+            frame(&scene, &mut state)[0].view.particles.is_empty(),
+            "not running yet"
+        );
+        particles::emit(&mut scene, e, 3);
+        let cams = frame(&scene, &mut state);
+        let Some(d) = cams[0].view.particles.first() else {
+            unreachable!("its emitter runs")
+        };
+        assert_eq!((d.born, d.max, d.additive), (3, 8, true));
+        assert_eq!((d.colors[0][3], d.colors[15][3]), (1.0, 0.0), "fading out");
+        assert!((d.world.w_axis.y - 1.0).abs() < 1e-5);
+        // No quads built on the CPU any more.
+        assert!(
+            cams[0]
+                .items
+                .iter()
+                .all(|i| !i.mesh_key.starts_with("particles:"))
+        );
+        // The CPU counts the living with the GPU's lifetimes.
+        for n in 0..50 {
+            assert_eq!(
+                particles::lifetime(7, n, 1.0, 2.0),
+                umbara_render::particle_lifetime(7, n, 1.0, 2.0)
+            );
+        }
+        // A camera that doesn't see its layer doesn't get it.
+        scene.set_layer(e, 5);
+        let Some(cam) = scene.main_camera() else {
+            unreachable!()
+        };
+        let mut c = scene.get::<Camera>(cam).unwrap_or_default();
+        c.culling_mask = !(1 << 5);
+        scene.insert(cam, c);
+        assert!(frame(&scene, &mut state)[0].view.particles.is_empty());
+    }
+
+    fn first_mesh(scene: &Scene) -> Entity {
+        let Some(e) = scene
+            .walk()
+            .into_iter()
+            .find(|&e| scene.get::<MeshRenderer>(e).is_some())
+        else {
+            unreachable!("the default scene has a cube")
+        };
+        e
+    }
+
+    /// A sprite sheet's frame as a Mesh Renderer's texture: the sheet's texture, the material's
+    /// coordinates in the frame's part of it.
+    #[test]
+    fn sprite_frames_show_their_part_of_the_sheet() {
+        struct Sheet;
+        impl AssetSource for Sheet {
+            fn load_model(&self, g: &str) -> Result<umbara_assets::ModelData, String> {
+                Err(g.to_owned())
+            }
+            fn load_image(&self, _: &str) -> Result<ImageData, String> {
+                Ok(ImageData {
+                    width: 4,
+                    height: 2,
+                    rgba: vec![255; 32],
+                    ..Default::default()
+                })
+            }
+            fn load_material(&self, g: &str) -> Result<MaterialData, String> {
+                Err(g.to_owned())
+            }
+            fn texture_import(&self, _: &str) -> umbara_assets::TextureImport {
+                umbara_assets::TextureImport {
+                    columns: 4,
+                    rows: 2,
+                    ..Default::default()
+                }
+            }
+            fn load_render_texture(
+                &self,
+                g: &str,
+            ) -> Result<umbara_assets::RenderTextureData, String> {
+                Err(g.to_owned())
+            }
+            fn load_probe(&self, g: &str) -> Result<Vec<u8>, String> {
+                Err(g.to_owned())
+            }
+            fn load_text(&self, g: &str) -> Result<String, String> {
+                Err(g.to_owned())
+            }
+        }
+        let scene = Scene::default_3d("t");
+        let cube = first_mesh(&scene);
+        if let Ok(mut mr) = scene.world().get::<&mut MeshRenderer>(cube) {
+            mr.texture = umbara_scene::components::TextureRef::new("sheet#f5");
+        }
+        let mut cache = AssetCache::default();
+        let cams = cameras(
+            &scene,
+            &Sheet,
+            &mut cache,
+            &mut FrameState::default(),
+            &GraphicsSettings::default(),
+            FrameInput {
+                size: [64, 64],
+                dt: 0.1,
+            },
+            &|_| false,
+        );
+        let m = cams
+            .iter()
+            .flat_map(|c| &c.items)
+            .find(|i| i.id == entity_id(cube))
+            .map(|i| i.material.clone());
+        let Some(m) = m else {
+            unreachable!("the cube is drawn")
+        };
+        assert_eq!(m.base_map.as_ref().map(|t| t.key.as_str()), Some("sheet"));
+        assert_eq!((m.tiling, m.offset), ([0.25, 0.5], [0.25, 0.5]));
+    }
+
+    /// A mesh with morph targets is drawn as its entity's Blend Shapes mix it: a mesh of its
+    /// own, mixed again only when the weights change; with none, the mesh as it is.
+    #[test]
+    fn blend_shapes_morph_what_is_drawn() {
+        struct Face;
+        impl AssetSource for Face {
+            fn load_model(&self, _: &str) -> Result<umbara_assets::ModelData, String> {
+                let base = MeshData::new(
+                    vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+                    None,
+                    None,
+                    vec![0, 1, 2],
+                )
+                .with_morphs(
+                    vec![umbara_assets::mesh::MorphTarget {
+                        name: "Up".into(),
+                        positions: vec![[0.0; 3], [0.0; 3], [0.0, 2.0, 0.0]],
+                        normals: Vec::new(),
+                    }],
+                    Vec::new(),
+                );
+                Ok(umbara_assets::ModelData {
+                    meshes: vec![umbara_assets::ModelMesh {
+                        name: "Face".into(),
+                        data: Arc::new(base),
+                        color: [1.0; 4],
+                        texture: None,
+                        material: Default::default(),
+                    }],
+                    ..Default::default()
+                })
+            }
+            fn load_image(&self, g: &str) -> Result<ImageData, String> {
+                Err(g.to_owned())
+            }
+            fn load_material(&self, g: &str) -> Result<MaterialData, String> {
+                Err(g.to_owned())
+            }
+            fn texture_import(&self, _: &str) -> umbara_assets::TextureImport {
+                Default::default()
+            }
+            fn load_render_texture(
+                &self,
+                g: &str,
+            ) -> Result<umbara_assets::RenderTextureData, String> {
+                Err(g.to_owned())
+            }
+            fn load_probe(&self, g: &str) -> Result<Vec<u8>, String> {
+                Err(g.to_owned())
+            }
+            fn load_text(&self, g: &str) -> Result<String, String> {
+                Err(g.to_owned())
+            }
+        }
+        let mut scene = Scene::default_3d("t");
+        let face = scene.spawn("Face", None);
+        scene.insert(face, MeshRenderer::with_mesh("face#m0"));
+        scene.insert(
+            face,
+            umbara_scene::components::BlendShapes { weights: vec![0.5] },
+        );
+        let mut cache = AssetCache::default();
+        let mut state = FrameState::default();
+        let mut drawn = |scene: &Scene, state: &mut FrameState| {
+            let cams = cameras(
+                scene,
+                &Face,
+                &mut cache,
+                state,
+                &GraphicsSettings::default(),
+                FrameInput {
+                    size: [64, 64],
+                    dt: 0.1,
+                },
+                &|_| false,
+            );
+            let item = cams
+                .iter()
+                .flat_map(|c| &c.items)
+                .find(|i| i.id == entity_id(face))
+                .map(|i| (i.mesh_key.clone(), i.mesh.clone()));
+            let Some(item) = item else {
+                unreachable!("the face is drawn")
+            };
+            item
+        };
+        let (key, mesh) = drawn(&scene, &mut state);
+        assert!(key.contains("@morph"), "{key}");
+        assert_eq!(mesh.positions[2], [0.0, 2.0, 0.0], "half way up");
+        let (_, again) = drawn(&scene, &mut state);
+        assert!(Arc::ptr_eq(&mesh, &again), "mixed once");
+        scene.insert(
+            face,
+            umbara_scene::components::BlendShapes { weights: vec![0.0] },
+        );
+        let (key, mesh) = drawn(&scene, &mut state);
+        assert_eq!(&*key, "face#m0");
+        assert_eq!(mesh.positions[2], [0.0, 1.0, 0.0]);
+    }
+
+    /// Static batching: entities marked for it are drawn merged, one batch per material and
+    /// cell, and the batch is made again when one of them changes; off, each is drawn alone.
+    #[test]
+    fn static_entities_are_drawn_batched() {
+        use umbara_scene::components::StaticFlags;
+        let mut scene = Scene::default_3d("t");
+        let Some(cube) = scene.find("Cube") else {
+            unreachable!("the default scene has a cube")
+        };
+        let mut cubes = vec![cube];
+        for i in 1..4 {
+            let c = scene.spawn(&format!("Cube {i}"), None);
+            scene.insert(c, MeshRenderer::with_mesh("builtin:cube"));
+            let mut t = scene.transform(c);
+            t.position = Vec3::new(i as f32 * 1.5, 0.0, 0.0);
+            scene.set_transform(c, t);
+            cubes.push(c);
+        }
+        let batching = StaticFlags {
+            batching: true,
+            ..StaticFlags::default()
+        };
+        for &c in &cubes {
+            scene.set_statics(c, batching);
+        }
+        let src = NoAssets;
+        let mut cache = AssetCache::default();
+        let mut state = FrameState::default();
+        let mut draw = |scene: &Scene, state: &mut FrameState| {
+            let cams = cameras(
+                scene,
+                &src,
+                &mut cache,
+                state,
+                &GraphicsSettings::default(),
+                FrameInput {
+                    size: [64, 64],
+                    dt: 0.1,
+                },
+                &|_| false,
+            );
+            cams.into_iter().flat_map(|c| c.items).collect::<Vec<_>>()
+        };
+        let alone = |items: &[DrawItem]| {
+            items
+                .iter()
+                .filter(|i| cubes.iter().any(|&c| i.id == entity_id(c)))
+                .count()
+        };
+        let batch_vertices = |items: &[DrawItem]| {
+            items
+                .iter()
+                .filter(|i| i.mesh_key.starts_with("static-batch:"))
+                .map(|i| i.mesh.positions.len())
+                .collect::<Vec<_>>()
+        };
+        // Editing: each alone.
+        let items = draw(&scene, &mut state);
+        assert_eq!(alone(&items), 4);
+        assert!(batch_vertices(&items).is_empty());
+        // Playing: one batch of the four (a cube has 24 vertices).
+        state.set_static_batching(true);
+        let items = draw(&scene, &mut state);
+        assert_eq!(alone(&items), 0);
+        assert_eq!(batch_vertices(&items), vec![96]);
+        assert_eq!(state.static_batches(), (1, 4));
+        // Steady: the same batch.
+        let again = draw(&scene, &mut state);
+        let key = |items: &[DrawItem]| {
+            items
+                .iter()
+                .find(|i| i.mesh_key.starts_with("static-batch:"))
+                .map(|i| i.mesh_key.clone())
+        };
+        assert_eq!(key(&again), key(&items));
+        // One switched off: the batch made again without it.
+        scene.set_active(cubes[3], false);
+        let items = draw(&scene, &mut state);
+        assert_eq!(batch_vertices(&items), vec![72]);
+        // One moved: made again, where it is now.
+        let mut t = scene.transform(cubes[1]);
+        t.position.y = 5.0;
+        scene.set_transform(cubes[1], t);
+        let items = draw(&scene, &mut state);
+        let Some(b) = items
+            .iter()
+            .find(|i| i.mesh_key.starts_with("static-batch:"))
+        else {
+            unreachable!("a batch")
+        };
+        assert!(b.mesh.max.y > 5.0, "{}", b.mesh.max);
+        // One no longer marked: drawn alone, out of the batch.
+        scene.set_statics(cubes[2], StaticFlags::default());
+        draw(&scene, &mut state);
+        let items = draw(&scene, &mut state);
+        assert_eq!(alone(&items), 1);
+        assert_eq!(batch_vertices(&items), vec![48]);
+        // The shaders' globals: still batched, the batch made again with them.
+        let smoothness = |items: &[DrawItem]| {
+            items
+                .iter()
+                .find(|i| i.mesh_key.starts_with("static-batch:"))
+                .map(|i| i.material.smoothness)
+        };
+        scene
+            .shader_globals
+            .insert("smoothness".into(), umbara_scene::ShaderValue::Number(0.9));
+        let items = draw(&scene, &mut state);
+        assert_eq!(batch_vertices(&items), vec![48]);
+        assert!(smoothness(&items).is_some_and(|s| (s - 0.9).abs() < 1e-6));
+        // Values of its own: out of the batch, drawn alone with them.
+        let mut own = umbara_scene::MaterialOverrides::default();
+        own.0
+            .insert("smoothness".into(), umbara_scene::ShaderValue::Number(0.2));
+        scene.insert(cubes[0], own);
+        draw(&scene, &mut state);
+        let items = draw(&scene, &mut state);
+        assert_eq!(alone(&items), 2);
+        assert_eq!(batch_vertices(&items), vec![24]);
+        let own = items
+            .iter()
+            .find(|i| i.id == entity_id(cubes[0]))
+            .map(|i| i.material.smoothness);
+        assert!(own.is_some_and(|s| (s - 0.2).abs() < 1e-6), "{own:?}");
+    }
+
+    /// What's inside a baked light probe group takes its light from the probes round it,
+    /// moving as it moves; out of the box, or with the group not baked, the sky's.
+    #[test]
+    fn objects_among_light_probes_are_lit_by_them() {
+        use umbara_scene::components::{LightProbeGroup, PROBE_SH};
+        let mut scene = Scene::default_3d("t");
+        let cube = first_mesh(&scene);
+        let at = scene.global_matrix(cube).transform_point3(Vec3::ZERO);
+        let group = scene.spawn("Probes", None);
+        scene.set_transform(group, Transform::from_position(at));
+        let mut g = LightProbeGroup {
+            size: Vec3::splat(4.0),
+            spacing: 4.0,
+            ..Default::default()
+        };
+        scene.insert(group, g.clone());
+        let src = NoAssets;
+        let mut cache = AssetCache::default();
+        let mut state = FrameState::default();
+        let mut light = |scene: &Scene| {
+            let cams = cameras(
+                scene,
+                &src,
+                &mut cache,
+                &mut state,
+                &GraphicsSettings::default(),
+                FrameInput {
+                    size: [64, 64],
+                    dt: 0.1,
+                },
+                &|_| false,
+            );
+            cams.iter()
+                .flat_map(|c| &c.items)
+                .find(|i| i.id == entity_id(cube))
+                .map(|i| i.light.clone())
+        };
+        assert_eq!(light(&scene), Some(None), "not baked: the sky's");
+        // Baked: each probe's first colour its height.
+        g.baked = (0..8 * PROBE_SH)
+            .map(|k| {
+                if k % PROBE_SH == 0 {
+                    g.probe_position(k / PROBE_SH).y + 2.0
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        g.baked_grid = g.grid();
+        scene.insert(group, g);
+        let first = |l: Option<Option<Arc<[f32; PROBE_SH]>>>| l.flatten().map(|s| s[0]);
+        let mid = first(light(&scene));
+        assert!(mid.is_some_and(|v| (v - 2.0).abs() < 1e-4), "{mid:?}");
+        let mut t = scene.transform(cube);
+        t.position.y += 1.0;
+        scene.set_transform(cube, t);
+        let higher = first(light(&scene));
+        assert!(higher.is_some_and(|v| (v - 3.0).abs() < 1e-4), "{higher:?}");
+        t.position.y += 5.0;
+        scene.set_transform(cube, t);
+        assert_eq!(light(&scene), Some(None), "out of the box");
+    }
+
+    /// What's marked Static Lightmap with a place in the scene's bake is drawn with it: its
+    /// place, its mesh unwrapped (it had no lightmap coordinates), no light probes; the
+    /// view carries the image. Not marked: as before.
+    #[test]
+    fn lightmapped_objects_take_their_place_in_the_bake() {
+        use umbara_scene::components::StaticFlags;
+        let mut scene = Scene::default_3d("t");
+        let cube = first_mesh(&scene);
+        scene.settings.lightmaps.data = umbara_scene::components::LightmapRef::new("lm");
+        let src = NoAssets;
+        let mut cache = AssetCache::default();
+        let mut state = FrameState::default();
+        let mut draw = |scene: &Scene, state: &mut FrameState| {
+            let cams = cameras(
+                scene,
+                &src,
+                &mut cache,
+                state,
+                &GraphicsSettings::default(),
+                FrameInput {
+                    size: [64, 64],
+                    dt: 0.1,
+                },
+                &|_| false,
+            );
+            let item = cams
+                .iter()
+                .flat_map(|c| &c.items)
+                .find(|i| i.id == entity_id(cube))
+                .cloned();
+            (
+                item,
+                cams.first().is_some_and(|c| c.view.lightmap.is_some()),
+            )
+        };
+        // Read once (nothing there), then a bake as if read.
+        draw(&scene, &mut state);
+        let rect = [0.5, 0.5, 0.25, 0.0];
+        state.lightmap = Some(BakedLightmap {
+            guid: "lm".to_owned(),
+            texture: Some(Texture {
+                key: "lightmap:lm".to_owned(),
+                image: Arc::new(ImageData::default()),
+                import: Default::default(),
+            }),
+            rects: [(scene.id(cube).0, rect)].into_iter().collect(),
+        });
+        let (item, shown) = draw(&scene, &mut state);
+        assert!(shown);
+        assert_eq!(item.and_then(|i| i.lightmap), None, "not marked");
+        scene.set_statics(
+            cube,
+            StaticFlags {
+                lightmap: true,
+                ..Default::default()
+            },
+        );
+        let (item, _) = draw(&scene, &mut state);
+        let Some(item) = item else {
+            unreachable!("drawn")
+        };
+        assert_eq!(item.lightmap, Some(rect));
+        assert!(item.mesh_key.ends_with("@lightmap"));
+        assert!(umbara_assets::lightmap::has_lightmap_uvs(&item.mesh));
+    }
+
+    /// A realtime light probe group asks for its probes to be traced, where they are, and
+    /// lights what's inside it with what came back.
+    #[test]
+    fn realtime_light_probe_groups_light_with_what_was_traced() {
+        use umbara_scene::components::{LightProbeGroup, LightProbeMode, PROBE_SH};
+        let mut scene = Scene::default_3d("t");
+        let cube = first_mesh(&scene);
+        let at = scene.global_matrix(cube).transform_point3(Vec3::ZERO);
+        let group = scene.spawn("Probes", None);
+        scene.set_transform(group, Transform::from_position(at));
+        let g = LightProbeGroup {
+            mode: LightProbeMode::Realtime,
+            size: Vec3::splat(4.0),
+            spacing: 4.0,
+            ..Default::default()
+        };
+        scene.insert(group, g);
+        let pass = scene.world_pass();
+        let asked = gi_requests(&scene, &pass);
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].positions.len(), 8);
+        assert!(asked[0].positions[0].distance(at + Vec3::splat(-2.0)) < 1e-4);
+        let src = NoAssets;
+        let mut cache = AssetCache::default();
+        let mut state = FrameState::default();
+        let mut draw = |scene: &Scene, state: &mut FrameState| {
+            let cams = cameras(
+                scene,
+                &src,
+                &mut cache,
+                state,
+                &GraphicsSettings::default(),
+                FrameInput {
+                    size: [64, 64],
+                    dt: 0.1,
+                },
+                &|_| false,
+            );
+            assert!(
+                !cams.is_empty() && cams[0].view.gi.len() == 1,
+                "asked for with the frame"
+            );
+            cams.iter()
+                .flat_map(|c| &c.items)
+                .find(|i| i.id == entity_id(cube))
+                .and_then(|i| i.light.clone())
+        };
+        assert!(draw(&scene, &mut state).is_none(), "nothing back yet");
+        state
+            .gi
+            .insert(group.to_bits().get(), vec![0.5; 8 * PROBE_SH]);
+        let lit = draw(&scene, &mut state);
+        assert!(lit.is_some_and(|l| (l[0] - 0.5).abs() < 1e-5));
+    }
+
+    /// A mesh renderer is resolved once and drawn again as it was, where it is now; a change
+    /// to the component is seen at once, even made in place.
+    #[test]
+    fn renderers_are_drawn_again_as_resolved_until_they_change() {
+        let mut scene = Scene::default_3d("t");
+        let cube = first_mesh(&scene);
+        let src = NoAssets;
+        let mut cache = AssetCache::default();
+        let mut state = FrameState::default();
+        let mut draw = |scene: &Scene, state: &mut FrameState| {
+            let cams = cameras(
+                scene,
+                &src,
+                &mut cache,
+                state,
+                &GraphicsSettings::default(),
+                FrameInput {
+                    size: [64, 64],
+                    dt: 0.1,
+                },
+                &|_| false,
+            );
+            cams.iter()
+                .flat_map(|c| &c.items)
+                .find(|i| i.id == entity_id(cube))
+                .cloned()
+        };
+        let Some(a) = draw(&scene, &mut state) else {
+            unreachable!("the cube is drawn")
+        };
+        assert!(state.renderers.contains_key(&cube));
+        // Moved: drawn where it is, from what was resolved.
+        let mut t = scene.transform(cube);
+        t.position += Vec3::X;
+        scene.set_transform(cube, t);
+        let Some(b) = draw(&scene, &mut state) else {
+            unreachable!("the cube is drawn")
+        };
+        assert!(Arc::ptr_eq(&a.material, &b.material) && Arc::ptr_eq(&a.mesh_key, &b.mesh_key));
+        assert!((b.model.w_axis.x - a.model.w_axis.x - 1.0).abs() < 1e-5);
+        assert_eq!(b.prev_model, a.model, "it was where it was");
+        // Its colour changed in place: drawn in it.
+        if let Ok(mut mr) = scene.world().get::<&mut MeshRenderer>(cube) {
+            mr.color = Color::rgb(1.0, 0.0, 0.0);
+        }
+        let Some(c) = draw(&scene, &mut state) else {
+            unreachable!("the cube is drawn")
+        };
+        assert!(c.tint[0] > 0.9 && c.tint[1] < 0.01, "{:?}", c.tint);
+        // Off: not drawn, and forgotten.
+        if let Ok(mut mr) = scene.world().get::<&mut MeshRenderer>(cube) {
+            mr.enabled = false;
+        }
+        assert!(draw(&scene, &mut state).is_none());
+        assert!(!state.renderers.contains_key(&cube));
+    }
+
+    /// Standard's switches in a project's shader: off in its material, off in what's drawn;
+    /// on where the material leaves them.
+    #[test]
+    fn project_shaders_take_standards_switches() {
+        struct Glow;
+        impl AssetSource for Glow {
+            fn load_model(&self, g: &str) -> Result<umbara_assets::ModelData, String> {
+                Err(g.to_owned())
+            }
+            fn load_image(&self, g: &str) -> Result<ImageData, String> {
+                Err(g.to_owned())
+            }
+            fn load_material(&self, g: &str) -> Result<MaterialData, String> {
+                Err(g.to_owned())
+            }
+            fn texture_import(&self, _: &str) -> umbara_assets::TextureImport {
+                Default::default()
+            }
+            fn load_render_texture(
+                &self,
+                g: &str,
+            ) -> Result<umbara_assets::RenderTextureData, String> {
+                Err(g.to_owned())
+            }
+            fn load_probe(&self, g: &str) -> Result<Vec<u8>, String> {
+                Err(g.to_owned())
+            }
+            fn load_text(&self, g: &str) -> Result<String, String> {
+                match g {
+                    "glow" => Ok("shader \"Glow\" {}
+fn surface(in: SurfaceInput) -> Surface {
+                                      return default_surface();
+}
+"
+                    .to_owned()),
+                    _ => Err(g.to_owned()),
+                }
+            }
+        }
+        let mut cache = AssetCache::default();
+        let mut state = FrameState::default();
+        let mut data = MaterialData {
+            shader: "glow".into(),
+            ..Default::default()
+        };
+        let m = material(&Glow, &mut cache, &mut state, &data);
+        assert!(m.custom.is_some(), "the project's shader");
+        assert!(m.specular_highlights && m.reflections, "on by default");
+        data.set("specular_highlights", PropertyValue::Bool(false));
+        let m = material(&Glow, &mut cache, &mut state, &data);
+        assert!(!m.specular_highlights && m.reflections);
+        data.set("reflections", PropertyValue::Bool(false));
+        let m = material(&Glow, &mut cache, &mut state, &data);
+        assert!(!m.reflections);
+        // Standard's vertex colours: on unless its material turns them off.
+        let mut standard = MaterialData {
+            shader: umbara_assets::shader::STANDARD.into(),
+            ..Default::default()
+        };
+        assert!(material(&Glow, &mut cache, &mut state, &standard).vertex_colors);
+        standard.set("vertex_colors", PropertyValue::Bool(false));
+        assert!(!material(&Glow, &mut cache, &mut state, &standard).vertex_colors);
+        // Back faces lit as the front: only for a double-sided surface (a one-sided one has
+        // none to light).
+        standard.back_faces = umbara_assets::BackFaces::Same;
+        assert!(!material(&Glow, &mut cache, &mut state, &standard).same_back_faces);
+        standard.double_sided = true;
+        assert!(material(&Glow, &mut cache, &mut state, &standard).same_back_faces);
+    }
+
+    /// A mesh renderer's material is resolved once: a steady frame reads no asset, and a
+    /// changed material is resolved again once the cache forgets it.
+    #[test]
+    fn materials_are_resolved_once_until_their_assets_change() {
+        struct Red(std::cell::Cell<f32>);
+        impl AssetSource for Red {
+            fn load_model(&self, g: &str) -> Result<umbara_assets::ModelData, String> {
+                Err(g.to_owned())
+            }
+            fn load_image(&self, g: &str) -> Result<ImageData, String> {
+                Err(g.to_owned())
+            }
+            fn load_material(&self, _: &str) -> Result<MaterialData, String> {
+                let mut m = MaterialData::default();
+                m.set(
+                    "base_color",
+                    PropertyValue::Color([self.0.get(), 0.0, 0.0, 1.0]),
+                );
+                Ok(m)
+            }
+            fn texture_import(&self, _: &str) -> umbara_assets::TextureImport {
+                Default::default()
+            }
+            fn load_render_texture(
+                &self,
+                g: &str,
+            ) -> Result<umbara_assets::RenderTextureData, String> {
+                Err(g.to_owned())
+            }
+            fn load_probe(&self, g: &str) -> Result<Vec<u8>, String> {
+                Err(g.to_owned())
+            }
+            fn load_text(&self, g: &str) -> Result<String, String> {
+                Err(g.to_owned())
+            }
+        }
+        let scene = Scene::default_3d("t");
+        let cube = first_mesh(&scene);
+        if let Ok(mut mr) = scene.world().get::<&mut MeshRenderer>(cube) {
+            mr.material = umbara_scene::components::MaterialRef::new("red");
+        }
+        let src = Red(std::cell::Cell::new(1.0));
+        let mut cache = AssetCache::default();
+        let mut state = FrameState::default();
+        let mut draw = |cache: &mut AssetCache| {
+            let input = FrameInput {
+                size: [64, 64],
+                dt: 0.1,
+            };
+            let cams = cameras(
+                &scene,
+                &src,
+                cache,
+                &mut state,
+                &GraphicsSettings::default(),
+                input,
+                &|_| false,
+            );
+            let item = cams
+                .iter()
+                .flat_map(|c| &c.items)
+                .find(|i| i.id == entity_id(cube))
+                .map(|i| i.material.clone());
+            let Some(m) = item else {
+                unreachable!("the cube is drawn")
+            };
+            m
+        };
+        let first = draw(&mut cache);
+        assert!(first.base_color[0] > 0.9);
+        let generation = cache.generation();
+        let again = draw(&mut cache);
+        assert!(Arc::ptr_eq(&first, &again));
+        assert_eq!(
+            cache.generation(),
+            generation,
+            "a steady frame reads nothing"
+        );
+        src.0.set(0.5);
+        assert!(
+            Arc::ptr_eq(&first, &draw(&mut cache)),
+            "until the cache forgets it"
+        );
+        cache.invalidate(&["red".to_owned()]);
+        let changed = draw(&mut cache);
+        assert!(changed.base_color[0] < 0.5, "{:?}", changed.base_color);
+    }
+
+    #[test]
+    fn renderers_take_their_own_values_and_the_shaders_globals() {
+        use umbara_scene::{MaterialOverrides, ShaderValue};
+        let mut scene = Scene::default_3d("t");
+        let cube = first_mesh(&scene);
+        let src = NoAssets;
+        let mut cache = AssetCache::default();
+        let mut state = FrameState::default();
+        let mut draw = |scene: &Scene, cache: &mut AssetCache| {
+            let input = FrameInput {
+                size: [64, 64],
+                dt: 0.1,
+            };
+            let cams = cameras(
+                scene,
+                &src,
+                cache,
+                &mut state,
+                &GraphicsSettings::default(),
+                input,
+                &|_| false,
+            );
+            let item = cams
+                .iter()
+                .flat_map(|c| &c.items)
+                .find(|i| i.id == entity_id(cube))
+                .map(|i| i.material.clone());
+            let Some(m) = item else {
+                unreachable!("the cube is drawn")
+            };
+            m
+        };
+        let plain = draw(&scene, &mut cache);
+        // Every material without its own smoothness takes the global one.
+        scene
+            .shader_globals
+            .insert("smoothness".into(), ShaderValue::Number(0.9));
+        let global = draw(&scene, &mut cache);
+        assert!(
+            (global.smoothness - 0.9).abs() < 1e-6,
+            "{}",
+            global.smoothness
+        );
+        assert!(
+            Arc::ptr_eq(&global, &draw(&scene, &mut cache)),
+            "kept while the globals stay"
+        );
+        assert_eq!(global.base_color, plain.base_color);
+        // The renderer's own values win, and a value of the wrong kind is left out.
+        let mut own = MaterialOverrides::default();
+        own.0.insert(
+            "base_color".into(),
+            ShaderValue::Color([1.0, 0.0, 0.0, 0.5]),
+        );
+        own.0.insert("smoothness".into(), ShaderValue::Number(0.2));
+        own.0
+            .insert("metallic".into(), ShaderValue::Texture("x".into()));
+        scene.insert(cube, own);
+        let m = draw(&scene, &mut cache);
+        assert_eq!(m.base_color, [1.0, 0.0, 0.0, 0.5]);
+        assert!((m.smoothness - 0.2).abs() < 1e-6);
+        assert_eq!(m.metallic, plain.metallic);
+        assert!(Arc::ptr_eq(&m, &draw(&scene, &mut cache)), "made once");
+    }
+
+    #[test]
+    fn lines_and_trails_are_ribbons_facing_the_camera() {
+        use umbara_scene::curves::{Curve, Gradient};
+        use umbara_scene::lines::{LineRenderer, TrailPoints, TrailRenderer};
+        let mut scene = Scene::default_3d("t");
+        let line = scene.spawn("Laser", None);
+        scene.set_transform(line, Transform::from_position(Vec3::new(0.0, 1.0, 0.0)));
+        scene.insert(
+            line,
+            LineRenderer {
+                points: vec![
+                    Vec3::ZERO,
+                    Vec3::new(1.0, 0.0, 0.0),
+                    Vec3::new(2.0, 0.0, 0.0),
+                ],
+                width: 0.2,
+                width_curve: Curve::linear(1.0, 0.0),
+                color: Gradient::between(
+                    umbara_scene::components::Color::rgb(1.0, 0.0, 0.0),
+                    umbara_scene::components::Color::rgb(0.0, 0.0, 1.0),
+                ),
+                ..Default::default()
+            },
+        );
+        let trail = scene.spawn("Comet", None);
+        scene.insert(trail, TrailRenderer::default());
+        scene.insert(
+            trail,
+            TrailPoints {
+                points: vec![
+                    (Vec3::new(0.0, 0.0, -2.0), 0.5),
+                    (Vec3::new(0.0, 0.0, -3.0), 0.0),
+                ],
+            },
+        );
+        let src = NoAssets;
+        let mut cache = AssetCache::default();
+        let mut state = FrameState::default();
+        let eye = Vec3::new(1.0, 1.0, 10.0);
+        let draws = ribbon_draws(
+            &scene,
+            &scene.world_pass(),
+            &src,
+            &mut cache,
+            &mut state,
+            eye,
+            &|_| true,
+        );
+        assert_eq!(draws.len(), 2);
+        let Some(laser) = draws.iter().find(|d| d.id == entity_id(line)) else {
+            unreachable!("the line is drawn");
+        };
+        let m = &laser.mesh;
+        assert_eq!(m.positions.len(), 6);
+        assert_eq!(m.indices.len(), 12);
+        // In the entity's space, moved up with it; across by its width, narrowing to nothing.
+        let width = |i: usize| {
+            Vec3::from_array(m.positions[i * 2]).distance(Vec3::from_array(m.positions[i * 2 + 1]))
+        };
+        assert!(
+            (width(0) - 0.2).abs() < 1e-5 && width(2) < 1e-5,
+            "{} {}",
+            width(0),
+            width(2)
+        );
+        assert!((m.positions[0][1] - 1.0).abs() < 0.11);
+        // Facing the eye (seen from +Z, across is up and down).
+        assert!(m.normals[0][2] > 0.9);
+        assert!(m.colors[0][0] > 0.9 && m.colors[4][2] > 0.9, "red to blue");
+        // The same again: the same mesh.
+        let again = ribbon_draws(
+            &scene,
+            &scene.world_pass(),
+            &src,
+            &mut cache,
+            &mut state,
+            eye,
+            &|_| true,
+        );
+        assert!(Arc::ptr_eq(&again[0].mesh, &draws[0].mesh));
+        // The cameras draw them too.
+        let input = FrameInput {
+            size: [64, 64],
+            dt: 0.1,
+        };
+        let cams = cameras(
+            &scene,
+            &src,
+            &mut cache,
+            &mut state,
+            &GraphicsSettings::default(),
+            input,
+            &|_| false,
+        );
+        assert!(cams[0].items.iter().any(|i| i.id == entity_id(trail)));
+        // A trail along its Z: flat on the ground (its Z turned up), whatever the eye.
+        scene.set_transform(
+            trail,
+            Transform {
+                rotation: glam::Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2),
+                ..Transform::default()
+            },
+        );
+        scene.insert(
+            trail,
+            TrailRenderer {
+                alignment: umbara_scene::lines::LineAlignment::TransformZ,
+                ..TrailRenderer::default()
+            },
+        );
+        let draws = ribbon_draws(
+            &scene,
+            &scene.world_pass(),
+            &src,
+            &mut cache,
+            &mut state,
+            Vec3::new(5.0, 0.5, -2.5),
+            &|_| true,
+        );
+        let Some(skid) = draws.iter().find(|d| d.id == entity_id(trail)) else {
+            unreachable!("the trail is drawn");
+        };
+        let n = Vec3::from_array(skid.mesh.normals[0]);
+        assert!(n.y.abs() > 0.99, "flat on the ground: {n}");
+        assert!(
+            skid.mesh.positions.iter().all(|v| v[1].abs() < 1e-4),
+            "lying on it: {:?}",
+            skid.mesh.positions
+        );
+    }
+
+    /// Realtime probes go to the renderer to capture: once, every frame, or when scripts ask;
+    /// a baked one that isn't baked goes nowhere.
+    #[test]
+    fn realtime_probes_capture_when_their_refresh_says() {
+        use umbara_scene::components::{ProbeMode, ProbeRefresh, ProbeRenders, ReflectionProbe};
+        let mut scene = Scene::new("t");
+        let mut make = |name: &str, mode: ProbeMode, refresh: ProbeRefresh| {
+            let e = scene.spawn(name, None);
+            scene.insert(
+                e,
+                ReflectionProbe {
+                    mode,
+                    refresh,
+                    blend_distance: 2.0,
+                    culling_mask: !(1 << 8),
+                    ..Default::default()
+                },
+            );
+            e
+        };
+        make("Unbaked", ProbeMode::Baked, ProbeRefresh::OnStart);
+        make("Once", ProbeMode::Realtime, ProbeRefresh::OnStart);
+        make("Always", ProbeMode::Realtime, ProbeRefresh::EveryFrame);
+        let asked = make("Asked", ProbeMode::Realtime, ProbeRefresh::ViaScripting);
+        let src = NoAssets;
+        let mut cache = AssetCache::default();
+        let mut state = FrameState::default();
+        let mut numbers = |scene: &Scene| -> Vec<Option<u64>> {
+            probes(scene, &src, &mut cache, &mut state)
+                .iter()
+                .map(|p| p.realtime)
+                .collect()
+        };
+        let first = numbers(&scene);
+        assert_eq!(first.len(), 3, "the unbaked one does nothing");
+        let second = numbers(&scene);
+        assert_eq!((first[0], second[0]), (Some(0), Some(0)), "once");
+        assert_ne!(first[1], second[1], "every frame");
+        assert_eq!(first[2], second[2]);
+        scene.insert(asked, ProbeRenders(1));
+        assert_ne!(numbers(&scene)[2], second[2], "asked again");
+        assert!(
+            probes(&scene, &src, &mut cache, &mut state)
+                .iter()
+                .all(|p| p.blend == 2.0 && p.culling_mask == !(1 << 8))
+        );
+    }
+
+    #[test]
+    fn the_camera_looks_at_the_scene() {
+        let scene = Scene::default_3d("t");
+        let cams = frame(&scene, &mut FrameState::default());
+        let Some(cam) = cams.first() else {
+            unreachable!("the default scene has a camera");
+        };
+        // The cube at the origin is in front of the camera, in the middle of the image.
+        let c = cam.view.view_proj() * glam::Vec4::new(0.0, 0.5, 0.0, 1.0);
+        let ndc = c.truncate() / c.w;
+        assert!(
+            c.w > 0.0 && ndc.x.abs() < 0.05 && ndc.y.abs() < 0.2,
+            "{ndc}"
+        );
+        assert!(!cam.items.is_empty() && !cam.view.lights.is_empty());
+        assert!(frame(&Scene::new("empty"), &mut FrameState::default()).is_empty());
+    }
+
+    #[test]
+    fn cameras_see_their_layers_in_their_viewports() {
+        let mut scene = Scene::default_3d("t");
+        let Some(cam) = scene.main_camera() else {
+            unreachable!()
+        };
+        let cube = first_mesh(&scene);
+        scene.set_layer(cube, 3);
+        let second = scene.spawn("Second", None);
+        scene.insert(
+            second,
+            Camera {
+                depth: 1.0,
+                culling_mask: 1 << 3,
+                viewport_x: 0.5,
+                viewport_width: 0.5,
+                viewport_height: 0.25,
+                ..Default::default()
+            },
+        );
+        scene.set_transform(second, scene.transform(cam));
+        if let Some(mut c) = scene.get::<Camera>(cam) {
+            c.culling_mask = !(1 << 3);
+            scene.insert(cam, c);
+        }
+        let cams = frame(&scene, &mut FrameState::default());
+        assert_eq!(cams.len(), 2);
+        let id = entity_id(cube);
+        assert!(
+            cams[0].items.iter().all(|i| i.id != id),
+            "the first doesn't see layer 3"
+        );
+        assert_eq!(cams[1].items.len(), 1, "the second sees only it");
+        assert_eq!(cams[1].items[0].id, id);
+        assert_eq!(
+            cams[1].items[0].layer, 3,
+            "drawn with its layer (for probes)"
+        );
+        assert_eq!(
+            cams[1].rect,
+            [0.5, 0.75, 0.5, 0.25],
+            "bottom right, a quarter tall"
+        );
+    }
+
+    /// What draws is found by its components (renderers, 3D texts) and drawn in hierarchy
+    /// order: not what's switched off or under something inactive, and in its new place when
+    /// it moves in the hierarchy; the same when drawn again from what was resolved.
+    #[test]
+    fn renderers_are_drawn_in_hierarchy_order_when_active() {
+        use umbara_scene::components::Text3D;
+        let mut scene = Scene::default_3d("t");
+        let ids =
+            |cams: &[CameraDraw]| -> Vec<u32> { cams[0].items.iter().map(|i| i.id).collect() };
+        // What the default scene draws, first.
+        let before = ids(&frame(&scene, &mut FrameState::default()));
+        let renderer = || MeshRenderer::with_mesh("builtin:sphere");
+        let group = scene.spawn("Group", None);
+        let first = scene.spawn("First", Some(group));
+        scene.insert(first, renderer());
+        let off = scene.spawn("Off", Some(group));
+        scene.insert(
+            off,
+            MeshRenderer {
+                enabled: false,
+                ..renderer()
+            },
+        );
+        let hidden = scene.spawn("Hidden", Some(group));
+        scene.insert(hidden, renderer());
+        scene.set_active(hidden, false);
+        let text = scene.spawn("Text", Some(group));
+        scene.insert(
+            text,
+            Text3D {
+                text: "Hi".into(),
+                ..Default::default()
+            },
+        );
+        let last = scene.spawn("Last", None);
+        scene.insert(last, renderer());
+        let mut state = FrameState::default();
+        let after = |more: [Entity; 3]| -> Vec<u32> {
+            before.iter().copied().chain(more.map(entity_id)).collect()
+        };
+        let want = after([first, text, last]);
+        assert_eq!(ids(&frame(&scene, &mut state)), want);
+        assert_eq!(
+            ids(&frame(&scene, &mut state)),
+            want,
+            "drawn again: the same"
+        );
+        // First moves under Last: after it now.
+        scene.set_parent(first, Some(last), None);
+        assert_eq!(ids(&frame(&scene, &mut state)), after([text, last, first]));
+    }
+
+    #[test]
+    fn moved_things_remember_where_they_were() {
+        let mut scene = Scene::default_3d("t");
+        let cube = first_mesh(&scene);
+        let mut state = FrameState::default();
+        let first = frame(&scene, &mut state);
+        assert_eq!(first[0].items[0].prev_model, first[0].items[0].model);
+        scene.set_transform(cube, Transform::from_position(Vec3::new(1.0, 0.0, 0.0)));
+        let second = frame(&scene, &mut state);
+        assert_eq!(second[0].items[0].prev_model, first[0].items[0].model);
+        assert_ne!(second[0].items[0].prev_model, second[0].items[0].model);
+    }
+
+    /// The default scene drawn on the GPU (skipped without one): sky above, ground below,
+    /// the cube in the middle, lit.
+    #[test]
+    fn the_default_scene_renders() {
+        let instance = umbara_render::wgpu::Instance::new(
+            umbara_render::wgpu::InstanceDescriptor::new_without_display_handle(),
+        );
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+            return;
+        };
+        let Ok((device, queue)) = pollster::block_on(adapter.request_device(&Default::default()))
+        else {
+            return;
+        };
+        let mut renderer = Renderer::new(&device, &queue);
+        let mut target = Target::new(&device, [640, 360]);
+        let scene = Scene::default_3d("t");
+        let mut state = FrameState::default();
+        let mut cache = AssetCache::default();
+        let started = web_time::Instant::now();
+        for _ in 0..3 {
+            let input = FrameInput {
+                size: target.size,
+                dt: 1.0 / 60.0,
+            };
+            let mut cams = cameras(
+                &scene,
+                &NoAssets,
+                &mut cache,
+                &mut state,
+                &GraphicsSettings::default(),
+                input,
+                &|_| false,
+            );
+            cams[0].view.grid = Some(0.35);
+            draw(&mut renderer, &mut target, &mut state, &cams);
+        }
+        let Some(img) = renderer.read_pixels(&target) else {
+            unreachable!("readback works");
+        };
+        eprintln!("3 frames in {:?}", started.elapsed());
+        let px = |x: u32, y: u32| {
+            let i = ((y * 640 + x) * 4) as usize;
+            [img.rgba[i], img.rgba[i + 1], img.rgba[i + 2]]
+        };
+        let sky = px(320, 5);
+        assert!(sky[2] > sky[0] && sky[2] > 60, "a blue sky: {sky:?}");
+        let ground = px(320, 350);
+        assert!(ground.iter().all(|&c| c > 20), "a lit ground: {ground:?}");
+    }
+
+    /// Profiles only: a source with one post-processing profile, "warm".
+    struct Profiles;
+
+    impl AssetSource for Profiles {
+        fn load_model(&self, g: &str) -> Result<umbara_assets::ModelData, String> {
+            Err(g.to_owned())
+        }
+        fn load_image(&self, g: &str) -> Result<ImageData, String> {
+            Err(g.to_owned())
+        }
+        fn load_material(&self, g: &str) -> Result<MaterialData, String> {
+            Err(g.to_owned())
+        }
+        fn texture_import(&self, _: &str) -> umbara_assets::TextureImport {
+            Default::default()
+        }
+        fn load_render_texture(&self, g: &str) -> Result<umbara_assets::RenderTextureData, String> {
+            Err(g.to_owned())
+        }
+        fn load_probe(&self, g: &str) -> Result<Vec<u8>, String> {
+            Err(g.to_owned())
+        }
+        fn load_text(&self, g: &str) -> Result<String, String> {
+            match g {
+                "warm" => {
+                    let mut p = PostProfile::default();
+                    p.bloom.enabled = true;
+                    p.ambient_occlusion.enabled = true;
+                    p.bloom.intensity = 2.0;
+                    p.color_adjustments.enabled = true;
+                    p.color_adjustments.temperature = 0.5;
+                    Ok(p.to_ron())
+                }
+                // Only bloom (stronger), the rest off.
+                "glow" => {
+                    let mut p = no_effects();
+                    p.bloom.enabled = true;
+                    p.bloom.intensity = 4.0;
+                    Ok(p.to_ron())
+                }
+                _ => Err(g.to_owned()),
+            }
+        }
+    }
+
+    /// Colour grading reaches the renderer when on: its mixer and lift, gamma and gain, and
+    /// its curves only when one is bent; the reflections' and depth of field's quality as
+    /// steps and samples.
+    #[test]
+    fn grading_reflections_and_focus_reach_the_renderer() {
+        use umbara_scene::components::{ColorGradingEffect, DepthOfFieldEffect};
+        let mut p = PostProfile::default();
+        assert!(post(&p).grading.is_none(), "off");
+        p.color_grading = ColorGradingEffect {
+            enabled: true,
+            gain: Vec3::splat(0.5),
+            ..Default::default()
+        };
+        let g = post(&p).grading;
+        assert!(
+            g.as_ref()
+                .is_some_and(|g| g.gain == Vec3::splat(0.5) && g.curves.is_none())
+        );
+        p.color_grading.master_curve = umbara_scene::curves::Curve::linear(0.2, 1.0);
+        let g = post(&p).grading;
+        assert!(
+            g.and_then(|g| g.curves)
+                .is_some_and(|c| (c[0][0] - 0.2).abs() < 1e-6)
+        );
+        p.reflections.enabled = true;
+        p.reflections.quality = QualityLevel::High;
+        p.depth_of_field = DepthOfFieldEffect {
+            enabled: true,
+            mode: DepthOfFieldMode::Physical,
+            quality: QualityLevel::Low,
+            max_blur: 20.0,
+            ..Default::default()
+        };
+        let out = post(&p);
+        assert_eq!((out.ssr_steps, out.dof_samples), (64, 16));
+        assert!(out.dof_physical && out.dof_radius == 20.0);
+    }
+
+    /// A profile without an effect's section doesn't have that effect (tonemapping, bloom
+    /// and ambient occlusion included): the image as it is. A new project's starts with
+    /// tonemapping only.
+    #[test]
+    fn effects_a_profile_lacks_are_off() {
+        let Ok(p) = PostProfile::from_ron("(exposure: (enabled: true))") else {
+            unreachable!("reads")
+        };
+        let out = post(&p);
+        assert_eq!(out.tonemapper, umbara_render::Tonemapper::None);
+        assert_eq!(out.bloom_intensity, 0.0);
+        let mut q = Quality::default();
+        profile_quality(&mut q, &p);
+        assert!(!q.bloom);
+        assert_eq!(q.ambient_occlusion, AmbientOcclusion::Off);
+        // A new profile has no effects: no tonemapping, bloom or ambient occlusion.
+        let new = PostProfile::default();
+        assert!(
+            ["tonemapping", "bloom", "ambient_occlusion"]
+                .iter()
+                .all(|e| !new.has_effect(e))
+        );
+    }
+
+    #[test]
+    fn cameras_finish_their_image_with_their_profile() {
+        let mut scene = Scene::default_3d("t");
+        let Some(cam) = scene.main_camera() else {
+            unreachable!()
+        };
+        let graphics = GraphicsSettings {
+            post_profile: umbara_scene::components::PostProfileRef::new("warm"),
+            ..Default::default()
+        };
+        let mut cache = AssetCache::default();
+        let mut state = FrameState::default();
+        let input = FrameInput {
+            size: [160, 90],
+            dt: 1.0 / 60.0,
+        };
+        let mut look = |scene: &Scene| {
+            let v = &cameras(
+                scene,
+                &Profiles,
+                &mut cache,
+                &mut state,
+                &graphics,
+                input,
+                &|_| false,
+            )[0]
+            .view;
+            (v.post.clone(), v.quality)
+        };
+        // The default scene's global volume names no profile: the default one.
+        let (p, q) = look(&scene);
+        assert_eq!((p.bloom_intensity, p.temperature), (2.0, 0.5));
+        assert_eq!(q.anti_aliasing, AntiAliasing::Smaa);
+        assert_eq!(q.ambient_occlusion, AmbientOcclusion::Cortao);
+        let Some(volume) = scene.find("Post Process Volume") else {
+            unreachable!()
+        };
+        // A volume naming a missing profile changes nothing.
+        let set = |scene: &mut Scene, profile: &str, weight: f32| {
+            scene.insert(
+                volume,
+                umbara_scene::components::Volume {
+                    profile: umbara_scene::components::PostProfileRef::new(profile),
+                    weight,
+                    ..Default::default()
+                },
+            );
+        };
+        set(&mut scene, "missing", 1.0);
+        assert_eq!(look(&scene).0.bloom_intensity, 2.0);
+        // Half of one with only stronger bloom: the bloom halfway, the rest as it was.
+        set(&mut scene, "glow", 0.5);
+        let (p, q) = look(&scene);
+        assert!(
+            (p.bloom_intensity - 3.0).abs() < 1e-4,
+            "{}",
+            p.bloom_intensity
+        );
+        assert_eq!(p.temperature, 0.5);
+        assert_eq!(
+            q.anti_aliasing,
+            AntiAliasing::Smaa,
+            "the camera's, not the volume's"
+        );
+        // A camera's own anti-aliasing, and without post-processing none of the rest (but
+        // still its anti-aliasing).
+        let mut c = scene.get::<Camera>(cam).unwrap_or_default();
+        c.anti_aliasing = settings::AntiAliasing::Fxaa;
+        c.msaa = settings::Msaa::X4;
+        scene.insert(cam, c);
+        let q = look(&scene).1;
+        assert_eq!((q.anti_aliasing, q.msaa), (AntiAliasing::Fxaa, 4));
+        c.post_processing = false;
+        scene.insert(cam, c);
+        let (p, q) = look(&scene);
+        assert_eq!(p.bloom_intensity, 0.0);
+        assert_eq!(q.anti_aliasing, AntiAliasing::Fxaa);
+        assert_eq!(q.ambient_occlusion, AmbientOcclusion::Off);
+        // Nor one whose volume mask leaves the volume's layer out.
+        c.post_processing = true;
+        c.volume_mask = !(1 << 5);
+        scene.insert(cam, c);
+        scene.set_layer(volume, 5);
+        assert_eq!(look(&scene).0.bloom_intensity, 2.0, "only the default");
+    }
+
+    #[test]
+    fn lod_groups_show_one_level() {
+        let mut scene = Scene::default_3d("t");
+        let group = scene.spawn("LOD", None);
+        scene.insert(group, LodGroup::default());
+        for i in 0..2 {
+            let c = scene.spawn(&format!("LOD{i}"), Some(group));
+            scene.insert(c, MeshRenderer::default());
+        }
+        // The default scene's ground and cube, and one level of the group.
+        assert_eq!(frame(&scene, &mut FrameState::default())[0].items.len(), 3);
+        scene.set_transform(group, Transform::from_position(Vec3::new(0.0, 0.0, -400.0)));
+        assert_eq!(
+            frame(&scene, &mut FrameState::default())[0].items.len(),
+            2,
+            "culled far away"
+        );
+    }
+}

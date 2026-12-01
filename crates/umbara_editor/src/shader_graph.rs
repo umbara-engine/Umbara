@@ -1,0 +1,835 @@
+//! The shader graph editor: a window with a canvas of nodes joined by links, and the graph's
+//! settings, the selected node's and whether the shader it makes compiles.
+//!
+//! - Drag a node's title to move it; click to select it; Delete removes it.
+//! - Drag from an output (right) to an input (left) to link them; drag a linked input away to
+//!   unlink it. An input with no link shows its value, which can be dragged.
+//! - Right-click the canvas to add a node; drag the empty canvas (or with the middle button) to
+//!   pan; scroll to zoom.
+//!
+//! Changes are saved when the mouse is released, and the project reads the graph again: the
+//! materials using it change at once.
+
+use std::path::{Path, PathBuf};
+
+use egui::{Color32, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2, pos2, vec2};
+use umbara_assets::SurfaceMode;
+use umbara_assets::graph::{
+    CATEGORIES, GraphNode, GraphStage, NodeKind, PropKind, ShaderGraph, TexDefault,
+};
+
+use crate::theme::{self, Tokens};
+use crate::widgets;
+
+const NODE_W: f32 = 160.0;
+const HEADER_H: f32 = 22.0;
+const ROW_H: f32 = 20.0;
+const PORT_R: f32 = 5.0;
+
+#[derive(Default)]
+pub struct GraphEditor {
+    pub open: bool,
+    path: Option<PathBuf>,
+    graph: ShaderGraph,
+    pan: Vec2,
+    zoom: f32,
+    selected: Option<u32>,
+    /// A link being drawn from an output: its node and output.
+    wire: Option<(u32, u8)>,
+    /// Where the canvas was right-clicked (graph space), for the node menu.
+    menu_at: Option<Pos2>,
+    dirty: bool,
+    show_code: bool,
+    /// What compiling it said (refreshed on change).
+    status: Option<Result<(), String>>,
+    /// Files it wrote, with what they held before: for the editor's undo.
+    pub written: Vec<(PathBuf, Option<String>)>,
+}
+
+impl GraphEditor {
+    /// Opens the graph in `path`.
+    pub fn open(&mut self, path: &Path) -> Result<(), String> {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        self.graph =
+            ShaderGraph::from_ron(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        self.path = Some(path.to_owned());
+        self.pan = Vec2::ZERO;
+        self.zoom = 1.0;
+        self.selected = None;
+        self.wire = None;
+        self.status = None;
+        self.open = true;
+        Ok(())
+    }
+
+    /// The graph's file, while one is open.
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    /// Reads the open graph's file again (after an undo wrote it), keeping the view.
+    pub fn reload(&mut self) -> Result<(), String> {
+        let Some(path) = self.path.clone() else {
+            return Ok(());
+        };
+        let text =
+            std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        self.graph =
+            ShaderGraph::from_ron(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        self.selected = None;
+        self.wire = None;
+        self.status = None;
+        Ok(())
+    }
+
+    /// The window. Returns the graph's path when it was saved (the project should look at it
+    /// again), and an error for the console.
+    pub fn ui(&mut self, ctx: &egui::Context) -> (Option<PathBuf>, Option<String>) {
+        if !self.open {
+            return (None, None);
+        }
+        let title = self.path.as_ref().and_then(|p| p.file_stem()).map_or_else(
+            || "Shader Graph".to_owned(),
+            |n| n.to_string_lossy().into_owned(),
+        );
+        let mut open = true;
+        let mut changed = false;
+        egui::Window::new(format!("Shader Graph · {title}"))
+            .id(egui::Id::new("shader-graph"))
+            // In the middle of the editor, not over its panels' corner.
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(ctx.content_rect().center())
+            .open(&mut open)
+            .default_size(vec2(1100.0, 640.0))
+            .collapsible(false)
+            .show(ctx, |ui| {
+                ui.set_min_size(vec2(800.0, 460.0));
+                ui.horizontal_top(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(250.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("graph-side")
+                            .show(ui, |ui| changed |= self.side_ui(ui));
+                    });
+                    ui.separator();
+                    changed |= self.canvas_ui(ui);
+                });
+            });
+        crate::widgets::close_hover(ctx, egui::Id::new("shader-graph"));
+        if !open {
+            self.open = false;
+        }
+        if changed {
+            self.dirty = true;
+            self.status = None;
+        }
+        // Saved once the mouse is released (not on every step of a drag).
+        let mut saved = None;
+        let mut error = None;
+        if self.dirty && !ctx.input(|i| i.pointer.any_down()) {
+            self.dirty = false;
+            if let Some(path) = &self.path {
+                match self.graph.to_ron() {
+                    Ok(text) => {
+                        // What it held, for undo.
+                        self.written
+                            .push((path.clone(), std::fs::read_to_string(path).ok()));
+                        match std::fs::write(path, text) {
+                            Ok(()) => saved = Some(path.clone()),
+                            Err(e) => error = Some(format!("{}: {e}", path.display())),
+                        }
+                    }
+                    Err(e) => error = Some(e),
+                }
+            }
+        }
+        (saved, error)
+    }
+
+    /// The graph's settings, whether it compiles, and the selected node's settings.
+    fn side_ui(&mut self, ui: &mut Ui) -> bool {
+        let t = Tokens::get(ui.ctx());
+        let mut changed = false;
+        let g = &mut self.graph;
+        ui.label(RichText::new("Shader").font(theme::semibold(12.5)));
+        egui::Grid::new("graph-settings")
+            .num_columns(2)
+            .show(ui, |ui| {
+                ui.label("Name");
+                changed |= ui.add(widgets::text_field(&mut g.name)).changed();
+                ui.end_row();
+                ui.label("Stage");
+                let before = g.stage;
+                egui::ComboBox::from_id_salt("graph-stage")
+                    .selected_text(match g.stage {
+                        GraphStage::Surface => "Surface",
+                        GraphStage::Post => "Post-processing",
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut g.stage, GraphStage::Surface, "Surface");
+                        ui.selectable_value(&mut g.stage, GraphStage::Post, "Post-processing");
+                    });
+                if g.stage != before {
+                    // The output node follows the stage.
+                    let out = match g.stage {
+                        GraphStage::Surface => NodeKind::SurfaceOutput,
+                        GraphStage::Post => NodeKind::PostOutput,
+                    };
+                    let old: Vec<u32> = g
+                        .nodes
+                        .iter()
+                        .filter(|n| {
+                            matches!(n.kind, NodeKind::SurfaceOutput | NodeKind::PostOutput)
+                        })
+                        .map(|n| n.id)
+                        .collect();
+                    for id in old {
+                        g.links.retain(|l| l.to != id);
+                        if let Some(n) = g.nodes.iter_mut().find(|n| n.id == id) {
+                            n.kind = out.clone();
+                        }
+                    }
+                    changed = true;
+                }
+                ui.end_row();
+                if g.stage == GraphStage::Surface {
+                    ui.label("Unlit");
+                    changed |= widgets::checkbox(ui, &mut g.unlit, 20.0).changed();
+                    ui.end_row();
+                    ui.label("Surface");
+                    egui::ComboBox::from_id_salt("graph-surface")
+                        .selected_text(format!("{:?}", g.surface))
+                        .show_ui(ui, |ui| {
+                            for s in [
+                                SurfaceMode::Opaque,
+                                SurfaceMode::Cutout,
+                                SurfaceMode::Transparent,
+                                SurfaceMode::Fade,
+                                SurfaceMode::Additive,
+                            ] {
+                                changed |= ui
+                                    .selectable_value(&mut g.surface, s, format!("{s:?}"))
+                                    .changed();
+                            }
+                        });
+                    ui.end_row();
+                    ui.label("Bounds").on_hover_text(
+                        "Meters its Vertex Offset may move things: objects are culled by their \
+                         bounds grown by it",
+                    );
+                    changed |= ui
+                        .add(
+                            egui::DragValue::new(&mut g.bounds)
+                                .range(0.0..=100.0)
+                                .speed(0.05)
+                                .suffix(" m"),
+                        )
+                        .changed();
+                    ui.end_row();
+                }
+            });
+        ui.add_space(6.0);
+        let status = self
+            .status
+            .get_or_insert_with(|| compile(&self.graph))
+            .clone();
+        match &status {
+            Ok(()) => ui.label(RichText::new("Compiles").size(11.5).color(t.success)),
+            Err(e) => ui.label(RichText::new(e).size(11.5).color(t.danger)),
+        };
+        ui.checkbox(&mut self.show_code, "Show the shader it makes");
+        if self.show_code {
+            let code = self.graph.to_shader().unwrap_or_else(|e| e);
+            egui::ScrollArea::both()
+                .id_salt("graph-code")
+                .max_height(220.0)
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(code)
+                                .font(egui::FontId::monospace(10.5))
+                                .color(t.text_dim),
+                        )
+                        .extend(),
+                    );
+                });
+        }
+        ui.add_space(8.0);
+        ui.separator();
+        if let Some(id) = self.selected
+            && let Some(n) = self.graph.nodes.iter_mut().find(|n| n.id == id)
+        {
+            ui.label(RichText::new(n.kind.title()).font(theme::semibold(12.5)));
+            changed |= node_settings_ui(ui, n);
+        } else {
+            ui.label(
+                RichText::new("Right-click the canvas to add a node; select one to set it up.")
+                    .size(11.5)
+                    .color(t.text_faint),
+            );
+        }
+        changed
+    }
+
+    fn to_screen(&self, origin: Pos2, p: [f32; 2]) -> Pos2 {
+        origin + (vec2(p[0], p[1]) + self.pan) * self.zoom
+    }
+
+    fn to_graph(&self, origin: Pos2, p: Pos2) -> Pos2 {
+        ((p - origin) / self.zoom - self.pan).to_pos2()
+    }
+
+    fn node_rect(&self, origin: Pos2, n: &GraphNode) -> Rect {
+        let rows = n.kind.inputs().len().max(n.kind.outputs().len()) as f32;
+        Rect::from_min_size(
+            self.to_screen(origin, n.pos),
+            vec2(NODE_W, HEADER_H + rows * ROW_H + 6.0) * self.zoom,
+        )
+    }
+
+    fn input_pos(&self, r: Rect, i: usize) -> Pos2 {
+        pos2(
+            r.left(),
+            r.top() + (HEADER_H + ROW_H * (i as f32 + 0.5)) * self.zoom,
+        )
+    }
+
+    fn output_pos(&self, r: Rect, i: usize) -> Pos2 {
+        pos2(
+            r.right(),
+            r.top() + (HEADER_H + ROW_H * (i as f32 + 0.5)) * self.zoom,
+        )
+    }
+
+    /// The canvas: nodes, links, and what the pointer does to them.
+    fn canvas_ui(&mut self, ui: &mut Ui) -> bool {
+        let t = Tokens::get(ui.ctx());
+        let mut changed = false;
+        if self.zoom <= 0.0 {
+            self.zoom = 1.0;
+        }
+        let (area, bg) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+        let painter = ui.painter_at(area);
+        painter.rect_filled(area, 0.0, t.dock);
+        let origin = area.min;
+        // A grid that moves with the canvas.
+        let step = 24.0 * self.zoom;
+        if step > 6.0 {
+            let p = self.pan * self.zoom;
+            let off = vec2(p.x.rem_euclid(step), p.y.rem_euclid(step));
+            let line = Stroke::new(1.0, t.separator.gamma_multiply(0.5));
+            let mut x = area.left() + off.x;
+            while x < area.right() {
+                painter.vline(x, area.y_range(), line);
+                x += step;
+            }
+            let mut y = area.top() + off.y;
+            while y < area.bottom() {
+                painter.hline(area.x_range(), y, line);
+                y += step;
+            }
+        }
+        // Pan and zoom.
+        if bg.dragged_by(egui::PointerButton::Primary) || bg.dragged_by(egui::PointerButton::Middle)
+        {
+            self.pan += bg.drag_delta() / self.zoom;
+        }
+        if bg.hovered() {
+            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+            if scroll != 0.0
+                && let Some(p) = ui.input(|i| i.pointer.hover_pos())
+            {
+                let before = self.to_graph(origin, p);
+                self.zoom = (self.zoom * (1.0 + scroll * 0.0015)).clamp(0.3, 2.5);
+                let after = self.to_graph(origin, p);
+                self.pan += after - before;
+            }
+        }
+        if bg.clicked() {
+            self.selected = None;
+        }
+        if bg.secondary_clicked() {
+            self.menu_at = ui
+                .input(|i| i.pointer.interact_pos())
+                .map(|p| self.to_graph(origin, p));
+        }
+        // The Add Node menu.
+        let mut add: Option<NodeKind> = None;
+        bg.context_menu(|ui| {
+            ui.set_min_width(180.0);
+            for (category, titles) in CATEGORIES {
+                ui.menu_button(*category, |ui| {
+                    for title in *titles {
+                        if ui.button(*title).clicked() {
+                            add = NodeKind::from_title(title);
+                            ui.close();
+                        }
+                    }
+                });
+            }
+        });
+        if let Some(kind) = add {
+            let at = self.menu_at.unwrap_or(Pos2::ZERO);
+            let id = self.graph.next_id();
+            self.graph.nodes.push(GraphNode {
+                id,
+                kind,
+                pos: [at.x, at.y],
+                values: Default::default(),
+            });
+            self.selected = Some(id);
+            changed = true;
+        }
+        let pointer = ui.input(|i| i.pointer.hover_pos());
+        let released = ui.input(|i| i.pointer.primary_released());
+        // Links, under the nodes.
+        let rects: Vec<(u32, Rect)> = self
+            .graph
+            .nodes
+            .iter()
+            .map(|n| (n.id, self.node_rect(origin, n)))
+            .collect();
+        let rect_of = |id: u32| rects.iter().find(|(i, _)| *i == id).map(|(_, r)| *r);
+        let wire = |painter: &egui::Painter, a: Pos2, b: Pos2, color: Color32, zoom: f32| {
+            let d = ((b.x - a.x).abs() * 0.5).max(40.0 * zoom);
+            painter.add(egui::epaint::CubicBezierShape::from_points_stroke(
+                [a, a + vec2(d, 0.0), b - vec2(d, 0.0), b],
+                false,
+                Color32::TRANSPARENT,
+                Stroke::new(2.0 * zoom.max(0.6), color),
+            ));
+        };
+        for l in &self.graph.links {
+            if let (Some(a), Some(b)) = (rect_of(l.from), rect_of(l.to)) {
+                wire(
+                    &painter,
+                    self.output_pos(a, l.output as usize),
+                    self.input_pos(b, l.input as usize),
+                    t.accent.gamma_multiply(0.8),
+                    self.zoom,
+                );
+            }
+        }
+        // Nodes.
+        let mut drop_target: Option<(u32, u8)> = None;
+        let mut start_wire: Option<(u32, u8)> = None;
+        let mut unlink: Option<(u32, u8)> = None;
+        let mut moved: Option<(u32, Vec2)> = None;
+        let mut select: Option<u32> = None;
+        let mut values: Vec<(u32, u8, f32)> = Vec::new();
+        let font = egui::FontId::proportional(11.5 * self.zoom);
+        for n in &self.graph.nodes {
+            let Some(r) = rect_of(n.id) else { continue };
+            if !r.intersects(area) {
+                continue;
+            }
+            let selected = self.selected == Some(n.id);
+            painter.rect_filled(r, 6.0 * self.zoom, t.card);
+            let header = Rect::from_min_size(r.min, vec2(r.width(), HEADER_H * self.zoom));
+            let head_color = match n.kind {
+                NodeKind::SurfaceOutput | NodeKind::PostOutput => t.accent.gamma_multiply(0.6),
+                NodeKind::Property { .. } => Color32::from_rgb(70, 110, 160),
+                _ => t.section,
+            };
+            painter.rect_filled(
+                header,
+                egui::CornerRadius {
+                    nw: (6.0 * self.zoom) as u8,
+                    ne: (6.0 * self.zoom) as u8,
+                    sw: 0,
+                    se: 0,
+                },
+                head_color,
+            );
+            painter.rect_stroke(
+                r,
+                6.0 * self.zoom,
+                Stroke::new(
+                    if selected { 2.0 } else { 1.0 },
+                    if selected { t.accent } else { t.separator },
+                ),
+                egui::StrokeKind::Inside,
+            );
+            painter.text(
+                header.left_center() + vec2(8.0 * self.zoom, 0.0),
+                egui::Align2::LEFT_CENTER,
+                n.kind.title(),
+                egui::FontId::proportional(12.0 * self.zoom),
+                t.text,
+            );
+            let h = ui.interact(
+                header,
+                ui.id().with(("node", n.id)),
+                Sense::click_and_drag(),
+            );
+            if h.dragged() {
+                moved = Some((n.id, h.drag_delta() / self.zoom));
+            }
+            if h.clicked() || h.drag_started() {
+                select = Some(n.id);
+            }
+            // Inputs: a port, a label, and the value when nothing's linked.
+            for (i, (label, default)) in n.kind.inputs().iter().enumerate() {
+                let p = self.input_pos(r, i);
+                let linked = self.graph.link_into(n.id, i as u8).is_some();
+                painter.circle(
+                    p,
+                    PORT_R * self.zoom,
+                    if linked { t.accent } else { t.field },
+                    Stroke::new(1.0, t.text_dim),
+                );
+                painter.text(
+                    p + vec2(10.0 * self.zoom, 0.0),
+                    egui::Align2::LEFT_CENTER,
+                    *label,
+                    font.clone(),
+                    t.text_dim,
+                );
+                let port = Rect::from_center_size(p, Vec2::splat(PORT_R * 3.0 * self.zoom));
+                let resp = ui.interact(port, ui.id().with(("in", n.id, i)), Sense::drag());
+                if resp.drag_started() && linked {
+                    unlink = Some((n.id, i as u8));
+                }
+                if pointer.is_some_and(|p| port.contains(p)) {
+                    drop_target = Some((n.id, i as u8));
+                }
+                let uv_like = matches!(
+                    n.kind,
+                    NodeKind::SceneColor
+                        | NodeKind::SceneDepth
+                        | NodeKind::Property {
+                            kind: PropKind::Texture(_),
+                            ..
+                        }
+                ) || matches!(n.kind, NodeKind::SurfaceOutput if i == 2);
+                if !linked && !uv_like && self.zoom > 0.6 {
+                    let mut v = n.values.get(&(i as u8)).copied().unwrap_or(*default);
+                    // On the right, unless an output's label is there.
+                    let x = if i < n.kind.outputs().len() {
+                        r.left() + 66.0 * self.zoom
+                    } else {
+                        r.right() - 54.0 * self.zoom
+                    };
+                    let field = Rect::from_min_size(
+                        pos2(x, p.y - 8.0 * self.zoom),
+                        vec2(46.0 * self.zoom, 16.0 * self.zoom),
+                    );
+                    if ui
+                        .put(
+                            field,
+                            egui::DragValue::new(&mut v).speed(0.01).max_decimals(3),
+                        )
+                        .changed()
+                    {
+                        values.push((n.id, i as u8, v));
+                    }
+                }
+            }
+            // Outputs: a port and a label, right-aligned.
+            for (i, label) in n.kind.outputs().iter().enumerate() {
+                let p = self.output_pos(r, i);
+                painter.circle(
+                    p,
+                    PORT_R * self.zoom,
+                    t.accent,
+                    Stroke::new(1.0, t.text_dim),
+                );
+                painter.text(
+                    p - vec2(10.0 * self.zoom, 0.0),
+                    egui::Align2::RIGHT_CENTER,
+                    *label,
+                    font.clone(),
+                    t.text_dim,
+                );
+                let port = Rect::from_center_size(p, Vec2::splat(PORT_R * 3.0 * self.zoom));
+                let resp = ui.interact(port, ui.id().with(("out", n.id, i)), Sense::drag());
+                if resp.drag_started() {
+                    start_wire = Some((n.id, i as u8));
+                }
+            }
+        }
+        if let Some((id, d)) = moved
+            && let Some(n) = self.graph.nodes.iter_mut().find(|n| n.id == id)
+        {
+            n.pos[0] += d.x;
+            n.pos[1] += d.y;
+            changed = true;
+        }
+        if let Some(id) = select {
+            self.selected = Some(id);
+        }
+        for (id, i, v) in values {
+            if let Some(n) = self.graph.nodes.iter_mut().find(|n| n.id == id) {
+                n.values.insert(i, v);
+                changed = true;
+            }
+        }
+        if let Some(w) = start_wire {
+            self.wire = Some(w);
+        }
+        // Dragging a linked input away takes its link along.
+        if let Some((to, input)) = unlink
+            && let Some(l) = self.graph.link_into(to, input).copied()
+        {
+            self.graph.links.retain(|x| *x != l);
+            self.wire = Some((l.from, l.output));
+            changed = true;
+        }
+        if let Some((from, output)) = self.wire {
+            if let (Some(r), Some(p)) = (rect_of(from), pointer) {
+                wire(
+                    &painter,
+                    self.output_pos(r, output as usize),
+                    p,
+                    t.text,
+                    self.zoom,
+                );
+            }
+            if released {
+                if let Some((to, input)) = drop_target {
+                    changed |= self.graph.connect(from, output, to, input);
+                }
+                self.wire = None;
+            }
+        }
+        // Delete removes the selected node.
+        if let Some(id) = self.selected
+            && ui.input(|i| i.key_pressed(egui::Key::Delete))
+            && ui.memory(|m| m.focused().is_none())
+        {
+            self.graph.remove(id);
+            self.selected = None;
+            changed = true;
+        }
+        changed
+    }
+}
+
+/// Whether the shader the graph makes compiles, and why not.
+fn compile(g: &ShaderGraph) -> Result<(), String> {
+    let text = g.to_shader()?;
+    let decl = umbara_assets::ShaderDecl::parse(&text).map_err(|e| e.to_string())?;
+    umbara_render::custom::check(&decl).map_err(|e| e.message)
+}
+
+/// The selected node's own settings: a property's name, kind and default; a value's value.
+fn node_settings_ui(ui: &mut Ui, n: &mut GraphNode) -> bool {
+    let mut changed = false;
+    let color = |ui: &mut Ui, c: &mut [f32; 4]| {
+        let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let mut s = Color32::from_rgba_unmultiplied(byte(c[0]), byte(c[1]), byte(c[2]), byte(c[3]));
+        if crate::color_field::srgba(ui, &mut s, true) {
+            *c = s.to_srgba_unmultiplied().map(|v| f32::from(v) / 255.0);
+            return true;
+        }
+        false
+    };
+    let four = |ui: &mut Ui, v: &mut [f32; 4]| {
+        let mut ch = false;
+        ui.horizontal(|ui| {
+            for x in v.iter_mut() {
+                ch |= ui.add(egui::DragValue::new(x).speed(0.01)).changed();
+            }
+        });
+        ch
+    };
+    match &mut n.kind {
+        NodeKind::Number(x) => {
+            changed |= ui.add(egui::DragValue::new(x).speed(0.01)).changed();
+        }
+        NodeKind::Color(c) => changed |= color(ui, c),
+        NodeKind::Vector(v) => changed |= four(ui, v),
+        NodeKind::Compare(op) => {
+            egui::ComboBox::from_id_salt("compare-op")
+                .selected_text(op.symbol())
+                .show_ui(ui, |ui| {
+                    for o in umbara_assets::graph::CompareOp::ALL {
+                        changed |= ui
+                            .selectable_value(op, o, format!("A {} B", o.symbol()))
+                            .changed();
+                    }
+                });
+        }
+        NodeKind::Custom { code } => {
+            ui.label(
+                RichText::new(
+                    "WGSL: an expression of a, b, c and d (each a vec4<f32>), or a body \
+                     that returns one.",
+                )
+                .size(11.0)
+                .weak(),
+            );
+            changed |= ui
+                .add(
+                    egui::TextEdit::multiline(code)
+                        .code_editor()
+                        .desired_rows(4)
+                        .desired_width(280.0),
+                )
+                .changed();
+        }
+        NodeKind::Property { name, kind, value } => {
+            egui::Grid::new("node-settings")
+                .num_columns(2)
+                .show(ui, |ui| {
+                    ui.label("Name");
+                    changed |= ui.add(widgets::text_field(name)).changed();
+                    ui.end_row();
+                    match kind {
+                        PropKind::Float => {
+                            ui.label("Default");
+                            changed |= ui
+                                .add(egui::DragValue::new(&mut value[0]).speed(0.01))
+                                .changed();
+                        }
+                        PropKind::Range(lo, hi) => {
+                            ui.label("Min");
+                            changed |= ui.add(egui::DragValue::new(lo).speed(0.01)).changed();
+                            ui.end_row();
+                            ui.label("Max");
+                            changed |= ui.add(egui::DragValue::new(hi).speed(0.01)).changed();
+                            ui.end_row();
+                            ui.label("Default");
+                            changed |= widgets::slider_with(
+                                ui,
+                                &mut value[0],
+                                *lo..=*hi,
+                                widgets::SliderOpts {
+                                    width: Some(200.0),
+                                    ..Default::default()
+                                },
+                            )
+                            .changed();
+                        }
+                        PropKind::Color | PropKind::HdrColor => {
+                            ui.label("Default");
+                            changed |= color(ui, value);
+                        }
+                        PropKind::Vector => {
+                            ui.label("Default");
+                            changed |= four(ui, value);
+                        }
+                        PropKind::Texture(d) => {
+                            ui.label("Default");
+                            egui::ComboBox::from_id_salt("tex-default")
+                                .selected_text(format!("{d:?}"))
+                                .show_ui(ui, |ui| {
+                                    for x in [
+                                        TexDefault::White,
+                                        TexDefault::Black,
+                                        TexDefault::Gray,
+                                        TexDefault::Normal,
+                                    ] {
+                                        changed |=
+                                            ui.selectable_value(d, x, format!("{x:?}")).changed();
+                                    }
+                                });
+                        }
+                    }
+                    ui.end_row();
+                });
+            ui.label(
+                RichText::new("Each material using the shader sets its own value.")
+                    .size(11.0)
+                    .weak(),
+            );
+        }
+        _ => {
+            ui.label(
+                RichText::new("Nothing to set: link its inputs.")
+                    .size(11.5)
+                    .weak(),
+            );
+        }
+    }
+    changed
+}
+
+/// A new graph file's text: a lit surface with a colour property, or a post-processing graph.
+pub fn new_graph_text() -> String {
+    ShaderGraph::default().to_ron().unwrap_or_default()
+}
+
+pub fn new_post_graph_text() -> String {
+    ShaderGraph::post().to_ron().unwrap_or_default()
+}
+
+/// A new graph that is Standard, to change from there.
+pub fn new_standard_graph_text() -> String {
+    ShaderGraph::standard().to_ron().unwrap_or_default()
+}
+
+/// A new graph that is Unlit, to change from there.
+pub fn new_unlit_graph_text() -> String {
+    ShaderGraph::unlit().to_ron().unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use umbara_assets::graph::Link;
+
+    /// The new graphs compile, and so does one using many kinds of node.
+    #[test]
+    fn graphs_compile_into_shaders() {
+        for text in [
+            new_graph_text(),
+            new_post_graph_text(),
+            new_standard_graph_text(),
+            new_unlit_graph_text(),
+        ] {
+            let Ok(g) = ShaderGraph::from_ron(&text) else {
+                unreachable!("the template reads");
+            };
+            assert_eq!(compile(&g), Ok(()), "{text}");
+        }
+        let mut g = ShaderGraph::default();
+        let mut id = 10;
+        let mut add = |g: &mut ShaderGraph, title: &str| {
+            id += 1;
+            let Some(kind) = NodeKind::from_title(title) else {
+                unreachable!("{title} is a node");
+            };
+            g.nodes.push(GraphNode {
+                id,
+                kind,
+                pos: [0.0, 0.0],
+                values: Default::default(),
+            });
+            id
+        };
+        let tex = add(&mut g, "Texture Property");
+        let uv = add(&mut g, "UV");
+        let time = add(&mut g, "Time");
+        let sin = add(&mut g, "Sin");
+        let lerp = add(&mut g, "Lerp");
+        let fresnel = add(&mut g, "Fresnel");
+        let split = add(&mut g, "Split");
+        let combine = add(&mut g, "Combine");
+        let smooth = add(&mut g, "Smoothstep");
+        for (from, output, to, input) in [
+            (uv, 0, tex, 0),
+            (time, 0, sin, 0),
+            (tex, 1, lerp, 0),
+            (2, 0, lerp, 1),
+            (sin, 0, lerp, 2),
+            (lerp, 0, 1, 0),
+            (fresnel, 0, smooth, 2),
+            (smooth, 0, 1, 6),
+            (uv, 0, split, 0),
+            (split, 0, combine, 0),
+            (split, 1, combine, 1),
+            (combine, 0, 1, 4),
+            (tex, 6, 1, 2),
+        ] {
+            assert!(g.connect(from, output, to, input), "{from} → {to}");
+        }
+        assert!(!g.links.contains(&Link {
+            from: 1,
+            output: 0,
+            to: 1,
+            input: 0
+        }));
+        assert_eq!(compile(&g), Ok(()), "{}", g.to_shader().unwrap_or_default());
+    }
+}

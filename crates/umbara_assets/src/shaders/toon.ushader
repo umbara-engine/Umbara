@@ -1,0 +1,85 @@
+shader "Toon" {
+    lighting: lit,
+    surface: opaque,
+}
+
+// Cel shading: light in flat bands (or along a ramp picture) with crisp shadows, a sharp
+// highlight, a rim of light on the edges and a dark line where the surface turns away. It
+// lights itself (`light()` and `ambient()`) with every light, shadow and the sky the scene
+// has.
+
+properties {
+    base_color: Color = (1, 1, 1, 1),
+    base_map: Texture2D = white,
+    normal_map: Texture2D = normal,
+    /// How many bands of light (1: lit or not).
+    bands: Range(1, 6) = 2,
+    /// How soft the step between bands is.
+    softness: Range(0, 0.5) = 0.04,
+    /// A ramp instead of bands: its colour across, from dark (left) to lit (right).
+    use_ramp: Toggle = false,
+    ramp: Texture2D = white,
+    /// What the light from the surroundings is tinted (the colour shadows have).
+    shadow_color: Color = (0.55, 0.55, 0.75, 1),
+    ambient_strength: Range(0, 2) = 1,
+    /// A sharp highlight: how bright, how small.
+    specular: Range(0, 1) = 0.3,
+    glossiness: Range(1, 256) = 48,
+    specular_color: Color = (1, 1, 1, 1),
+    /// Light on the edges facing away from the camera.
+    rim: Range(0, 1) = 0.25,
+    rim_width: Range(0, 1) = 0.3,
+    rim_color: Color(hdr) = (1, 1, 1, 1),
+    /// A dark line where the surface turns away (on rounded shapes).
+    outline: Range(0, 1) = 0,
+    outline_color: Color = (0.05, 0.05, 0.08, 1),
+}
+
+fn surface(in: SurfaceInput) -> Surface {
+    let tex = sample(base_map, in.uv);
+    var s = default_surface();
+    s.albedo = tex.rgb * props.base_color.rgb;
+    s.alpha = tex.a * props.base_color.a;
+    s.normal = unpack_normal(sample(normal_map, in.uv));
+    // The line: where the surface faces away from the camera more than the outline allows.
+    if (props.outline > 0.0) {
+        let facing = abs(dot(in.normal, in.view_dir));
+        let edge = 1.0 - smoothstep(props.outline * 0.4, props.outline * 0.4 + 0.05, facing);
+        s.albedo = mix(s.albedo, props.outline_color.rgb, edge);
+    }
+    s.smoothness = 0.0;
+    return s;
+}
+
+// How lit, 0 to 1, by bands.
+fn toon_step(t: f32) -> f32 {
+    let bands = max(props.bands, 1.0);
+    let x = t * bands;
+    let w = max(props.softness * bands, 0.001);
+    return (floor(x) + smoothstep(0.5 - w, 0.5 + w, fract(x))) / bands;
+}
+
+fn light(in: LightInput) -> vec3<f32> {
+    let ndl = dot(in.normal, in.direction);
+    // Half Lambert, the shadow in it: the bands follow the shadow's edge too.
+    let t = saturate(ndl * 0.5 + 0.5) * in.shadow;
+    var tone: vec3<f32>;
+    if (props.use_ramp != 0u) {
+        tone = sample_level(ramp, vec2<f32>(t, 0.5), 0.0).rgb;
+    } else {
+        tone = vec3<f32>(toon_step(t));
+    }
+    let h = normalize(in.direction + in.view_dir);
+    let gloss = pow(saturate(dot(in.normal, h)), props.glossiness) * step(0.0, ndl) * in.shadow;
+    let shine = smoothstep(0.5 - props.softness, 0.5 + props.softness, gloss) * props.specular;
+    return (in.albedo * tone + props.specular_color.rgb * shine) * in.color;
+}
+
+fn ambient(in: AmbientInput) -> vec3<f32> {
+    // The sky's light, flat: its brightness, in the shadows' colour.
+    let sky = dot(in.diffuse, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let fill = in.albedo * props.shadow_color.rgb * sky * props.ambient_strength * in.occlusion;
+    let edge = 1.0 - saturate(dot(in.normal, in.view_dir));
+    let rim = smoothstep(1.0 - props.rim_width, 1.0 - props.rim_width + 0.05, edge) * props.rim;
+    return fill + props.rim_color.rgb * rim;
+}

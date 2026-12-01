@@ -1,0 +1,2436 @@
+//! Physics for Umbara's scenes, on Rapier: the scene's rigid bodies, colliders, character
+//! controllers and joints mirrored into a physics world, stepped at a fixed rate, their
+//! motion written back (smoothed between steps), what touches what reported, and the
+//! queries scripts make (rays, shapes, overlaps).
+//!
+//! The scene stays the truth: [`Physics::sync`] brings the world in line with it before each
+//! step (new and removed components, changed values, entities something else moved), and
+//! [`Physics::step`] writes back what physics moved.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use web_time::Instant;
+
+use glam::{Mat4, Quat, Vec3};
+use rapier3d::control::{CharacterAutostep, CharacterLength, KinematicCharacterController};
+use rapier3d::math::{Pose as RPose, Rotation as RRot, Vector as RVec};
+use rapier3d::parry::bounding_volume::BoundingVolume;
+use rapier3d::parry::query::ShapeCastOptions;
+use rapier3d::pipeline::{PairFilterContext, PhysicsHooks};
+use rapier3d::prelude::{
+    ActiveCollisionTypes, ActiveEvents, ActiveHooks, CoefficientCombineRule, ColliderBuilder,
+    ColliderHandle, ColliderSet, CollisionEvent, ContactPair, EventHandler, FixedJointBuilder,
+    GenericJoint, Group, ImpulseJointHandle, InteractionGroups, InteractionTestMode, LockedAxes,
+    MassProperties, PrismaticJointBuilder, QueryFilter, Ray, RevoluteJointBuilder,
+    RigidBodyBuilder, RigidBodyHandle, RigidBodySet, RigidBodyType, SharedShape, SolverFlags,
+    SphericalJointBuilder, SpringJointBuilder,
+};
+pub use umbara_assets::MeshData;
+pub use vehicles::WheelState;
+
+mod optimized;
+mod vehicles;
+use umbara_scene::components::{
+    BodyType, CharacterController, Collider, ColliderShape, CombineMode, EntityId, Joint,
+    JointKind, MeshRenderer, PhysicsMaterial, RigidBody, Transform,
+};
+use umbara_scene::settings::PhysicsSettings;
+use umbara_scene::{Entity, Scene};
+
+fn rv(v: Vec3) -> RVec {
+    RVec::new(v.x, v.y, v.z)
+}
+
+fn gv(v: RVec) -> Vec3 {
+    Vec3::new(v.x, v.y, v.z)
+}
+
+fn rq(q: Quat) -> RRot {
+    RRot::from_xyzw(q.x, q.y, q.z, q.w)
+}
+
+fn gq(q: RRot) -> Quat {
+    Quat::from_xyzw(q.x, q.y, q.z, q.w)
+}
+
+fn pose(p: Vec3, q: Quat) -> RPose {
+    RPose::from_parts(rv(p), rq(q))
+}
+
+/// An entity's global position, rotation and scale.
+fn global(scene: &Scene, e: Entity) -> (Vec3, Quat, Vec3) {
+    let (s, r, t) = scene.global_matrix(e).to_scale_rotation_translation();
+    (t, r.normalize(), s)
+}
+
+/// How far to move `shape` at `at` to be out of every collider it's inside of, `gap` clear of
+/// them (a few passes, so that leaving one doesn't leave it in another; at most half a meter).
+fn depenetrate(
+    queries: &rapier3d::pipeline::QueryPipeline<'_>,
+    shape: &dyn rapier3d::parry::shape::Shape,
+    at: RPose,
+    gap: f32,
+) -> Vec3 {
+    const MOST: f32 = 0.5;
+    let mut total = Vec3::ZERO;
+    for _ in 0..4 {
+        let here = RPose::from_translation(rv(total)) * at;
+        let aabb = shape.compute_aabb(&here).loosened(gap);
+        let mut push = Vec3::ZERO;
+        for (_, collider) in queries.intersect_aabb_conservative(aabb) {
+            if collider.is_sensor() {
+                continue;
+            }
+            let pos12 = here.inv_mul(collider.position());
+            if let Ok(Some(contact)) =
+                queries
+                    .dispatcher
+                    .contact(&pos12, shape, collider.shape(), 0.0)
+                && contact.dist < -1.0e-5
+            {
+                // `normal1` points from it to the collider (in its own frame): back along it.
+                let n = gv(here.rotation * contact.normal1);
+                let depth = gap - contact.dist;
+                // The deepest along each way, not their sum (two boxes of one floor).
+                if push.dot(-n) < depth {
+                    push += -n * (depth - push.dot(-n).max(0.0));
+                }
+            }
+        }
+        if push == Vec3::ZERO {
+            break;
+        }
+        total += push;
+        if total.length() > MOST {
+            return total.clamp_length_max(MOST);
+        }
+    }
+    total
+}
+
+fn close(a: (Vec3, Quat), b: (Vec3, Quat)) -> bool {
+    // A pose read back from the scene is the pose written to it, give or take what single
+    // precision keeps: a few of its steps at that distance from the origin (60 µm 900 m out),
+    // and a turn of a hundredth of a degree (measured from the turn between them, which stays
+    // precise near none, not from a dot product next to 1, within rounding of it). Tighter,
+    // a body far out was now and then taken for moved by something else and put back, and its
+    // drawing between steps started again: it jumped.
+    let reach = a.0.abs().max_element().max(b.0.abs().max_element());
+    let turn = (a.1 * b.1.conjugate()).xyz().length();
+    a.0.distance(b.0) < 1e-4 + reach * 1e-6 && turn < 1e-4
+}
+
+fn combine(m: CombineMode) -> CoefficientCombineRule {
+    match m {
+        CombineMode::Average => CoefficientCombineRule::Average,
+        CombineMode::Minimum => CoefficientCombineRule::Min,
+        CombineMode::Multiply => CoefficientCombineRule::Multiply,
+        CombineMode::Maximum => CoefficientCombineRule::Max,
+    }
+}
+
+/// What a body is in the world for.
+#[derive(Clone, Copy, PartialEq)]
+enum BodyKind {
+    Rigid(RigidBody),
+    Character(CharacterController),
+    /// A lone collider's body: it doesn't move.
+    Static,
+}
+
+struct Body {
+    handle: RigidBodyHandle,
+    kind: BodyKind,
+    /// The global pose last written to the scene (or read from it): anything else means
+    /// something else moved the entity.
+    written: (Vec3, Quat),
+    /// The poses of the last two steps, for interpolation.
+    prev: (Vec3, Quat),
+    curr: (Vec3, Quat),
+    /// Characters: whether the last move ended on the ground, and its velocity.
+    grounded: bool,
+    /// What its last move touched: below, above, at its sides.
+    flags: [bool; 3],
+    velocity: Vec3,
+    /// Its character capsule, if a character, and what it was made from.
+    capsule: Option<(ColliderHandle, CharacterController, f32, u8)>,
+    /// Its mass given whole to the body (its colliders weightless): with a centre of mass or
+    /// inertia of its own.
+    mass_set: Option<MassProperties>,
+}
+
+type ColliderMade = (Collider, (Vec3, Quat), Vec3, u8, usize, PhysicsMaterial);
+
+/// The mesh a collider is made from: here, not here yet, or none (it has no mesh). An
+/// Optimized collider's are its entity's and its children's (`Many`), each placed in its space.
+enum MeshFor {
+    Here(Arc<MeshData>),
+    Many(Vec<(Arc<MeshData>, Mat4)>),
+    Waiting,
+    None,
+}
+
+impl MeshFor {
+    /// What tells when the collider must be made again: its meshes (not where its children
+    /// are now: a car's wheels turning don't make it again).
+    fn key(&self) -> usize {
+        match self {
+            MeshFor::Here(m) => Arc::as_ptr(m) as usize,
+            MeshFor::Many(v) => v.iter().fold(0usize, |k, (m, _)| {
+                k.rotate_left(7) ^ (Arc::as_ptr(m) as usize)
+            }),
+            _ => 0,
+        }
+    }
+}
+
+/// Whether a collider is made from meshes (a mesh shape, an Optimized one, or fitting to its
+/// mesh).
+fn needs_mesh(c: &Collider) -> bool {
+    c.fit_to_mesh
+        || matches!(
+            c.shape,
+            ColliderShape::ConvexHull
+                | ColliderShape::ConvexDecomposition
+                | ColliderShape::Mesh
+                | ColliderShape::Optimized
+        )
+}
+
+struct ColliderEntry {
+    handle: ColliderHandle,
+    body: Entity,
+    /// What it was made from, to see when to make it again.
+    made: ColliderMade,
+    /// The mesh it was made from (which one, by address), if any: a road's is made again as
+    /// its spline changes, under the same name.
+    mesh: usize,
+}
+
+struct JointEntry {
+    handle: ImpulseJointHandle,
+    made: (Joint, Option<Entity>),
+    /// The world anchor's body, when connected to the world.
+    anchor: Option<RigidBodyHandle>,
+}
+
+/// How a script pushes a body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForceMode {
+    /// Newtons, over the next step.
+    Force,
+    /// At once (newton-seconds).
+    Impulse,
+    /// Meters per second², whatever the mass.
+    Acceleration,
+    /// Meters per second at once, whatever the mass.
+    VelocityChange,
+}
+
+/// When two colliders' contact changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContactPhase {
+    Enter,
+    Stay,
+    Exit,
+}
+
+/// Two entities touching (their colliders' entities), seen from `entity`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Contact {
+    pub entity: Entity,
+    pub other: Entity,
+    pub phase: ContactPhase,
+    /// A trigger was one of the two: an overlap, not a collision.
+    pub trigger: bool,
+    /// Where they touch and the normal there (towards `entity`), when known.
+    pub point: Vec3,
+    pub normal: Vec3,
+    /// How hard they hit (on entering): the impulse that pushed them apart, in newton
+    /// seconds (mass × change of speed).
+    pub impulse: f32,
+    /// How fast the other came at `entity` there, just before they touched (the other's
+    /// velocity at the point less this one's), on entering.
+    pub relative_velocity: Vec3,
+}
+
+/// Which pairs a collider takes part in. Rapier leaves out kinematic bodies against static
+/// colliders and each other; triggers take those too (a pair counts when either collider
+/// allows it), so characters and kinematic bodies walk into static trigger zones, while they
+/// still move over the static floor without collision events.
+fn collision_types(trigger: bool) -> ActiveCollisionTypes {
+    if trigger {
+        ActiveCollisionTypes::default()
+            | ActiveCollisionTypes::KINEMATIC_FIXED
+            | ActiveCollisionTypes::KINEMATIC_KINEMATIC
+    } else {
+        ActiveCollisionTypes::default()
+    }
+}
+
+/// What a ray or a shape cast hit.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Hit {
+    pub entity: Entity,
+    pub point: Vec3,
+    pub normal: Vec3,
+    pub distance: f32,
+}
+
+/// What a character's move did.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CharacterMove {
+    /// How far it went.
+    pub moved: Vec3,
+    pub grounded: bool,
+    /// What it touched: below (the ground), above (a ceiling), at its sides (walls).
+    pub below: bool,
+    pub above: bool,
+    pub sides: bool,
+    /// What it ran into on the way, one hit per collider (the first time it met it).
+    pub hits: Vec<Hit>,
+}
+
+/// A shape for casts and overlaps.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum QueryShape {
+    Sphere(f32),
+    /// Half its size on each axis.
+    Box(Vec3),
+    /// The centres of its two ends, and its radius.
+    Capsule(Vec3, Vec3, f32),
+}
+
+impl QueryShape {
+    /// Its shape, and where it is (the capsule's ends are where they say; the others are at
+    /// `at`, turned by `rot`).
+    fn placed(self, at: Vec3, rot: Quat) -> (SharedShape, Vec3, Quat) {
+        match self {
+            QueryShape::Sphere(r) => (SharedShape::ball(r.max(1e-4)), at, rot),
+            QueryShape::Box(h) => {
+                let h = h.abs().max(Vec3::splat(1e-4));
+                (SharedShape::cuboid(h.x, h.y, h.z), at, rot)
+            }
+            QueryShape::Capsule(a, b, r) => {
+                let axis = b - a;
+                let len = axis.length();
+                let rot = if len < 1e-6 {
+                    Quat::IDENTITY
+                } else {
+                    Quat::from_rotation_arc(Vec3::Y, axis / len)
+                };
+                (
+                    SharedShape::capsule_y((len * 0.5).max(1e-5), r.max(1e-4)),
+                    (a + b) * 0.5,
+                    rot,
+                )
+            }
+        }
+    }
+}
+
+/// Colliders run the pair filter (`Ignore`) so that scripts can make pairs of entities pass
+/// through each other.
+const HOOKS: ActiveHooks =
+    ActiveHooks::FILTER_CONTACT_PAIRS.union(ActiveHooks::FILTER_INTERSECTION_PAIR);
+
+/// The pairs of entities (by their bits, the smaller first) that don't touch.
+struct Ignore<'a>(&'a HashSet<(u64, u64)>);
+
+fn pair_key(a: u64, b: u64) -> (u64, u64) {
+    (a.min(b), a.max(b))
+}
+
+impl Ignore<'_> {
+    fn ignored(&self, c: &PairFilterContext) -> bool {
+        if self.0.is_empty() {
+            return false;
+        }
+        let collider = |h: ColliderHandle| c.colliders.get(h).map(|x| x.user_data as u64);
+        let body = |h: Option<RigidBodyHandle>| {
+            h.and_then(|h| c.bodies.get(h))
+                .map(|b| b.user_data as u64)
+                .filter(|&u| u != 0)
+        };
+        let pairs = [
+            (collider(c.collider1), collider(c.collider2)),
+            (body(c.rigid_body1), body(c.rigid_body2)),
+            (collider(c.collider1), body(c.rigid_body2)),
+            (body(c.rigid_body1), collider(c.collider2)),
+        ];
+        pairs.into_iter().any(|p| match p {
+            (Some(a), Some(b)) => self.0.contains(&pair_key(a, b)),
+            _ => false,
+        })
+    }
+}
+
+impl PhysicsHooks for Ignore<'_> {
+    fn filter_contact_pair(&self, c: &PairFilterContext) -> Option<SolverFlags> {
+        (!self.ignored(c)).then_some(SolverFlags::COMPUTE_RIGID_IMPULSES)
+    }
+
+    fn filter_intersection_pair(&self, c: &PairFilterContext) -> bool {
+        !self.ignored(c)
+    }
+}
+
+/// How busy the world is, for the Stats overlay.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PhysicsStats {
+    pub bodies: usize,
+    pub colliders: usize,
+    pub joints: usize,
+    pub contacts: usize,
+    pub step_time: Duration,
+}
+
+/// Collision events as Rapier reports them during a step.
+#[derive(Default)]
+struct Collector(Mutex<Vec<CollisionEvent>>);
+
+impl EventHandler for Collector {
+    fn handle_collision_event(
+        &self,
+        _bodies: &RigidBodySet,
+        _colliders: &ColliderSet,
+        event: CollisionEvent,
+        _pair: Option<&ContactPair>,
+    ) {
+        if let Ok(mut v) = self.0.lock() {
+            v.push(event);
+        }
+    }
+
+    fn handle_contact_force_event(
+        &self,
+        _dt: f32,
+        _bodies: &RigidBodySet,
+        _colliders: &ColliderSet,
+        _pair: &ContactPair,
+        _total_force_magnitude: f32,
+    ) {
+    }
+
+    fn handle_soft_body_tear_event(
+        &self,
+        _soft_bodies: &rapier3d::dynamics::SoftBodySet,
+        _event: &rapier3d::dynamics::SoftBodyTearEvent,
+    ) {
+    }
+}
+
+/// A scene's physics world.
+/// A terrain's ground in the physics: its body, its heightfield, what it was made from.
+struct TerrainEntry {
+    body: RigidBodyHandle,
+    collider: ColliderHandle,
+    made: (u64, [f32; 3], u8),
+}
+
+pub struct Physics {
+    world: rapier3d::pipeline::PhysicsWorld,
+    settings: PhysicsSettings,
+    bodies: HashMap<Entity, Body>,
+    colliders: HashMap<Entity, ColliderEntry>,
+    owners: HashMap<ColliderHandle, Entity>,
+    joints: HashMap<Entity, JointEntry>,
+    meshes: HashMap<String, Arc<MeshData>>,
+    wanted: HashSet<String>,
+    /// Physics materials by reference, as the host provided them.
+    materials: HashMap<String, PhysicsMaterial>,
+    wanted_materials: HashSet<String>,
+    collector: Collector,
+    /// Pairs of entities scripts made pass through each other (`Ignore`).
+    ignored: HashSet<(u64, u64)>,
+    /// Rigid bodies' wheels (Wheel Colliders under them), by body.
+    vehicles: HashMap<Entity, vehicles::Vehicle>,
+    /// Colliders may have come since queries last saw the world (a scene loaded, an entity
+    /// instantiated): queries bring them in first.
+    stale: bool,
+    /// Pairs touching after the last step: (a, b, trigger), a before b.
+    touching: HashSet<(Entity, Entity, bool)>,
+    /// A compound body's pairs (its entity, the other collider's entity, trigger), and how
+    /// many of its colliders make each: it hears of a pair as one, on its own entity too.
+    body_touching: HashMap<(Entity, Entity, bool), u32>,
+    /// Which body each collider's entity is part of (when it isn't its own).
+    body_of: HashMap<Entity, Entity>,
+    /// The moving bodies' velocities before the step (linear, angular, centre of mass), for
+    /// how fast things hit.
+    before: HashMap<RigidBodyHandle, (Vec3, Vec3, Vec3)>,
+    /// Bodies forces were added to: forces last one step.
+    forced: HashSet<RigidBodyHandle>,
+    /// Terrains' ground: a static body and a heightfield each, and what it was made from (its
+    /// data's change, where it is, its layer).
+    terrains: HashMap<Entity, TerrainEntry>,
+    stats: PhysicsStats,
+}
+
+impl Default for Physics {
+    fn default() -> Self {
+        Physics::new(PhysicsSettings::default())
+    }
+}
+
+impl Physics {
+    pub fn new(settings: PhysicsSettings) -> Physics {
+        Physics {
+            world: rapier3d::pipeline::PhysicsWorld::new(),
+            settings,
+            bodies: HashMap::new(),
+            colliders: HashMap::new(),
+            owners: HashMap::new(),
+            joints: HashMap::new(),
+            meshes: HashMap::new(),
+            wanted: HashSet::new(),
+            materials: HashMap::new(),
+            wanted_materials: HashSet::new(),
+            collector: Collector::default(),
+            ignored: HashSet::new(),
+            stale: true,
+            vehicles: HashMap::new(),
+            touching: HashSet::new(),
+            body_touching: HashMap::new(),
+            body_of: HashMap::new(),
+            before: HashMap::new(),
+            forced: HashSet::new(),
+            terrains: HashMap::new(),
+            stats: PhysicsStats::default(),
+        }
+    }
+
+    pub fn settings(&self) -> &PhysicsSettings {
+        &self.settings
+    }
+
+    /// New settings (the layer matrix reaches colliders as they're made again: those whose
+    /// layers' masks changed are, on the next sync).
+    pub fn set_settings(&mut self, settings: PhysicsSettings) {
+        self.settings = settings;
+    }
+
+    pub fn gravity(&self) -> Vec3 {
+        self.settings.gravity
+    }
+
+    /// Makes two entities' colliders pass through each other (and their bodies'), or touch
+    /// again. Also for characters' moves, and triggers.
+    pub fn ignore_collision(&mut self, a: Entity, b: Entity, ignore: bool) {
+        let key = pair_key(a.to_bits().get(), b.to_bits().get());
+        let changed = if ignore {
+            self.ignored.insert(key)
+        } else {
+            self.ignored.remove(&key)
+        };
+        if changed {
+            for e in [a, b] {
+                self.wake(e);
+            }
+        }
+    }
+
+    pub fn is_ignoring(&self, a: Entity, b: Entity) -> bool {
+        self.ignored
+            .contains(&pair_key(a.to_bits().get(), b.to_bits().get()))
+    }
+
+    /// Whether two layers collide, changed while playing: the colliders there now follow at
+    /// once.
+    pub fn set_layers_collide(&mut self, a: u8, b: u8, on: bool) {
+        if self.settings.collides(a, b) == on {
+            return;
+        }
+        self.settings.set_collides(a, b, on);
+        let handles: Vec<ColliderHandle> = self.world.colliders.iter().map(|(h, _)| h).collect();
+        for h in handles {
+            let Some(c) = self.world.colliders.get(h) else {
+                continue;
+            };
+            let layer = c
+                .collision_groups()
+                .memberships
+                .bits()
+                .trailing_zeros()
+                .min(31) as u8;
+            if layer != (a & 31) && layer != (b & 31) {
+                continue;
+            }
+            let groups = self.groups(layer);
+            let parent = c.parent();
+            if let Some(c) = self.world.colliders.get_mut(h) {
+                c.set_collision_groups(groups);
+            }
+            if let Some(b) = parent.and_then(|p| self.world.bodies.get_mut(p)) {
+                b.wake_up(true);
+            }
+        }
+    }
+
+    fn wake(&mut self, e: Entity) {
+        let handle = self.bodies.get(&e).map(|b| b.handle).or_else(|| {
+            self.colliders
+                .get(&e)
+                .and_then(|c| self.world.colliders.get(c.handle))
+                .and_then(|c| c.parent())
+        });
+        if let Some(b) = handle.and_then(|h| self.world.bodies.get_mut(h)) {
+            b.wake_up(true);
+        }
+    }
+
+    /// Whether a collider belongs to an entity `e` was made to pass through.
+    fn ignored_by(&self, e: Entity, c: &rapier3d::prelude::Collider) -> bool {
+        if self.ignored.is_empty() {
+            return false;
+        }
+        let me = e.to_bits().get();
+        let other = c.user_data as u64;
+        let body = c
+            .parent()
+            .and_then(|p| self.world.bodies.get(p))
+            .map(|b| b.user_data as u64);
+        self.ignored.contains(&pair_key(me, other))
+            || body.is_some_and(|b| self.ignored.contains(&pair_key(me, b)))
+    }
+
+    pub fn set_gravity(&mut self, g: Vec3) {
+        self.settings.gravity = g;
+    }
+
+    /// The meshes colliders need (mesh shapes, fitting to a mesh) that weren't provided yet.
+    pub fn wanted_meshes(&mut self) -> Vec<String> {
+        self.wanted.drain().collect()
+    }
+
+    /// A mesh by its reference, for the colliders that need it.
+    pub fn provide_mesh(&mut self, r: &str, mesh: Arc<MeshData>) {
+        // Colliders waiting for it are made on the next sync, or by the next query.
+        self.meshes.insert(r.to_owned(), mesh);
+        self.stale = true;
+    }
+
+    /// Asks for the meshes the scene's colliders are made from (`wanted_meshes`), making
+    /// nothing yet: a host that provides them before the first step has those colliders from
+    /// the start, for the first step's queries too (a car's wheels finding the road).
+    pub fn ask_meshes(&mut self, scene: &Scene) {
+        for e in scene.active_with::<Collider>() {
+            if let Some(c) = scene.get::<Collider>(e).filter(|c| c.enabled) {
+                let _ = self.meshes_for(scene, e, &c);
+            }
+        }
+    }
+
+    /// The physics materials colliders name that weren't provided yet.
+    pub fn wanted_materials(&mut self) -> Vec<String> {
+        self.wanted_materials.drain().collect()
+    }
+
+    /// A physics material by its reference (colliders using it are made again with it).
+    pub fn provide_material(&mut self, r: &str, material: PhysicsMaterial) {
+        self.materials.insert(r.to_owned(), material);
+    }
+
+    /// The physics material a collider touches with: its own, or the settings' default, as
+    /// provided (the default values until then).
+    fn material_of(&mut self, c: &Collider) -> PhysicsMaterial {
+        let r = if c.material.is_none() {
+            &self.settings.default_material
+        } else {
+            &c.material
+        };
+        if r.is_none() {
+            return PhysicsMaterial::default();
+        }
+        match self.materials.get(&r.0) {
+            Some(m) => *m,
+            None => {
+                self.wanted_materials.insert(r.0.clone());
+                PhysicsMaterial::default()
+            }
+        }
+    }
+
+    pub fn stats(&self) -> PhysicsStats {
+        PhysicsStats {
+            bodies: self.bodies.len(),
+            colliders: self.colliders.len(),
+            joints: self.joints.len(),
+            contacts: self.touching.len(),
+            ..self.stats
+        }
+    }
+
+    /// The entity a collider belongs to.
+    fn owner(&self, h: ColliderHandle) -> Option<Entity> {
+        self.owners.get(&h).copied()
+    }
+
+    // ---- Keeping the world in line with the scene ----
+
+    /// Brings the world in line with the scene: bodies, colliders and joints made, changed
+    /// or removed as their components are, and entities something else moved put where they
+    /// now are.
+    pub fn sync(&mut self, scene: &Scene) {
+        // The bodies the scene wants (a character controller over a rigid body).
+        // (Maps by entity hashed quickly: this runs every step; nothing here goes in a map's
+        // order.)
+        let mut want: umbara_scene::EntityMap<BodyKind> = Default::default();
+        for e in scene.active_with::<RigidBody>() {
+            if let Some(rb) = scene.get::<RigidBody>(e).filter(|r| r.enabled) {
+                want.insert(e, BodyKind::Rigid(rb));
+            }
+        }
+        for e in scene.active_with::<CharacterController>() {
+            if let Some(c) = scene.get::<CharacterController>(e).filter(|c| c.enabled) {
+                want.insert(e, BodyKind::Character(c));
+            }
+        }
+        // Colliders, each on the nearest body above it (or on a static body of its own).
+        let mut colliders: Vec<(Entity, Collider, Entity)> = Vec::new();
+        for e in scene.active_with::<Collider>() {
+            let Some(c) = scene.get::<Collider>(e).filter(|c| c.enabled) else {
+                continue;
+            };
+            let owner = scene
+                .ancestors_and_self(e)
+                .find(|a| matches!(want.get(a), Some(BodyKind::Rigid(_))));
+            match owner {
+                Some(b) => colliders.push((e, c, b)),
+                None if want.contains_key(&e) => {}
+                None => {
+                    want.insert(e, BodyKind::Static);
+                    colliders.push((e, c, e));
+                }
+            }
+        }
+        // Bodies gone, or of another kind now. Everything here goes in a set order (the
+        // scene's), never a map's: the same scene makes the same world, step for step.
+        let mut gone: Vec<Entity> = self
+            .bodies
+            .iter()
+            .filter(|(e, b)| {
+                want.get(e)
+                    .is_none_or(|k| std::mem::discriminant(k) != std::mem::discriminant(&b.kind))
+            })
+            .map(|(e, _)| *e)
+            .collect();
+        gone.sort_by_key(|e| e.to_bits());
+        for e in gone {
+            self.remove_body(e);
+        }
+        // Colliders gone.
+        let keep: umbara_scene::EntitySet = colliders.iter().map(|(e, _, _)| *e).collect();
+        let mut stale: Vec<Entity> = self
+            .colliders
+            .keys()
+            .filter(|e| !keep.contains(e))
+            .copied()
+            .collect();
+        stale.sort_by_key(|e| e.to_bits());
+        for e in stale {
+            self.remove_collider(e);
+        }
+        // Bodies: made, or kept in line.
+        let mut per_body: umbara_scene::EntityMap<usize> = Default::default();
+        for (_, _, b) in &colliders {
+            *per_body.entry(*b).or_insert(0) += 1;
+        }
+        // Where each body and collider is, worked out once (a static collider is its own
+        // body: asked for three times).
+        let mut globals: umbara_scene::EntityMap<(Vec3, Quat, Vec3)> = Default::default();
+        let mut placed = |e: Entity| *globals.entry(e).or_insert_with(|| global(scene, e));
+        // In hierarchy order: the same scene makes the same world.
+        let mut bodies: Vec<Entity> = want.keys().copied().collect();
+        scene.sort_in_hierarchy_order(&mut bodies);
+        for e in bodies {
+            let Some(&kind) = want.get(&e) else {
+                continue;
+            };
+            let (p, r, s) = placed(e);
+            match self.bodies.get_mut(&e) {
+                None => self.make_body(e, kind, (p, r)),
+                Some(body) => {
+                    let moved = !close(body.written, (p, r));
+                    if let Some(rb) = self.world.bodies.get_mut(body.handle) {
+                        if body.kind != kind {
+                            body.kind = kind;
+                            if let BodyKind::Rigid(c) = kind {
+                                apply_rigid(rb, &c);
+                            }
+                        }
+                        if moved {
+                            if rb.body_type() == RigidBodyType::KinematicPositionBased {
+                                rb.set_next_kinematic_position(pose(p, r));
+                            } else {
+                                rb.set_position(pose(p, r), true);
+                            }
+                            body.written = (p, r);
+                            body.prev = (p, r);
+                            body.curr = (p, r);
+                        }
+                    }
+                }
+            }
+            if let BodyKind::Character(c) = kind {
+                self.sync_capsule(e, c, s.abs().max_element().max(1e-3), scene.layer(e));
+            }
+        }
+        // Colliders: made again when anything they're made from changed.
+        let mut fresh = Vec::new();
+        for (e, c, b) in colliders {
+            let material = self.material_of(&c);
+            let mesh = self.meshes_for(scene, e, &c);
+            let mesh_key = mesh.key();
+            let Some(body) = self.bodies.get(&b) else {
+                continue;
+            };
+            let (bp, br, _) = placed(b);
+            let (p, r, s) = placed(e);
+            // Its pose on the body.
+            let rel_r = (br.inverse() * r).normalize();
+            let rel_p = br.inverse() * (p - bp) + rel_r * (c.center * s);
+            let count = per_body.get(&b).copied().unwrap_or(1);
+            let made = (
+                c.clone(),
+                (rel_p, rel_r),
+                s,
+                scene.layer(e),
+                count,
+                material,
+            );
+            if self
+                .colliders
+                .get(&e)
+                .is_some_and(|x| same_collider(&x.made, &made) && x.body == b && x.mesh == mesh_key)
+            {
+                continue;
+            }
+            let handle = body.handle;
+            let mass = match body.kind {
+                BodyKind::Rigid(rb) => Some(rb.mass.max(1e-3) / count as f32),
+                _ => None,
+            };
+            self.remove_collider(e);
+            let Some(shape) = Self::shape(&c, s, mesh) else {
+                continue;
+            };
+            let mut builder = ColliderBuilder::new(shape)
+                .position(pose(rel_p, rel_r))
+                .sensor(c.is_trigger)
+                .friction(material.friction.max(0.0))
+                .restitution(material.bounciness.clamp(0.0, 1.0))
+                .friction_combine_rule(combine(material.friction_combine))
+                .restitution_combine_rule(combine(material.bounce_combine))
+                .collision_groups(self.groups(scene.layer(e)))
+                .active_events(ActiveEvents::COLLISION_EVENTS)
+                .active_hooks(HOOKS)
+                .active_collision_types(collision_types(c.is_trigger))
+                .user_data(u128::from(e.to_bits().get()));
+            if let Some(m) = mass {
+                builder = builder.mass(m);
+            }
+            let h = self.world.insert_collider(builder.build(), Some(handle));
+            fresh.push(h);
+            self.owners.insert(h, e);
+            self.colliders.insert(
+                e,
+                ColliderEntry {
+                    handle: h,
+                    body: b,
+                    made,
+                    mesh: mesh_key,
+                },
+            );
+        }
+        self.sync_terrains(scene);
+        self.sync_mass();
+        // New colliders are found by queries (a raycast, a character's move) at once, not
+        // from the next step on: a character placed on a floor made this frame stands on it.
+        // Their contacts still start in the step (as new ones).
+        for h in fresh {
+            if let Some(co) = self.world.colliders.get(h) {
+                let aabb = co.compute_aabb();
+                self.world
+                    .broad_phase
+                    .set_aabb(&self.world.integration_parameters, h, aabb);
+            }
+        }
+        self.sync_joints(scene);
+        self.sync_wheels(scene);
+    }
+
+    /// Bodies with a centre of mass or inertia of their own: what their colliders would give
+    /// them (their mass shared among them), with those put in its place, on the body; the
+    /// colliders weigh nothing then. Bodies back to their colliders' have their weight back.
+    fn sync_mass(&mut self) {
+        let mut entities: Vec<Entity> = self.bodies.keys().copied().collect();
+        entities.sort_by_key(|e| e.to_bits());
+        for e in entities {
+            let Some(body) = self.bodies.get(&e) else {
+                continue;
+            };
+            let rb = match body.kind {
+                BodyKind::Rigid(rb) if rb.body_type == BodyType::Dynamic => rb,
+                _ if body.mass_set.is_none() => continue,
+                BodyKind::Rigid(rb) => rb,
+                _ => RigidBody::default(),
+            };
+            let own = !rb.auto_center_of_mass || !rb.auto_inertia;
+            let handle = body.handle;
+            let mut attached: Vec<ColliderHandle> = self
+                .colliders
+                .values()
+                .filter(|c| c.body == e)
+                .map(|c| c.handle)
+                .collect();
+            attached.sort_by_key(|h| h.into_raw_parts());
+            let each = rb.mass.max(1e-3) / attached.len().max(1) as f32;
+            if !own {
+                if body.mass_set.is_some() {
+                    for h in &attached {
+                        if let Some(co) = self.world.colliders.get_mut(*h) {
+                            co.set_mass(each);
+                        }
+                    }
+                    if let Some(b) = self.world.bodies.get_mut(handle) {
+                        b.set_additional_mass_properties(MassProperties::default(), true);
+                    }
+                    if let Some(b) = self.bodies.get_mut(&e) {
+                        b.mass_set = None;
+                    }
+                }
+                continue;
+            }
+            // What the colliders give, as if each weighed its share.
+            let mut from_shapes = MassProperties::default();
+            for h in &attached {
+                if let Some(co) = self.world.colliders.get(*h) {
+                    let mut m = co.shape().mass_properties(1.0);
+                    m.set_mass(each, true);
+                    let at = co.position_wrt_parent().copied().unwrap_or_default();
+                    from_shapes += m.transform_by(&at);
+                }
+            }
+            let com = if rb.auto_center_of_mass {
+                from_shapes.local_com
+            } else {
+                rv(rb.center_of_mass)
+            };
+            let want = if rb.auto_inertia {
+                MassProperties::with_principal_inertia_frame(
+                    com,
+                    rb.mass.max(1e-3),
+                    from_shapes.principal_inertia(),
+                    from_shapes.principal_inertia_local_frame,
+                )
+            } else {
+                MassProperties::new(
+                    com,
+                    rb.mass.max(1e-3),
+                    rv(rb.inertia.max(Vec3::splat(1e-6))),
+                )
+            };
+            for h in &attached {
+                if let Some(co) = self.world.colliders.get_mut(*h)
+                    && co.mass() != 0.0
+                {
+                    co.set_mass(0.0);
+                }
+            }
+            if body.mass_set != Some(want) {
+                if let Some(b) = self.world.bodies.get_mut(handle) {
+                    b.set_additional_mass_properties(want, true);
+                    b.recompute_mass_properties_from_colliders(&self.world.colliders);
+                }
+                if let Some(b) = self.bodies.get_mut(&e) {
+                    b.mass_set = Some(want);
+                }
+            }
+        }
+    }
+
+    /// A character's capsule, made again when its controller, scale or layer changed.
+    fn sync_capsule(&mut self, e: Entity, c: CharacterController, scale: f32, layer: u8) {
+        let Some(body) = self.bodies.get(&e) else {
+            return;
+        };
+        if let Some((_, made, s, l)) = body.capsule
+            && made == c
+            && (s - scale).abs() < 1e-6
+            && l == layer
+        {
+            return;
+        }
+        let handle = body.handle;
+        let old = body.capsule.map(|(h, ..)| h);
+        let radius = (c.radius * scale).max(1e-3);
+        let half = ((c.height * 0.5 * scale) - radius).max(0.0);
+        let shape = ColliderBuilder::capsule_y(half, radius)
+            .position(pose(c.center * scale, Quat::IDENTITY))
+            .collision_groups(self.groups(layer))
+            .active_events(ActiveEvents::COLLISION_EVENTS)
+            .active_hooks(HOOKS)
+            .user_data(u128::from(e.to_bits().get()))
+            .build();
+        if let Some(old) = old {
+            self.owners.remove(&old);
+            self.world.remove_collider(old);
+        }
+        let h = self.world.insert_collider(shape, Some(handle));
+        self.owners.insert(h, e);
+        if let Some(b) = self.bodies.get_mut(&e) {
+            b.capsule = Some((h, c, scale, layer));
+        }
+    }
+
+    fn groups(&self, layer: u8) -> InteractionGroups {
+        InteractionGroups::new(
+            Group::from_bits_truncate(1 << (layer & 31)),
+            Group::from_bits_truncate(self.settings.mask(layer)),
+            InteractionTestMode::And,
+        )
+    }
+
+    /// The mesh `e`'s collider is made from: its spline's (a road's), or its renderer's.
+    /// Generated ones are read afresh each time, as they're made again (under the same name)
+    /// when what they come from changes; the others are asked for once.
+    fn mesh_of(&mut self, scene: &Scene, e: Entity) -> MeshFor {
+        let Some(r) = umbara_scene::spline::renderer_mesh(scene, e)
+            .or_else(|| scene.get::<MeshRenderer>(e).map(|m| m.mesh.0))
+        else {
+            return MeshFor::None;
+        };
+        if umbara_assets::generated::is_generated(&r) {
+            let name = r.split('@').next().unwrap_or(&r);
+            return match umbara_assets::generated::mesh(name) {
+                Some(m) => {
+                    self.meshes.insert(r, m.clone());
+                    MeshFor::Here(m)
+                }
+                None => MeshFor::Waiting,
+            };
+        }
+        match self.meshes.get(&r) {
+            Some(m) => MeshFor::Here(m.clone()),
+            None => {
+                self.wanted.insert(r);
+                MeshFor::Waiting
+            }
+        }
+    }
+
+    /// What `e`'s collider is made from: its mesh, an Optimized one's meshes, or nothing.
+    fn meshes_for(&mut self, scene: &Scene, e: Entity, c: &Collider) -> MeshFor {
+        if c.shape == ColliderShape::Optimized {
+            self.tree_meshes(scene, e, c.mesh_layers)
+        } else if needs_mesh(c) {
+            self.mesh_of(scene, e)
+        } else {
+            MeshFor::None
+        }
+    }
+
+    /// The meshes of `e` and of what's under it on the `layers` (not under another body),
+    /// each with its place in `e`'s space; waiting while any is.
+    fn tree_meshes(&mut self, scene: &Scene, e: Entity, layers: u32) -> MeshFor {
+        let to_local = scene.global_matrix(e).inverse();
+        let mut out = Vec::new();
+        let mut waiting = false;
+        for d in tree_parts(scene, e, layers) {
+            match self.mesh_of(scene, d) {
+                MeshFor::Here(m) => out.push((m, to_local * scene.global_matrix(d))),
+                MeshFor::Waiting => waiting = true,
+                _ => {}
+            }
+        }
+        if waiting {
+            MeshFor::Waiting
+        } else if out.is_empty() {
+            MeshFor::None
+        } else {
+            MeshFor::Many(out)
+        }
+    }
+
+    /// The shape a collider has, scaled; `None` when the mesh it needs isn't there yet.
+    fn shape(c: &Collider, s: Vec3, mesh: MeshFor) -> Option<SharedShape> {
+        let s = s.abs().max(Vec3::splat(1e-4));
+        if c.shape == ColliderShape::Optimized {
+            let parts = match mesh {
+                MeshFor::Many(v) => v,
+                MeshFor::Here(m) => vec![(m, Mat4::IDENTITY)],
+                _ => return None,
+            };
+            let (points, tris) = merged(&parts, s);
+            return optimized::shape(&points, &tris, c.parts, c.faces);
+        }
+        let mesh = match mesh {
+            MeshFor::Here(m) => Some(m),
+            _ => None,
+        };
+        let needs_mesh = matches!(
+            c.shape,
+            ColliderShape::ConvexHull | ColliderShape::ConvexDecomposition | ColliderShape::Mesh
+        );
+        if needs_mesh {
+            let m = mesh?;
+            let points: Vec<RVec> = m
+                .positions
+                .iter()
+                .map(|p| rv(Vec3::from_array(*p) * s))
+                .collect();
+            let tris: Vec<[u32; 3]> = m.indices.as_chunks::<3>().0.to_vec();
+            return match c.shape {
+                ColliderShape::ConvexHull => SharedShape::convex_hull(&points),
+                ColliderShape::ConvexDecomposition => {
+                    Some(SharedShape::convex_decomposition(&points, &tris))
+                }
+                _ => SharedShape::trimesh(points, tris).ok(),
+            };
+        }
+        // Box, sphere, capsule, cylinder: their sizes, or the mesh's bounds.
+        let fit = c.fit_to_mesh && mesh.is_some();
+        let (size, offset) = match (fit, &mesh) {
+            (true, Some(m)) => (m.max - m.min, (m.max + m.min) * 0.5),
+            _ => (c.size, Vec3::ZERO),
+        };
+        let shape = match c.shape {
+            ColliderShape::Box => {
+                let h = (size * s * 0.5).max(Vec3::splat(1e-4));
+                SharedShape::cuboid(h.x, h.y, h.z)
+            }
+            ColliderShape::Sphere => {
+                let r = if fit {
+                    size.max_element() * 0.5
+                } else {
+                    c.radius
+                };
+                SharedShape::ball((r * s.max_element()).max(1e-4))
+            }
+            ColliderShape::Capsule | ColliderShape::Cylinder => {
+                let (r, h) = if fit {
+                    (size.x.max(size.z) * 0.5, size.y)
+                } else {
+                    (c.radius, c.height)
+                };
+                let r = (r * s.x.max(s.z)).max(1e-4);
+                let h = (h * s.y).max(1e-4);
+                if c.shape == ColliderShape::Capsule {
+                    SharedShape::capsule_y((h * 0.5 - r).max(0.0), r)
+                } else {
+                    SharedShape::cylinder(h * 0.5, r)
+                }
+            }
+            _ => return None,
+        };
+        if fit && offset.length_squared() > 1e-10 {
+            return Some(SharedShape::compound(vec![(
+                pose(offset * s, Quat::IDENTITY),
+                shape,
+            )]));
+        }
+        Some(shape)
+    }
+
+    fn make_body(&mut self, e: Entity, kind: BodyKind, (p, r): (Vec3, Quat)) {
+        let builder = match kind {
+            BodyKind::Rigid(rb) => {
+                let b = match rb.body_type {
+                    BodyType::Dynamic => RigidBodyBuilder::dynamic(),
+                    BodyType::Kinematic => RigidBodyBuilder::kinematic_position_based(),
+                    BodyType::Static => RigidBodyBuilder::fixed(),
+                };
+                b.linear_damping(rb.linear_damping.max(0.0))
+                    .angular_damping(rb.angular_damping.max(0.0))
+                    .gravity_scale(rb.gravity_scale)
+                    .ccd_enabled(rb.continuous)
+                    .locked_axes(locks(&rb))
+            }
+            BodyKind::Character(_) => RigidBodyBuilder::kinematic_position_based(),
+            BodyKind::Static => RigidBodyBuilder::fixed(),
+        };
+        let handle = self.world.insert_body(
+            builder
+                .pose(pose(p, r))
+                .user_data(u128::from(e.to_bits().get()))
+                .build(),
+        );
+        self.bodies.insert(
+            e,
+            Body {
+                handle,
+                kind,
+                written: (p, r),
+                prev: (p, r),
+                curr: (p, r),
+                grounded: false,
+                flags: [false; 3],
+                velocity: Vec3::ZERO,
+                capsule: None,
+                mass_set: None,
+            },
+        );
+    }
+
+    fn remove_body(&mut self, e: Entity) {
+        let Some(body) = self.bodies.remove(&e) else {
+            return;
+        };
+        let attached: Vec<Entity> = self
+            .colliders
+            .iter()
+            .filter(|(_, c)| c.body == e)
+            .map(|(x, _)| *x)
+            .collect();
+        for x in attached {
+            if let Some(c) = self.colliders.remove(&x) {
+                self.owners.remove(&c.handle);
+            }
+        }
+        if let Some((c, ..)) = body.capsule {
+            self.owners.remove(&c);
+        }
+        self.forced.remove(&body.handle);
+        self.world.remove_body_with_colliders(body.handle, true);
+    }
+
+    /// Each terrain with a collider: a heightfield of its data's heights on a static body at
+    /// its corner, made again when its data changes or it moves.
+    fn sync_terrains(&mut self, scene: &Scene) {
+        let mut seen = HashSet::new();
+        for e in scene.active_with::<umbara_scene::components::Terrain>() {
+            let Some(t) = scene
+                .get_ref::<umbara_scene::components::Terrain>(e)
+                .filter(|t| t.enabled && t.collider)
+                .map(|t| t.data.guid().to_owned())
+            else {
+                continue;
+            };
+            let Some((data, version)) = umbara_scene::terrain::get(&t) else {
+                continue;
+            };
+            seen.insert(e);
+            let origin = scene.global_matrix(e).w_axis.truncate();
+            let layer = scene.layer(e);
+            let made = (version, origin.to_array(), layer);
+            if self.terrains.get(&e).is_some_and(|x| x.made == made) {
+                continue;
+            }
+            self.remove_terrain(e);
+            let Ok(d) = data.read() else {
+                continue;
+            };
+            let r = d.resolution as usize;
+            if r < 2 {
+                continue;
+            }
+            // Rows along z, columns along x; column after column.
+            let mut heights = Vec::with_capacity(r * r);
+            for x in 0..r {
+                for z in 0..r {
+                    heights.push(d.heights[z * r + x]);
+                }
+            }
+            let shape = SharedShape::heightfield(
+                rapier3d::parry::utils::Array2::new(r, r, heights),
+                RVec::new(d.size.x, 1.0, d.size.z),
+            );
+            // The heightfield spans its size about its body: the body at its middle.
+            let centre = origin + Vec3::new(d.size.x * 0.5, 0.0, d.size.z * 0.5);
+            let body = self
+                .world
+                .insert_body(RigidBodyBuilder::fixed().translation(rv(centre)).build());
+            let material = self.material_of(&Collider::default());
+            let collider = ColliderBuilder::new(shape)
+                .friction(material.friction.max(0.0))
+                .restitution(material.bounciness.clamp(0.0, 1.0))
+                .friction_combine_rule(combine(material.friction_combine))
+                .restitution_combine_rule(combine(material.bounce_combine))
+                .collision_groups(self.groups(layer))
+                .active_events(ActiveEvents::COLLISION_EVENTS)
+                .active_hooks(HOOKS)
+                .active_collision_types(collision_types(false))
+                .user_data(u128::from(e.to_bits().get()))
+                .build();
+            let handle = self.world.insert_collider(collider, Some(body));
+            self.owners.insert(handle, e);
+            self.terrains.insert(
+                e,
+                TerrainEntry {
+                    body,
+                    collider: handle,
+                    made,
+                },
+            );
+            self.stale = true;
+        }
+        let gone: Vec<Entity> = self
+            .terrains
+            .keys()
+            .filter(|e| !seen.contains(e))
+            .copied()
+            .collect();
+        for e in gone {
+            self.remove_terrain(e);
+        }
+    }
+
+    fn remove_terrain(&mut self, e: Entity) {
+        if let Some(t) = self.terrains.remove(&e) {
+            self.owners.remove(&t.collider);
+            self.world.remove_body_with_colliders(t.body, true);
+        }
+    }
+
+    fn remove_collider(&mut self, e: Entity) {
+        if let Some(c) = self.colliders.remove(&e) {
+            self.owners.remove(&c.handle);
+            self.world.remove_collider(c.handle);
+        }
+    }
+
+    fn sync_joints(&mut self, scene: &Scene) {
+        let mut seen = HashSet::new();
+        for e in scene.active_with::<Joint>() {
+            let Some(j) = scene.get::<Joint>(e).filter(|j| j.enabled) else {
+                continue;
+            };
+            let Some(own) = self.bodies.get(&e).map(|b| b.handle) else {
+                continue;
+            };
+            let other = (j.connected != EntityId(0))
+                .then(|| scene.entity(j.connected))
+                .flatten()
+                .filter(|o| self.bodies.contains_key(o));
+            seen.insert(e);
+            let made = (j, other);
+            if self.joints.get(&e).is_some_and(|x| x.made == made) {
+                continue;
+            }
+            self.remove_joint(e);
+            // Connected to the world: a fixed body where the joint is now.
+            let (anchor_body, body2, anchor2) = match other.and_then(|o| self.bodies.get(&o)) {
+                Some(b) => (None, b.handle, j.connected_anchor),
+                None => {
+                    let (p, r, s) = global(scene, e);
+                    let at = p + r * (j.anchor * s);
+                    let h = self
+                        .world
+                        .insert_body(RigidBodyBuilder::fixed().translation(rv(at)).build());
+                    (Some(h), h, Vec3::ZERO)
+                }
+            };
+            let (a1, a2) = (rv(j.anchor), rv(anchor2));
+            let axis = rv(j.axis.normalize_or(Vec3::X));
+            let limits = [j.min_limit.min(j.max_limit), j.max_limit.max(j.min_limit)];
+            let mut joint: GenericJoint = match j.kind {
+                JointKind::Fixed => FixedJointBuilder::new()
+                    .local_anchor1(a1)
+                    .local_anchor2(a2)
+                    .into(),
+                JointKind::Hinge => {
+                    let mut b = RevoluteJointBuilder::new(axis)
+                        .local_anchor1(a1)
+                        .local_anchor2(a2);
+                    if j.use_limits {
+                        b = b.limits([limits[0].to_radians(), limits[1].to_radians()]);
+                    }
+                    b.into()
+                }
+                JointKind::Ball => SphericalJointBuilder::new()
+                    .local_anchor1(a1)
+                    .local_anchor2(a2)
+                    .into(),
+                JointKind::Slider => {
+                    let mut b = PrismaticJointBuilder::new(axis)
+                        .local_anchor1(a1)
+                        .local_anchor2(a2);
+                    if j.use_limits {
+                        b = b.limits(limits);
+                    }
+                    b.into()
+                }
+                JointKind::Spring => SpringJointBuilder::new(
+                    j.rest_length.max(0.0),
+                    j.stiffness.max(0.0),
+                    j.damping.max(0.0),
+                )
+                .local_anchor1(a1)
+                .local_anchor2(a2)
+                .into(),
+            };
+            joint.set_contacts_enabled(j.collide_connected);
+            let handle = self.world.insert_impulse_joint(own, body2, joint);
+            self.joints.insert(
+                e,
+                JointEntry {
+                    handle,
+                    made,
+                    anchor: anchor_body,
+                },
+            );
+        }
+        let mut gone: Vec<Entity> = self
+            .joints
+            .keys()
+            .filter(|e| !seen.contains(e))
+            .copied()
+            .collect();
+        gone.sort_by_key(|e| e.to_bits());
+        for e in gone {
+            self.remove_joint(e);
+        }
+    }
+
+    fn remove_joint(&mut self, e: Entity) {
+        if let Some(j) = self.joints.remove(&e) {
+            self.world.remove_impulse_joint(j.handle);
+            if let Some(a) = j.anchor {
+                self.world.remove_body(a);
+            }
+        }
+    }
+
+    // ---- Stepping ----
+
+    /// One fixed step of `dt` seconds: the world moves, the scene's moving bodies follow, and
+    /// what touches what comes back (each pair seen from both sides).
+    pub fn step(&mut self, scene: &mut Scene, dt: f32) -> Vec<Contact> {
+        let started = Instant::now();
+        self.world.gravity = rv(self.settings.gravity);
+        self.world.integration_parameters.dt = dt.max(1e-4);
+        self.world.integration_parameters.num_solver_iterations =
+            self.settings.solver_iterations.clamp(1, 32) as usize;
+        self.before = self
+            .world
+            .bodies
+            .iter()
+            .filter(|(_, b)| !b.is_fixed())
+            .map(|(h, b)| (h, (gv(b.linvel()), gv(b.angvel()), gv(b.center_of_mass()))))
+            .collect();
+        self.step_vehicles(dt.max(1e-4));
+        self.world
+            .step_with_events(&Ignore(&self.ignored), &self.collector);
+        for h in self.forced.drain() {
+            if let Some(b) = self.world.bodies.get_mut(h) {
+                b.reset_forces(false);
+                b.reset_torques(false);
+            }
+        }
+        // Where the moving bodies are now.
+        let moved: Vec<(Entity, (Vec3, Quat))> = self
+            .bodies
+            .iter()
+            .filter(|(_, b)| matches!(b.kind, BodyKind::Rigid(_)))
+            .filter_map(|(e, b)| {
+                let rb = self.world.bodies.get(b.handle)?;
+                if rb.is_fixed() {
+                    return None;
+                }
+                let p = rb.position();
+                Some((*e, (gv(p.translation), gq(p.rotation))))
+            })
+            .collect();
+        for (e, at) in moved {
+            if let Some(b) = self.bodies.get_mut(&e) {
+                b.prev = b.curr;
+                b.curr = at;
+                b.written = at;
+            }
+            write_global(scene, e, at);
+        }
+        let contacts = self.contacts();
+        self.stats.step_time = started.elapsed();
+        self.stale = false;
+        contacts
+    }
+
+    /// The scene may have colliders the world hasn't (entities made or switched on since the
+    /// last step): the next query brings them in.
+    pub fn mark_stale(&mut self) {
+        self.stale = true;
+    }
+
+    /// Queries see the scene's colliders as they are now, those made since the last step
+    /// too (what touches is reported by the next step).
+    pub fn ready_queries(&mut self, scene: &Scene) {
+        if self.stale {
+            self.sync(scene);
+            self.world
+                .detect_collisions(&Ignore(&self.ignored), &self.collector);
+            self.stale = false;
+        }
+    }
+
+    /// What touches what, from this step's events and the pairs still touching. A pair whose
+    /// entity has no collider any more (destroyed, switched off, its collider removed) ends
+    /// with an exit: the collider's own events can't name it once it's gone. A collider made
+    /// again (a new scale) is back before this runs, and its pair goes on.
+    fn contacts(&mut self) -> Vec<Contact> {
+        let events = self
+            .collector
+            .0
+            .lock()
+            .map(|mut v| std::mem::take(&mut *v))
+            .unwrap_or_default();
+        let mut out = Vec::new();
+        let mut entered = HashSet::new();
+        let key = |a: Entity, b: Entity, t: bool| {
+            if a.to_bits() <= b.to_bits() {
+                (a, b, t)
+            } else {
+                (b, a, t)
+            }
+        };
+        for ev in events {
+            let (h1, h2, started) = match ev {
+                CollisionEvent::Started(a, b, _) => (a, b, true),
+                CollisionEvent::Stopped(a, b, _) => (a, b, false),
+            };
+            let (Some(a), Some(b)) = (self.owner(h1), self.owner(h2)) else {
+                continue;
+            };
+            let trigger = ev.sensor();
+            let k = key(a, b, trigger);
+            let (point, normal) = if started {
+                self.contact_point(h1, h2)
+            } else {
+                (Vec3::ZERO, Vec3::ZERO)
+            };
+            // How hard and how fast, on entering.
+            let (impulse, closing) = if started && !trigger {
+                (
+                    self.impulse(h1, h2),
+                    self.velocity_at(h2, point) - self.velocity_at(h1, point),
+                )
+            } else {
+                (0.0, Vec3::ZERO)
+            };
+            if started {
+                for (h, e) in [(h1, a), (h2, b)] {
+                    match self.body_entity(h).filter(|&body| body != e) {
+                        Some(body) => self.body_of.insert(e, body),
+                        None => self.body_of.remove(&e),
+                    };
+                }
+            }
+            let phase = if started {
+                if !self.touching.insert(k) {
+                    continue;
+                }
+                entered.insert(k);
+                ContactPhase::Enter
+            } else {
+                if !self.touching.remove(&k) {
+                    continue;
+                }
+                ContactPhase::Exit
+            };
+            out.push(Contact {
+                entity: a,
+                other: b,
+                phase,
+                trigger,
+                point,
+                normal: -normal,
+                impulse,
+                relative_velocity: closing,
+            });
+            out.push(Contact {
+                entity: b,
+                other: a,
+                phase,
+                trigger,
+                point,
+                normal,
+                impulse,
+                relative_velocity: -closing,
+            });
+        }
+        let live: HashSet<Entity> = self.owners.values().copied().collect();
+        // In a set order (not the sets'), so scripts hear them the same way every time.
+        let pair = |k: &(Entity, Entity, bool)| (k.0.to_bits(), k.1.to_bits(), k.2);
+        let mut gone: Vec<(Entity, Entity, bool)> = self
+            .touching
+            .iter()
+            .filter(|(a, b, _)| !live.contains(a) || !live.contains(b))
+            .copied()
+            .collect();
+        gone.sort_by_key(pair);
+        for k in gone {
+            self.touching.remove(&k);
+            let (a, b, trigger) = k;
+            for (x, y) in [(a, b), (b, a)] {
+                out.push(Contact {
+                    entity: x,
+                    other: y,
+                    phase: ContactPhase::Exit,
+                    trigger,
+                    point: Vec3::ZERO,
+                    normal: Vec3::ZERO,
+                    impulse: 0.0,
+                    relative_velocity: Vec3::ZERO,
+                });
+            }
+        }
+        // Still touching: a stay each step.
+        let mut stays: Vec<(Entity, Entity, bool)> = self
+            .touching
+            .iter()
+            .filter(|k| !entered.contains(*k))
+            .copied()
+            .collect();
+        stays.sort_by_key(pair);
+        for (a, b, trigger) in stays {
+            for (x, y) in [(a, b), (b, a)] {
+                out.push(Contact {
+                    entity: x,
+                    other: y,
+                    phase: ContactPhase::Stay,
+                    trigger,
+                    point: Vec3::ZERO,
+                    normal: Vec3::ZERO,
+                    impulse: 0.0,
+                    relative_velocity: Vec3::ZERO,
+                });
+            }
+        }
+        // A compound body (colliders on its children): its entity hears what they touch,
+        // each pair once however many of its colliders touch it.
+        let mut body_level = Vec::new();
+        let mut body_entered = HashSet::new();
+        for c in out.iter().filter(|c| c.phase != ContactPhase::Stay) {
+            let Some(&body) = self.body_of.get(&c.entity) else {
+                continue;
+            };
+            let k = (body, c.other, c.trigger);
+            if c.phase == ContactPhase::Enter {
+                let n = self.body_touching.entry(k).or_insert(0);
+                *n += 1;
+                if *n == 1 {
+                    body_entered.insert(k);
+                    body_level.push(Contact { entity: body, ..*c });
+                }
+            } else if let Some(n) = self.body_touching.get_mut(&k) {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    self.body_touching.remove(&k);
+                    body_level.push(Contact { entity: body, ..*c });
+                }
+            }
+        }
+        let mut held: Vec<(Entity, Entity, bool)> = self.body_touching.keys().copied().collect();
+        held.sort_by_key(pair);
+        for (body, other, trigger) in held {
+            if body_entered.contains(&(body, other, trigger)) {
+                continue;
+            }
+            body_level.push(Contact {
+                entity: body,
+                other,
+                phase: ContactPhase::Stay,
+                trigger,
+                point: Vec3::ZERO,
+                normal: Vec3::ZERO,
+                impulse: 0.0,
+                relative_velocity: Vec3::ZERO,
+            });
+        }
+        out.extend(body_level);
+        out
+    }
+
+    /// The entity of the body collider `h` is part of.
+    fn body_entity(&self, h: ColliderHandle) -> Option<Entity> {
+        let parent = self.world.colliders.get(h)?.parent()?;
+        self.bodies
+            .iter()
+            .find(|(_, b)| b.handle == parent)
+            .map(|(e, _)| *e)
+    }
+
+    /// How fast collider `h`'s body moved at `p` before the step (still for fixed ones).
+    fn velocity_at(&self, h: ColliderHandle, p: Vec3) -> Vec3 {
+        let Some(parent) = self.world.colliders.get(h).and_then(|c| c.parent()) else {
+            return Vec3::ZERO;
+        };
+        self.before
+            .get(&parent)
+            .map_or(Vec3::ZERO, |(lin, ang, com)| *lin + ang.cross(p - *com))
+    }
+
+    /// The impulse that pushed two colliders apart this step (newton seconds).
+    fn impulse(&self, h1: ColliderHandle, h2: ColliderHandle) -> f32 {
+        self.world
+            .narrow_phase
+            .contact_pair(h1, h2)
+            .map_or(0.0, |pair| {
+                pair.manifolds()
+                    .iter()
+                    .flat_map(|m| m.points.iter())
+                    .map(|p| p.data.impulse)
+                    .sum()
+            })
+    }
+
+    /// Where two colliders touch, and the normal there (from the first towards the second).
+    fn contact_point(&self, h1: ColliderHandle, h2: ColliderHandle) -> (Vec3, Vec3) {
+        let Some(pair) = self.world.narrow_phase.contact_pair(h1, h2) else {
+            return (Vec3::ZERO, Vec3::ZERO);
+        };
+        let Some(c1) = self.world.colliders.get(pair.collider1) else {
+            return (Vec3::ZERO, Vec3::ZERO);
+        };
+        for m in pair.manifolds() {
+            if let Some(pt) = m.points.first() {
+                let n = gv(m.data.normal);
+                // The manifold's normal goes from the pair's first collider.
+                let n = if pair.collider1 == h1 { n } else { -n };
+                return (gv(c1.position().transform_point(pt.local_p1)), n);
+            }
+        }
+        (Vec3::ZERO, Vec3::ZERO)
+    }
+
+    /// Between steps: bodies that interpolate are drawn `alpha` (0 to 1) of the way from
+    /// the last step's pose to this one's.
+    pub fn interpolate(&mut self, scene: &mut Scene, alpha: f32) {
+        let alpha = alpha.clamp(0.0, 1.0);
+        let list: Vec<(Entity, (Vec3, Quat))> = self
+            .bodies
+            .iter()
+            .filter(|(_, b)| {
+                matches!(b.kind, BodyKind::Rigid(rb) if rb.interpolate && rb.body_type == BodyType::Dynamic)
+            })
+            .map(|(e, b)| {
+                (
+                    *e,
+                    (b.prev.0.lerp(b.curr.0, alpha), b.prev.1.slerp(b.curr.1, alpha)),
+                )
+            })
+            .collect();
+        for (e, at) in list {
+            if let Some(b) = self.bodies.get_mut(&e) {
+                b.written = at;
+            }
+            write_global(scene, e, at);
+        }
+    }
+
+    /// Before fixed steps: bodies drawn between steps go back to where the physics has them,
+    /// so fixed updates (and the step) measure the real pose, not the drawn one. One moved by
+    /// something else since it was drawn keeps that move.
+    pub fn unsmooth(&mut self, scene: &mut Scene) {
+        let mut list: Vec<(Entity, (Vec3, Quat))> = Vec::new();
+        for (e, b) in &self.bodies {
+            if !matches!(b.kind, BodyKind::Rigid(rb) if rb.interpolate && rb.body_type == BodyType::Dynamic)
+                || b.written == b.curr
+                || !scene.contains(*e)
+            {
+                continue;
+            }
+            let (p, r, _) = global(scene, *e);
+            if close(b.written, (p, r)) {
+                list.push((*e, b.curr));
+            }
+        }
+        list.sort_by_key(|(e, _)| e.to_bits());
+        for (e, at) in list {
+            if let Some(b) = self.bodies.get_mut(&e) {
+                b.written = at;
+            }
+            write_global(scene, e, at);
+        }
+    }
+
+    // ---- Bodies, for scripts ----
+
+    fn body_mut(&mut self, e: Entity) -> Option<&mut rapier3d::prelude::RigidBody> {
+        let h = self.bodies.get(&e)?.handle;
+        self.world.bodies.get_mut(h)
+    }
+
+    pub fn has_body(&self, e: Entity) -> bool {
+        self.bodies.contains_key(&e)
+    }
+
+    pub fn velocity(&self, e: Entity) -> Vec3 {
+        let Some(b) = self.bodies.get(&e) else {
+            return Vec3::ZERO;
+        };
+        if matches!(b.kind, BodyKind::Character(_)) {
+            return b.velocity;
+        }
+        self.world
+            .bodies
+            .get(b.handle)
+            .map_or(Vec3::ZERO, |rb| gv(rb.linvel()))
+    }
+
+    pub fn set_velocity(&mut self, e: Entity, v: Vec3) {
+        if let Some(rb) = self.body_mut(e) {
+            rb.set_linvel(rv(v), true);
+        }
+    }
+
+    /// Radians per second around each axis.
+    pub fn angular_velocity(&self, e: Entity) -> Vec3 {
+        self.bodies
+            .get(&e)
+            .and_then(|b| self.world.bodies.get(b.handle))
+            .map_or(Vec3::ZERO, |rb| gv(rb.angvel()))
+    }
+
+    pub fn set_angular_velocity(&mut self, e: Entity, v: Vec3) {
+        if let Some(rb) = self.body_mut(e) {
+            rb.set_angvel(rv(v), true);
+        }
+    }
+
+    pub fn mass(&self, e: Entity) -> f32 {
+        self.bodies
+            .get(&e)
+            .and_then(|b| self.world.bodies.get(b.handle))
+            .map_or(0.0, |rb| rb.mass())
+    }
+
+    /// Where it balances, in its own space: its own centre of mass, or its colliders'.
+    pub fn local_center_of_mass(&self, e: Entity) -> Vec3 {
+        self.bodies
+            .get(&e)
+            .and_then(|b| self.world.bodies.get(b.handle))
+            .map_or(Vec3::ZERO, |rb| {
+                gv(rb.mass_properties().local_mprops.local_com)
+            })
+    }
+
+    /// Where it balances, in the world.
+    pub fn world_center_of_mass(&self, e: Entity) -> Vec3 {
+        self.bodies
+            .get(&e)
+            .and_then(|b| self.world.bodies.get(b.handle))
+            .map_or(Vec3::ZERO, |rb| gv(rb.center_of_mass()))
+    }
+
+    /// Its rotational inertia about its principal axes (kg·m²).
+    pub fn inertia(&self, e: Entity) -> Vec3 {
+        self.bodies
+            .get(&e)
+            .and_then(|b| self.world.bodies.get(b.handle))
+            .map_or(Vec3::ZERO, |rb| {
+                gv(rb.mass_properties().local_mprops.principal_inertia())
+            })
+    }
+
+    pub fn add_force(&mut self, e: Entity, f: Vec3, mode: ForceMode) {
+        let Some(h) = self.bodies.get(&e).map(|b| b.handle) else {
+            return;
+        };
+        let Some(rb) = self.world.bodies.get_mut(h) else {
+            return;
+        };
+        let m = rb.mass().max(1e-6);
+        match mode {
+            ForceMode::Force => {
+                rb.add_force(rv(f), true);
+                self.forced.insert(h);
+            }
+            ForceMode::Acceleration => {
+                rb.add_force(rv(f * m), true);
+                self.forced.insert(h);
+            }
+            ForceMode::Impulse => rb.apply_impulse(rv(f), true),
+            ForceMode::VelocityChange => rb.apply_impulse(rv(f * m), true),
+        }
+    }
+
+    /// Pushes at a point (world space): the body turns as well as moves.
+    pub fn add_force_at(&mut self, e: Entity, f: Vec3, at: Vec3, mode: ForceMode) {
+        let Some(h) = self.bodies.get(&e).map(|b| b.handle) else {
+            return;
+        };
+        let Some(rb) = self.world.bodies.get_mut(h) else {
+            return;
+        };
+        match mode {
+            ForceMode::Force | ForceMode::Acceleration => {
+                rb.add_force_at_point(rv(f), rv(at), true);
+                self.forced.insert(h);
+            }
+            ForceMode::Impulse | ForceMode::VelocityChange => {
+                rb.apply_impulse_at_point(rv(f), rv(at), true);
+            }
+        }
+    }
+
+    pub fn add_torque(&mut self, e: Entity, t: Vec3, mode: ForceMode) {
+        let Some(h) = self.bodies.get(&e).map(|b| b.handle) else {
+            return;
+        };
+        let Some(rb) = self.world.bodies.get_mut(h) else {
+            return;
+        };
+        match mode {
+            ForceMode::Force | ForceMode::Acceleration => {
+                rb.add_torque(rv(t), true);
+                self.forced.insert(h);
+            }
+            ForceMode::Impulse | ForceMode::VelocityChange => {
+                rb.apply_torque_impulse(rv(t), true);
+            }
+        }
+    }
+
+    /// Kinematic bodies: where to be at the next step (they push what's in the way). Others
+    /// are put there at once.
+    pub fn move_to(&mut self, e: Entity, p: Vec3, r: Quat) {
+        if let Some(rb) = self.body_mut(e) {
+            if rb.is_kinematic() {
+                rb.set_next_kinematic_position(pose(p, r));
+            } else {
+                rb.set_position(pose(p, r), true);
+            }
+        }
+    }
+
+    pub fn is_sleeping(&self, e: Entity) -> bool {
+        self.bodies
+            .get(&e)
+            .and_then(|b| self.world.bodies.get(b.handle))
+            .is_some_and(|rb| rb.is_sleeping())
+    }
+
+    pub fn sleep(&mut self, e: Entity) {
+        if let Some(rb) = self.body_mut(e) {
+            rb.sleep();
+        }
+    }
+
+    pub fn wake_up(&mut self, e: Entity) {
+        if let Some(rb) = self.body_mut(e) {
+            rb.wake_up(true);
+        }
+    }
+
+    // ---- Characters ----
+
+    /// Moves a character by `motion` (meters, this frame), sliding along what's in the way,
+    /// up steps and slopes within its limits, and down onto the ground. The entity follows.
+    pub fn move_character(
+        &mut self,
+        scene: &mut Scene,
+        e: Entity,
+        motion: Vec3,
+        dt: f32,
+    ) -> CharacterMove {
+        self.ready_queries(scene);
+        let none = CharacterMove::default();
+        let Some(body) = self.bodies.get(&e) else {
+            return none;
+        };
+        let (BodyKind::Character(c), Some((capsule, ..))) = (body.kind, body.capsule) else {
+            return none;
+        };
+        let handle = body.handle;
+        let Some(collider) = self.world.colliders.get(capsule) else {
+            return none;
+        };
+        let shape = collider.shared_shape().clone();
+        // The capsule where the entity is now (it may have moved since the last step).
+        let (p, r, s) = global(scene, e);
+        let scale = s.abs().max_element().max(1e-3);
+        let at = pose(p + c.center * scale, Quat::IDENTITY);
+        let kcc = KinematicCharacterController {
+            up: RVec::Y,
+            offset: CharacterLength::Absolute(c.skin_width.max(0.001)),
+            slide: true,
+            autostep: (c.step_offset > 0.0).then_some(CharacterAutostep {
+                max_height: CharacterLength::Absolute(c.step_offset),
+                min_width: CharacterLength::Absolute((c.radius * 0.5).max(0.01)),
+                include_dynamic_bodies: false,
+            }),
+            max_slope_climb_angle: c.slope_limit.clamp(0.0, 89.0).to_radians(),
+            min_slope_slide_angle: c.slope_limit.clamp(0.0, 89.0).to_radians(),
+            snap_to_ground: (c.snap_to_ground > 0.0)
+                .then_some(CharacterLength::Absolute(c.snap_to_ground)),
+            ..Default::default()
+        };
+        let not_ignored =
+            |_: ColliderHandle, c: &rapier3d::prelude::Collider| !self.ignored_by(e, c);
+        let filter = QueryFilter::new()
+            .exclude_rigid_body(handle)
+            .exclude_sensors()
+            .groups(self.groups(scene.layer(e)))
+            .predicate(&not_ignored);
+        let queries = self.world.query_pipeline_with_filter(filter);
+        // Out of what it's inside of, before and after: the controller's casts don't see
+        // what they start in (it only pushes out a character that doesn't move), so a
+        // character a little into the ground would sink further each frame, and with a long
+        // frame go through a thin floor.
+        let gap = c.skin_width.max(0.001);
+        let before = depenetrate(&queries, &*shape, at, gap);
+        let at = RPose::from_translation(rv(before)) * at;
+        // Along the ground first, then up or down. In one move, the push down that keeps a
+        // character grounded meets the ground at once now and then, and the controller then
+        // stops it altogether: a frame without moving, a stutter.
+        let flat = Vec3::new(motion.x, 0.0, motion.z);
+        let mut step = Vec3::ZERO;
+        let mut grounded = false;
+        let mut met: Vec<(ColliderHandle, Vec3, Vec3)> = Vec::new();
+        for part in [flat, Vec3::Y * motion.y] {
+            if part == Vec3::ZERO {
+                continue;
+            }
+            let from = RPose::from_translation(rv(step)) * at;
+            let r = kcc.move_shape(dt.max(1e-4), &queries, &*shape, &from, rv(part), |c| {
+                // witness1 and normal1 are on what it met, in the world's space.
+                let point = gv(c.hit.witness1);
+                let n = gv(c.hit.normal1).normalize_or_zero();
+                if !met.iter().any(|m| m.0 == c.handle) {
+                    met.push((c.handle, point, n));
+                }
+            });
+            step += gv(r.translation);
+            grounded = r.grounded;
+        }
+        let after = depenetrate(
+            &queries,
+            &*shape,
+            RPose::from_translation(rv(step)) * at,
+            gap,
+        );
+        let moved = before + step + after;
+        let cos = c.slope_limit.clamp(0.0, 89.0).to_radians().cos().max(0.05);
+        let mut result = CharacterMove {
+            moved,
+            grounded,
+            below: grounded,
+            ..Default::default()
+        };
+        for (h, point, normal) in met {
+            if normal.y >= cos {
+                result.below = true;
+            } else if normal.y <= -cos {
+                result.above = true;
+            } else {
+                result.sides = true;
+            }
+            if let Some(entity) = self.owner(h) {
+                result.hits.push(Hit {
+                    entity,
+                    point,
+                    normal,
+                    distance: 0.0,
+                });
+            }
+        }
+        let target = (p + moved, r);
+        if let Some(rb) = self.world.bodies.get_mut(handle) {
+            rb.set_next_kinematic_position(pose(target.0, target.1));
+        }
+        if let Some(b) = self.bodies.get_mut(&e) {
+            b.written = target;
+            b.prev = target;
+            b.curr = target;
+            b.grounded = result.grounded;
+            b.flags = [result.below, result.above, result.sides];
+            b.velocity = moved / dt.max(1e-4);
+        }
+        write_global(scene, e, target);
+        result
+    }
+
+    pub fn is_grounded(&self, e: Entity) -> bool {
+        self.bodies.get(&e).is_some_and(|b| b.grounded)
+    }
+
+    /// What a character touched in its last move: below, above, at its sides.
+    pub fn character_flags(&self, e: Entity) -> [bool; 3] {
+        self.bodies.get(&e).map(|b| b.flags).unwrap_or_default()
+    }
+
+    // ---- Queries ----
+
+    fn filter(&self, mask: u32, triggers: bool) -> QueryFilter<'static> {
+        let f = QueryFilter::new().groups(InteractionGroups::new(
+            Group::ALL,
+            Group::from_bits_truncate(mask),
+            InteractionTestMode::And,
+        ));
+        if triggers { f } else { f.exclude_sensors() }
+    }
+
+    /// The nearest thing a ray from `origin` along `dir` meets within `max` meters, among the
+    /// layers in `mask` (triggers too if `triggers`).
+    pub fn raycast(
+        &self,
+        origin: Vec3,
+        dir: Vec3,
+        max: f32,
+        mask: u32,
+        triggers: bool,
+    ) -> Option<Hit> {
+        let dir = dir.normalize_or_zero();
+        if dir == Vec3::ZERO {
+            return None;
+        }
+        let ray = Ray::new(rv(origin), rv(dir));
+        let q = self
+            .world
+            .query_pipeline_with_filter(self.filter(mask, triggers));
+        let (h, hit) = q.cast_ray_and_get_normal(&ray, max.max(0.0), true)?;
+        let t = hit.time_of_impact;
+        Some(Hit {
+            entity: self.owner(h)?,
+            point: origin + dir * t,
+            normal: gv(hit.normal),
+            distance: t,
+        })
+    }
+
+    /// Everything a ray meets, nearest first.
+    pub fn raycast_all(
+        &self,
+        origin: Vec3,
+        dir: Vec3,
+        max: f32,
+        mask: u32,
+        triggers: bool,
+    ) -> Vec<Hit> {
+        let dir = dir.normalize_or_zero();
+        if dir == Vec3::ZERO {
+            return Vec::new();
+        }
+        let ray = Ray::new(rv(origin), rv(dir));
+        let q = self
+            .world
+            .query_pipeline_with_filter(self.filter(mask, triggers));
+        let mut out: Vec<Hit> = q
+            .intersect_ray(ray, max.max(0.0), true)
+            .filter_map(|(h, _, hit)| {
+                let t = hit.time_of_impact;
+                Some(Hit {
+                    entity: self.owner(h)?,
+                    point: origin + dir * t,
+                    normal: gv(hit.normal),
+                    distance: t,
+                })
+            })
+            .collect();
+        out.sort_by(|a, b| a.distance.total_cmp(&b.distance));
+        out
+    }
+
+    /// The first thing a sphere of `radius` meets moving from `origin` along `dir`.
+    pub fn spherecast(
+        &self,
+        origin: Vec3,
+        radius: f32,
+        dir: Vec3,
+        max: f32,
+        mask: u32,
+        triggers: bool,
+    ) -> Option<Hit> {
+        let dir = dir.normalize_or_zero();
+        if dir == Vec3::ZERO {
+            return None;
+        }
+        self.cast(
+            QueryShape::Sphere(radius),
+            origin,
+            Quat::IDENTITY,
+            dir,
+            max,
+            mask,
+            triggers,
+        )
+    }
+
+    /// The first thing a shape meets moving from where it is along `dir`, within `max`
+    /// meters. Something it starts inside of is met at once (distance 0).
+    #[allow(clippy::too_many_arguments)]
+    pub fn cast(
+        &self,
+        shape: QueryShape,
+        at: Vec3,
+        rot: Quat,
+        dir: Vec3,
+        max: f32,
+        mask: u32,
+        triggers: bool,
+    ) -> Option<Hit> {
+        let dir = dir.normalize_or_zero();
+        if dir == Vec3::ZERO {
+            return None;
+        }
+        let (shape, at, rot) = shape.placed(at, rot);
+        let q = self
+            .world
+            .query_pipeline_with_filter(self.filter(mask, triggers));
+        let options = ShapeCastOptions {
+            max_time_of_impact: max.max(0.0),
+            stop_at_penetration: true,
+            ..Default::default()
+        };
+        let (h, hit) = q.cast_shape(&pose(at, rot), rv(dir), &*shape, options)?;
+        let t = hit.time_of_impact;
+        // witness1 and normal1 are on the collider met, in the world's space.
+        Some(Hit {
+            entity: self.owner(h)?,
+            point: gv(hit.witness1),
+            normal: gv(hit.normal1).normalize_or_zero(),
+            distance: t,
+        })
+    }
+
+    /// The entities whose colliders overlap a shape.
+    pub fn overlap_shape(
+        &self,
+        shape: QueryShape,
+        at: Vec3,
+        rot: Quat,
+        mask: u32,
+        triggers: bool,
+    ) -> Vec<Entity> {
+        let (shape, at, rot) = shape.placed(at, rot);
+        self.overlap(&shape, pose(at, rot), mask, triggers)
+    }
+
+    /// Whether anything overlaps a shape.
+    pub fn check(&self, shape: QueryShape, at: Vec3, rot: Quat, mask: u32, triggers: bool) -> bool {
+        let (shape, at, rot) = shape.placed(at, rot);
+        let q = self
+            .world
+            .query_pipeline_with_filter(self.filter(mask, triggers));
+        q.intersect_shape(pose(at, rot), &*shape)
+            .any(|(h, _)| self.owners.contains_key(&h))
+    }
+
+    /// The entities whose colliders overlap a sphere.
+    pub fn overlap_sphere(
+        &self,
+        center: Vec3,
+        radius: f32,
+        mask: u32,
+        triggers: bool,
+    ) -> Vec<Entity> {
+        let shape = SharedShape::ball(radius.max(1e-4));
+        self.overlap(&shape, pose(center, Quat::IDENTITY), mask, triggers)
+    }
+
+    /// The entities whose colliders overlap a box (`half` its half sizes).
+    pub fn overlap_box(
+        &self,
+        center: Vec3,
+        half: Vec3,
+        rotation: Quat,
+        mask: u32,
+        triggers: bool,
+    ) -> Vec<Entity> {
+        let h = half.abs().max(Vec3::splat(1e-4));
+        let shape = SharedShape::cuboid(h.x, h.y, h.z);
+        self.overlap(&shape, pose(center, rotation), mask, triggers)
+    }
+
+    fn overlap(&self, shape: &SharedShape, at: RPose, mask: u32, triggers: bool) -> Vec<Entity> {
+        let q = self
+            .world
+            .query_pipeline_with_filter(self.filter(mask, triggers));
+        let mut out: Vec<Entity> = q
+            .intersect_shape(at, &**shape)
+            .filter_map(|(h, _)| self.owner(h))
+            .collect();
+        out.sort_by_key(|e| e.to_bits());
+        out.dedup();
+        out
+    }
+}
+
+/// What an Optimized collider on `e` wraps: `e` and the active entities under it on the
+/// `layers` (`e` whatever its layer), not those under a body of their own.
+pub fn tree_parts(scene: &Scene, e: Entity, layers: u32) -> Vec<Entity> {
+    let mut skip: HashSet<Entity> = HashSet::new();
+    let mut out = Vec::new();
+    for d in scene.subtree(e) {
+        if d != e {
+            let under_skipped = scene.parent(d).is_some_and(|p| skip.contains(&p));
+            if under_skipped || scene.has::<RigidBody>(d) || !scene.active_in_hierarchy(d) {
+                skip.insert(d);
+                continue;
+            }
+            if layers & (1u32 << u32::from(scene.layer(d)).min(31)) == 0 {
+                continue;
+            }
+        }
+        out.push(d);
+    }
+    out
+}
+
+/// Meshes placed in one space (and scaled): their points and triangles, as one.
+fn merged(parts: &[(Arc<MeshData>, Mat4)], s: Vec3) -> (Vec<Vec3>, Vec<[u32; 3]>) {
+    let mut points = Vec::new();
+    let mut tris = Vec::new();
+    for (m, at) in parts {
+        let base = points.len() as u32;
+        points.extend(
+            m.positions
+                .iter()
+                .map(|p| at.transform_point3(Vec3::from_array(*p)) * s),
+        );
+        tris.extend(
+            m.indices
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .map(|t| [t[0] + base, t[1] + base, t[2] + base]),
+        );
+    }
+    (points, tris)
+}
+
+/// An Optimized collider's edges, for drawing it: its pieces around the meshes (each placed in
+/// the collider's space), at most `max` edges.
+pub fn optimized_collider_edges(
+    meshes: &[(Arc<MeshData>, Mat4)],
+    parts: u32,
+    faces: u32,
+    max: usize,
+) -> Vec<[Vec3; 2]> {
+    let (points, tris) = merged(meshes, Vec3::ONE);
+    let Some(shape) = optimized::shape(&points, &tris, parts, faces) else {
+        return Vec::new();
+    };
+    edges_of(&optimized::pieces_of(&shape), max)
+}
+
+/// Each edge of these triangle meshes once (at most `max`).
+fn edges_of(meshes: &[(Vec<Vec3>, Vec<[u32; 3]>)], max: usize) -> Vec<[Vec3; 2]> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for (part, (v, tris)) in meshes.iter().enumerate() {
+        for t in tris {
+            for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+                // Each edge once, though two triangles share it.
+                if !seen.insert((part, a.min(b), a.max(b))) {
+                    continue;
+                }
+                let (Some(pa), Some(pb)) = (v.get(a as usize), v.get(b as usize)) else {
+                    continue;
+                };
+                out.push([*pa, *pb]);
+                if out.len() >= max {
+                    return out;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The edges of a mesh collider's shape, in the mesh's space, for drawing it: the mesh's
+/// triangles (`Mesh`), its convex hull, or each part of its convex decomposition. At most
+/// `max` edges (the rest left out).
+pub fn mesh_collider_edges(shape: ColliderShape, mesh: &MeshData, max: usize) -> Vec<[Vec3; 2]> {
+    let points: Vec<RVec> = mesh
+        .positions
+        .iter()
+        .map(|p| rv(Vec3::from_array(*p)))
+        .collect();
+    let tris: Vec<[u32; 3]> = mesh.indices.as_chunks::<3>().0.to_vec();
+    let meshes: Vec<(Vec<Vec3>, Vec<[u32; 3]>)> = match shape {
+        ColliderShape::ConvexHull => SharedShape::convex_hull(&points)
+            .and_then(|s| s.as_convex_polyhedron().map(|c| c.to_trimesh()))
+            .map(|(v, i)| vec![(v.into_iter().map(gv).collect(), i)])
+            .unwrap_or_default(),
+        ColliderShape::ConvexDecomposition => {
+            let s = SharedShape::convex_decomposition(&points, &tris);
+            s.as_compound()
+                .map(|c| {
+                    c.shapes()
+                        .iter()
+                        .filter_map(|(pose, part)| {
+                            let (v, i) = part.as_convex_polyhedron()?.to_trimesh();
+                            Some((
+                                v.into_iter().map(|p| gv(pose.transform_point(p))).collect(),
+                                i,
+                            ))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        }
+        _ => vec![(points.into_iter().map(gv).collect(), tris)],
+    };
+    edges_of(&meshes, max)
+}
+
+/// Whether two colliders were made from the same values (floats compared exactly: any edit
+/// makes them again).
+fn same_collider(a: &ColliderMade, b: &ColliderMade) -> bool {
+    a.0 == b.0
+        && close(a.1, b.1)
+        && a.2.distance_squared(b.2) < 1e-10
+        && a.3 == b.3
+        && a.4 == b.4
+        && a.5 == b.5
+}
+
+/// The locks a rigid body's freeze settings make.
+fn locks(rb: &RigidBody) -> LockedAxes {
+    let mut l = LockedAxes::empty();
+    for (on, axis) in [
+        (rb.freeze_position_x, LockedAxes::TRANSLATION_LOCKED_X),
+        (rb.freeze_position_y, LockedAxes::TRANSLATION_LOCKED_Y),
+        (rb.freeze_position_z, LockedAxes::TRANSLATION_LOCKED_Z),
+        (rb.freeze_rotation_x, LockedAxes::ROTATION_LOCKED_X),
+        (rb.freeze_rotation_y, LockedAxes::ROTATION_LOCKED_Y),
+        (rb.freeze_rotation_z, LockedAxes::ROTATION_LOCKED_Z),
+    ] {
+        if on {
+            l |= axis;
+        }
+    }
+    l
+}
+
+/// A rigid body's component values onto its body in the world.
+fn apply_rigid(b: &mut rapier3d::prelude::RigidBody, rb: &RigidBody) {
+    let kind = match rb.body_type {
+        BodyType::Dynamic => RigidBodyType::Dynamic,
+        BodyType::Kinematic => RigidBodyType::KinematicPositionBased,
+        BodyType::Static => RigidBodyType::Fixed,
+    };
+    if b.body_type() != kind {
+        b.set_body_type(kind, true);
+    }
+    b.set_linear_damping(rb.linear_damping.max(0.0));
+    b.set_angular_damping(rb.angular_damping.max(0.0));
+    b.set_gravity_scale(rb.gravity_scale, true);
+    b.enable_ccd(rb.continuous);
+    b.set_locked_axes(locks(rb), true);
+}
+
+/// Puts an entity at a global pose, its scale kept, under whatever parent it has.
+fn write_global(scene: &mut Scene, e: Entity, (p, r): (Vec3, Quat)) {
+    let t = scene.transform(e);
+    let parent = scene
+        .parent(e)
+        .map_or(Mat4::IDENTITY, |pe| scene.global_matrix(pe));
+    let global = Mat4::from_rotation_translation(r, p);
+    let local = parent.inverse() * global;
+    let (_, lr, lp) = local.to_scale_rotation_translation();
+    scene.set_transform(
+        e,
+        Transform {
+            position: lp,
+            rotation: lr.normalize(),
+            scale: t.scale,
+        },
+    );
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,18 @@
+// Wind: noise through a moving band, howling more as `strength` (0 to 1) rises, in gusts.
+Synth(
+    params: [(name: "strength", value: 0.5, min: 0, max: 1, smooth: 0.8)],
+    nodes: [
+        ("air", Noise(color: Pink)),
+        ("gust", Osc(wave: Sine, freq: 0.13)),
+        ("gust2", Osc(wave: Sine, freq: 0.31)),
+        ("swell", Math("gust + gust2 * 0.5")),
+        ("howl", Filter(
+            input: "air",
+            mode: BandPass,
+            cutoff: "300 + strength * 900 + swell * 250 * strength",
+            resonance: "0.3 + strength * 0.5",
+        )),
+        ("rush", Filter(input: "air", mode: LowPass, cutoff: "400 + strength * 2500")),
+    ],
+    output: "(howl * 1.5 + rush * 0.4) * strength * (0.8 + swell * 0.13)",
+)

@@ -1,0 +1,29 @@
+// A synth: a sound made as it plays. Play it from an Audio Source (its Clip) or once
+// (`Audio.play_clip`); scripts move its parameters (`self.audio:set("pitch", 330)`) and fire
+// its events (`self.audio:trigger("pluck")`).
+//
+// Each node is a name and a unit; a unit's inputs are numbers or expressions over the
+// parameters, `time` and the nodes above it ("pitch * 2", "lerp(200, 2000, env)").
+//
+//   Osc(wave: Sine | Saw | Square | Triangle, freq, width)   a tone (or, slow, an LFO)
+//   Noise(color: White | Pink | Brown)                       hiss, wind, rumble
+//   Sample(clip, pitch, looping)                             a recorded clip (its GUID)
+//   Filter(input, mode: LowPass | HighPass | BandPass | Notch, cutoff, resonance)
+//   Envelope(attack, decay, sustain, release, gate, trigger) rises and falls (0 to 1)
+//   Shape(input, kind: Tanh | Fold | Clip, drive)            distortion
+//   Crush(input, bits, rate)                                 lo-fi
+//   Delay(input, time, feedback, max)                        echoes, combs, pipes
+//   Lag(input, time)                                         smooths a value
+//   Math("expression")                                       mixes, scales, maps
+//   Firing(rpm, cylinders, intervals, gains, pulse, jitter)  an engine's cylinders
+Synth(
+    params: [
+        (name: "pitch", value: 220, min: 40, max: 2000, smooth: 0.05),
+    ],
+    nodes: [
+        ("pluck", Envelope(attack: 0.005, decay: 0.4, sustain: 0.3, release: 0.2, trigger: "start")),
+        ("tone", Osc(wave: Saw, freq: "pitch")),
+        ("soft", Filter(input: "tone", mode: LowPass, cutoff: "pitch * (2 + pluck * 6)", resonance: 0.2)),
+    ],
+    output: "soft * (0.2 + pluck * 0.2)",
+)

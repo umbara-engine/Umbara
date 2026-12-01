@@ -1,0 +1,38 @@
+shader "Matcap" {
+    lighting: unlit,
+    surface: opaque,
+}
+
+// Lighting painted in a picture: a sphere lit (or drawn) as wanted, and each point of the
+// surface takes the colour of the sphere where its normal faces the camera. No lights, no
+// shadows: very cheap, and any look a sphere can have (clay, chrome, toon, skin).
+
+properties {
+    /// A sphere's picture, filling the square.
+    matcap: Texture2D = gray,
+    base_color: Color = (1, 1, 1, 1),
+    base_map: Texture2D = white,
+    normal_map: Texture2D = normal,
+    /// Matcap light: how bright, and the base map's colour mixed in (0: the matcap alone).
+    intensity: Range(0, 4) = 1,
+    albedo_mix: Range(0, 1) = 1,
+}
+
+fn surface(in: SurfaceInput) -> Surface {
+    let n = tangent_to_world(unpack_normal(sample(normal_map, in.uv)), in.normal, in.tangent);
+    // The camera's right and up, level with the world.
+    let v = in.view_dir;
+    var right = cross(vec3<f32>(0.0, 1.0, 0.0), v);
+    if (dot(right, right) < 1.0e-6) {
+        right = vec3<f32>(1.0, 0.0, 0.0);
+    }
+    right = normalize(right);
+    let up = cross(v, right);
+    let uv = vec2<f32>(dot(n, right), -dot(n, up)) * 0.495 + 0.5;
+    let light = sample(matcap, uv).rgb * props.intensity;
+    let tex = sample(base_map, in.uv).rgb * props.base_color.rgb;
+    var s = default_surface();
+    s.albedo = light * mix(vec3<f32>(1.0), tex, props.albedo_mix);
+    s.alpha = props.base_color.a;
+    return s;
+}

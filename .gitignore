@@ -1,0 +1,7 @@
+/target
+/dist
+# Local tools (luau-lsp for the type-check test), not versioned.
+/tools
+# Plans and design notes: kept locally, not versioned.
+/PLAN.md
+/docs/plans/

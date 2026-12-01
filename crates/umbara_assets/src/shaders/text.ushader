@@ -1,0 +1,59 @@
+shader "Text" {
+    lighting: unlit,
+    surface: transparent,
+}
+
+// 3D text: each glyph a quad of the text atlas' distance fields (what 3D Text makes), its
+// edge found sharp at any distance, with an outline. The glyph colours are the mesh's.
+
+properties {
+    /// The glyphs' distance fields (the engine's text atlas).
+    atlas: Texture2D = black,
+    outline_color: Color = (0, 0, 0, 1),
+    /// Of the field's reach (0 to 1).
+    outline_width: Range(0, 1) = 0,
+    /// Turned to face the camera (about its pivot).
+    face_camera: Range(0, 1) = 0,
+}
+
+fn vertex(in: VertexInput) -> Vertex {
+    var v = vertex_of(in);
+    if (props.face_camera > 0.5) {
+        let l = length(in.eye);
+        var d = vec3<f32>(0.0, 0.0, 1.0);
+        if (l > 1.0e-5) {
+            d = in.eye / l;
+        }
+        var right = cross(vec3<f32>(0.0, 1.0, 0.0), d);
+        if (dot(right, right) < 1.0e-6) {
+            right = vec3<f32>(1.0, 0.0, 0.0);
+        }
+        right = normalize(right);
+        let up = cross(d, right);
+        v.position = in.position.x * right + in.position.y * up;
+        v.normal = d;
+        v.tangent = vec4<f32>(right, 1.0);
+    }
+    return v;
+}
+
+fn median3(v: vec3<f32>) -> f32 {
+    return max(min(v.r, v.g), min(max(v.r, v.g), v.b));
+}
+
+fn surface(in: SurfaceInput) -> Surface {
+    let f = sample(atlas, in.uv);
+    let sd = median3(f.rgb);
+    let w = max(fwidth(sd), 1.0e-4);
+    let fill = saturate((sd - 0.5) / w + 0.5);
+    let ow = props.outline_width * 0.5;
+    var cover = fill;
+    if (ow > 0.0) {
+        cover = saturate((sd - (0.5 - ow)) / w + 0.5);
+    }
+    let base = in.color * in.tint;
+    var s = default_surface();
+    s.albedo = mix(props.outline_color.rgb, base.rgb, fill);
+    s.alpha = mix(props.outline_color.a, base.a, fill) * cover;
+    return s;
+}

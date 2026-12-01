@@ -1,0 +1,21 @@
+[package]
+name = "umbara_physics"
+description = "Umbara's physics: rigid bodies, colliders, joints, character controllers and queries, on Rapier"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+web-time.workspace = true
+umbara_scene.workspace = true
+umbara_assets.workspace = true
+glam.workspace = true
+# Enhanced determinism: the same simulation on every platform (libm's maths, scalar maths,
+# stable orders), for games set to cross-platform determinism; one player for all.
+rapier3d = { version = "0.36", features = ["enhanced-determinism"] }
+
+[lints]
+workspace = true

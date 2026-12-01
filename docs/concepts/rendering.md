@@ -1,0 +1,218 @@
+# Rendering
+
+## How a frame is drawn
+
+Umbara draws with a **Forward+** (clustered forward) renderer in **HDR**. For each camera:
+
+1. **Culling**: meshes outside the camera's view, on layers its culling mask leaves out or
+   hidden by their LOD group are skipped. What remains is sorted and grouped so that copies
+   of the same mesh with the same material are drawn together in one call (instancing).
+2. **Light clusters**: the view is cut into a 16 × 9 × 24 grid of cells; a compute pass lists
+   the lights reaching each cell. A pixel then only looks at its cell's lights, so a scene can
+   have many point and spot lights without every pixel paying for all of them.
+3. **Shadow maps** for the lights that cast shadows (see [Lighting](lighting.md)).
+4. **Depth prepass**: depth, normals and motion of everything opaque. Ambient occlusion and
+   screen-space reflections read them, and opaque pixels are then shaded only once.
+5. **Ambient occlusion** (GTAO or CORTAO), if on.
+6. **Opaque pass**: every opaque surface lit, in linear HDR colour.
+7. **Global illumination** (screen-space), then **screen-space reflections**, if on.
+8. **Sky**, then **transparent** surfaces back to front.
+9. **Temporal resolve**: DittoSR (which also upscales) or TAA, when chosen.
+10. **Post-processing**: bloom, exposure, colour grading, tonemapping, vignette, then FXAA or
+    SMAA. See [Cameras and post-processing](cameras-and-post-processing.md).
+
+Working in HDR means light can be brighter than white: a lamp, the sun on metal, the sky. The
+tonemapper decides at the end how that range fits the screen.
+
+### Debug views
+
+The Scene view's shading menu (the sphere button on its toolbar, *Lit* by default, highlighted while it shows anything else) shows one part of what makes
+each pixel instead, to see why something looks as it does:
+
+| View | Shows |
+|---|---|
+| Albedo | The surfaces' colour, unlit. |
+| Normals | Their normals (normal maps included), as colours: x red, y green, z blue. |
+| Lighting Only | The light alone, on grey surfaces that don't shine or glow. |
+| Ambient Occlusion | The material's occlusion and the screen's ambient occlusion, together. |
+| Roughness | White where surfaces are rough, black where they're smooth. |
+| Metallic | White where they're metal. |
+| Wireframe | Every triangle's edges, hidden ones too, over black. |
+| Path Traced | The scene path traced: from each pixel a path bounces round it (up to five surfaces), each surface lit by every light through a shadow ray, the sky where it leaves; one more path a pixel each frame, averaged while nothing changes (it starts again when the view, the scene or a light does). A reference for what the real-time image approximates: surfaces count by their colour and glow (not textures' detail), and what's transparent or skinned isn't in it. Shown through the camera's post-processing. |
+| Overdraw | How many surfaces each pixel draws, one over another, added up: the brighter, the more the GPU draws what's then hidden (or blended over). |
+
+They're shown as they are (but Path Traced): no post-processing, bloom or reflections over them. The Game view
+always draws the game as it looks.
+
+## Graphics settings
+
+The game's quality is a **graphics settings asset** (`Assets/Settings/Graphics.ugraphics` in a
+new project), edited in **Edit > Project Settings > Graphics**, which also chooses which one
+the project uses, or in the Inspector when selected. Built games carry these settings, and
+scripts can change them while the game runs (an options menu, see
+[`Graphics`](../scripting/graphics.md)).
+
+| Setting | What it does |
+|---|---|
+| Render Scale | The share of the screen's resolution the 3D view is drawn at, from 0.25 to 1. Lower is faster; the upscaler brings it to the screen's size. |
+| Upscaler | **Bilinear**: stretched smoothly, cheap, softer as the scale goes down. **DittoSR**: rebuilds detail from several frames; sharp even at half resolution. **Point**: square blocks, for a pixelated look. |
+| DittoSR Sharpness | 0 soft, 0.6 as reconstructed, 1 sharpened. |
+| Shadows | **Off**, **Low** (1024 px maps), **Medium** (2048) or **High** (4096). |
+| Shadow Distance | How far from the camera directional shadows reach, in meters. Shorter is sharper. |
+| Shadow Cascades | How many maps the sun's shadows are split into along the view, 1 to 4: each covers a stretch of the shadow distance, the close ones small and sharp, the far ones wide. More are sharper everywhere and cost a shadow pass each. |
+| Cascade Split | Where the cascades split, from 0 to 1: **0** evenly along the distance, **1** each as many times further as the last (logarithmic: the closest very sharp, the farthest coarse). About 0.7 suits most views; lower it when far shadows look blocky. |
+| Shadow Filtering | **Per Light**: each light's own *Shadows* (Hard, Soft or PCSS). **Hard**: every shadow sharp-edged, the cheapest, for low-end phones. **Soft**: every shadow evenly blurred (percentage-closer filtering). **PCSS**: every shadow contact-hardening, sharp where it touches its caster and softer the further it falls, sized by each light's *Light Size*. |
+| Shadow Softness | How wide soft shadows' edges are, from 0.25 to 4 (1 as drawn by default). Above 1 their taps spread on a disc turned pixel by pixel, which anti-aliasing smooths. PCSS shadows are never sharper than it at contact. |
+| Reflection Probes | Shiny surfaces reflect baked probes. |
+| VSync | Frames wait for the screen's refresh: no tearing, but never more frames a second than it refreshes. Off (the default), the game draws as fast as it can. In the editor's Play mode, off lets the Game view run as fast as it can; on, the editor keeps to its **Frame Rate Limit** (Preferences > Scene), as it does while editing. |
+| Occlusion Culling | Objects hidden behind others aren't drawn: after the depth prepass, the depth is brought down into a pyramid of ever smaller images (each texel the farthest depth under it, Hi-Z) and every object's box is tested against it at once on the GPU, however many there are; those hidden are left out of the next frames until a part of their box shows. Results come a frame or two late, so something appearing from behind a wall can show a frame late; turn it off if that's noticeable. Spot and point lights' shadows are also kept from frame to frame while nothing in them moves. |
+| Order Independent Transparency | Transparent surfaces blend whatever order they're drawn in: each one's colour weighted by its opacity and nearness, added up, laid over the scene in one pass. Right where they cross or pile up (foliage cards, smoke, glass behind glass), and nothing pops as the sorting changes; a little less exact than sorting where surfaces are apart. Additive ones are drawn as before. Off (the default), they're sorted far to near, object by object. |
+| Post Profile | The [post-processing profile](cameras-and-post-processing.md#post-processing) under every volume: what cameras show where no volume reaches. |
+
+Ambient occlusion, screen-space reflections and bloom are effects of
+[post-processing profiles](cameras-and-post-processing.md#effects), so volumes can change them
+from place to place. Anti-aliasing is each camera's (its *Anti Aliasing*).
+
+## Render scale and upscaling
+
+Drawing fewer pixels is the single biggest saving on weaker GPUs and phones. With a render
+scale of 0.5 the 3D view is drawn at a quarter of the pixels, then brought up to the screen:
+
+- **Bilinear** stretches the image. It costs almost nothing but the picture gets soft.
+- **DittoSR** is a temporal upscaler: each frame is drawn with a sub-pixel offset (jitter),
+  and DittoSR combines the new frame with what it built from the previous ones, following
+  the scene's motion. Detail at the full resolution builds up over a few frames; where
+  something is revealed or changes, it takes more of the new frame so nothing trails behind.
+  It works in a perceptual encoding of HDR colour, keeps thin features (wires, foliage)
+  steady, and has its own sharpening.
+- **Point** makes each pixel a square block, unblurred: the pixelated look of pixel art games.
+  Pair it with a low render scale (0.25 makes 4 × 4 blocks), no anti-aliasing, and textures
+  imported with the **Point** filter.
+
+The editor's Scene view always draws at full resolution without temporal effects; the Game
+view and built games use the project's settings.
+
+## Anti-aliasing
+
+Edges of triangles are drawn as stairs of pixels. Each camera's *Anti Aliasing* hides that
+its way:
+
+- **FXAA** looks for contrast in the finished image and blurs along edges. Very cheap.
+- **SMAA** detects edges, works out the shape of each stair and blends exactly along it:
+  sharper than FXAA, still cheap.
+- **TAA** jitters each frame and blends it with the previous ones (reprojected with motion
+  vectors), which also calms flickering on fine detail. It can blur fast motion a little.
+- **MSAA** (the camera's *MSAA*, on its own or with one of the above) draws opaque objects
+  and the sky with 2, 4 or 8 samples a pixel and averages them: edges come out exactly
+  smooth and sharp. Being a forward renderer, Umbara can do it cheaply; screen-space effects
+  (ambient occlusion, reflections, temporal passes) read a one-sample copy of depth (the
+  nearest sample), normals and motion. Transparent objects are drawn after, one sample a
+  pixel.
+
+## Levels of detail
+
+A **LOD Group** on an entity shows one of its children at a time: the first child (LOD 0)
+close up, the next ones as the object takes less of the screen, and none below the *cull*
+size. Its fields are the screen heights (from 0 to 1) at which LOD 1, 2 and 3 take over.
+
+In the Inspector they're a bar: the levels side by side, from the object filling the screen
+(left) to culled (right), each as wide as the share of the screen's height it's shown for.
+Drag the borders between them; right-click a level to add one or remove it. A camera above
+the bar marks how tall the Scene view's camera sees the object now (by its LOD 0's biggest
+mesh, as the game measures it), so which level shows from there.
+
+**Entity > Generate LODs** turns a selected mesh into an LOD group with three levels: the
+mesh itself and two simplified versions (about half and a quarter of the triangles), made
+with meshoptimizer when they're first needed.
+
+### Impostors
+
+Far away, a whole model (a tree, a building, a crowd of seats) can be one card that turns to
+face the camera and shows the model as it was seen from that side: an **impostor**. Hundreds
+of trees cost what hundreds of quads cost.
+
+**Window > Impostor Generator** (or *Create Impostor…* on a model or prefab in the Project
+panel) captures its *Source* (a model or prefab picked there or dragged in from the Project
+panel, or an entity dragged in from the Hierarchy, with what's under it) from a grid of
+directions, latitudes from straight below to straight above
+by longitudes round it (one latitude: round the horizon only, and the card stays upright,
+turning about the vertical; for what's only seen from the ground, each view sharper), into two atlases: its colours, unlit, and its normals. It shows how
+many views that makes, how many pixels each gets and how much of the atlas they fill, and the
+source inside a sphere of the directions, seen from a little above. **Generate** makes, beside
+the source (an entity's: beside the scene; nothing is overwritten):
+
+- `<Name> Impostor.uprefab`: a LOD Group with the original as LOD 0 and the card as LOD 1;
+  the card takes over below *Card below* of the screen's height, and both go below *Culled
+  below*. Place it instead of the model.
+- `<Name> Impostor/`: `Color.png` and `Normals.png` (imported without mipmaps, which would mix
+  neighbouring views, and the normals as numbers) and `Impostor.umat`.
+
+The card is the built-in `impostor` mesh, placed at the model's centre and scaled to its
+size, with the built-in **Impostor** shader: lit like everything else (shadows received,
+lights, fog), blending the four views nearest the camera's direction (*View smoothing*), its
+normals as strong as *Normal strength*. It casts no shadow, as a flat card turning with the
+camera would cast one that turns too. Its material's brightness and saturation can be
+changed without capturing it again.
+
+What's captured: the active Mesh Renderers (a LOD Group's first level only), with their
+material's base colour and map, normal map and cutout. Effects a shader adds (wind,
+animation) and emission aren't. The command line does the same:
+`umbara-cli impostor <project> <model|prefab>` (see [the command line](../command-line.md)).
+
+## Static batching
+
+While the game plays, the meshes of the entities marked **Static** (*Batching*) are merged
+when it starts: one mesh for each material, layer, way of taking shadows and decals, colour,
+and cell of 64 meters (so what's out of view is still left out), drawn as one thing. The
+batches are made again when one of their entities moves, is switched off or changes its Mesh
+Renderer. In the editor's views, while editing, each is drawn as it is.
+
+Left out, and drawn alone: blended materials (they're sorted object by object), LOD Groups'
+levels (chosen object by object), skinned meshes and blend shapes, renderers whose material
+scripts change, and shaders of a project's own that move vertices or read the object's space.
+
+It saves the most where there are many small objects sharing few materials: scenery kits,
+fences, props. Objects with materials of their own merge with nothing.
+
+## Occlusion culling
+
+Baked, it leaves out what can't be seen from where the camera is before the frame is even
+put together: the CPU's work drops with what's hidden, not only the GPU's. (The *Occlusion
+Culling* graphics setting above is something else: the GPU testing boxes every frame, with
+nothing baked.)
+
+1. Mark what never moves **Static**: *Occluder* for what hides what's behind it (buildings,
+   walls, terrain: opaque, solid things), *Occludee* for what can be hidden (almost
+   everything static). See [Static](scenes-and-entities.md#static).
+2. Add **Occlusion Areas** (*Entity > Volume > Occlusion Area*) where cameras go: a box each.
+   Without any, the space round everything static is baked, high up too, which takes longer
+   and makes a bigger file.
+3. **Window > Occlusion Culling** (a tab beside the Inspector's): *Bake*. The space in the areas is cut into cells (*Cell
+   size*, 8 meters); from each cell's corners the occluders are drawn looking every way, at
+   *Resolution* pixels a side, and what can be seen past them noted. The bake goes in
+   `<Scene> Occlusion.uocc`, beside the scene, and the scene points at it.
+
+While the game plays, each camera finds its cell and leaves out the occludees that can't be
+seen from it (each its own, or a static batch whose every member can't). One that casts
+shadows still casts them, as its shadow may fall where the camera sees. A camera outside the
+baked cells, or with *Occlusion Culling* off, culls nothing. Bake again after the scene
+changes: what's moved, or new, isn't known. *Visualize in the Scene view* shows what a camera
+where the Scene view is would leave out, and the tab counts the objects it leaves out from
+there.
+
+What helps: buildings, walls, hills, tunnels and rooms hiding much of the rest. In open spaces
+(a park, a race track seen from above it) little is ever hidden; LOD Groups' culling and
+impostors do more there. Leaves, fences and glass (cutout and blended materials) hide
+nothing; neither do LOD Groups' members. Occluders thinner than a pixel at *Resolution* (far
+away) can't hide things, and from a cell's insides more may be seen than from its corners.
+
+## For phones
+
+The renderer was planned to stay light on mobile GPUs:
+
+- The Standard material reads at most four textures (metallic, occlusion and smoothness share
+  one), and has no parallax or detail maps.
+- Image-based lighting uses an analytic approximation instead of a lookup texture.
+- A lower render scale with DittoSR keeps the image sharp for a fraction of the pixels.
+- Shadows can be hard, ambient occlusion and reflections turned off, and bloom skipped, all
+  from the graphics settings (or from scripts, per device).

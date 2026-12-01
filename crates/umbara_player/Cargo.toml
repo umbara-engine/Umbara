@@ -1,0 +1,49 @@
+[package]
+name = "umbara_player"
+description = "The Umbara player: runs a built game (its .upak) in a window"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "umbara_player"
+path = "src/main.rs"
+
+[dependencies]
+web-time.workspace = true
+umbara_assets.workspace = true
+umbara_render.workspace = true
+umbara_runtime.workspace = true
+umbara_script.workspace = true
+# The game's interface: egui's shapes and text, drawn with wgpu.
+egui.workspace = true
+# The windowing eframe uses too.
+winit = "0.30"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+pollster = "0.4"
+
+# In the browser: the page starts the game and the GPU's answers come as promises.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = [
+    "console", "Document", "Element", "HtmlCanvasElement", "HtmlElement", "Storage", "Window",
+    # Scripts' network: fetch, WebSocket and WebRTC data channels.
+    "AbortSignal", "BinaryType", "CloseEvent", "Headers", "MessageEvent", "Request", "RequestInit",
+    "Response", "WebSocket", "RtcConfiguration", "RtcDataChannel", "RtcDataChannelEvent",
+    "RtcDataChannelType", "RtcIceCandidate", "RtcIceCandidateInit", "RtcIceServer",
+    "RtcPeerConnection", "RtcPeerConnectionIceEvent", "RtcSdpType", "RtcSessionDescriptionInit",
+] }
+console_error_panic_hook = "0.1"
+
+[build-dependencies]
+# Icon and version info for the player; build.rs only uses it when targeting Windows.
+winresource = "0.1"
+
+[lints]
+workspace = true

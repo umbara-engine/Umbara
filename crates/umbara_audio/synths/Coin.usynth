@@ -1,0 +1,10 @@
+// A coin picked up: two notes, a fourth apart.
+Synth(
+    nodes: [
+        ("env", Envelope(attack: 0.001, decay: 0.3, sustain: 0, release: 0.01, trigger: "start")),
+        ("note", Math("lerp(988, 1319, step(0.07, time))")),
+        ("tone", Osc(wave: Square, freq: "note")),
+    ],
+    output: "tone * env * 0.25",
+    length: 0.35,
+)

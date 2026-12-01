@@ -1,0 +1,67 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+repository = "https://github.com/umbara-engine/Umbara"
+publish = false
+
+[workspace.dependencies]
+umbara_scene = { path = "crates/umbara_scene" }
+# Without its importers by default: the editor and the CLI ask for them (`import`), the player
+# in the browser goes without.
+umbara_assets = { path = "crates/umbara_assets", default-features = false }
+umbara_render = { path = "crates/umbara_render" }
+umbara_script = { path = "crates/umbara_script" }
+umbara_physics = { path = "crates/umbara_physics" }
+umbara_audio = { path = "crates/umbara_audio" }
+umbara_runtime = { path = "crates/umbara_runtime" }
+
+# The editor's UI, on wgpu (Vulkan on Windows and Linux, Metal on macOS).
+eframe = { version = "0.36", default-features = false, features = ["default_fonts", "wgpu", "accesskit", "wayland", "x11", "persistence"] }
+egui = "0.36"
+egui_extras = { version = "0.36", default-features = false, features = ["svg", "image", "file"] }
+# Reflection for the inspector, serialization and (later) scripts. Its glam is the one we use.
+bevy_reflect = { version = "0.20", default-features = false, features = ["std", "glam"] }
+# libm: sines, cosines and the rest computed in Rust, the same on every platform (for
+# cross-platform determinism; the C library's differ from one system to another).
+glam = { version = "0.33", features = ["serde", "libm"] }
+hecs = "0.11"
+image = { version = "0.25", default-features = false, features = ["png"] }
+open = "5"
+rfd = "0.17"
+ron = "0.12"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.9"
+trash = "5"
+# Clocks that work in the browser too (std's panic there); the same as std's elsewhere.
+web-time = "1"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+
+# Debug builds keep line tables (backtraces show file and line) and dependencies no debug
+# info at all: full debug info made target/ grow by tens of gigabytes a day. Umbara's own
+# crates are lightly optimised: the editor runs about 45% faster (close to a release build),
+# for the same incremental build times (a full rebuild of them takes ~30 s instead of ~17).
+[profile.dev]
+opt-level = 1
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+[profile.release]
+opt-level = 3
+lto = "thin"

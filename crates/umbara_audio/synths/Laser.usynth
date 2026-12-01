@@ -1,0 +1,13 @@
+// A laser shot: a square wave sweeping down. Played once (`Audio.play_clip_at`); its
+// `pitch` parameter makes each shot a little different.
+Synth(
+    params: [(name: "pitch", value: 1, min: 0.25, max: 4, smooth: 0)],
+    nodes: [
+        ("env", Envelope(attack: 0.002, decay: 0.25, sustain: 0, release: 0.02, trigger: "start")),
+        ("sweep", Math("pitch * (300 + 2200 * env * env)")),
+        ("tone", Osc(wave: Square, freq: "sweep", width: 0.3)),
+        ("soft", Filter(input: "tone", mode: LowPass, cutoff: "sweep * 3", resonance: 0.2)),
+    ],
+    output: "soft * env * 0.4",
+    length: 0.3,
+)

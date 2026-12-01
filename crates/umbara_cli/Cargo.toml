@@ -1,0 +1,30 @@
+[package]
+name = "umbara_cli"
+description = "Umbara projects from the command line: checked, explored, run and captured without the editor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "umbara-cli"
+path = "src/main.rs"
+
+[dependencies]
+umbara_editor = { path = "../umbara_editor" }
+umbara_scene.workspace = true
+umbara_assets = { workspace = true, features = ["import"] }
+umbara_render.workspace = true
+umbara_script.workspace = true
+umbara_runtime.workspace = true
+umbara_audio.workspace = true
+egui.workspace = true
+glam.workspace = true
+bevy_reflect.workspace = true
+ron.workspace = true
+pollster = "0.4"
+
+[lints]
+workspace = true

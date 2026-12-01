@@ -1,0 +1,563 @@
+use super::*;
+use kira::backend::mock::MockBackendSettings;
+use umbara_scene::components::{AudioClipRef, Transform};
+
+const RATE: u32 = 8000;
+
+/// A WAV file: `seconds` of a 440 Hz tone, mono, 16-bit.
+fn beep(seconds: f32) -> Arc<Vec<u8>> {
+    let n = (RATE as f32 * seconds) as u32;
+    let mut w = Vec::new();
+    let data_len = n * 2;
+    w.extend_from_slice(b"RIFF");
+    w.extend_from_slice(&(36 + data_len).to_le_bytes());
+    w.extend_from_slice(b"WAVEfmt ");
+    w.extend_from_slice(&16u32.to_le_bytes());
+    w.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    w.extend_from_slice(&1u16.to_le_bytes()); // mono
+    w.extend_from_slice(&RATE.to_le_bytes());
+    w.extend_from_slice(&(RATE * 2).to_le_bytes());
+    w.extend_from_slice(&2u16.to_le_bytes());
+    w.extend_from_slice(&16u16.to_le_bytes());
+    w.extend_from_slice(b"data");
+    w.extend_from_slice(&data_len.to_le_bytes());
+    for i in 0..n {
+        let t = i as f32 / RATE as f32;
+        let v = ((t * 440.0 * std::f32::consts::TAU).sin() * 12000.0) as i16;
+        w.extend_from_slice(&v.to_le_bytes());
+    }
+    Arc::new(w)
+}
+
+fn audio() -> Audio<MockBackend> {
+    Audio::with_settings(AudioManagerSettings {
+        backend_settings: MockBackendSettings { sample_rate: RATE },
+        ..Default::default()
+    })
+}
+
+/// Lets the (mock) sound device play `blocks` × 128 samples.
+fn run(a: &mut Audio<MockBackend>, blocks: usize) {
+    let Some(b) = a.backend_mut() else {
+        unreachable!("the mock backend starts");
+    };
+    for _ in 0..blocks {
+        b.on_start_processing();
+        b.process();
+    }
+}
+
+fn scene_with_source(play_on_start: bool, looping: bool) -> (Scene, Entity) {
+    let mut scene = Scene::default_3d("t");
+    let e = scene.spawn("Speaker", None);
+    scene.set_transform(e, Transform::from_position(Vec3::new(3.0, 0.0, 0.0)));
+    scene.insert(
+        e,
+        AudioSource {
+            clip: AudioClipRef::new("beep"),
+            play_on_start,
+            looping,
+            spatial: true,
+            ..Default::default()
+        },
+    );
+    (scene, e)
+}
+
+#[test]
+fn sources_play_on_start_and_stop_when_done() {
+    let (scene, e) = scene_with_source(true, false);
+    let mut a = audio();
+    assert!(a.error().is_none());
+    let mut asked = Vec::new();
+    let mut clips = |g: &str| {
+        asked.push(g.to_owned());
+        (g == "beep").then(|| beep(0.25))
+    };
+    a.update(&scene, Vec::new(), &mut clips);
+    assert!(a.is_playing(e), "playing on start");
+    assert_eq!(a.playing_in(&scene), HashSet::from([scene.id(e)]));
+    // A quarter of a second is 2000 samples: 16 blocks of 128.
+    run(&mut a, 24);
+    a.update(&scene, Vec::new(), &mut clips);
+    assert!(!a.is_playing(e), "it ended");
+    assert_eq!(asked, ["beep"], "the clip was read once");
+}
+
+#[test]
+fn scripts_play_stop_pause_and_resume() {
+    let (mut scene, e) = scene_with_source(false, true);
+    let id = scene.id(e);
+    let mut a = audio();
+    let mut clips = |g: &str| (g == "beep").then(|| beep(0.25));
+    a.update(&scene, Vec::new(), &mut clips);
+    assert!(!a.is_playing(e), "not on start");
+    a.update(&scene, vec![AudioCommand::Play(id)], &mut clips);
+    run(&mut a, 40);
+    assert!(a.is_playing(e), "looping, still going");
+    a.update(&scene, vec![AudioCommand::Pause(id)], &mut clips);
+    run(&mut a, 2);
+    assert!(!a.is_playing(e), "paused");
+    a.update(&scene, vec![AudioCommand::Resume(id)], &mut clips);
+    run(&mut a, 2);
+    assert!(a.is_playing(e), "going on");
+    a.update(&scene, vec![AudioCommand::Stop(id)], &mut clips);
+    run(&mut a, 2);
+    assert!(!a.is_playing(e), "stopped");
+    // One-shots play over it and are forgotten when done.
+    a.update(
+        &scene,
+        vec![AudioCommand::OneShot {
+            clip: "beep".into(),
+            from: Some(id),
+            at: None,
+            volume: 0.5,
+            pitch: 1.0,
+            params: Vec::new(),
+        }],
+        &mut clips,
+    );
+    assert_eq!(a.one_shots(), 1);
+    run(&mut a, 24);
+    a.update(&scene, Vec::new(), &mut clips);
+    assert_eq!(a.one_shots(), 0);
+    // A source that goes away stops.
+    a.update(&scene, vec![AudioCommand::Play(id)], &mut clips);
+    scene.despawn(e);
+    a.update(&scene, Vec::new(), &mut clips);
+    assert!(!a.is_playing(e));
+}
+
+#[test]
+fn streaming_sources_play_and_stop() {
+    let (mut scene, e) = scene_with_source(false, true);
+    let Some(mut s) = scene.get::<AudioSource>(e) else {
+        unreachable!()
+    };
+    s.streaming = true;
+    scene.insert(e, s);
+    let id = scene.id(e);
+    let mut a = audio();
+    let mut asked = 0;
+    let mut clips = |g: &str| {
+        asked += 1;
+        (g == "beep").then(|| beep(0.25))
+    };
+    a.update(&scene, vec![AudioCommand::Play(id)], &mut clips);
+    run(&mut a, 4);
+    assert!(a.is_playing(e), "streaming");
+    a.update(&scene, vec![AudioCommand::Stop(id)], &mut clips);
+    run(&mut a, 4);
+    assert!(!a.is_playing(e), "stopped");
+    assert!(a.take_warnings().is_empty());
+    assert_eq!(asked, 1, "read as a file, not decoded beforehand");
+}
+
+#[test]
+fn unreadable_clips_are_reported_once_and_stay_silent() {
+    let (scene, e) = scene_with_source(true, false);
+    let mut a = audio();
+    let mut clips = |_: &str| Some(Arc::new(b"not a sound".to_vec()));
+    a.update(&scene, Vec::new(), &mut clips);
+    a.update(&scene, vec![AudioCommand::Play(scene.id(e))], &mut clips);
+    assert!(!a.is_playing(e));
+    assert_eq!(a.take_warnings().len(), 1);
+    assert!(a.take_warnings().is_empty());
+}
+
+#[test]
+fn clips_sum_up_as_waveforms_and_play_on_their_own() {
+    let clip = beep(0.5);
+    let Ok(w) = waveform(&clip, 50) else {
+        unreachable!("decoded");
+    };
+    assert_eq!(w.peaks.len(), 50);
+    assert!((w.seconds - 0.5).abs() < 0.01, "{}", w.seconds);
+    assert_eq!(w.sample_rate, RATE);
+    let loudest = w.peaks.iter().fold(0.0f32, |a, &b| a.max(b));
+    assert!((loudest - 12000.0 / 32768.0).abs() < 0.02, "{loudest}");
+    assert!(waveform(b"not audio", 10).is_err());
+
+    let mut p = ClipPreview::<MockBackend>::with_settings(AudioManagerSettings {
+        backend_settings: MockBackendSettings { sample_rate: RATE },
+        ..Default::default()
+    });
+    assert_eq!(p.position(), None);
+    assert_eq!(p.play(&clip), Ok(()));
+    if let Some(b) = p.backend_mut() {
+        for _ in 0..10 {
+            b.on_start_processing();
+            b.process();
+        }
+    }
+    assert!(p.position().is_some_and(|s| s > 0.0), "{:?}", p.position());
+    p.stop();
+    assert_eq!(p.position(), None);
+    assert!(p.play(b"not audio").is_err());
+}
+
+#[test]
+fn volumes_become_decibels() {
+    assert_eq!(decibels(1.0).0, 0.0);
+    assert!((decibels(0.5).0 + 6.02).abs() < 0.01);
+    assert_eq!(decibels(0.0), Decibels::SILENCE);
+}
+
+/// Sources play on their bus: while time stands still effects pause and music goes on; a
+/// fade out ends in a stop; a bus's volume changes over time.
+#[test]
+fn buses_pause_with_time_and_fades_stop() {
+    let (mut scene, fx) = scene_with_source(true, true);
+    let music = scene.spawn("Music", None);
+    scene.insert(
+        music,
+        AudioSource {
+            clip: AudioClipRef::new("beep"),
+            looping: true,
+            bus: AudioBus::Music,
+            ..Default::default()
+        },
+    );
+    let mut a = audio();
+    let mut clips = |g: &str| (g == "beep").then(|| beep(1.0));
+    a.update(&scene, Vec::new(), &mut clips);
+    run(&mut a, 8);
+    let at = |a: &Audio<MockBackend>, e| a.position(e).unwrap_or(-1.0);
+    let (fx0, music0) = (at(&a, fx), at(&a, music));
+    assert!(fx0 > 0.0 && music0 > 0.0, "both play");
+    a.set_time_scale(0.0);
+    assert!(a.frozen());
+    run(&mut a, 8);
+    assert!(
+        (at(&a, fx) - fx0).abs() < 0.02,
+        "effects wait: {fx0} → {}",
+        at(&a, fx)
+    );
+    assert!(at(&a, music) > music0 + 0.05, "music goes on");
+    a.set_time_scale(1.0);
+    run(&mut a, 8);
+    assert!(at(&a, fx) > fx0 + 0.05, "effects go on again");
+    // Fading out: silent over a tenth of a second, then stopped.
+    let id = scene.id(fx);
+    let fade = AudioCommand::Fade {
+        id,
+        to: 0.0,
+        seconds: 0.1,
+        stop: true,
+    };
+    a.update(&scene, vec![fade], &mut clips);
+    assert!(a.is_playing(fx), "still fading");
+    run(&mut a, 16);
+    a.update(&scene, Vec::new(), &mut clips);
+    assert!(!a.is_playing(fx), "stopped once silent");
+    // In again, and a bus turned down: nothing breaks, it plays.
+    let bus = AudioCommand::Bus {
+        bus: AudioBus::Music,
+        volume: 0.2,
+        seconds: 0.5,
+    };
+    a.update(&scene, vec![AudioCommand::FadeIn(id, 0.2), bus], &mut clips);
+    run(&mut a, 4);
+    assert!(a.is_playing(fx) && a.is_playing(music));
+}
+
+/// Scripts read where a source is in its clip and how long the clip is, and move it; buses'
+/// filters and reverb change as asked (and the sound goes on).
+#[test]
+fn sources_seek_and_buses_take_effects() {
+    use umbara_scene::audio::BusFilter;
+    let (scene, e) = scene_with_source(true, true);
+    let id = scene.id(e);
+    let mut a = audio();
+    let mut clips = |g: &str| (g == "beep").then(|| beep(1.0));
+    a.update(&scene, Vec::new(), &mut clips);
+    run(&mut a, 10);
+    let Some(&(at, length)) = a.times_in(&scene).get(&id) else {
+        unreachable!("it plays");
+    };
+    assert!((length - 1.0).abs() < 1e-3, "{length}");
+    assert!(at > 0.1 && at < 0.3, "{at}");
+    a.update(&scene, vec![AudioCommand::Seek(id, 0.75)], &mut clips);
+    run(&mut a, 2);
+    let at = a.times_in(&scene).get(&id).map_or(0.0, |t| t.0);
+    assert!(at > 0.74 && at < 0.85, "{at}");
+    a.update(
+        &scene,
+        vec![
+            AudioCommand::BusFilter {
+                bus: AudioBus::Effects,
+                filter: BusFilter::LowPass,
+                cutoff: 500.0,
+                resonance: 0.2,
+                seconds: 0.1,
+            },
+            AudioCommand::BusReverb {
+                bus: AudioBus::Effects,
+                mix: 0.4,
+                room: 0.7,
+                damping: 0.3,
+                seconds: 0.0,
+            },
+        ],
+        &mut clips,
+    );
+    run(&mut a, 20);
+    assert!(a.is_playing(e));
+    a.update(
+        &scene,
+        vec![AudioCommand::BusFilter {
+            bus: AudioBus::Effects,
+            filter: BusFilter::Off,
+            cutoff: 0.0,
+            resonance: 0.0,
+            seconds: 0.0,
+        }],
+        &mut clips,
+    );
+    run(&mut a, 2);
+    assert!(a.is_playing(e));
+}
+
+/// A synth with a parameter and an event; `length` makes it end by itself.
+fn synth_file(length: Option<f32>) -> Arc<Vec<u8>> {
+    let length = length.map_or(String::new(), |l| format!(", length: {l}"));
+    Arc::new(
+        format!(
+            r#"// A hum.
+Synth(
+    params: [(name: "pitch", value: 220, min: 50, max: 2000)],
+    nodes: [
+        ("hum", Osc(wave: Saw, freq: "pitch")),
+        ("hit", Envelope(decay: 0.05, sustain: 0, trigger: "hit")),
+    ],
+    output: "hum * 0.2 + hit"{length},
+)"#
+        )
+        .into_bytes(),
+    )
+}
+
+/// The synth playing from `e`'s Audio Source.
+fn synth_of(a: &Audio<MockBackend>, e: Entity) -> Option<&SynthHandle> {
+    a.sources.get(&e)?.sound.as_ref()?.synth()
+}
+
+#[test]
+fn audio_sources_play_synths_scripts_move() {
+    let (scene, e) = scene_with_source(true, true);
+    let id = scene.id(e);
+    let mut a = audio();
+    let hum = synth_file(None);
+    let mut clips = |g: &str| (g == "beep").then(|| hum.clone());
+    a.update(&scene, Vec::new(), &mut clips);
+    assert!(a.is_playing(e), "a synth plays on start like any clip");
+    run(&mut a, 10);
+    assert!(a.is_playing(e), "until it's stopped");
+    let commands = vec![
+        AudioCommand::SetParam {
+            id,
+            name: "pitch".into(),
+            value: 440.0,
+        },
+        AudioCommand::Trigger {
+            id,
+            name: "hit".into(),
+        },
+    ];
+    a.update(&scene, commands, &mut clips);
+    assert_eq!(synth_of(&a, e).and_then(|h| h.get("pitch")), Some(440.0));
+    assert!(a.take_warnings().is_empty());
+    // Mistakes are told, once.
+    for _ in 0..3 {
+        let commands = vec![
+            AudioCommand::SetParam {
+                id,
+                name: "pich".into(),
+                value: 1.0,
+            },
+            AudioCommand::Trigger {
+                id,
+                name: "boom".into(),
+            },
+        ];
+        a.update(&scene, commands, &mut clips);
+    }
+    let w = a.take_warnings();
+    assert_eq!(w.len(), 2, "{w:?}");
+    assert!(w[0].contains("no parameter \"pich\""), "{w:?}");
+    assert!(w[1].contains("no event \"boom\""), "{w:?}");
+    // A parameter set outlasts the sound: played again, it starts there.
+    a.update(&scene, vec![AudioCommand::Play(id)], &mut clips);
+    assert_eq!(synth_of(&a, e).and_then(|h| h.get("pitch")), Some(440.0));
+    // Pause, resume, stop: as a clip.
+    a.update(&scene, vec![AudioCommand::Pause(id)], &mut clips);
+    assert!(!a.is_playing(e));
+    a.update(&scene, vec![AudioCommand::Resume(id)], &mut clips);
+    assert!(a.is_playing(e));
+    a.update(&scene, vec![AudioCommand::Stop(id)], &mut clips);
+    run(&mut a, 2);
+    assert!(!a.is_playing(e), "stopped");
+    assert_eq!(a.times_in(&scene).get(&id), None);
+}
+
+#[test]
+fn synths_with_a_length_end_and_play_once() {
+    let (scene, e) = scene_with_source(true, false);
+    let mut a = audio();
+    let blip = synth_file(Some(0.1));
+    let endless = synth_file(None);
+    let mut clips = |g: &str| match g {
+        "beep" => Some(blip.clone()),
+        "hum" => Some(endless.clone()),
+        _ => None,
+    };
+    a.update(&scene, Vec::new(), &mut clips);
+    assert!(a.is_playing(e));
+    let times = a.times_in(&scene);
+    let length = times.get(&scene.id(e)).map_or(0.0, |t| t.1);
+    assert!((length - 0.1).abs() < 1e-6, "its length: {length}");
+    // 0.1 s at 8 kHz: 800 samples, 7 blocks.
+    run(&mut a, 8);
+    a.update(&scene, Vec::new(), &mut clips);
+    assert!(!a.is_playing(e), "it ended");
+    let once = |clip: &str, params: Vec<(String, f32)>| AudioCommand::OneShot {
+        clip: clip.into(),
+        from: None,
+        at: Some(Vec3::ONE),
+        volume: 1.0,
+        pitch: 1.0,
+        params,
+    };
+    a.update(
+        &scene,
+        vec![once("beep", vec![("pitch".into(), 880.0)])],
+        &mut clips,
+    );
+    assert_eq!(a.one_shots(), 1);
+    run(&mut a, 8);
+    a.update(&scene, Vec::new(), &mut clips);
+    assert_eq!(a.one_shots(), 0, "done");
+    // Without a length it would never end: refused, and told.
+    a.update(&scene, vec![once("hum", Vec::new())], &mut clips);
+    assert_eq!(a.one_shots(), 0);
+    let w = a.take_warnings();
+    assert!(w.len() == 1 && w[0].contains("no length"), "{w:?}");
+}
+
+#[test]
+fn a_synth_starts_again_when_its_file_changes() {
+    let (scene, e) = scene_with_source(true, true);
+    let id = scene.id(e);
+    let mut a = audio();
+    let mut file = synth_file(None);
+    let mut reads = 0;
+    a.update(&scene, Vec::new(), &mut |_| Some(file.clone()));
+    a.update(
+        &scene,
+        vec![AudioCommand::SetParam {
+            id,
+            name: "pitch".into(),
+            value: 330.0,
+        }],
+        &mut |_| Some(file.clone()),
+    );
+    run(&mut a, 4);
+    let before = synth_of(&a, e).map(SynthHandle::time).unwrap_or(0.0);
+    assert!(before > 0.0);
+    // The same bytes (even read again): it goes on.
+    a.update(&scene, Vec::new(), &mut |_| {
+        reads += 1;
+        Some(Arc::new(file.as_ref().clone()))
+    });
+    assert!(reads > 0);
+    assert!(synth_of(&a, e).is_some_and(|h| h.time() >= before));
+    // Changed: from the new file, with what scripts set.
+    file = Arc::new(
+        String::from_utf8_lossy(&file)
+            .replace("Saw", "Square")
+            .into_bytes(),
+    );
+    a.update(&scene, Vec::new(), &mut |_| Some(file.clone()));
+    let h = synth_of(&a, e);
+    assert!(h.is_some_and(|h| h.time() == 0.0), "started again");
+    assert_eq!(h.and_then(|h| h.get("pitch")), Some(330.0));
+    assert!(a.is_playing(e));
+    // Broken: told, and silent until it's mended.
+    let broken = Arc::new(b"Synth(nodes: [".to_vec());
+    a.update(&scene, Vec::new(), &mut |_| Some(broken.clone()));
+    assert!(!a.is_playing(e));
+    let w = a.take_warnings();
+    assert!(
+        w.len() == 1 && w[0].contains("A synth (beep) can't be read"),
+        "{w:?}"
+    );
+    a.update(&scene, Vec::new(), &mut |_| Some(broken.clone()));
+    assert!(!a.is_playing(e));
+    a.update(&scene, Vec::new(), &mut |_| Some(file.clone()));
+    assert!(a.is_playing(e), "mended: playing again");
+}
+
+#[test]
+fn streaming_sources_play_synths_too() {
+    let mut scene = Scene::default_3d("t");
+    let e = scene.spawn("Wind", None);
+    scene.insert(
+        e,
+        AudioSource {
+            clip: AudioClipRef::new("wind"),
+            play_on_start: true,
+            streaming: true,
+            ..Default::default()
+        },
+    );
+    let mut a = audio();
+    let file = synth_file(None);
+    a.update(&scene, Vec::new(), &mut |_| Some(file.clone()));
+    assert!(a.is_playing(e));
+    assert!(synth_of(&a, e).is_some());
+    assert!(a.take_warnings().is_empty());
+}
+
+#[test]
+fn synths_are_drawn_and_previewed() {
+    let blip = synth_file(Some(0.5));
+    let Ok(w) = waveform(&blip, 50) else {
+        unreachable!("read");
+    };
+    assert_eq!(w.peaks.len(), 50);
+    assert_eq!(w.seconds, 0.5);
+    assert!(w.peaks.iter().all(|p| *p > 0.1), "{:?}", w.peaks);
+    let Ok(w) = waveform(&synth_file(None), 10) else {
+        unreachable!("read");
+    };
+    assert_eq!(
+        w.seconds, SYNTH_PREVIEW_SECONDS,
+        "endless: two seconds of it"
+    );
+    assert!(waveform(b"Synth(nodes: [], output: 0)", 10).is_err());
+    // One that plays a recording finds it through the clips given.
+    let sampled = br#"Synth(nodes: [("s", Sample(clip: "beep"))], output: "s")"#;
+    assert!(waveform(sampled, 10).is_err());
+    let beeped = waveform_with(sampled, 10, &mut |g| (g == "beep").then(|| beep(0.1)));
+    assert!(beeped.is_ok_and(|w| w.peaks.iter().any(|p| *p > 0.3)));
+
+    let mut p = ClipPreview::<MockBackend>::with_settings(AudioManagerSettings {
+        backend_settings: MockBackendSettings { sample_rate: RATE },
+        ..Default::default()
+    });
+    assert_eq!(p.play(&synth_file(None)), Ok(()));
+    if let Some(b) = p.backend_mut() {
+        for _ in 0..200 {
+            b.on_start_processing();
+            b.process();
+        }
+    }
+    // 200 blocks of 128 at 8 kHz: 3.2 s, going round its two seconds.
+    assert!(
+        p.position().is_some_and(|s| (s - 1.2).abs() < 0.05),
+        "{:?}",
+        p.position()
+    );
+    p.stop();
+    assert_eq!(p.position(), None);
+}

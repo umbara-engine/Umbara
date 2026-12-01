@@ -1,0 +1,10 @@
+// A siren rising and falling; `speed` is how many times a second.
+Synth(
+    params: [(name: "speed", value: 0.5, min: 0.05, max: 4, smooth: 0.3)],
+    nodes: [
+        ("lfo", Osc(wave: Triangle, freq: "speed")),
+        ("tone", Osc(wave: Saw, freq: "750 + lfo * 350")),
+        ("horn", Filter(input: "tone", mode: BandPass, cutoff: "1100 + lfo * 400", resonance: 0.4)),
+    ],
+    output: "horn * 0.6",
+)

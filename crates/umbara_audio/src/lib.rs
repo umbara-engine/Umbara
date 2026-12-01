@@ -1,0 +1,1265 @@
+//! Umbara's audio: a scene's Audio Sources played with [kira](https://docs.rs/kira), heard
+//! from its Audio Listener.
+//!
+//! The host runs [`Audio::update`] once a frame, after scripts: it plays what starts (sources
+//! that play on start, and what scripts asked for with [`AudioCommand`]s), follows sources and
+//! the listener as they move, applies their volume, pitch and looping, and stops what is gone.
+//! [`Audio::playing_in`] tells scripts what still plays. Without a sound device everything is
+//! silent and [`Audio::error`] says why.
+//!
+//! A clip is a recording (WAV, Ogg, MP3, FLAC…) or a [`synth`] (`.usynth`): a sound made as
+//! it plays, whose parameters scripts move ([`AudioCommand::SetParam`]) and whose events they
+//! fire ([`AudioCommand::Trigger`]). A synth whose file changes while it plays starts again
+//! from the new one.
+
+use std::collections::{HashMap, HashSet};
+use std::io::Cursor;
+use std::sync::Arc;
+
+use glam::{Quat, Vec3};
+use kira::backend::Backend;
+use kira::effect::filter::{FilterBuilder, FilterHandle, FilterMode};
+use kira::effect::reverb::{ReverbBuilder, ReverbHandle};
+use kira::listener::ListenerHandle;
+#[cfg(not(target_arch = "wasm32"))]
+use kira::sound::FromFileError;
+use kira::sound::PlaybackState;
+use kira::sound::static_sound::{StaticSoundData, StaticSoundHandle};
+#[cfg(not(target_arch = "wasm32"))]
+use kira::sound::streaming::{StreamingSoundData, StreamingSoundHandle};
+use kira::track::{SpatialTrackBuilder, SpatialTrackHandle, TrackBuilder, TrackHandle};
+use kira::{AudioManager, AudioManagerSettings, Decibels, Easing, Mix, Tween};
+use umbara_scene::audio::{AudioCommand, BusFilter};
+use umbara_scene::components::{AudioBus, AudioListener, AudioSource, EntityId};
+use umbara_scene::{Entity, Scene};
+
+use synth::{Program, SynthData, SynthHandle};
+
+pub mod synth;
+
+pub use kira::backend::DefaultBackend;
+pub use kira::backend::mock::MockBackend;
+
+/// Where clips come from: a clip's file bytes by GUID.
+pub type ClipSource<'a> = dyn FnMut(&str) -> Option<Arc<Vec<u8>>> + 'a;
+
+/// A linear volume (0 to 1) in decibels, as kira takes it.
+fn decibels(v: f32) -> Decibels {
+    if v <= 0.001 {
+        Decibels::SILENCE
+    } else {
+        Decibels((20.0 * v.log10()).max(Decibels::SILENCE.0))
+    }
+}
+
+fn mint(v: Vec3) -> mint::Vector3<f32> {
+    mint::Vector3 {
+        x: v.x,
+        y: v.y,
+        z: v.z,
+    }
+}
+
+fn mint_q(q: Quat) -> mint::Quaternion<f32> {
+    mint::Quaternion {
+        v: mint(Vec3::new(q.x, q.y, q.z)),
+        s: q.w,
+    }
+}
+
+const NOW: Tween = Tween {
+    start_time: kira::StartTime::Immediate,
+    duration: std::time::Duration::ZERO,
+    easing: Easing::Linear,
+};
+
+/// A change over `seconds`.
+fn over(seconds: f32) -> Tween {
+    Tween {
+        start_time: kira::StartTime::Immediate,
+        duration: std::time::Duration::from_secs_f32(seconds.max(0.0)),
+        easing: Easing::Linear,
+    }
+}
+
+/// A clip's bytes, shared, as a stream reads them.
+#[cfg(not(target_arch = "wasm32"))]
+struct Bytes(Arc<Vec<u8>>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl AsRef<[u8]> for Bytes {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
+/// A sound playing: decoded beforehand, or as it plays (not in the browser, which has no
+/// threads to decode in: there every sound is decoded beforehand).
+enum Playing {
+    Static(StaticSoundHandle),
+    #[cfg(not(target_arch = "wasm32"))]
+    Stream(StreamingSoundHandle<FromFileError>),
+    Synth(SynthHandle),
+}
+
+impl Playing {
+    fn state(&self) -> PlaybackState {
+        match self {
+            Playing::Static(h) => h.state(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Playing::Stream(h) => h.state(),
+            Playing::Synth(h) if h.finished() => PlaybackState::Stopped,
+            Playing::Synth(h) if h.stopping() => PlaybackState::Stopping,
+            Playing::Synth(h) if h.is_paused() => PlaybackState::Paused,
+            Playing::Synth(_) => PlaybackState::Playing,
+        }
+    }
+
+    fn stop(&mut self) {
+        self.stop_over(NOW);
+    }
+
+    fn stop_over(&mut self, tween: Tween) {
+        match self {
+            Playing::Static(h) => h.stop(tween),
+            #[cfg(not(target_arch = "wasm32"))]
+            Playing::Stream(h) => h.stop(tween),
+            Playing::Synth(h) => h.stop(tween.duration.as_secs_f32()),
+        }
+    }
+
+    fn volume_over(&mut self, v: f32, tween: Tween) {
+        match self {
+            Playing::Static(h) => h.set_volume(decibels(v), tween),
+            #[cfg(not(target_arch = "wasm32"))]
+            Playing::Stream(h) => h.set_volume(decibels(v), tween),
+            Playing::Synth(h) => h.set_volume(v, tween.duration.as_secs_f32()),
+        }
+    }
+
+    fn position(&self) -> f64 {
+        match self {
+            Playing::Static(h) => h.position(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Playing::Stream(h) => h.position(),
+            Playing::Synth(h) => h.time(),
+        }
+    }
+
+    fn seek_to(&mut self, seconds: f64) {
+        match self {
+            Playing::Static(h) => h.seek_to(seconds),
+            #[cfg(not(target_arch = "wasm32"))]
+            Playing::Stream(h) => h.seek_to(seconds),
+            // A synth is made as it plays: there's nowhere to jump to.
+            Playing::Synth(_) => {}
+        }
+    }
+
+    fn pause(&mut self, pause: bool) {
+        match (self, pause) {
+            (Playing::Static(h), true) => h.pause(NOW),
+            (Playing::Static(h), false) => h.resume(NOW),
+            #[cfg(not(target_arch = "wasm32"))]
+            (Playing::Stream(h), true) => h.pause(NOW),
+            #[cfg(not(target_arch = "wasm32"))]
+            (Playing::Stream(h), false) => h.resume(NOW),
+            (Playing::Synth(h), pause) => h.pause(pause),
+        }
+    }
+
+    /// The synth it plays, if it's one.
+    fn synth(&self) -> Option<&SynthHandle> {
+        match self {
+            Playing::Synth(h) => Some(h),
+            _ => None,
+        }
+    }
+
+    fn apply(&mut self, a: &Applied, fade: f32, looping_changed: bool) {
+        match self {
+            Playing::Static(h) => {
+                h.set_volume(decibels(a.volume * fade), NOW);
+                h.set_playback_rate(f64::from(a.pitch), NOW);
+                if looping_changed {
+                    if a.looping {
+                        h.set_loop_region(..);
+                    } else {
+                        h.set_loop_region(None);
+                    }
+                }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Playing::Stream(h) => {
+                h.set_volume(decibels(a.volume * fade), NOW);
+                h.set_playback_rate(f64::from(a.pitch), NOW);
+                if looping_changed {
+                    if a.looping {
+                        h.set_loop_region(..);
+                    } else {
+                        h.set_loop_region(None);
+                    }
+                }
+            }
+            Playing::Synth(h) => {
+                h.set_volume(a.volume * fade, 0.0);
+                h.set_pitch(a.pitch);
+                h.set_looping(a.looping);
+            }
+        }
+    }
+}
+
+/// A clip, ready to play: a recording, decoded, or a synth, read and checked.
+#[derive(Clone)]
+enum Clip {
+    Recorded(Box<StaticSoundData>),
+    /// With the file's bytes it was read from: other bytes, a changed file.
+    Synth(Arc<Program>, Arc<Vec<u8>>),
+}
+
+impl Clip {
+    /// Its length in seconds (0: a synth that plays until it's stopped).
+    fn length(&self) -> f64 {
+        match self {
+            Clip::Recorded(d) => d.duration().as_secs_f64(),
+            Clip::Synth(p, _) => p.length().map_or(0.0, f64::from),
+        }
+    }
+}
+
+/// A synth to play as `a` says, with its parameters set first.
+fn synth_data(program: Arc<Program>, a: &Applied, params: &[(String, f32)]) -> SynthData {
+    params.iter().fold(
+        SynthData::new(program)
+            .volume(a.volume)
+            .pitch(a.pitch)
+            .looping(a.looping),
+        |d, (name, v)| d.with(name, *v),
+    )
+}
+
+/// A recording's samples, one channel, for a synth to play.
+fn mono(d: &StaticSoundData) -> synth::Samples {
+    (
+        d.frames.iter().map(|f| (f.left + f.right) * 0.5).collect(),
+        d.sample_rate,
+    )
+}
+
+/// What a source was set to last, to change only what changed.
+#[derive(Clone, PartialEq)]
+struct Applied {
+    volume: f32,
+    pitch: f32,
+    looping: bool,
+    spatial: bool,
+    distances: (f32, f32),
+    streaming: bool,
+    bus: AudioBus,
+}
+
+impl Applied {
+    fn of(s: &AudioSource) -> Applied {
+        Applied {
+            volume: if s.mute {
+                0.0
+            } else {
+                s.volume.clamp(0.0, 1.0)
+            },
+            pitch: s.pitch.clamp(0.05, 8.0),
+            looping: s.looping,
+            spatial: s.spatial,
+            distances: distances(s),
+            streaming: s.streaming,
+            bus: s.bus,
+        }
+    }
+}
+
+fn distances(s: &AudioSource) -> (f32, f32) {
+    let min = s.min_distance.max(0.01);
+    (min, s.max_distance.max(min + 0.01))
+}
+
+/// An Audio Source the engine follows.
+struct Source {
+    clip: String,
+    /// Spatial sources play on a track of their own, placed where the entity is.
+    track: Option<SpatialTrackHandle>,
+    sound: Option<Playing>,
+    applied: Applied,
+    /// A fade's share of its volume (1 without one).
+    fade: f32,
+    /// How long its clip is, in seconds (0 until it plays).
+    length: f64,
+    /// Its synth's parameters as scripts last set them: what it starts with when it plays.
+    params: Vec<(String, f32)>,
+    /// The synth file it plays, as it was read (to start again when it changes).
+    synth: Option<Arc<Vec<u8>>>,
+    /// Its synth's file broke while it played: it plays again once it's mended.
+    waiting: bool,
+}
+
+/// A part of the mix (music, effects…), with its effects: off until scripts turn them on.
+struct Bus {
+    track: TrackHandle,
+    low_pass: FilterHandle,
+    high_pass: FilterHandle,
+    reverb: ReverbHandle,
+}
+
+/// A sound playing once, over the rest, with its own track when placed.
+type OneShot = (Option<SpatialTrackHandle>, Playing);
+
+/// A scene's sound.
+pub struct Audio<B: Backend = DefaultBackend> {
+    manager: Option<AudioManager<B>>,
+    /// Every sound of the game goes through it: pausing it pauses them all.
+    group: Option<TrackHandle>,
+    /// The mix's parts, under the group: each source plays on its bus.
+    buses: HashMap<AudioBus, Bus>,
+    /// Time stands still: the buses that follow time are paused.
+    frozen: bool,
+    listener: Option<ListenerHandle>,
+    sources: HashMap<Entity, Source>,
+    one_shots: Vec<OneShot>,
+    /// Decoded clips and read synths by GUID (`None`: it couldn't be read).
+    clips: HashMap<String, Option<Clip>>,
+    error: Option<String>,
+    /// Problems to show once each (a clip that can't be read…).
+    warnings: Vec<String>,
+    /// Those told already.
+    told: HashSet<String>,
+    paused: bool,
+}
+
+impl Audio<DefaultBackend> {
+    /// Audio on the system's sound device (silent without one).
+    pub fn new() -> Self {
+        Self::with_settings(AudioManagerSettings::default())
+    }
+}
+
+impl Default for Audio<DefaultBackend> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<B: Backend> Audio<B>
+where
+    B::Error: std::fmt::Debug,
+{
+    pub fn with_settings(mut settings: AudioManagerSettings<B>) -> Self {
+        // A track per spatial source: room for busy scenes.
+        settings.capacities.sub_track_capacity = 1024;
+        let mut audio = Audio {
+            manager: None,
+            group: None,
+            buses: HashMap::new(),
+            frozen: false,
+            listener: None,
+            sources: HashMap::new(),
+            one_shots: Vec::new(),
+            clips: HashMap::new(),
+            error: None,
+            warnings: Vec::new(),
+            told: HashSet::new(),
+            paused: false,
+        };
+        match AudioManager::<B>::new(settings) {
+            Ok(mut m) => {
+                audio.group = m
+                    .add_sub_track(TrackBuilder::new().sound_capacity(1024))
+                    .ok();
+                if let Some(g) = audio.group.as_mut() {
+                    for bus in AudioBus::ALL {
+                        // Its effects, all the way dry (as if they weren't there) at first.
+                        let mut b = TrackBuilder::new().sound_capacity(1024);
+                        let low_pass = b.add_effect(
+                            FilterBuilder::new()
+                                .mode(FilterMode::LowPass)
+                                .cutoff(20_000.0)
+                                .mix(Mix::DRY),
+                        );
+                        let high_pass = b.add_effect(
+                            FilterBuilder::new()
+                                .mode(FilterMode::HighPass)
+                                .cutoff(10.0)
+                                .mix(Mix::DRY),
+                        );
+                        let reverb = b.add_effect(ReverbBuilder::new().mix(Mix::DRY));
+                        if let Ok(track) = g.add_sub_track(b) {
+                            audio.buses.insert(
+                                bus,
+                                Bus {
+                                    track,
+                                    low_pass,
+                                    high_pass,
+                                    reverb,
+                                },
+                            );
+                        }
+                    }
+                }
+                audio.listener = m
+                    .add_listener(mint(Vec3::ZERO), mint_q(Quat::IDENTITY))
+                    .ok();
+                audio.manager = Some(m);
+            }
+            Err(e) => audio.error = Some(format!("No sound: {e:?}")),
+        }
+        audio
+    }
+
+    /// Why there is no sound, if there isn't.
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    /// Problems since this was last asked (clips that couldn't be read), once each.
+    pub fn take_warnings(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.warnings)
+    }
+
+    /// The backend, for tests driving the mock one.
+    pub fn backend_mut(&mut self) -> Option<&mut B> {
+        self.manager.as_mut().map(AudioManager::backend_mut)
+    }
+
+    /// A problem, told once.
+    fn warn(&mut self, w: String) {
+        if self.told.insert(w.clone()) {
+            self.warnings.push(w);
+        }
+    }
+
+    /// The clip `guid`, decoded or read (once).
+    fn clip(&mut self, guid: &str, source: &mut ClipSource) -> Option<Clip> {
+        if guid.is_empty() {
+            return None;
+        }
+        if let Some(c) = self.clips.get(guid) {
+            return c.clone();
+        }
+        // Nothing yet while it's read: a synth that plays itself finds nothing.
+        self.clips.insert(guid.to_owned(), None);
+        let clip = source(guid).and_then(|bytes| self.read_clip(guid, bytes, source));
+        self.clips.insert(guid.to_owned(), clip.clone());
+        clip
+    }
+
+    fn read_clip(
+        &mut self,
+        guid: &str,
+        bytes: Arc<Vec<u8>>,
+        source: &mut ClipSource,
+    ) -> Option<Clip> {
+        if synth::is_synth(&bytes) {
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            let mut samples = |g: &str| match self.clip(g, source) {
+                Some(Clip::Recorded(d)) => Some(mono(&d)),
+                _ => None,
+            };
+            return match Program::parse(&text, &mut samples) {
+                Ok(p) => Some(Clip::Synth(Arc::new(p), bytes)),
+                Err(e) => {
+                    self.warn(format!("A synth ({guid}) can't be read: {e}"));
+                    None
+                }
+            };
+        }
+        match StaticSoundData::from_cursor(Cursor::new(bytes.as_ref().clone())) {
+            Ok(d) => Some(Clip::Recorded(Box::new(d))),
+            Err(e) => {
+                self.warn(format!("An audio clip ({guid}) can't be read: {e}"));
+                None
+            }
+        }
+    }
+
+    /// A clip's sound as `s` plays it.
+    fn sound(data: StaticSoundData, s: &Applied) -> StaticSoundData {
+        let data = data
+            .volume(decibels(s.volume))
+            .playback_rate(f64::from(s.pitch));
+        if s.looping {
+            data.loop_region(..)
+        } else {
+            data
+        }
+    }
+
+    /// One frame: plays, follows and stops the scene's sources (see the crate's docs).
+    pub fn update(&mut self, scene: &Scene, commands: Vec<AudioCommand>, clips: &mut ClipSource) {
+        if self.manager.is_none() {
+            return;
+        }
+        // The listener: the first enabled one.
+        let listener = scene
+            .active_with::<AudioListener>()
+            .into_iter()
+            .find(|&e| scene.get::<AudioListener>(e).is_some_and(|l| l.enabled));
+        if let (Some(e), Some(l)) = (listener, self.listener.as_mut()) {
+            let (_, r, p) = scene.global_matrix(e).to_scale_rotation_translation();
+            l.set_position(mint(p), NOW);
+            l.set_orientation(mint_q(r), NOW);
+        }
+        // Sources: new ones, changed ones, and those gone.
+        let mut seen: HashSet<Entity> = HashSet::new();
+        for e in scene.active_with::<AudioSource>() {
+            let Some(s) = scene.get::<AudioSource>(e) else {
+                continue;
+            };
+            if !s.enabled {
+                continue;
+            }
+            seen.insert(e);
+            let at = scene.global_matrix(e).transform_point3(Vec3::ZERO);
+            let applied = Applied::of(&s);
+            let fresh = !self.sources.contains_key(&e);
+            let remake = self.sources.get(&e).is_some_and(|x| {
+                x.clip != s.clip.0
+                    || x.applied.spatial != applied.spatial
+                    || x.applied.distances != applied.distances
+                    || x.applied.streaming != applied.streaming
+                    || x.applied.bus != applied.bus
+            });
+            if remake {
+                self.stop_source(e);
+            }
+            if fresh || remake {
+                let track = if applied.spatial {
+                    self.spatial_track(at, applied.distances, applied.bus)
+                } else {
+                    None
+                };
+                self.sources.insert(
+                    e,
+                    Source {
+                        clip: s.clip.0.clone(),
+                        track,
+                        sound: None,
+                        applied: applied.clone(),
+                        fade: 1.0,
+                        length: 0.0,
+                        // A script's settings outlast a change of clip.
+                        params: self
+                            .sources
+                            .get(&e)
+                            .map(|s| s.params.clone())
+                            .unwrap_or_default(),
+                        synth: None,
+                        waiting: false,
+                    },
+                );
+                // Play on start: when the source first appears (not when its clip changes).
+                if fresh && s.play_on_start {
+                    self.play(e, clips);
+                }
+            }
+            let Some(src) = self.sources.get_mut(&e) else {
+                continue;
+            };
+            if let Some(t) = src.track.as_mut() {
+                t.set_position(mint(at), NOW);
+            }
+            if src.applied != applied {
+                let looping_changed = src.applied.looping != applied.looping;
+                if let Some(h) = src.sound.as_mut() {
+                    h.apply(&applied, src.fade, looping_changed);
+                }
+                src.applied = applied;
+            }
+        }
+        let gone: Vec<Entity> = self
+            .sources
+            .keys()
+            .filter(|e| !seen.contains(e))
+            .copied()
+            .collect();
+        for e in gone {
+            self.stop_source(e);
+            self.sources.remove(&e);
+        }
+        self.reload_synths(clips);
+        for c in commands {
+            self.run(scene, c, clips);
+        }
+        self.one_shots
+            .retain(|(_, h)| h.state() != PlaybackState::Stopped);
+    }
+
+    /// Synths whose file changed: read again, and those playing started again from it.
+    fn reload_synths(&mut self, clips: &mut ClipSource) {
+        let mut changed = Vec::new();
+        for (&e, s) in &self.sources {
+            let Some(was) = &s.synth else {
+                continue;
+            };
+            if let Some(now) = clips(&s.clip)
+                && !Arc::ptr_eq(&now, was)
+                && now.as_slice() != was.as_slice()
+            {
+                changed.push((e, s.clip.clone(), now));
+            }
+        }
+        for (e, clip, now) in changed {
+            self.clips.remove(&clip);
+            // Playing, or waiting for its file to be mended.
+            let playing = self.is_playing(e) || self.sources.get(&e).is_some_and(|s| s.waiting);
+            self.stop_source(e);
+            if let Some(s) = self.sources.get_mut(&e) {
+                // Watched still: a broken file mended plays again.
+                s.synth = Some(now);
+            }
+            if playing {
+                self.play(e, clips);
+                let failed = !self.is_playing(e);
+                if let Some(s) = self.sources.get_mut(&e) {
+                    s.waiting = failed;
+                }
+            }
+        }
+    }
+
+    fn spatial_track(
+        &mut self,
+        at: Vec3,
+        (min, max): (f32, f32),
+        bus: AudioBus,
+    ) -> Option<SpatialTrackHandle> {
+        let listener = self.listener.as_ref()?.id();
+        let group = match self.buses.get_mut(&bus) {
+            Some(b) => &mut b.track,
+            None => self.group.as_mut()?,
+        };
+        group
+            .add_spatial_sub_track(
+                listener,
+                mint(at),
+                SpatialTrackBuilder::new()
+                    .distances((min, max))
+                    .persist_until_sounds_finish(true),
+            )
+            .ok()
+    }
+
+    /// The track a bus's sounds play on.
+    fn bus_track(&mut self, bus: AudioBus) -> Option<&mut TrackHandle> {
+        match self.buses.contains_key(&bus) {
+            true => self.buses.get_mut(&bus).map(|b| &mut b.track),
+            false => self.group.as_mut(),
+        }
+    }
+
+    /// Plays `e`'s source from the start (stopping what it played).
+    fn play(&mut self, e: Entity, clips: &mut ClipSource) {
+        self.play_from(e, clips, 0.0);
+    }
+
+    /// Plays `e`'s source from the start, rising from silence over `fade_in` seconds.
+    fn play_from(&mut self, e: Entity, clips: &mut ClipSource, fade_in_seconds: f32) {
+        let Some((clip, applied)) = self
+            .sources
+            .get(&e)
+            .map(|s| (s.clip.clone(), s.applied.clone()))
+        else {
+            return;
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        if applied.streaming {
+            // Decoded as it plays, from the file's bytes.
+            let Some(bytes) = (!clip.is_empty()).then(|| clips(&clip)).flatten() else {
+                return;
+            };
+            // A synth is made as it plays anyway.
+            if synth::is_synth(&bytes) {
+                return self.play_clip(e, &clip, &applied, clips, fade_in_seconds);
+            }
+            let data = match StreamingSoundData::from_cursor(Cursor::new(Bytes(bytes))) {
+                Ok(d) => d,
+                Err(e) => {
+                    self.warn(format!("An audio clip ({clip}) can't be read: {e}"));
+                    return;
+                }
+            };
+            let fade = self.sources.get(&e).map_or(1.0, |s| s.fade);
+            let fade_in = (fade_in_seconds > 0.0).then(|| over(fade_in_seconds));
+            let length = data.duration().as_secs_f64();
+            let data = data
+                .volume(decibels(applied.volume * fade))
+                .playback_rate(f64::from(applied.pitch))
+                .fade_in_tween(fade_in);
+            let data = if applied.looping {
+                data.loop_region(..)
+            } else {
+                data
+            };
+            let Some(mut src) = self.sources.remove(&e) else {
+                return;
+            };
+            if let Some(h) = src.sound.as_mut() {
+                h.stop();
+            }
+            src.sound = match src.track.as_mut() {
+                Some(t) => t.play(data).ok(),
+                None => self.bus_track(applied.bus).and_then(|g| g.play(data).ok()),
+            }
+            .map(Playing::Stream);
+            src.length = length;
+            self.sources.insert(e, src);
+            return;
+        }
+        self.play_clip(e, &clip, &applied, clips, fade_in_seconds);
+    }
+
+    /// Plays `e`'s source's clip (decoded beforehand) or synth.
+    fn play_clip(
+        &mut self,
+        e: Entity,
+        clip: &str,
+        applied: &Applied,
+        clips: &mut ClipSource,
+        fade_in: f32,
+    ) {
+        let Some(data) = self.clip(clip, clips) else {
+            return;
+        };
+        let Some(mut src) = self.sources.remove(&e) else {
+            return;
+        };
+        let mut a = applied.clone();
+        a.volume *= src.fade;
+        src.length = data.length();
+        if let Some(h) = src.sound.as_mut() {
+            h.stop();
+        }
+        src.sound = match data {
+            Clip::Recorded(data) => {
+                src.synth = None;
+                let sound =
+                    Self::sound(*data, &a).fade_in_tween((fade_in > 0.0).then(|| over(fade_in)));
+                match src.track.as_mut() {
+                    Some(t) => t.play(sound).ok(),
+                    None => self.bus_track(applied.bus).and_then(|g| g.play(sound).ok()),
+                }
+                .map(Playing::Static)
+            }
+            Clip::Synth(program, bytes) => {
+                src.synth = Some(bytes);
+                let data = synth_data(program, &a, &src.params).fade_in(fade_in);
+                match src.track.as_mut() {
+                    Some(t) => t.play(data).ok(),
+                    None => self.bus_track(applied.bus).and_then(|g| g.play(data).ok()),
+                }
+                .map(Playing::Synth)
+            }
+        };
+        self.sources.insert(e, src);
+    }
+
+    fn stop_source(&mut self, e: Entity) {
+        if let Some(s) = self.sources.get_mut(&e) {
+            s.waiting = false;
+            if let Some(h) = s.sound.as_mut() {
+                h.stop();
+            }
+        }
+    }
+
+    fn run(&mut self, scene: &Scene, c: AudioCommand, clips: &mut ClipSource) {
+        let entity = |id: &EntityId| scene.entity(*id);
+        match c {
+            AudioCommand::Play(id) => {
+                if let Some(e) = entity(&id) {
+                    self.play(e, clips);
+                }
+            }
+            AudioCommand::Stop(id) => {
+                if let Some(e) = entity(&id) {
+                    self.stop_source(e);
+                }
+            }
+            AudioCommand::FadeIn(id, seconds) => {
+                if let Some(e) = entity(&id) {
+                    if let Some(s) = self.sources.get_mut(&e) {
+                        s.fade = 1.0;
+                    }
+                    self.play_from(e, clips, seconds);
+                }
+            }
+            AudioCommand::Fade {
+                id,
+                to,
+                seconds,
+                stop,
+            } => {
+                let Some(s) = entity(&id).and_then(|e| self.sources.get_mut(&e)) else {
+                    return;
+                };
+                let volume = s.applied.volume;
+                if let Some(h) = s.sound.as_mut() {
+                    if stop {
+                        h.stop_over(over(seconds));
+                    } else {
+                        h.volume_over(volume * to.max(0.0), over(seconds));
+                    }
+                }
+                // Stopped by a fade: the next play is at its volume again.
+                s.fade = if stop { 1.0 } else { to.max(0.0) };
+            }
+            AudioCommand::Bus {
+                bus,
+                volume,
+                seconds,
+            } => {
+                if let Some(b) = self.buses.get_mut(&bus) {
+                    b.track
+                        .set_volume(decibels(volume.clamp(0.0, 1.0)), over(seconds));
+                }
+            }
+            AudioCommand::BusFilter {
+                bus,
+                filter,
+                cutoff,
+                resonance,
+                seconds,
+            } => {
+                if let Some(b) = self.buses.get_mut(&bus) {
+                    let t = over(seconds);
+                    let cutoff = f64::from(cutoff.clamp(10.0, 20_000.0));
+                    let resonance = f64::from(resonance.clamp(0.0, 1.0));
+                    let (on, off) = match filter {
+                        BusFilter::Off => {
+                            b.low_pass.set_mix(Mix::DRY, t);
+                            b.high_pass.set_mix(Mix::DRY, t);
+                            return;
+                        }
+                        BusFilter::LowPass => (&mut b.low_pass, &mut b.high_pass),
+                        BusFilter::HighPass => (&mut b.high_pass, &mut b.low_pass),
+                    };
+                    on.set_cutoff(cutoff, t);
+                    on.set_resonance(resonance, t);
+                    on.set_mix(Mix::WET, t);
+                    off.set_mix(Mix::DRY, t);
+                }
+            }
+            AudioCommand::BusReverb {
+                bus,
+                mix,
+                room,
+                damping,
+                seconds,
+            } => {
+                if let Some(b) = self.buses.get_mut(&bus) {
+                    let t = over(seconds);
+                    b.reverb.set_mix(Mix(mix.clamp(0.0, 1.0)), t);
+                    b.reverb.set_feedback(f64::from(room.clamp(0.0, 0.98)), t);
+                    b.reverb.set_damping(f64::from(damping.clamp(0.0, 1.0)), t);
+                }
+            }
+            AudioCommand::Seek(id, seconds) => {
+                if let Some(h) = entity(&id)
+                    .and_then(|e| self.sources.get_mut(&e))
+                    .and_then(|s| s.sound.as_mut())
+                {
+                    h.seek_to(f64::from(seconds.max(0.0)));
+                }
+            }
+            AudioCommand::Pause(id) | AudioCommand::Resume(id) => {
+                let pause = matches!(c, AudioCommand::Pause(_));
+                if let Some(h) = entity(&id)
+                    .and_then(|e| self.sources.get_mut(&e))
+                    .and_then(|s| s.sound.as_mut())
+                {
+                    h.pause(pause);
+                }
+            }
+            AudioCommand::SetParam { id, name, value } => {
+                let Some(s) = entity(&id).and_then(|e| self.sources.get_mut(&e)) else {
+                    return;
+                };
+                match s.params.iter_mut().find(|(n, _)| *n == name) {
+                    Some((_, v)) => *v = value,
+                    None => s.params.push((name.clone(), value)),
+                }
+                let known = match s.sound.as_ref().and_then(Playing::synth) {
+                    Some(h) => h.set(&name, value),
+                    None => match self.clips.get(&s.clip) {
+                        Some(Some(Clip::Synth(p, _))) => p.param(&name).is_some(),
+                        _ => true,
+                    },
+                };
+                if !known {
+                    let clip = s.clip.clone();
+                    self.warn(format!("The synth {clip} has no parameter \"{name}\""));
+                }
+            }
+            AudioCommand::Trigger { id, name } => {
+                let Some(s) = entity(&id).and_then(|e| self.sources.get(&e)) else {
+                    return;
+                };
+                if let Some(h) = s.sound.as_ref().and_then(Playing::synth)
+                    && !h.finished()
+                    && !h.trigger(&name)
+                {
+                    let clip = s.clip.clone();
+                    self.warn(format!("The synth {clip} has no event \"{name}\""));
+                }
+            }
+            AudioCommand::OneShot {
+                clip,
+                from,
+                at,
+                volume,
+                pitch,
+                params,
+            } => {
+                let source = from
+                    .and_then(|id| entity(&id))
+                    .and_then(|e| scene.get::<AudioSource>(e).map(|s| (e, s)));
+                let mut applied = source.as_ref().map_or(
+                    Applied {
+                        volume: 1.0,
+                        pitch: 1.0,
+                        looping: false,
+                        spatial: at.is_some(),
+                        distances: (1.0, 50.0),
+                        streaming: false,
+                        bus: AudioBus::Effects,
+                    },
+                    |(_, s)| Applied::of(s),
+                );
+                applied.looping = false;
+                applied.volume *= volume.clamp(0.0, 1.0);
+                applied.pitch *= pitch.clamp(0.05, 8.0);
+                let place = at.or_else(|| {
+                    source
+                        .as_ref()
+                        .filter(|(_, s)| s.spatial)
+                        .map(|(e, _)| scene.global_matrix(*e).transform_point3(Vec3::ZERO))
+                });
+                let Some(data) = self.clip(&clip, clips) else {
+                    return;
+                };
+                if let Clip::Synth(p, _) = &data
+                    && p.length().is_none()
+                {
+                    // Played once, it would never end.
+                    self.warn(format!(
+                        "The synth {clip} has no length: it can only play from an Audio Source"
+                    ));
+                    return;
+                }
+                let mut track =
+                    place.and_then(|p| self.spatial_track(p, applied.distances, applied.bus));
+                let handle = match data {
+                    Clip::Recorded(data) => {
+                        let sound = Self::sound(*data, &applied);
+                        match track.as_mut() {
+                            Some(t) => t.play(sound).ok(),
+                            None => self.bus_track(applied.bus).and_then(|g| g.play(sound).ok()),
+                        }
+                        .map(Playing::Static)
+                    }
+                    Clip::Synth(program, _) => {
+                        let sound = synth_data(program, &applied, &params);
+                        match track.as_mut() {
+                            Some(t) => t.play(sound).ok(),
+                            None => self.bus_track(applied.bus).and_then(|g| g.play(sound).ok()),
+                        }
+                        .map(Playing::Synth)
+                    }
+                };
+                if let Some(h) = handle {
+                    self.one_shots.push((track, h));
+                }
+            }
+        }
+    }
+
+    /// Whether `e`'s source plays now (paused or stopped: no).
+    pub fn is_playing(&self, e: Entity) -> bool {
+        self.sources
+            .get(&e)
+            .and_then(|s| s.sound.as_ref())
+            .is_some_and(|h| {
+                matches!(
+                    h.state(),
+                    PlaybackState::Playing
+                        | PlaybackState::Resuming
+                        | PlaybackState::WaitingToResume
+                )
+            })
+    }
+
+    /// The entities whose source plays now, by id: what scripts read as `is_playing`.
+    pub fn playing_in(&self, scene: &Scene) -> HashSet<EntityId> {
+        self.sources
+            .keys()
+            .filter(|&&e| self.is_playing(e))
+            .map(|&e| scene.id(e))
+            .collect()
+    }
+
+    /// Where `e`'s source is in its clip, in seconds (for tests).
+    #[cfg(test)]
+    fn position(&self, e: Entity) -> Option<f64> {
+        Some(self.sources.get(&e)?.sound.as_ref()?.position())
+    }
+
+    /// Where each playing (or paused) source is in its clip, and how long the clip is, in
+    /// seconds, by id: what scripts read as `time` and `length`.
+    pub fn times_in(&self, scene: &Scene) -> HashMap<EntityId, (f64, f64)> {
+        self.sources
+            .iter()
+            .filter_map(|(&e, s)| {
+                let h = s.sound.as_ref()?;
+                (!matches!(h.state(), PlaybackState::Stopped))
+                    .then(|| (scene.id(e), (h.position(), s.length)))
+            })
+            .collect()
+    }
+
+    /// One-shot sounds still playing.
+    pub fn one_shots(&self) -> usize {
+        self.one_shots.len()
+    }
+
+    /// Pauses every sound (the editor's pause) or lets them go on.
+    pub fn set_paused(&mut self, paused: bool) {
+        if paused == self.paused {
+            return;
+        }
+        self.paused = paused;
+        if let Some(g) = self.group.as_mut() {
+            if paused {
+                g.pause(NOW);
+            } else {
+                g.resume(NOW);
+            }
+        }
+    }
+
+    /// Time's scale: while it's 0 (a pause menu) the buses that follow time (effects,
+    /// voices) are paused; music and the interface go on.
+    pub fn set_time_scale(&mut self, scale: f32) {
+        let frozen = scale <= 0.0;
+        if frozen == self.frozen {
+            return;
+        }
+        self.frozen = frozen;
+        for (bus, b) in &mut self.buses {
+            if bus.follows_time() {
+                if frozen {
+                    b.track.pause(NOW);
+                } else {
+                    b.track.resume(NOW);
+                }
+            }
+        }
+    }
+
+    /// Whether time standing still paused the buses that follow it.
+    pub fn frozen(&self) -> bool {
+        self.frozen
+    }
+
+    /// The game's overall volume, 0 to 1.
+    pub fn set_volume(&mut self, v: f32) {
+        if let Some(g) = self.group.as_mut() {
+            g.set_volume(decibels(v.clamp(0.0, 1.0)), NOW);
+        }
+    }
+
+    /// Stops every sound and forgets the scene's sources: for another scene.
+    pub fn reset(&mut self) {
+        for s in self.sources.values_mut() {
+            if let Some(h) = s.sound.as_mut() {
+                h.stop();
+            }
+        }
+        for (_, h) in &mut self.one_shots {
+            h.stop();
+        }
+        self.sources.clear();
+        self.one_shots.clear();
+    }
+}
+
+/// A clip's shape for drawing: its loudest sample in each of a number of equal slices.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Waveform {
+    /// 0 to 1, one per slice.
+    pub peaks: Vec<f32>,
+    pub seconds: f64,
+    pub sample_rate: u32,
+}
+
+/// How long a synth that plays until it's stopped is drawn, and goes round in a preview, in
+/// seconds.
+pub const SYNTH_PREVIEW_SECONDS: f64 = 2.0;
+const SYNTH_PREVIEW_RATE: u32 = 22_050;
+
+/// A synth's file, read and checked; `clips` gives the recorded clips it plays (by GUID).
+pub fn read_synth(bytes: &[u8], clips: &mut ClipSource) -> Result<Arc<Program>, String> {
+    let text = std::str::from_utf8(bytes).map_err(|_| "a synth's file is text".to_owned())?;
+    let mut samples = |g: &str| {
+        let bytes = clips(g)?;
+        let d = StaticSoundData::from_cursor(Cursor::new(bytes.as_ref().clone())).ok()?;
+        Some(mono(&d))
+    };
+    Program::parse(text, &mut samples).map(Arc::new)
+}
+
+/// Decodes a clip's file and sums it up in `slices` peaks.
+pub fn waveform(bytes: &[u8], slices: usize) -> Result<Waveform, String> {
+    waveform_with(bytes, slices, &mut |_| None)
+}
+
+/// [`waveform`], for synths that play recorded clips too (`clips` gives them by GUID). A synth
+/// is drawn as it starts, with its parameters as they begin: its length, or
+/// [`SYNTH_PREVIEW_SECONDS`].
+pub fn waveform_with(
+    bytes: &[u8],
+    slices: usize,
+    clips: &mut ClipSource,
+) -> Result<Waveform, String> {
+    let slices = slices.max(1);
+    let peaks_of = |levels: &[f32]| -> Vec<f32> {
+        let per = levels.len().div_ceil(slices).max(1);
+        levels
+            .chunks(per)
+            .map(|c| c.iter().fold(0.0f32, |m, v| m.max(*v)).min(1.0))
+            .collect()
+    };
+    if synth::is_synth(bytes) {
+        let p = read_synth(bytes, clips)?;
+        let seconds = p.length().map_or(SYNTH_PREVIEW_SECONDS, f64::from);
+        let levels: Vec<f32> = synth::Voice::new(p)
+            .render(SYNTH_PREVIEW_RATE, seconds as f32)
+            .iter()
+            .map(|v| v.abs())
+            .collect();
+        return Ok(Waveform {
+            peaks: peaks_of(&levels),
+            seconds,
+            sample_rate: SYNTH_PREVIEW_RATE,
+        });
+    }
+    let data =
+        StaticSoundData::from_cursor(Cursor::new(bytes.to_vec())).map_err(|e| e.to_string())?;
+    let levels: Vec<f32> = data
+        .frames
+        .iter()
+        .map(|f| f.left.abs().max(f.right.abs()))
+        .collect();
+    Ok(Waveform {
+        peaks: peaks_of(&levels),
+        seconds: data.duration().as_secs_f64(),
+        sample_rate: data.sample_rate,
+    })
+}
+
+/// Clips played on their own, as the editor previews them: not spatial, not part of a game.
+/// The sound device is opened on the first [`play`](ClipPreview::play).
+pub struct ClipPreview<B: Backend = DefaultBackend> {
+    manager: Option<AudioManager<B>>,
+    settings: Option<AudioManagerSettings<B>>,
+    playing: Option<Playing>,
+    /// It plays a synth that plays until it's stopped.
+    endless: bool,
+}
+
+impl Default for ClipPreview<DefaultBackend> {
+    fn default() -> Self {
+        ClipPreview::with_settings(AudioManagerSettings::default())
+    }
+}
+
+impl<B: Backend> ClipPreview<B>
+where
+    B::Error: std::fmt::Debug,
+{
+    pub fn with_settings(settings: AudioManagerSettings<B>) -> Self {
+        ClipPreview {
+            manager: None,
+            settings: Some(settings),
+            playing: None,
+            endless: false,
+        }
+    }
+
+    /// Plays a clip's file from the start (stopping what played).
+    pub fn play(&mut self, bytes: &[u8]) -> Result<(), String> {
+        self.play_with(bytes, &mut |_| None)
+    }
+
+    /// [`play`](ClipPreview::play), for synths that play recorded clips too (`clips` gives
+    /// them by GUID). A synth that plays until it's stopped does.
+    pub fn play_with(&mut self, bytes: &[u8], clips: &mut ClipSource) -> Result<(), String> {
+        self.stop();
+        if self.manager.is_none() {
+            let settings = self.settings.take().ok_or("No sound")?;
+            self.manager =
+                Some(AudioManager::<B>::new(settings).map_err(|e| format!("No sound: {e:?}"))?);
+        }
+        if synth::is_synth(bytes) {
+            let p = read_synth(bytes, clips)?;
+            self.endless = p.length().is_none();
+            let Some(m) = &mut self.manager else {
+                return Err("No sound".to_owned());
+            };
+            let h = m
+                .play(SynthData::new(p))
+                .map_err(|_| "No sound".to_owned())?;
+            self.playing = Some(Playing::Synth(h));
+            return Ok(());
+        }
+        self.endless = false;
+        let data =
+            StaticSoundData::from_cursor(Cursor::new(bytes.to_vec())).map_err(|e| e.to_string())?;
+        let Some(m) = &mut self.manager else {
+            return Err("No sound".to_owned());
+        };
+        self.playing = Some(Playing::Static(m.play(data).map_err(|e| e.to_string())?));
+        Ok(())
+    }
+
+    pub fn stop(&mut self) {
+        if let Some(mut h) = self.playing.take() {
+            h.stop();
+        }
+    }
+
+    /// Where the clip plays, in seconds; `None` when nothing does. A synth that plays until
+    /// it's stopped goes round its drawing's [`SYNTH_PREVIEW_SECONDS`].
+    pub fn position(&self) -> Option<f64> {
+        let h = self.playing.as_ref()?;
+        let at = h.position();
+        matches!(h.state(), PlaybackState::Playing).then(|| {
+            if self.endless {
+                at.rem_euclid(SYNTH_PREVIEW_SECONDS)
+            } else {
+                at
+            }
+        })
+    }
+
+    pub fn backend_mut(&mut self) -> Option<&mut B> {
+        self.manager.as_mut().map(AudioManager::backend_mut)
+    }
+}
+
+impl<B: Backend> Drop for ClipPreview<B> {
+    fn drop(&mut self) {
+        if let Some(mut h) = self.playing.take() {
+            h.stop();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,7 @@
+# LF everywhere, in the repository and in working copies, on every system.
+* text=auto eol=lf
+
+*.png binary
+*.ttf binary
+*.ico binary
+*.bin binary

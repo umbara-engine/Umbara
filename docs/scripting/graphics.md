@@ -1,0 +1,63 @@
+# Graphics
+
+`Graphics` holds the game's [graphics settings](../concepts/rendering.md#graphics-settings),
+as Project Settings set them, and lets scripts change them while the game runs: an options
+menu, or settings picked by device. Changes apply from the next frame.
+
+| Setting | Values |
+|---|---|
+| `Graphics.render_scale` | `number`, 0.25 to 1 (kept within). |
+| `Graphics.upscaler` | `"Bilinear"`, `"DittoSR"` |
+| `Graphics.sharpness` | `number`, 0 to 1: DittoSR's sharpening. |
+| `Graphics.shadows` | `"Off"`, `"Low"`, `"Medium"`, `"High"` |
+| `Graphics.shadow_distance` | `number`, meters. |
+| `Graphics.shadow_cascades` | `number`, 1 to 4 (kept within): the sun's shadow maps along the view. |
+| `Graphics.cascade_split` | `number`, 0 (even) to 1 (logarithmic): where the cascades split. |
+| `Graphics.shadow_filtering` | `"PerLight"`, `"Hard"`, `"Soft"`, `"PCSS"` |
+| `Graphics.shadow_softness` | `number`, 0.25 to 4 (kept within): how wide soft edges are. |
+| `Graphics.reflection_probes` | `boolean` |
+| `Graphics.occlusion_culling` | `boolean` |
+| `Graphics.order_independent_transparency` | `boolean` |
+| `Graphics.vsync` | `boolean` |
+
+Setting an unknown name, a value of the wrong type or a choice that doesn't exist is an
+error. Post-processing effects (ambient occlusion, reflections, bloom…) are each
+[volume](components.md#volume)'s: a script changes them on a volume
+(`entity.post_volume.bloom.intensity`). Anti-aliasing is each camera's (its
+[Camera](components.md#camera)'s `anti_aliasing` and `msaa`).
+
+```lua
+--!strict
+local Options = GameScript()
+
+-- Quality presets for an options menu.
+function Options:set_quality(level: string)
+    if level == "Low" then
+        Graphics.render_scale = 0.5
+        Graphics.upscaler = "DittoSR"
+        Graphics.shadows = "Low"
+        Graphics.shadow_cascades = 2
+        Graphics.shadow_filtering = "Hard"
+        Graphics.reflection_probes = false
+    elseif level == "Medium" then
+        Graphics.render_scale = 0.75
+        Graphics.upscaler = "DittoSR"
+        Graphics.shadows = "Medium"
+        Graphics.shadow_cascades = 3
+        Graphics.shadow_filtering = "PerLight"
+        Graphics.reflection_probes = true
+    else
+        Graphics.render_scale = 1
+        Graphics.upscaler = "Bilinear"
+        Graphics.shadows = "High"
+        Graphics.shadow_cascades = 4
+        Graphics.shadow_filtering = "PerLight"
+        Graphics.reflection_probes = true
+    end
+end
+
+return Options
+```
+
+In the editor, changes made by scripts last until Stop; the project's settings stay as they
+were.

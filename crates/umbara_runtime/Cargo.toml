@@ -1,0 +1,46 @@
+[package]
+name = "umbara_runtime"
+description = "What a running Umbara game needs, in the editor and in the player: drawing a scene, the game loop and building games"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+web-time.workspace = true
+umbara_scene.workspace = true
+umbara_assets.workspace = true
+umbara_render.workspace = true
+umbara_script.workspace = true
+umbara_physics.workspace = true
+umbara_audio.workspace = true
+# The game's interface is painted with egui's painter (text layout, shapes).
+egui.workspace = true
+egui-wgpu = "0.36"
+glam.workspace = true
+# Interface text: shaping (kerning, ligatures, complex scripts), font tables and outlines (for
+# its distance-field glyphs), right-to-left text and word boundaries.
+rustybuzz = "0.20"
+ttf-parser = "0.25"
+unicode-bidi = "0.3"
+unicode-segmentation = "1.13"
+# Gamepads, for scripts.
+gilrs = "0.11"
+ron.workspace = true
+serde.workspace = true
+toml.workspace = true
+# The game's icon and version written into the Windows player at export, from any system.
+editpe = "0.2"
+image = { version = "0.25", default-features = false, features = ["png", "ico"] }
+
+[dev-dependencies]
+toml.workspace = true
+pollster = "0.4"
+# Its tests build games, with the importers (as the editor does).
+umbara_assets = { workspace = true, features = ["import"] }
+wat = "1.263.0"
+
+[lints]
+workspace = true

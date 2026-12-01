@@ -1,0 +1,203 @@
+// Rays against a scene's bounding volume hierarchy (see bvh.rs): what compute shaders that
+// trace rays share. The hierarchy's node count is given by the shader using it (`rt_nodes`).
+
+struct BvhNode {
+    // xyz: the box's low corner, w: its first child or triangle (bits).
+    lo: vec4<f32>,
+    // xyz: the high corner, w: how many triangles (bits; 0: an inner node).
+    hi: vec4<f32>,
+};
+
+struct BvhTri {
+    // xyz: a corner, w: its material (bits).
+    v0: vec4<f32>,
+    e1: vec4<f32>,
+    e2: vec4<f32>,
+};
+
+struct RtMaterial {
+    color: vec4<f32>,
+    glow: vec4<f32>,
+};
+
+@group(1) @binding(0) var<storage, read> bvh_nodes: array<BvhNode>;
+@group(1) @binding(1) var<storage, read> bvh_tris: array<BvhTri>;
+@group(1) @binding(2) var<storage, read> bvh_materials: array<RtMaterial>;
+
+struct RtHit {
+    t: f32,
+    tri: u32,
+    found: bool,
+};
+
+fn rt_triangle(t: BvhTri, o: vec3<f32>, d: vec3<f32>) -> f32 {
+    let p = cross(d, t.e2.xyz);
+    let det = dot(t.e1.xyz, p);
+    if (abs(det) < 1e-12) {
+        return -1.0;
+    }
+    let inv = 1.0 / det;
+    let s = o - t.v0.xyz;
+    let u = dot(s, p) * inv;
+    if (u < 0.0 || u > 1.0) {
+        return -1.0;
+    }
+    let q = cross(s, t.e1.xyz);
+    let v = dot(d, q) * inv;
+    if (v < 0.0 || u + v > 1.0) {
+        return -1.0;
+    }
+    let dist = dot(t.e2.xyz, q) * inv;
+    return select(-1.0, dist, dist > 1e-4);
+}
+
+// Where a ray enters a node's box (-1: it misses it before `tmax`).
+fn rt_box(n: BvhNode, o: vec3<f32>, inv: vec3<f32>, tmax: f32) -> f32 {
+    let a = (n.lo.xyz - o) * inv;
+    let b = (n.hi.xyz - o) * inv;
+    let near = max(max(max(min(a.x, b.x), min(a.y, b.y)), min(a.z, b.z)), 0.0);
+    let far = min(min(min(max(a.x, b.x), max(a.y, b.y)), max(a.z, b.z)), tmax);
+    return select(-1.0, near, near <= far);
+}
+
+// The nearest triangle the ray meets before `tmax` (with `any`: the first found, for
+// shadows). `nodes`: how many the hierarchy has (0: nothing to meet).
+fn rt_trace(o: vec3<f32>, d: vec3<f32>, tmax: f32, any: bool, nodes: u32) -> RtHit {
+    var hit: RtHit;
+    hit.t = tmax;
+    hit.found = false;
+    if (nodes == 0u) {
+        return hit;
+    }
+    let safe = select(d, sign(d) * 1e-9 + d, abs(d) < vec3<f32>(1e-9));
+    let inv = 1.0 / safe;
+    var stack: array<u32, 48>;
+    var sp = 1u;
+    stack[0] = 0u;
+    loop {
+        if (sp == 0u) {
+            break;
+        }
+        sp = sp - 1u;
+        let n = bvh_nodes[stack[sp]];
+        if (rt_box(n, o, inv, hit.t) < 0.0) {
+            continue;
+        }
+        let a = bitcast<u32>(n.lo.w);
+        let count = bitcast<u32>(n.hi.w);
+        if (count == 0u) {
+            // The nearer child last, so it's walked first.
+            let dl = rt_box(bvh_nodes[a], o, inv, hit.t);
+            let dr = rt_box(bvh_nodes[a + 1u], o, inv, hit.t);
+            let left_first = dl >= 0.0 && (dr < 0.0 || dl <= dr);
+            let first = select(a + 1u, a, left_first);
+            let second = select(a, a + 1u, left_first);
+            let d_first = select(dr, dl, left_first);
+            let d_second = select(dl, dr, left_first);
+            if (d_second >= 0.0 && sp < 47u) {
+                stack[sp] = second;
+                sp = sp + 1u;
+            }
+            if (d_first >= 0.0 && sp < 47u) {
+                stack[sp] = first;
+                sp = sp + 1u;
+            }
+            continue;
+        }
+        for (var k = a; k < a + count; k++) {
+            let t = rt_triangle(bvh_tris[k], o, d);
+            if (t > 0.0 && t < hit.t) {
+                hit.t = t;
+                hit.tri = k;
+                hit.found = true;
+                if (any) {
+                    return hit;
+                }
+            }
+        }
+    }
+    return hit;
+}
+
+// The triangle's normal, facing back along `d`.
+fn rt_normal(k: u32, d: vec3<f32>) -> vec3<f32> {
+    let t = bvh_tris[k];
+    let n = normalize(cross(t.e1.xyz, t.e2.xyz));
+    return select(n, -n, dot(n, d) > 0.0);
+}
+
+fn rt_material(k: u32) -> RtMaterial {
+    return bvh_materials[bitcast<u32>(bvh_tris[k].v0.w)];
+}
+
+// Random numbers (PCG), each invocation its own.
+var<private> rt_seed: u32;
+
+fn rt_random() -> f32 {
+    rt_seed = rt_seed * 747796405u + 2891336453u;
+    var w = ((rt_seed >> ((rt_seed >> 28u) + 4u)) ^ rt_seed) * 277803737u;
+    w = (w >> 22u) ^ w;
+    return f32(w) / 4294967296.0;
+}
+
+// A direction round `n`, more of them near it (by the cosine).
+fn rt_cosine(n: vec3<f32>) -> vec3<f32> {
+    let r = sqrt(rt_random());
+    let a = 6.2831853 * rt_random();
+    let up = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(n.y) > 0.9);
+    let t = normalize(cross(up, n));
+    let b = cross(n, t);
+    return normalize(t * (r * cos(a)) + b * (r * sin(a)) + n * sqrt(max(0.0, 1.0 - r * r)));
+}
+
+// The direct light at `p` (facing `n`) from the lights (see GpuLight), each seen by a shadow
+// ray: what a matte white surface there gets, times π.
+fn rt_direct(p: vec3<f32>, n: vec3<f32>, count: u32, nodes: u32) -> vec3<f32> {
+    var c = vec3<f32>(0.0);
+    let start = p + n * 2e-3;
+    for (var i = 0u; i < count; i++) {
+        let l = rt_lights[i];
+        let kind = u32(l.direction.w);
+        if (kind == 0u) {
+            let ld = -normalize(l.direction.xyz);
+            let nol = dot(n, ld);
+            if (nol > 0.0 && !rt_trace(start, ld, 1e6, true, nodes).found) {
+                c = c + l.color.rgb * nol;
+            }
+            continue;
+        }
+        var aim = l.position.xyz;
+        var scale = 1.0;
+        if (kind == 3u) {
+            // A point on the rectangle, its light by the part of the sphere it covers.
+            let facing = normalize(l.direction.xyz);
+            let right = normalize(l.shadow.xyz);
+            let up = normalize(cross(facing, right));
+            let hw = l.color.w;
+            let hh = l.params.x;
+            aim = l.position.xyz + right * ((rt_random() * 2.0 - 1.0) * hw) + up * ((rt_random() * 2.0 - 1.0) * hh);
+            let back = normalize(p - aim);
+            scale = max(dot(back, facing), 0.0) * 4.0 * hw * hh / 3.14159265;
+        }
+        let to = aim - start;
+        let dist = length(to);
+        let ld = to / max(dist, 1e-4);
+        let nol = dot(n, ld);
+        if (nol <= 0.0 || scale <= 0.0) {
+            continue;
+        }
+        let r = length(l.position.xyz - p) / max(l.position.w, 1e-3);
+        let window = saturate(1.0 - r * r * r * r);
+        var att = window * window / max(dist * dist, 1e-4) * scale;
+        if (kind == 2u) {
+            att = att * smoothstep(l.params.x, l.color.w, dot(-ld, normalize(l.direction.xyz)));
+        }
+        if (att <= 0.0) {
+            continue;
+        }
+        if (!rt_trace(start, ld, dist - 2e-3, true, nodes).found) {
+            c = c + l.color.rgb * nol * att;
+        }
+    }
+    return c;
+}

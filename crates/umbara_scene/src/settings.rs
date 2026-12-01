@@ -1,0 +1,620 @@
+//! Settings that aren't components: a scene's lighting (its sky, ambient light, reflections
+//! and fog, in *Window → Lighting*), and a project's graphics quality (*Project Settings →
+//! Graphics*), which built games carry and scripts can change.
+
+use bevy_reflect::Reflect;
+use serde::{Deserialize, Serialize};
+
+use crate::components::{Color, PhysicsMaterialRef, PostProfileRef, TextureRef};
+
+/// What fills the background and lights the scene from all around.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Reflect, Serialize, Deserialize)]
+pub enum SkyMode {
+    /// A sky computed from the sun (the first directional light): blue above, a bright
+    /// horizon, the sun's disc; it follows the time of day.
+    #[default]
+    Procedural,
+    /// Three colours: above, at the horizon and below.
+    Gradient,
+    /// A panoramic HDR image (equirectangular).
+    Hdri,
+    /// One colour.
+    Color,
+}
+
+/// Where the ambient light comes from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Reflect, Serialize, Deserialize)]
+pub enum AmbientMode {
+    /// The sky, all around (image-based lighting).
+    #[default]
+    Sky,
+    /// The gradient's three colours.
+    Gradient,
+    /// One colour.
+    Color,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Reflect, Serialize, Deserialize)]
+pub enum FogMode {
+    /// From nothing at `fog_start` to full at `fog_end`.
+    Linear,
+    #[default]
+    Exponential,
+    /// Clear nearby, thickening quickly further away.
+    ExponentialSquared,
+}
+
+/// A scene's sky, ambient light, reflections and fog.
+#[derive(Clone, Debug, PartialEq, Reflect, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Lighting {
+    pub sky: SkyMode,
+    /// Procedural: the sky's colour and the ground's, how much air the light crosses (1 is
+    /// Earth's) and the sun disc's size.
+    pub sky_tint: Color,
+    pub ground_color: Color,
+    pub atmosphere: f32,
+    pub sun_size: f32,
+    /// Gradient.
+    pub gradient_top: Color,
+    pub gradient_horizon: Color,
+    pub gradient_bottom: Color,
+    /// HDRI: the image, its turn around the vertical (degrees) and its exposure (stops).
+    pub hdri: TextureRef,
+    pub hdri_rotation: f32,
+    pub hdri_exposure: f32,
+    /// Color.
+    pub sky_color: Color,
+    pub ambient: AmbientMode,
+    pub ambient_intensity: f32,
+    pub ambient_color: Color,
+    /// How strongly the sky shows in shiny surfaces.
+    pub reflection_intensity: f32,
+    pub fog: bool,
+    pub fog_mode: FogMode,
+    pub fog_color: Color,
+    pub fog_density: f32,
+    pub fog_start: f32,
+    pub fog_end: f32,
+}
+
+impl Default for Lighting {
+    fn default() -> Self {
+        Lighting {
+            sky: SkyMode::Procedural,
+            sky_tint: Color::rgb(0.5, 0.5, 0.5),
+            ground_color: Color::rgb(0.37, 0.35, 0.34),
+            atmosphere: 1.0,
+            sun_size: 0.04,
+            gradient_top: Color::rgb(0.35, 0.5, 0.75),
+            gradient_horizon: Color::rgb(0.75, 0.78, 0.82),
+            gradient_bottom: Color::rgb(0.3, 0.29, 0.28),
+            hdri: TextureRef::default(),
+            hdri_rotation: 0.0,
+            hdri_exposure: 0.0,
+            sky_color: Color::rgb(0.19, 0.30, 0.47),
+            ambient: AmbientMode::Sky,
+            ambient_intensity: 1.0,
+            ambient_color: Color::rgb(0.21, 0.23, 0.26),
+            reflection_intensity: 1.0,
+            fog: false,
+            fog_mode: FogMode::Exponential,
+            fog_color: Color::rgb(0.5, 0.5, 0.5),
+            fog_density: 0.01,
+            fog_start: 10.0,
+            fog_end: 300.0,
+        }
+    }
+}
+
+/// Everything a scene keeps besides its entities.
+#[derive(Clone, Debug, Default, PartialEq, Reflect, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SceneSettings {
+    pub lighting: Lighting,
+    pub occlusion: OcclusionSettings,
+    pub lightmaps: LightmapSettings,
+    pub realtime_gi: RealtimeGiSettings,
+}
+
+/// Global illumination in real time (Lighting > Realtime Global Illumination): a grid of
+/// probes over the scene traced against it every frame, lighting every pixel of what isn't
+/// lightmapped with the light that bounced round it.
+#[derive(Clone, Debug, PartialEq, Reflect, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RealtimeGiSettings {
+    pub enabled: bool,
+    /// Meters between probes (wider in big scenes: 32 768 probes at most).
+    pub spacing: f32,
+    pub intensity: f32,
+    /// How much of each frame's light the next keeps (0 to 0.99): higher, smoother and
+    /// slower to follow a change.
+    pub smoothing: f32,
+}
+
+impl Default for RealtimeGiSettings {
+    fn default() -> Self {
+        RealtimeGiSettings {
+            enabled: false,
+            spacing: 2.0,
+            intensity: 1.0,
+            smoothing: 0.95,
+        }
+    }
+}
+
+/// How a scene's lightmaps are baked (Lighting > Bake Lightmaps), and the bake.
+#[derive(Clone, Debug, PartialEq, Reflect, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LightmapSettings {
+    /// Texels a meter: more, sharper (longer bakes, more memory).
+    pub texels_per_meter: f32,
+    /// The lightmap's side at most, in texels: lower densities are used when the objects
+    /// don't fit.
+    pub max_size: u32,
+    /// Paths a texel: more, less noise.
+    pub samples: u32,
+    /// Times light bounces after the first surface it meets.
+    pub bounces: u32,
+    /// The bake (none: what's marked Static Lightmap is lit by the sky, as the rest).
+    pub data: crate::components::LightmapRef,
+}
+
+impl Default for LightmapSettings {
+    fn default() -> Self {
+        LightmapSettings {
+            texels_per_meter: 8.0,
+            max_size: 2048,
+            samples: 256,
+            bounces: 3,
+            data: crate::components::LightmapRef::default(),
+        }
+    }
+}
+
+/// How a scene's occlusion culling is baked, and the bake (Window > Occlusion Culling).
+#[derive(Clone, Debug, PartialEq, Reflect, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OcclusionSettings {
+    /// Each cell's side, in meters: smaller, closer to what's really seen (more cells, a
+    /// longer bake, a bigger file).
+    pub cell_size: f32,
+    /// What each cell's corners see in each direction, in pixels: occluders thinner than a
+    /// pixel there don't hide anything.
+    pub resolution: u32,
+    /// The bake (none: nothing is culled).
+    pub data: crate::components::OcclusionRef,
+}
+
+impl Default for OcclusionSettings {
+    fn default() -> Self {
+        OcclusionSettings {
+            cell_size: 8.0,
+            resolution: 128,
+            data: Default::default(),
+        }
+    }
+}
+
+/// How a frame smaller than the screen is brought up to its size.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Reflect, Serialize, Deserialize)]
+pub enum Upscaler {
+    /// Stretched smoothly: cheap, softer as the scale goes down.
+    #[default]
+    Bilinear,
+    /// DittoSR 0.7.0: temporal reconstruction from several frames, sharp even well below
+    /// full resolution. It also smooths edges (no other anti-aliasing is needed).
+    DittoSr,
+    /// Each pixel made a square block, unblurred: a pixelated look (pixel art games, with a
+    /// low render scale).
+    Point,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Reflect, Serialize, Deserialize)]
+pub enum AntiAliasing {
+    None,
+    /// Fast, a little soft.
+    Fxaa,
+    /// Sharper edges than FXAA for a little more.
+    #[default]
+    Smaa,
+    /// Temporal: the smoothest, also on thin details and shimmering; can blur fast motion a
+    /// little.
+    Taa,
+}
+
+/// Multisample anti-aliasing: samples a pixel for opaque objects' edges.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Reflect, Serialize, Deserialize)]
+pub enum Msaa {
+    #[default]
+    Off,
+    X2,
+    X4,
+    X8,
+}
+
+impl Msaa {
+    /// Samples a pixel (1 when off).
+    pub fn samples(self) -> u32 {
+        match self {
+            Msaa::Off => 1,
+            Msaa::X2 => 2,
+            Msaa::X4 => 4,
+            Msaa::X8 => 8,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Reflect, Serialize, Deserialize)]
+pub enum AmbientOcclusion {
+    Off,
+    /// Ground-truth AO (horizon based): the usual choice.
+    Gtao,
+    /// Circular-occluder ray-traced AO: closer to ray-traced references, steadier between
+    /// quality levels.
+    #[default]
+    Cortao,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Reflect, Serialize, Deserialize)]
+pub enum QualityLevel {
+    Low,
+    #[default]
+    Medium,
+    High,
+}
+
+/// How sharp shadow maps are: their size.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Reflect, Serialize, Deserialize)]
+pub enum ShadowQuality {
+    Off,
+    /// 1024 px.
+    Low,
+    /// 2048 px.
+    #[default]
+    Medium,
+    /// 4096 px.
+    High,
+}
+
+/// How shadows' edges are filtered: as each light says, or every light the same way.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Reflect, Serialize, Deserialize)]
+pub enum ShadowFiltering {
+    /// Each light's own (its Shadows: Hard, Soft or PCSS).
+    #[default]
+    PerLight,
+    /// Every shadow sharp-edged: the cheapest (low-end phones).
+    Hard,
+    /// Every shadow evenly blurred (percentage-closer filtering), as wide as the softness.
+    Soft,
+    /// Every shadow contact-hardening (PCSS): sharp where it touches its caster, softer
+    /// further away, sized by each light's Light Size.
+    Pcss,
+}
+
+/// A project's graphics quality.
+#[derive(Clone, Debug, PartialEq, Reflect, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GraphicsSettings {
+    /// The share of the screen's resolution the 3D view is drawn at (0.25 to 1).
+    pub render_scale: f32,
+    pub upscaler: Upscaler,
+    /// DittoSR's sharpening (0 to 1).
+    pub dittosr_sharpness: f32,
+    pub shadows: ShadowQuality,
+    /// How far from the camera directional shadows reach (meters).
+    pub shadow_distance: f32,
+    /// How many maps the sun's shadows are split into along the view (1 to 4): more keep
+    /// them sharp both close up and far away.
+    pub shadow_cascades: u32,
+    /// Where the cascades split (0 to 1): 0 evenly along the shadow distance, 1 each twice
+    /// as far as the last (logarithmic: sharp close up). Most look best at about 0.7.
+    pub cascade_split: f32,
+    /// How shadows' edges are filtered: as each light says, or every light the same way.
+    pub shadow_filtering: ShadowFiltering,
+    /// How wide soft shadows' edges are (0.25 to 4; 1 as drawn by default).
+    pub shadow_softness: f32,
+    pub reflection_probes: bool,
+    /// Objects hidden behind others aren't drawn (a frame or two late when they appear).
+    pub occlusion_culling: bool,
+    /// Transparent surfaces blend whatever order they're drawn in (weighted, blended):
+    /// right where they cross or overlap a lot (foliage, smoke, glass behind glass), and no
+    /// popping as the sort changes; a little less exact than sorting where they don't.
+    pub order_independent_transparency: bool,
+    /// Frames wait for the screen's refresh: no tearing, at most its rate. Off, the game
+    /// runs as fast as it can.
+    pub vsync: bool,
+    /// The post-processing profile under every volume: what cameras show where no volume
+    /// reaches (anti-aliasing and ambient occlusion included).
+    pub post_profile: PostProfileRef,
+}
+
+/// A post-processing effect's setting a script set on a volume (`volume.bloom.intensity =
+/// 0.5`): its path (`bloom.intensity`) and value.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PostOverride {
+    pub path: String,
+    pub value: PostValue,
+}
+
+/// A value a script gives an effect's setting.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PostValue {
+    Bool(bool),
+    Number(f32),
+    /// A colour (0 to 1) or a vector.
+    Vector([f32; 3]),
+    /// One of a choice's names (`"High"`).
+    Choice(String),
+}
+
+impl Default for GraphicsSettings {
+    fn default() -> Self {
+        GraphicsSettings {
+            render_scale: 1.0,
+            upscaler: Upscaler::Bilinear,
+            dittosr_sharpness: 0.6,
+            shadows: ShadowQuality::Medium,
+            shadow_distance: 60.0,
+            shadow_cascades: 3,
+            cascade_split: 0.7,
+            shadow_filtering: ShadowFiltering::PerLight,
+            shadow_softness: 1.0,
+            reflection_probes: true,
+            occlusion_culling: true,
+            order_independent_transparency: false,
+            vsync: false,
+            post_profile: PostProfileRef::default(),
+        }
+    }
+}
+
+impl GraphicsSettings {
+    /// The render scale within its bounds.
+    pub fn scale(&self) -> f32 {
+        if self.render_scale.is_finite() {
+            self.render_scale.clamp(0.25, 1.0)
+        } else {
+            1.0
+        }
+    }
+
+    /// The sun's shadow cascades, within their bounds (1 to 4).
+    pub fn cascades(&self) -> u32 {
+        self.shadow_cascades.clamp(1, 4)
+    }
+
+    /// Where the cascades split, within its bounds (0 to 1).
+    pub fn split(&self) -> f32 {
+        if self.cascade_split.is_finite() {
+            self.cascade_split.clamp(0.0, 1.0)
+        } else {
+            0.7
+        }
+    }
+
+    /// How wide soft shadows' edges are, within its bounds (0.25 to 4).
+    pub fn softness(&self) -> f32 {
+        if self.shadow_softness.is_finite() {
+            self.shadow_softness.clamp(0.25, 4.0)
+        } else {
+            1.0
+        }
+    }
+
+    pub fn from_toml(text: &str) -> GraphicsSettings {
+        toml::from_str(text).unwrap_or_default()
+    }
+
+    /// A graphics settings asset (`.ugraphics`).
+    pub fn from_ron(text: &str) -> Result<GraphicsSettings, String> {
+        ron::from_str(text).map_err(|e| e.to_string())
+    }
+
+    pub fn to_ron(&self) -> String {
+        ron::ser::to_string_pretty(self, ron::ser::PrettyConfig::default()).unwrap_or_default()
+    }
+
+    pub fn to_toml(&self) -> String {
+        toml::to_string(self).unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_read_back_with_their_defaults() {
+        let g = GraphicsSettings {
+            render_scale: 0.5,
+            upscaler: Upscaler::DittoSr,
+            ..Default::default()
+        };
+        assert_eq!(GraphicsSettings::from_toml(&g.to_toml()), g);
+        assert_eq!(GraphicsSettings::from_ron(&g.to_ron()), Ok(g.clone()));
+        let mut post = crate::components::PostProfile::default();
+        post.bloom.intensity = 2.0;
+        post.vignette.enabled = true;
+        assert_eq!(
+            crate::components::PostProfile::from_ron(&post.to_ron()),
+            Ok(post)
+        );
+        assert_eq!(
+            GraphicsSettings::from_toml("render_scale = 7.0").scale(),
+            1.0
+        );
+        assert_eq!(
+            GraphicsSettings::from_toml("render_scale = 0.1").scale(),
+            0.25
+        );
+        assert_eq!(
+            GraphicsSettings::from_toml("").shadows,
+            ShadowQuality::Medium
+        );
+        assert!(!GraphicsSettings::default().vsync, "off unless asked for");
+        let shadows = GraphicsSettings::from_toml(
+            "shadow_cascades = 9\ncascade_split = -1.0\nshadow_softness = 10.0\nshadow_filtering = \"Pcss\"",
+        );
+        assert_eq!(
+            (shadows.cascades(), shadows.split(), shadows.softness()),
+            (4, 0.0, 4.0),
+            "kept within their bounds"
+        );
+        assert_eq!(shadows.shadow_filtering, ShadowFiltering::Pcss);
+        let d = GraphicsSettings::default();
+        assert_eq!((d.cascades(), d.split(), d.softness()), (3, 0.7, 1.0));
+        let s = SceneSettings::default();
+        let text = ron::to_string(&s).unwrap_or_default();
+        assert_eq!(ron::from_str::<SceneSettings>(&text).ok(), Some(s));
+    }
+}
+
+/// A project's physics (Project Settings > Physics), which built games carry.
+#[derive(Clone, Debug, PartialEq, Reflect, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PhysicsSettings {
+    /// Meters per second², down.
+    pub gravity: glam::Vec3,
+    /// Seconds between physics steps (0.02: 50 a second).
+    pub fixed_timestep: f32,
+    /// Steps run at most in one frame (when frames are slow), so a slow frame doesn't make
+    /// the next slower.
+    pub max_steps_per_frame: u32,
+    /// The solver's iterations: more, stiffer stacks and joints, for more time.
+    pub solver_iterations: u32,
+    /// Which layers collide with which: entry `a` has bit `b` set when layer a meets layer b.
+    pub layer_collisions: Vec<u32>,
+    /// The physics material of colliders that name none (`.uphysmat`); empty: friction 0.6,
+    /// no bounce.
+    pub default_material: PhysicsMaterialRef,
+    /// Whether the game runs the same every time it's given the same input.
+    pub determinism: Determinism,
+}
+
+/// How far a game's simulation repeats itself.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Reflect, Serialize, Deserialize)]
+pub enum Determinism {
+    /// As fast and smooth as it can: scripts' updates follow the frames.
+    #[default]
+    Off,
+    /// The same input gives the same game on the same machine and build: everything (scripts'
+    /// updates, animation, characters, physics) runs in fixed steps, input waiting for the
+    /// next, and `math.random` starts from the same seed. For replays, simulations, tests.
+    Local,
+    /// As Local, and the same on every platform (Windows, Linux, macOS; x86 or ARM) running
+    /// the same version: scripts' maths (`math.sin`…) computed the same way everywhere. For
+    /// lockstep multiplayer and replays shared between players.
+    CrossPlatform,
+}
+
+impl Determinism {
+    pub const ALL: [Determinism; 3] = [
+        Determinism::Off,
+        Determinism::Local,
+        Determinism::CrossPlatform,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Determinism::Off => "Disabled",
+            Determinism::Local => "Local (same machine and build)",
+            Determinism::CrossPlatform => "Cross-platform (every platform, same version)",
+        }
+    }
+
+    /// Whether the game runs in fixed steps with input held for them (Local or more).
+    pub fn lockstep(self) -> bool {
+        self != Determinism::Off
+    }
+}
+
+impl Default for PhysicsSettings {
+    fn default() -> Self {
+        PhysicsSettings {
+            gravity: glam::Vec3::new(0.0, -9.81, 0.0),
+            fixed_timestep: 0.02,
+            max_steps_per_frame: 8,
+            solver_iterations: 4,
+            layer_collisions: vec![u32::MAX; 32],
+            default_material: PhysicsMaterialRef::default(),
+            determinism: Determinism::Off,
+        }
+    }
+}
+
+impl PhysicsSettings {
+    /// The layers layer `a` collides with, as a mask.
+    pub fn mask(&self, a: u8) -> u32 {
+        self.layer_collisions
+            .get(a as usize)
+            .copied()
+            .unwrap_or(u32::MAX)
+    }
+
+    /// Whether layers `a` and `b` collide (both must say so).
+    pub fn collides(&self, a: u8, b: u8) -> bool {
+        self.mask(a) & (1 << (b & 31)) != 0 && self.mask(b) & (1 << (a & 31)) != 0
+    }
+
+    /// Makes layers `a` and `b` collide or not (both ways).
+    pub fn set_collides(&mut self, a: u8, b: u8, on: bool) {
+        self.layer_collisions.resize(32, u32::MAX);
+        let (a, b) = ((a & 31) as usize, (b & 31) as usize);
+        if on {
+            self.layer_collisions[a] |= 1 << b;
+            self.layer_collisions[b] |= 1 << a;
+        } else {
+            self.layer_collisions[a] &= !(1 << b);
+            self.layer_collisions[b] &= !(1 << a);
+        }
+    }
+
+    /// The fixed timestep within sensible bounds.
+    pub fn timestep(&self) -> f32 {
+        if self.fixed_timestep.is_finite() {
+            self.fixed_timestep.clamp(1.0 / 1000.0, 0.1)
+        } else {
+            0.02
+        }
+    }
+
+    pub fn from_toml(text: &str) -> PhysicsSettings {
+        toml::from_str(text).unwrap_or_default()
+    }
+
+    /// A physics settings asset (`.uphysics`).
+    pub fn from_ron(text: &str) -> Result<PhysicsSettings, String> {
+        ron::from_str(text).map_err(|e| e.to_string())
+    }
+
+    pub fn to_ron(&self) -> String {
+        ron::ser::to_string_pretty(self, ron::ser::PrettyConfig::default()).unwrap_or_default()
+    }
+
+    pub fn to_toml(&self) -> String {
+        toml::to_string(self).unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod physics_tests {
+    use super::*;
+
+    #[test]
+    fn layers_collide_both_ways_or_not_at_all() {
+        let mut p = PhysicsSettings::default();
+        assert!(p.collides(3, 5));
+        p.set_collides(3, 5, false);
+        assert!(!p.collides(3, 5) && !p.collides(5, 3));
+        assert!(p.collides(3, 3));
+        p.set_collides(5, 3, true);
+        assert!(p.collides(3, 5));
+        assert_eq!(PhysicsSettings::from_toml(&p.to_toml()), p);
+        assert_eq!(PhysicsSettings::from_ron(&p.to_ron()), Ok(p.clone()));
+        assert_eq!(
+            PhysicsSettings::from_toml("fixed_timestep = 5.0").timestep(),
+            0.1
+        );
+    }
+}

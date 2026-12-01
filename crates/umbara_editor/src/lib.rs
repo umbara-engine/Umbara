@@ -1,0 +1,45 @@
+//! The Umbara editor: an egui app.
+
+mod animation_editor;
+mod animator_graph;
+pub mod app;
+mod asset_chooser;
+mod asset_inspector;
+mod asset_watch;
+pub mod build_window;
+mod clipboard;
+mod code_view;
+mod color_field;
+mod console;
+mod credits;
+mod curve_field;
+mod docs;
+pub mod gpu;
+mod hierarchy;
+/// What Entity > Create makes (for tests and tools).
+pub use hierarchy::Create;
+mod home;
+mod icons;
+pub mod impostor;
+mod input_editor;
+mod inspector;
+mod lod_bar;
+mod number;
+pub mod occlusion;
+mod packages;
+mod palette;
+mod preferences;
+pub mod preview;
+mod profiler;
+pub mod project;
+mod project_browser;
+pub mod selection;
+mod shader_graph;
+mod shortcuts;
+mod terrain_tools;
+mod theme;
+mod timeline;
+pub mod vcs;
+pub mod viewport;
+mod web_server;
+mod widgets;

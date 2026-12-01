@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{NAME}}</title>
+<script type="importmap">{ "imports": { "wasi_snapshot_preview1": "./wasi.js" } }</script>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; outline: none; touch-action: none; }
+  #umbara-loading, #umbara-error {
+    position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%);
+    font: 15px system-ui, sans-serif; color: #ddd; margin: 0;
+  }
+  #umbara-error {
+    display: none; max-width: 80vw; white-space: pre-wrap; color: #f88;
+    background: #200; padding: 16px 20px; border-radius: 6px;
+  }
+</style>
+</head>
+<body>
+<canvas id="umbara" tabindex="0"></canvas>
+<p id="umbara-loading">Loading {{NAME}}…</p>
+<pre id="umbara-error"></pre>
+<script type="module" src="./umbara.js"></script>
+</body>
+</html>

@@ -1,0 +1,69 @@
+shader "Triplanar" {
+    lighting: lit,
+    surface: opaque,
+}
+
+// Textures projected from the three axes and blended by which way the surface faces: rocks,
+// cliffs and blockouts need no texture coordinates, and in world space the texture keeps its
+// size however the object is scaled.
+
+properties {
+    base_color: Color = (1, 1, 1, 1),
+    base_map: Texture2D = white,
+    normal_map: Texture2D = normal,
+    normal_scale: Range(0, 2) = 1,
+    /// Meters one repeat of the texture covers.
+    scale: Float = 1,
+    /// How sharply the three projections meet (higher: narrower blends).
+    sharpness: Range(1, 16) = 4,
+    /// World: fixed in the world (objects slide through it); Object: carried by the object.
+    space: Enum(World, Object) = World,
+    metallic: Range(0, 1) = 0,
+    smoothness: Range(0, 1) = 0.3,
+}
+
+// A tangent-space normal map texel, as strong as `normal_scale`.
+fn scaled_normal(texel: vec4<f32>) -> vec3<f32> {
+    let n = unpack_normal(texel);
+    return normalize(vec3<f32>(n.xy * props.normal_scale, n.z));
+}
+
+fn surface(in: SurfaceInput) -> Surface {
+    let object = props.space == SPACE_OBJECT;
+    // The point and normal in the space projected from.
+    var p = in.world;
+    var n = in.normal;
+    if (object) {
+        p = in.local;
+        n = normalize((in.to_object * vec4<f32>(in.normal, 0.0)).xyz);
+    }
+    p = p / max(props.scale, 0.001);
+    var w = pow(abs(n), vec3<f32>(props.sharpness));
+    w = w / max(w.x + w.y + w.z, 1.0e-5);
+    let uv_x = p.zy;
+    let uv_y = p.xz;
+    let uv_z = p.xy;
+    let color = sample(base_map, uv_x) * w.x + sample(base_map, uv_y) * w.y + sample(base_map, uv_z) * w.z;
+    // Each projection's normal map turned to its axis ("whiteout" blending).
+    let tx = scaled_normal(sample(normal_map, uv_x));
+    let ty = scaled_normal(sample(normal_map, uv_y));
+    let tz = scaled_normal(sample(normal_map, uv_z));
+    let nx = vec3<f32>(tx.xy + n.zy, abs(tx.z) * n.x);
+    let ny = vec3<f32>(ty.xy + n.xz, abs(ty.z) * n.y);
+    let nz = vec3<f32>(tz.xy + n.xy, abs(tz.z) * n.z);
+    var bent = normalize(nx.zyx * w.x + ny.xzy * w.y + nz.xyz * w.z);
+    if (object) {
+        // Back to the world: normals go by the inverse's transpose.
+        bent = normalize((transpose(in.to_object) * vec4<f32>(bent, 0.0)).xyz);
+    }
+    // As the tangent space the engine turns it back from.
+    let t = normalize(in.tangent.xyz - in.normal * dot(in.normal, in.tangent.xyz) + vec3<f32>(1.0e-6));
+    let b = cross(in.normal, t) * in.tangent.w;
+    var s = default_surface();
+    s.albedo = color.rgb * props.base_color.rgb;
+    s.alpha = color.a * props.base_color.a;
+    s.normal = vec3<f32>(dot(bent, t), dot(bent, b), dot(bent, in.normal));
+    s.metallic = props.metallic;
+    s.smoothness = props.smoothness;
+    return s;
+}

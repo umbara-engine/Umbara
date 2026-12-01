@@ -1,0 +1,31 @@
+[package]
+name = "umbara_render"
+description = "Umbara's renderer, on wgpu (Vulkan, Metal, DX12)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+umbara_assets.workspace = true
+bytemuck = "1"
+glam.workspace = true
+# The version egui-wgpu uses, so the editor and the renderer share one device.
+wgpu = { version = "30", default-features = false, features = ["std", "wgsl", "vulkan", "metal", "dx12", "gles"] }
+
+# Checks project shaders before the GPU sees them (the version wgpu uses).
+naga = { version = "30", features = ["wgsl-in"] }
+
+# In the browser: WebGPU.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wgpu = { version = "30", default-features = false, features = ["std", "wgsl", "webgpu"] }
+
+[dev-dependencies]
+pollster = "0.4"
+# Its tests build games, with the importers (as the editor does).
+umbara_assets = { workspace = true, features = ["import"] }
+
+[lints]
+workspace = true

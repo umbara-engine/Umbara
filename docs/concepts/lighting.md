@@ -1,0 +1,244 @@
+# Lighting
+
+## Lights
+
+Add a light from **Entity > Light**. Every light has a **colour** and an **intensity**
+(how bright it is), and a kind. At intensity 1, a white matte surface facing the light shows
+the light's colour (a point or spot light at 1 meter); the sky's ambient light adds to it:
+
+| Kind | Shines | Used for |
+|---|---|---|
+| Directional | Along the entity's forward, everywhere, from infinitely far | The sun or the moon. The first directional light also sets the procedural sky's sun. |
+| Point | All around the entity, fading out at its **Range** | Lamps, fires, glowing things. |
+| Spot | A cone along the entity's forward, out to its **Range** | Torches, headlights, stage lights. **Spot Angle** is the cone's full angle; **Inner Spot Angle** where it starts to fade. |
+
+Light fades with distance as it does in reality (inverse square), smoothly reaching zero at
+the range so lights don't end abruptly.
+
+An **Area** light (**Entity > Light > Area Light**) is a rectangle, its **Area Size** wide
+(along the entity's right) and tall (its up), shining from its front (the entity's forward)
+out to its **Range**: soft light, and long, soft highlights on shiny surfaces, as from a
+window, a screen, a softbox or a strip lamp. Its intensity is its brightness: a white
+surface it fills the view of shows its colour. The diffuse light comes from the rectangle's
+exact shape; highlights from the point on it each reflection meets, widened as a light that
+big would make them. Area lights cast no shadows (their light reaches past what's in the
+way): pair one with a spot light with shadows where they matter.
+
+The **Lighting** tab (*Window > Lighting*) counts the scene's enabled lights of each kind,
+those casting shadows (a point light's cost six shadow views, a spot light's one) and the
+reflection probes, baked, realtime or not baked yet.
+
+## Shadows
+
+Each light chooses its **Shadows**:
+
+| Type | Looks | Cost |
+|---|---|---|
+| None | No shadows. | Free. |
+| Hard | Sharp edges. | The cheapest. |
+| **Soft** (the default) | Evenly blurred edges. | A little more. |
+| PCSS | *Contact-hardening*: sharp where the shadow touches what casts it, softer further away, as real shadows are. **Light Size** sets how soft (an angle in degrees for directional lights, 1.5 by default; a radius in meters for the others). Never sharper than Soft, even at contact. | The most. |
+
+How they're made:
+
+- **Directional lights** use **cascaded shadow maps**: the view is split by distance into up
+  to four slices, each with its own shadow map, so shadows near the camera are sharp and far
+  ones still exist. *Shadow Distance* (graphics settings) is how far they reach.
+- **Spot lights** get one tile of a shared shadow atlas, **point lights** six (one per
+  direction).
+- **Shadow Bias** and **Normal Bias** push the shadow away from the surface to prevent *acne*
+  (dark stripes on lit faces). Too much makes shadows float off their casters (*peter
+  panning*). **Shadow Strength** lightens shadows (1 is fully dark).
+- **Contact Shadows** (a light with shadows: directional, point or spot) add the small
+  shadows its shadow maps are too coarse for, where things touch the ground and in small
+  details and folds: from each pixel, a short ray is traced towards the light over the
+  screen's depth, and only that light is darkened. **Contact Shadow Length** is how far (0.4 m
+  by default: longer finds more, and wrongly more often); a point or spot light's are traced
+  only within its range. Up to four lights in view have them, directional ones first, then
+  the nearest to the camera (the rest go without). They only see what's on screen, so they
+  fade at its edges, and work best as a complement to the shadow maps. Each light adds a ray
+  per pixel: the Profiler shows their cost as *Contact Shadows*.
+
+The graphics settings' *Shadows* quality sets the shadow maps' size and the number of
+cascades, and *Soft Shadows* off turns every shadow hard.
+
+## The environment
+
+**Window > Lighting** opens a tab beside the Inspector with the scene's lighting settings (its
+close button takes it away again), showing only those that apply: the sky's own for the sky
+picked, the fog's while there's fog. Its changes are part of the scene: Undo and Redo take them
+back and forth, and they're saved with it.
+
+### Sky
+
+| Mode | What fills the background |
+|---|---|
+| Procedural | A sky computed from the sun (the first directional light): blue above, a bright horizon, the sun's disc, warm at dusk. *Sky Tint*, *Ground Color*, *Atmosphere* (how much air the light crosses, 1 is Earth's) and *Sun Size* shape it. |
+| Gradient | Three colours: top, horizon and bottom. |
+| HDRI | A panoramic image (equirectangular), turned by *HDRI Rotation* and brightened by *HDRI Exposure* (stops). Use a high dynamic range image (`.hdr` or `.exr`): it keeps the sun and the sky as bright as they really are, so the light and reflections it gives are right; an ordinary image (PNG, JPEG) works too, but nothing in it is brighter than white. |
+| Color | One colour. |
+
+### Ambient light and reflections
+
+The sky also lights the scene from all around. Umbara captures it into a cubemap and filters
+it twice: once into **irradiance** (the soft light every surface gets from the whole sky) and
+once into **prefiltered reflections**, one level per roughness, so a rough surface reflects a
+blurred sky and a smooth one a sharp sky. This only happens when the sky changes.
+
+- **Ambient**: from the **Sky** (the default), a **Gradient** or a single **Color**, scaled by
+  *Ambient Intensity*.
+- **Reflection Intensity** scales how strongly the sky shows in shiny surfaces.
+
+### Fog
+
+For fog lit by the sun (shafts of light) and the sky, see
+[Volumetric fog](cameras-and-post-processing.md#volumetric-fog), a post-processing effect.
+
+Fog blends distant surfaces into the *Fog Color*: **Linear** (from *Fog Start* to *Fog End*),
+**Exponential** or **Exponential Squared** (clear nearby, thickening quickly), by *Fog
+Density*.
+
+## Reflection probes
+
+Outdoors, shiny surfaces reflecting the sky looks right. Indoors it doesn't: a polished
+floor in a room should reflect the room. A **Reflection Probe** captures its surroundings
+from a point, and shiny surfaces inside its box reflect that instead of the sky.
+
+1. Add one (**Entity > Light > Reflection Probe**) and size its **box** to cover the
+   room.
+2. Press **Bake** in its inspector (or **Bake Reflection Probes** in **Window > Lighting**).
+   Every enabled probe draws the scene around it in six directions, filters it like the sky,
+   and saves it as a `.uprobe` next to the scene (in "*Scene* Probes/"). Until then, a
+   baked probe reflects nothing: its inspector says so.
+3. Bake again when the scene changes.
+
+Its inspector shows what it baked, unfolded (its six faces as a cross), and the Scene view
+shows a mirror ball at each probe, reflecting what that probe does.
+
+A **Realtime** probe instead captures what's around it while the game runs (and in the
+editor), moving things included: *Refresh* says when, **On Start** (once, when it appears),
+**Every Frame** (six more views of the scene each frame: keep them few and small), or
+**Via Scripting** (`entity:get_component("Reflection Probe"):render()`, when a script asks:
+after a door opens, a light changes).
+
+Its **box** is what it covers; **Blend Distance** is how far inside the box's walls it fades
+in, from the sky or the probe next to it (the Scene view draws that inner box when it's
+selected). **Box Projection** bends reflections to the box's walls: right for rooms, so reflections line
+up with the walls as the camera moves. **Importance** decides which probe wins where two
+overlap; objects between probes blend the two nearest. **Intensity** scales its reflection.
+**Culling Mask** picks the layers it captures (all by default): what's on the others is left
+out of its reflection, as the player's car out of the road's, or small props out of a room's
+(baked probes when they're baked, realtime ones each capture).
+
+## Realtime global illumination
+
+Light bouncing round the scene, every frame, on every pixel: **Window > Lighting**, **Realtime
+Global Illumination**, **Enabled**. A grid of probes covers the scene (the box round what's
+opaque and not skinned), **Spacing** meters apart (wider in a big scene: 32 768 probes at
+most). Every frame each probe sends 64 rays into the scene, traced on the GPU against it (a
+hierarchy of its triangles, as the [path traced view](rendering.md#debug-views)'s); what a ray
+meets is lit by every light through a shadow ray and by the grid itself as it was the frame
+before, so light bounces on, a bounce more each frame. Each probe keeps the light arriving at
+it (as spherical harmonics) and how far it sees each way (a small map of distances).
+
+Every pixel of what isn't lightmapped takes its ambient light from the eight probes round it:
+weighted by where it is between them, by whether it faces them, and by whether they see it
+(their distances that way), so light doesn't come through walls. It follows the sun, lights
+turned on and off, doors opening and what moves, a few frames behind (**Smoothing**: how
+much of each frame's light the next keeps; higher, steadier and slower). **Intensity** scales
+it. It's what games use instead of path tracing every pixel (DDGI): a few thousand probes'
+rays a frame, not millions.
+
+Surfaces count by their colour and glow, as in the bake; what's skinned or transparent isn't
+traced (it's still lit). The scene's hierarchy is built again on another thread when
+something moves, at most every couple of seconds: what moves reaches the bounce that late.
+Lightmapped surfaces keep their lightmap.
+
+## Lightmaps
+
+Probes light a whole object with the light round its centre: a wall's bright side and its
+dark corner get the same. **Lightmaps** bake the light that bounced round the scene onto every
+part of what doesn't move: an image over its surfaces, each texel the light arriving there
+off other surfaces and from the sky, corners and what's under things darker, a red wall's
+glow on the floor beside it. Lights' own light stays in real time, with its shadows; the
+lightmap is everything else (what the sky's ambient light gives the rest).
+
+1. Mark what never moves **Static > Lightmap** (the Static menu next to the entity's name):
+   buildings, floors, walls, terrain. Not what moves or is skinned.
+2. In **Window > Lighting**, **Lightmaps**, set how sharp (**Texels Per Meter**), how big
+   the image may be (**Max Size**: lower densities are used when everything doesn't fit),
+   how many paths each texel averages (**Samples**: more, less noise) and how many times
+   light bounces (**Bounces**).
+3. Press **Bake Lightmaps**. Each object gets a square of the image as big as its surface
+   at that density. Its mesh's second set of texture coordinates says where each part of
+   its surface goes; a mesh without them is unwrapped for it (charts of triangles facing
+   about the same way, laid flat and packed), the same way every time, so nothing is
+   stored for it. Then, on the GPU, paths go out from every texel over its hemisphere
+   (traced as the [path traced view](rendering.md#debug-views)'s are), and their light is
+   averaged; texels no triangle covered take their neighbours', so the image's filtering
+   doesn't bring black in at a chart's edge. The bake goes in `<Scene> Lightmap.ulmap`,
+   beside the scene, which points at it.
+4. Bake again when the scene changes.
+
+What's lightmapped isn't lit by light probes, and isn't static batched (each keeps its own
+place in the image). Surfaces count in the bake by their colour (their material's, tint and
+the average of their base map) and glow; textures' detail and transparent surfaces don't.
+
+## Planar reflections
+
+A mirror, still water or a polished floor reflects what's above it exactly, moving things
+and what's off screen included: what probes (fixed, from one point) and screen-space
+reflections (only what's on screen) can't. Add a **Planar Reflection** to the entity with the
+flat surface's mesh renderer (a Plane, a quad of water): its surface is the entity's place,
+facing its up (+Y). Each frame the camera's view is drawn again, reflected across that
+plane, with what's below the plane left out (**Clip Offset**: meters below it still shown,
+so what touches it doesn't float), and the surface reflects that image instead of its probes:
+fully where it's smooth, giving way to them as it gets rough. Make its material metallic
+and smooth for a mirror; less for water or a floor that only partly reflects.
+
+- **Resolution**: the share of the camera's resolution the reflection is drawn at (0.25 to
+  1). It's a whole second view of the scene (without anti-aliasing, ambient occlusion, bloom
+  or screen-space reflections): keep it at 0.5 or less where it can be.
+- **Intensity**: how strong the reflection is.
+
+Each camera reflects only the nearest planar reflection it sees (on its culling mask's
+layers); the Scene view draws it too.
+
+## Light probes
+
+Ambient light comes from the sky: the same under a roof as in the open, never tinted by the
+walls round it. Lights do the direct part, but what bounces off surfaces (light under a
+bridge, a red glow beside a red wall) needs probes. A **Light Probe Group** fills a box with
+probes, each holding the light arriving at it from every direction (as spherical harmonics:
+nine colours); what's drawn inside the box takes its ambient light from the eight probes
+round its centre, blended by where it is, instead of the sky's. It's what lights things that
+move, as they move: a car driving under a bridge darkens, a character beside a lit wall
+takes its colour.
+
+1. Add one (**Entity > Light > Light Probe Group**) and size its **box** over where things
+   go (the Scene view draws it, and each probe while it's selected).
+2. Set **Spacing**, the meters between probes (at most 32 along each side): closer probes
+   catch smaller changes in the light and take longer to bake.
+3. Press **Bake Light Probes** in **Window > Lighting**. Each probe sees the scene as a
+   reflection probe at its place would (the sky, lights, what's lit), and keeps it in the
+   group: nothing is written next to the scene. Until then, or after its box or spacing
+   change, a group lights nothing (the Lighting tab counts those not baked yet).
+4. Bake again when the scene changes.
+
+**Intensity** scales the light it gives. Where groups overlap, the first in the hierarchy
+lights what's in both. Bakes leave out what earlier bakes gave: baking twice gives the same.
+
+### Realtime light probes
+
+With **Mode** set to **Realtime**, nothing is baked: while the game runs (and in the editor),
+every probe sends 64 rays a frame into the scene, traced on the GPU against what's opaque
+and not skinned (a hierarchy of the scene's triangles, built again when something moves). What
+a ray meets is lit by every light through a shadow ray and by what the probe found the frame
+before, so light bounces round the scene a little more each frame; rays that leave see the
+sky. Each frame's light blends with the last's: it follows the sun as it moves, a light
+turned on or a door opened a few frames behind. The probes' light comes back from the GPU a
+frame or two late, and lights objects as baked probes do.
+
+Surfaces count by their colour (their material's, tint and the average of their base map)
+and glow; textures' detail and transparent surfaces don't. Keep groups to the probes they
+need: each probe is 64 rays a frame, and each ray's shadow rays one more per light.

@@ -1,0 +1,115 @@
+shader "Impostor" {
+    lighting: lit,
+    surface: cutout,
+}
+
+// A model seen from far away as one card that turns to face the camera, showing the view of
+// it captured from the nearest directions (an atlas of latitudes by longitudes). The card is a
+// unit quad (corners at -1 and 1) whose object is scaled to the model's radius and placed at
+// its centre: the Impostor Generator makes it, with this material and its atlases. Captured
+// round the horizon only (one latitude), it stays upright and turns about the vertical.
+
+properties {
+    /// The views' colours.
+    color_atlas: Texture2D = white,
+    /// The views' normals, in the model's own space.
+    normal_atlas: Texture2D = normal,
+    /// x: the atlas' columns, y: the share of its width a view takes, z: latitudes,
+    /// w: longitudes.
+    atlas: Vector = (1, 1, 2, 2),
+    /// One pixel of the atlas, as a share of its width.
+    texel: Float = 0.0005,
+    /// 0: the card's flat normal; 1: the captured normals.
+    normal_strength: Range(0, 2) = 1,
+    /// 0: the nearest view; 1: the four nearest blended across their whole interval.
+    view_smoothing: Range(0, 1) = 0.5,
+    brightness: Range(0, 3) = 1,
+    saturation: Range(0, 2) = 1,
+}
+
+// The card's axes for a camera in direction `d` (unit, from the centre): right and up.
+fn card_right(d: vec3<f32>) -> vec3<f32> {
+    let yaw = atan2(d.x, d.z);
+    return vec3<f32>(cos(yaw), 0.0, -sin(yaw));
+}
+
+fn card_up(d: vec3<f32>, right: vec3<f32>) -> vec3<f32> {
+    return normalize(cross(d, right));
+}
+
+fn facing(eye: vec3<f32>) -> vec3<f32> {
+    var e = eye;
+    // One latitude: the views are level, and so is the way the card faces.
+    if (props.atlas.z < 1.5) {
+        e.y = 0.0;
+    }
+    let l = length(e);
+    if (l < 1.0e-5) {
+        return vec3<f32>(0.0, 0.0, 1.0);
+    }
+    return e / l;
+}
+
+fn vertex(in: VertexInput) -> Vertex {
+    let d = facing(in.eye);
+    let right = card_right(d);
+    let up = card_up(d, right);
+    var v = vertex_of(in);
+    v.position = in.position.x * right + in.position.y * up;
+    v.normal = d;
+    v.tangent = vec4<f32>(right, 1.0);
+    return v;
+}
+
+// Where view (`lon`, `lat`) has the point `uv` of the card, inside its cell (never its border).
+fn cell_uv(lon: f32, lat: f32, uv: vec2<f32>) -> vec2<f32> {
+    let lons = props.atlas.w;
+    let la = clamp(lat, 0.0, props.atlas.z - 1.0);
+    let lo = lon - lons * floor(lon / lons);
+    let index = la * lons + lo;
+    let cols = props.atlas.x;
+    let cell = vec2<f32>(index - cols * floor(index / cols), floor(index / cols));
+    let tile = props.atlas.y;
+    let inset = 2.5 * props.texel;
+    return cell * tile + inset + uv * (tile - 2.0 * inset);
+}
+
+fn surface(in: SurfaceInput) -> Surface {
+    let d = facing(in.eye);
+    let right = card_right(d);
+    let up = card_up(d, right);
+    // Which views: longitude round the vertical, latitude from below to above.
+    let yaw = atan2(d.x, d.z);
+    let lon = fract(yaw / 6.28318530718 + 1.0) * props.atlas.w;
+    let lat = (asin(clamp(d.y, -1.0, 1.0)) / 3.14159265359 + 0.5) * (props.atlas.z - 1.0);
+    let lo = floor(vec2<f32>(lon, lat));
+    let width = max(props.view_smoothing, 0.0001);
+    let f = smoothstep(vec2<f32>(0.5 - width * 0.5), vec2<f32>(0.5 + width * 0.5), vec2<f32>(lon, lat) - lo);
+    let weights = vec4<f32>((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y);
+    let uv0 = cell_uv(lo.x, lo.y, in.uv);
+    let uv1 = cell_uv(lo.x + 1.0, lo.y, in.uv);
+    let uv2 = cell_uv(lo.x, lo.y + 1.0, in.uv);
+    let uv3 = cell_uv(lo.x + 1.0, lo.y + 1.0, in.uv);
+    let c0 = sample(color_atlas, uv0);
+    let c1 = sample(color_atlas, uv1);
+    let c2 = sample(color_atlas, uv2);
+    let c3 = sample(color_atlas, uv3);
+    // Weighted by coverage too, so the views' empty edges don't darken the colour.
+    let w = weights * vec4<f32>(c0.a, c1.a, c2.a, c3.a);
+    let alpha = w.x + w.y + w.z + w.w;
+    var color = (c0.rgb * w.x + c1.rgb * w.y + c2.rgb * w.z + c3.rgb * w.w) / max(alpha, 0.0001);
+    let luminance = dot(color, vec3<f32>(0.2126, 0.7152, 0.0722));
+    color = max(vec3<f32>(0.0), mix(vec3<f32>(luminance), color, props.saturation)) * props.brightness;
+    var n = (sample(normal_atlas, uv0).xyz * 2.0 - 1.0) * w.x
+        + (sample(normal_atlas, uv1).xyz * 2.0 - 1.0) * w.y
+        + (sample(normal_atlas, uv2).xyz * 2.0 - 1.0) * w.z
+        + (sample(normal_atlas, uv3).xyz * 2.0 - 1.0) * w.w;
+    n = normalize(mix(d, normalize(n + vec3<f32>(1.0e-6)), props.normal_strength) + vec3<f32>(1.0e-6));
+    var s = default_surface();
+    s.albedo = color;
+    s.alpha = alpha;
+    // The card's tangent space is (right, up, facing).
+    s.normal = vec3<f32>(dot(n, right), dot(n, up), dot(n, d));
+    s.smoothness = 0.1;
+    return s;
+}

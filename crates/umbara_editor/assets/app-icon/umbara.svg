@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#8274b4"/>
+      <stop offset="1" stop-color="#443b66"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#bg)"/>
+  <!-- The lit edge of an eclipse, low in the icon: a rounded U. -->
+  <path d="M107.62 218A150 150 0 1 0 404.38 218A150 150 0 0 1 107.62 218Z" fill="#ffffff"/>
+</svg>

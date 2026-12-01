@@ -1,0 +1,21 @@
+[package]
+name = "umbara_audio"
+description = "Umbara's audio: sound sources and listeners played with kira"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+glam.workspace = true
+# Without the realtime thread priority (its D-Bus part needs system libraries on Linux).
+kira = { version = "0.12", default-features = false, features = ["cpal", "mp3", "ogg", "vorbis", "flac", "wav", "pcm"] }
+mint = "0.5"
+ron.workspace = true
+serde.workspace = true
+umbara_scene.workspace = true
+
+[lints]
+workspace = true

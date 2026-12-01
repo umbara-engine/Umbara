@@ -1,0 +1,130 @@
+# Builds Umbara for Windows, Linux and macOS and publishes a GitHub release when a `v*` tag is
+# pushed. Run it by hand (Actions › Release › Run workflow) to only build and download the
+# packages.
+#
+# Each platform builds its editor, its command line and its game player; then every package
+# gets the players of all three (in `templates/<platform>/`, where the editor looks for
+# them), so any of them builds games for Windows, Linux and macOS.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: windows
+          # The oldest supported runner, so the binaries run on older glibc too.
+          - os: ubuntu-22.04
+            platform: linux
+          # Apple silicon and Intel, joined into universal binaries.
+          - os: macos-latest
+            platform: macos
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libasound2-dev libudev-dev libxkbcommon-dev \
+            libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libdbus-1-dev
+
+      - name: Build
+        if: runner.os != 'macOS'
+        run: cargo build --release --locked -p umbara_editor -p umbara_cli -p umbara_player
+
+      - name: Build (macOS)
+        if: runner.os == 'macOS'
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: |
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          for t in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --locked --target "$t" -p umbara_editor -p umbara_cli -p umbara_player
+          done
+          mkdir -p target/release
+          for bin in umbara umbara-cli umbara_player; do
+            lipo -create -output "target/release/$bin" \
+              "target/aarch64-apple-darwin/release/$bin" "target/x86_64-apple-darwin/release/$bin"
+            lipo -archs "target/release/$bin" | grep -q arm64
+            lipo -archs "target/release/$bin" | grep -q x86_64
+          done
+
+      - name: Stage
+        shell: bash
+        run: |
+          ext=""
+          if [ "${{ runner.os }}" = "Windows" ]; then ext=".exe"; fi
+          mkdir -p "bin/${{ matrix.platform }}"
+          for bin in umbara umbara-cli umbara_player; do
+            cp "target/release/$bin$ext" "bin/${{ matrix.platform }}/"
+          done
+          if [ "${{ runner.os }}" != "Windows" ]; then strip -x bin/${{ matrix.platform }}/* || true; fi
+          # Kept as a tar: artifacts lose files' permissions, the tar keeps them executable.
+          tar cf "bin-${{ matrix.platform }}.tar" -C bin "${{ matrix.platform }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-${{ matrix.platform }}
+          path: bin-${{ matrix.platform }}.tar
+
+  package:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Packages
+        run: |
+          mkdir bin
+          for t in artifacts/bin-*.tar; do tar xf "$t" -C bin; done
+          version="${GITHUB_REF_NAME}"
+          case "$version" in v*) ;; *) version="v$(grep -m 1 '^version = ' Cargo.toml | cut -d '"' -f 2)-dev" ;; esac
+          mkdir dist
+          for platform in windows linux macos; do
+            ext=""
+            if [ "$platform" = "windows" ]; then ext=".exe"; fi
+            dir="umbara-$version-$platform"
+            mkdir -p "$dir/templates/windows" "$dir/templates/linux" "$dir/templates/macos"
+            cp "bin/$platform/umbara$ext" "bin/$platform/umbara-cli$ext" "$dir/"
+            cp bin/windows/umbara_player.exe "$dir/templates/windows/"
+            cp bin/linux/umbara_player "$dir/templates/linux/"
+            cp bin/macos/umbara_player "$dir/templates/macos/"
+            cp README.md ATTRIBUTION.md LICENSE "$dir/"
+            chmod +x "$dir/templates/linux/umbara_player" "$dir/templates/macos/umbara_player"
+            if [ "$platform" = "windows" ]; then
+              zip -qr "dist/$dir.zip" "$dir"
+            else
+              chmod +x "$dir/umbara" "$dir/umbara-cli"
+              tar czf "dist/$dir.tar.gz" "$dir"
+            fi
+          done
+          ls -la dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: umbara-packages
+          path: dist/*
+
+      - uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/')
+        with:
+          files: dist/*
+          generate_release_notes: true

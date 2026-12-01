@@ -1,0 +1,50 @@
+// A cross-plane V8, heard from its exhaust.
+//
+// Scripts set `rpm` (the engine's revs) and `throttle` (0 to 1) as it runs, and fire
+// `backfire` (a pop) when the throttle is let go at high revs.
+Synth(
+    params: [
+        (name: "rpm", value: 900, min: 0, max: 10000, smooth: 0.03),
+        (name: "throttle", value: 0, min: 0, max: 1, smooth: 0.06),
+    ],
+    nodes: [
+        // Eight cylinders, one every 90 degrees of the crank. Each bank's exhaust takes its
+        // pulses a little differently (the cross-plane's burble), and no two firings are
+        // alike (jitter: how much each one's strength and timing strays).
+        ("fire", Firing(
+            rpm: "rpm",
+            cylinders: 8,
+            gains: [1.0, 0.7, 1.0, 1.0, 0.7, 1.0, 0.7, 0.7],
+            pulse: 0.002,
+            jitter: 0.18,
+        )),
+        // Each firing is a burst of hot gas: noise shaped by the pulses, not a clean click.
+        // Less of it as the revs rise, where the pulses run into each other and their noise
+        // would become a steady hiss (a vacuum cleaner).
+        ("air", Noise(color: Pink)),
+        ("gas", Math("fire * (0.8 + air * (0.5 - map(rpm, 3000, 9000) * 0.25))")),
+        ("pulses", Filter(input: "gas", mode: HighPass, cutoff: 30)),
+        // The exhaust: a few broad resonances of its pipes and muffler, fixed, which the
+        // firing's harmonics sweep through (not a comb: that rings metallic); the lowest
+        // gives way as the revs rise, where the firing itself is heard.
+        ("pipe_low", Filter(input: "pulses", mode: BandPass, cutoff: 110, resonance: 0.35)),
+        ("pipe_mid", Filter(input: "pulses", mode: BandPass, cutoff: 320, resonance: 0.3)),
+        ("pipe_high", Filter(input: "pulses", mode: BandPass, cutoff: 850, resonance: 0.2)),
+        ("exhaust", Math("pulses * 1.2 + pipe_low * (1.0 - map(rpm, 1000, 8000) * 0.7) + pipe_mid * 0.6 + pipe_high * 0.8")),
+        // Under load it growls, gently: hard distortion is what sounds made.
+        ("growl", Shape(input: "exhaust", kind: Tanh, drive: "1.2 + throttle * 1.6")),
+        // The muffler: duller at idle, opening with the revs and the throttle; two filters
+        // deep (steep), so no fizz is left on top.
+        ("muffle", Filter(input: "growl", mode: LowPass, cutoff: "350 + rpm * 0.3 + throttle * 900")),
+        ("muffled", Filter(input: "muffle", mode: LowPass, cutoff: "600 + rpm * 0.4 + throttle * 1200")),
+        // The rasp of the gas at high revs: noise, not a tone.
+        ("rasp", Filter(input: "gas", mode: BandPass, cutoff: "1200 + rpm * 0.2", resonance: 0.1)),
+        // The intake's breath with the throttle open: broad, no whistle.
+        ("intake", Filter(input: "air", mode: BandPass, cutoff: "500 + rpm * 0.2", resonance: 0.1)),
+        // A backfire: a short, dull bang.
+        ("bang", Envelope(attack: 0.001, decay: 0.07, sustain: 0, release: 0.03, trigger: "backfire")),
+        ("pop", Filter(input: "air", mode: LowPass, cutoff: 600)),
+        ("level", Math("0.5 + throttle * 0.4")),
+    ],
+    output: "(muffled * level + rasp * throttle * map(rpm, 3000, 9000) * 0.3 + intake * throttle * map(rpm, 1000, 9000) * 0.05 + pop * bang * 3) * 0.6",
+)
