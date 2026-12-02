@@ -1,5 +1,7 @@
 <p align="center"><img src="crates/umbara_editor/assets/app-icon/umbara-256.png" width="128" alt="Umbara"></p>
 
+<p align="center"><a href="https://discord.gg/CDF6MPCbkk"><img src="https://img.shields.io/badge/Discord-Join_the_community-5865F2?logo=discord&amp;logoColor=white" alt="Join the community on Discord"></a></p>
+
 # Umbara
 
 A multi-platform, open-source game engine written in Rust, featuring a Vulkan renderer (Forward+) and Luau as its scripting language. It supports desktop platforms (Windows, Linux, and macOS), as well as WebGPU in the browser. Mobile support is planned for the future.
