@@ -7982,6 +7982,139 @@ fn ambient(in: AmbientInput) -> vec3<f32> {
         assert!(red < 60, "edge on, barely lit: {red}");
     }
 
+    /// An area light with shadows: the cube's shadow on the floor where its light falls
+    /// (soft, as the rectangle is big); without, the floor there is lit.
+    #[test]
+    fn area_lights_cast_shadows() {
+        let Some((device, queue, _gpu)) = device() else {
+            return;
+        };
+        let mut renderer = Renderer::new(&device, &queue);
+        let mut target = Target::new(&device, [96, 96]);
+        let (mut view, items) = red_cube_view();
+        let eye = Vec3::new(0.0, 3.0, 4.0);
+        view.view = glam::camera::rh::view::look_at_mat4(eye, Vec3::ZERO, Vec3::Y);
+        view.eye = eye;
+        view.quality.anti_aliasing = AntiAliasing::None;
+        view.quality.shadow_resolution = 1024;
+        view.post.tonemapper = Tonemapper::None;
+        view.environment.ambient_color = Vec3::ZERO;
+        let mut floor = items[0].clone();
+        floor.model = Mat4::from_scale_rotation_translation(
+            Vec3::new(10.0, 0.1, 10.0),
+            glam::Quat::IDENTITY,
+            Vec3::new(0.0, -0.55, 0.0),
+        );
+        floor.id = 8;
+        floor.material = Arc::new(Material {
+            key: "white floor".into(),
+            base_color: [1.0, 1.0, 1.0, 1.0],
+            specular_highlights: false,
+            reflections: false,
+            ..Default::default()
+        });
+        let scene = [items[0].clone(), floor];
+        let mut shade = |shadow: Option<LightShadow>| -> Vec<u8> {
+            view.lights = vec![Light {
+                kind: LightKind::Area,
+                position: Vec3::new(-2.0, 3.0, 0.0),
+                direction: Vec3::new(2.0, -3.0, 0.0).normalize(),
+                color: Vec3::splat(30.0),
+                range: 20.0,
+                inner_cos: 1.0,
+                outer_cos: 1.0,
+                shadow,
+                right: Vec3::Z,
+                size: glam::Vec2::splat(1.0),
+                layers: u8::MAX,
+            }];
+            renderer.render(&mut target, &view, &scene);
+            let Some(img) = renderer.read_pixels(&target) else {
+                unreachable!()
+            };
+            img.rgba
+        };
+        let lit = shade(None);
+        let shadowed = shade(Some(LightShadow {
+            filter: ShadowFilter::Pcss,
+            strength: 1.0,
+            bias: 0.02,
+            normal_bias: 0.02,
+            size: 0.25,
+            contact: 0.0,
+        }));
+        // The floor (green: the cube is red), and where it's darker with shadows.
+        let floor_px: Vec<usize> = (0..lit.len() / 4).filter(|i| lit[i * 4 + 1] > 20).collect();
+        let dark = floor_px
+            .iter()
+            .filter(|&&i| u32::from(shadowed[i * 4 + 1]) * 2 < u32::from(lit[i * 4 + 1]))
+            .count();
+        let same = floor_px
+            .iter()
+            .filter(|&&i| shadowed[i * 4 + 1].abs_diff(lit[i * 4 + 1]) <= 3)
+            .count();
+        assert!(
+            dark > 40 && same > floor_px.len() / 2,
+            "a shadow on the floor, the rest as lit ({dark} dark, {same} the same of {})",
+            floor_px.len()
+        );
+    }
+
+    /// Skin under an area light just past edge on to it (its middle a little behind the
+    /// surface, most of it below its horizon) isn't lit as if square on: its light toward
+    /// its middle comes divided by how square on, which wrapped past the edge would flare.
+    #[test]
+    fn area_lights_keep_skins_edge_dark() {
+        let Some((device, queue, _gpu)) = device() else {
+            return;
+        };
+        let mut renderer = Renderer::new(&device, &queue);
+        let mut target = Target::new(&device, [64, 64]);
+        let (mut view, mut items) = red_cube_view();
+        view.quality.anti_aliasing = AntiAliasing::None;
+        view.post.tonemapper = Tonemapper::None;
+        view.environment.ambient_color = Vec3::ZERO;
+        view.lights = vec![Light {
+            kind: LightKind::Area,
+            position: Vec3::new(0.0, 3.0, 0.4),
+            direction: Vec3::NEG_Y,
+            color: Vec3::splat(2.0),
+            range: 10.0,
+            inner_cos: 1.0,
+            outer_cos: 1.0,
+            shadow: None,
+            right: Vec3::X,
+            size: glam::Vec2::splat(2.0),
+            layers: u8::MAX,
+        }];
+        let mut look = |view: &View, items: &[DrawItem]| {
+            renderer.render(&mut target, view, items);
+            let Some(img) = renderer.read_pixels(&target) else {
+                unreachable!()
+            };
+            img.rgba[(32 * 64 + 32) * 4]
+        };
+        let plain = look(&view, &items);
+        items[0].material = Arc::new(Material {
+            key: "red skin".into(),
+            base_color: [1.0, 0.0, 0.0, 1.0],
+            smoothness: 0.2,
+            subsurface: Some(Subsurface {
+                color: [1.0, 0.3, 0.2],
+                spread: 1.0,
+                thickness: 1.0,
+            }),
+            ..Default::default()
+        });
+        let skin = look(&view, &items);
+        view.quality.subsurface = true;
+        let spread = look(&view, &items);
+        assert!(
+            skin <= plain.saturating_add(40) && spread <= plain.saturating_add(40),
+            "edge on: {plain} plain, {skin} skin, {spread} spread across the screen"
+        );
+    }
+
     /// A flat mirror under a red cube shows it: the floor's pixels turn red where the cube is
     /// reflected, and stay as they were without the reflection; what's under the mirror
     /// isn't in it.

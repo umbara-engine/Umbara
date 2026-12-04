@@ -21,12 +21,13 @@ out to its **Range**: soft light, and long, soft highlights on shiny surfaces, a
 window, a screen, a softbox or a strip lamp. Its intensity is its brightness: a white
 surface it fills the view of shows its colour. The diffuse light comes from the rectangle's
 exact shape; highlights from the point on it each reflection meets, widened as a light that
-big would make them. Area lights cast no shadows (their light reaches past what's in the
-way): pair one with a spot light with shadows where they matter.
+big would make them. Its shadows (off when it's made: **Shadows** turns them on) are drawn
+from its middle, as wide as what it faces within 70 degrees; with **PCSS** they soften as
+its rectangle is big (its **Light Size** isn't used), sharp where things touch.
 
 The **Lighting** tab (*Window > Lighting*) counts the scene's enabled lights of each kind,
-those casting shadows (a point light's cost six shadow views, a spot light's one) and the
-reflection probes, baked, realtime or not baked yet.
+those casting shadows (a point light's cost six shadow views, a spot or area light's one)
+and the reflection probes, baked, realtime or not baked yet.
 
 ### Light layers
 
@@ -58,12 +59,12 @@ How they're made:
 - **Directional lights** use **cascaded shadow maps**: the view is split by distance into up
   to four slices, each with its own shadow map, so shadows near the camera are sharp and far
   ones still exist. *Shadow Distance* (graphics settings) is how far they reach.
-- **Spot lights** get one tile of a shared shadow atlas, **point lights** six (one per
-  direction).
+- **Spot** and **area lights** get one tile of a shared shadow atlas, **point lights** six
+  (one per direction).
 - **Shadow Bias** and **Normal Bias** push the shadow away from the surface to prevent *acne*
   (dark stripes on lit faces). Too much makes shadows float off their casters (*peter
   panning*). **Shadow Strength** lightens shadows (1 is fully dark).
-- **Contact Shadows** (a light with shadows: directional, point or spot) add the small
+- **Contact Shadows** (a light with shadows: directional, point, spot or area) add the small
   shadows its shadow maps are too coarse for, where things touch the ground and in small
   details and folds: from each pixel, a short ray is traced towards the light over the
   screen's depth, and only that light is darkened. **Contact Shadow Length** is how far (0.4 m

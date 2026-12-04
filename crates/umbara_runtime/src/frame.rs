@@ -810,7 +810,6 @@ fn lights_in(scene: &Scene, pass: &WorldPass, filtering: ShadowFiltering) -> Vec
         let outer = (spot * 0.5).to_radians();
         let inner = (l.inner_spot_angle.clamp(0.0, spot) * 0.5).to_radians();
         let filter = match l.shadows {
-            _ if kind == LightKind::Area => None,
             ShadowType::None => None,
             _ if filtering == ShadowFiltering::Hard => Some(ShadowFilter::Hard),
             _ if filtering == ShadowFiltering::Soft => Some(ShadowFilter::Soft),
@@ -837,10 +836,11 @@ fn lights_in(scene: &Scene, pass: &WorldPass, filtering: ShadowFiltering) -> Vec
                 strength: l.shadow_strength.clamp(0.0, 1.0),
                 bias: l.shadow_bias.max(0.0),
                 normal_bias: l.shadow_normal_bias.max(0.0),
-                size: if kind == LightKind::Directional {
-                    l.light_size.max(0.0).to_radians()
-                } else {
-                    l.light_size.max(0.0)
+                size: match kind {
+                    LightKind::Directional => l.light_size.max(0.0).to_radians(),
+                    // Its rectangle's own size (half its sides, on average).
+                    LightKind::Area => (l.area_size.x + l.area_size.y).max(0.0) * 0.25,
+                    _ => l.light_size.max(0.0),
                 },
                 contact: if l.contact_shadows {
                     l.contact_shadow_length.max(0.0)

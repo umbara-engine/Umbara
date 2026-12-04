@@ -204,7 +204,7 @@ fn rt_direct(p: vec3<f32>, n: vec3<f32>, count: u32, nodes: u32) -> vec3<f32> {
         if (kind == 3u) {
             // A point on the rectangle, its light by the part of the sphere it covers.
             let facing = normalize(l.direction.xyz);
-            let right = normalize(l.shadow.xyz);
+            let right = normalize(l.extra.yzw);
             let up = normalize(cross(facing, right));
             let hw = l.color.w;
             let hh = l.params.x;

@@ -231,7 +231,10 @@ pub(crate) fn plan(view: &View, bounds: &[Bounds], casts: &[u8]) -> LightPlan {
         }
         let l = lights[li];
         let faces: Vec<(Vec3, Vec3)> = match l.kind {
-            LightKind::Spot => vec![(l.direction.normalize_or(Vec3::NEG_Z), up_for(l.direction))],
+            // An area light: one view from its middle, the way it faces.
+            LightKind::Spot | LightKind::Area => {
+                vec![(l.direction.normalize_or(Vec3::NEG_Z), up_for(l.direction))]
+            }
             _ => vec![
                 (Vec3::X, Vec3::NEG_Y),
                 (Vec3::NEG_X, Vec3::NEG_Y),
@@ -248,6 +251,9 @@ pub(crate) fn plan(view: &View, bounds: &[Bounds], casts: &[u8]) -> LightPlan {
             LightKind::Spot => {
                 (2.0 * l.outer_cos.clamp(-1.0, 1.0).acos() + 0.1).min(170f32.to_radians())
             }
+            // It lights all in front of it, most within 70 degrees of its middle (past that,
+            // its light comes in at a slant): its shadow is that wide.
+            LightKind::Area => 140f32.to_radians(),
             _ => 92f32.to_radians(),
         };
         let near_ = (l.range * 0.002).max(0.02);
@@ -335,7 +341,7 @@ pub(crate) fn plan(view: &View, bounds: &[Bounds], casts: &[u8]) -> LightPlan {
             LightKind::Area => 3.0,
         };
         // An area light: its half width and height where a spot's cone goes, its width's
-        // direction where shadows' settings go (it has none).
+        // direction after its layers.
         let area = l.kind == LightKind::Area;
         let (cone_in, cone_out) = if area {
             (l.size.x.max(0.0) * 0.5, l.size.y.max(0.0) * 0.5)
@@ -369,19 +375,19 @@ pub(crate) fn plan(view: &View, bounds: &[Bounds], casts: &[u8]) -> LightPlan {
         data.extend_from_slice(&[l.direction.x, l.direction.y, l.direction.z, kind]);
         data.extend_from_slice(&[l.color.x, l.color.y, l.color.z, cone_in]);
         data.extend_from_slice(&[cone_out, first, strength, filter]);
-        if area {
-            let r = l.right.normalize_or(Vec3::X);
-            data.extend_from_slice(&[r.x, r.y, r.z, -1.0]);
-        } else {
-            data.extend_from_slice(&[bias, normal_bias, size, channel[i]]);
-        }
+        data.extend_from_slice(&[bias, normal_bias, size, channel[i]]);
         // Its light layers, 256 over the mask (none when they're off: it lights everything).
         let layers = if layered {
             256.0 + f32::from(l.layers)
         } else {
             0.0
         };
-        data.extend_from_slice(&[layers, 0.0, 0.0, 0.0]);
+        let r = if area {
+            l.right.normalize_or(Vec3::X)
+        } else {
+            Vec3::ZERO
+        };
+        data.extend_from_slice(&[layers, r.x, r.y, r.z]);
     }
     LightPlan {
         data,

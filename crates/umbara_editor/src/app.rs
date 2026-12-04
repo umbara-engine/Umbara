@@ -7232,7 +7232,7 @@ fn lights_summary(scene: &Scene) -> Vec<(&'static str, String, Option<&'static s
         (
             "Casting Shadows",
             shadows.to_string(),
-            Some("Each point light's shadows cost six views; a spot light's, one"),
+            Some("Each point light's shadows cost six views; a spot or area light's, one"),
         ),
         ("Reflection Probes", probes, None),
         (

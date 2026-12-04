@@ -455,9 +455,13 @@ fn subsurface_parts(s: Lit, l_dir: vec3<f32>, radiance: vec3<f32>, shadow: f32, 
 // (Lambert's form factor of a polygon), the highlight from the point on it the reflection
 // meets (Karis's representative point), widened as a sphere as big would and kept as bright
 // overall. Its colour is its brightness: a white surface it fills the view of shows it.
-fn area_light(s: Lit, si: SurfaceInput, l: GpuLight, world: vec3<f32>, highlights: bool) -> vec3<f32> {
+// `split`: skin's diffuse light apart (to be spread across the screen), the rest in `rest`.
+fn area_light(s: Lit, si: SurfaceInput, l: GpuLight, world: vec3<f32>, highlights: bool, shadow: f32, split: bool) -> SubsurfaceParts {
+    var none: SubsurfaceParts;
+    none.diffuse = vec3<f32>(0.0);
+    none.rest = vec3<f32>(0.0);
     let facing = normalize(l.direction.xyz);
-    let right = normalize(l.shadow.xyz);
+    let right = normalize(l.extra.yzw);
     let up = normalize(cross(facing, right));
     let hw = l.color.w;
     let hh = l.params.x;
@@ -465,13 +469,13 @@ fn area_light(s: Lit, si: SurfaceInput, l: GpuLight, world: vec3<f32>, highlight
     // It shines one way, out to its range.
     let rel = world - center;
     if (dot(rel, facing) <= 0.0 || hw <= 0.0 || hh <= 0.0) {
-        return vec3<f32>(0.0);
+        return none;
     }
     let r = length(rel) / max(l.position.w, 1e-3);
     let window = saturate(1.0 - r * r * r * r);
     let fade = window * window;
     if (fade <= 0.0) {
-        return vec3<f32>(0.0);
+        return none;
     }
     let radiance = l.color.rgb / PI;
     var corners = array<vec3<f32>, 4>(
@@ -480,20 +484,35 @@ fn area_light(s: Lit, si: SurfaceInput, l: GpuLight, world: vec3<f32>, highlight
         center + right * hw + up * hh,
         center - right * hw + up * hh,
     );
+    // Its sign as seen facing the light square on (the corners' winding): a rectangle mostly
+    // below the surface's horizon comes out the other way, and lights nothing.
     var form = 0.0;
+    var square = 0.0;
     for (var i = 0u; i < 4u; i++) {
         let a = normalize(corners[i] - world);
         let b = normalize(corners[(i + 1u) % 4u] - world);
         let cr = cross(a, b);
         let len = length(cr);
         if (len > 1e-6) {
-            form = form + acos(clamp(dot(a, b), -1.0, 1.0)) * dot(cr / len, s.n);
+            let arc = acos(clamp(dot(a, b), -1.0, 1.0)) * cr / len;
+            form = form + dot(arc, s.n);
+            square = square + dot(arc, -facing);
         }
     }
-    form = saturate(abs(form) / (2.0 * PI));
+    form = saturate(form * sign(square) / (2.0 * PI));
     let to_c = normalize(center - world);
-    let nol = max(dot(s.n, to_c), 1e-3);
-    var out = material_light(s, si, to_c, radiance * (PI * form / nol) * fade, 1.0, 3u, false);
+    // The light toward its middle, as bright as the shape gives (Standard's cosine takes the
+    // division back). Skin wraps its light past where that cosine ends: divided by nearly
+    // nothing there, its edge would flare (red, as its light goes further).
+    let skin = s.subsurface.w > 0.0;
+    let nol = select(max(dot(s.n, to_c), 1e-3), max(dot(s.n, to_c), 0.25), skin);
+    let e = radiance * (PI * form / nol) * fade;
+    var out = none;
+    if (split) {
+        out = subsurface_parts(s, to_c, e, shadow, false, 0.3);
+    } else {
+        out.rest = material_light(s, si, to_c, e, shadow, 3u, false);
+    }
     if (highlights) {
         // Where the reflection meets the light's plane, kept on the rectangle.
         let refl = reflect(-s.v, s.n);
@@ -517,8 +536,8 @@ fn area_light(s: Lit, si: SurfaceInput, l: GpuLight, world: vec3<f32>, highlight
         sp.alpha = alpha;
         sp.roughness = sqrt(alpha);
         let keep = (s.alpha / alpha) * (s.alpha / alpha);
-        let e = radiance * (4.0 * hw * hh) * max(dot(-ld, facing), 0.0) / (dq * dq);
-        out = out + material_light(sp, si, ld, e * keep * fade, 1.0, 3u, true);
+        let eq = radiance * (4.0 * hw * hh) * max(dot(-ld, facing), 0.0) / (dq * dq);
+        out.rest = out.rest + material_light(sp, si, ld, eq * keep * fade, shadow, 3u, true);
     }
     return out;
 }
@@ -780,7 +799,13 @@ fn shade(in: VsOut, front: bool) -> Shaded {
             continue;
         }
         if (u32(l.direction.w) == 3u) {
-            color = color + area_light(s, si, l, in.world, highlights);
+            var ash = 1.0;
+            if (receive) {
+                ash = light_shadow(l, in.world, n, view_z, frag) * contact_shadow(l, frag);
+            }
+            let a = area_light(s, si, l, in.world, highlights, ash, split);
+            scatter += a.diffuse;
+            color += a.rest;
             continue;
         }
         let to = l.position.xyz - in.world;

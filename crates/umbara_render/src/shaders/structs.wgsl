@@ -64,10 +64,10 @@ struct GpuLight {
     // x outer cone cosine (an area light: its half height), y shadow (first tile index, -1
     // none), z strength, w filter (0 hard, 1 soft, 2 pcss).
     params: vec4<f32>,
-    // x bias, y normal bias, z size, w its contact shadows' channel (-1 none). An area
-    // light: xyz its width's direction.
+    // x bias, y normal bias, z size, w its contact shadows' channel (-1 none).
     shadow: vec4<f32>,
-    // x: its light layers, 256 over the mask (0: it lights everything, layers off).
+    // x: its light layers, 256 over the mask (0: it lights everything, layers off); yzw an
+    // area light's width direction.
     extra: vec4<f32>,
 };
 
