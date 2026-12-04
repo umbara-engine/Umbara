@@ -54,7 +54,11 @@ fn cs_update(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_ind
         let o = ddgi_grid.origin.xyz + vec3<f32>(cell) * spacing;
         let h = rt_trace(o, d, 1e6, false, nodes);
         if (!h.found) {
-            radiance = textureSampleLevel(sky_map, sky_sampler, d, 0.0).rgb * ddgi_params.sky.x;
+            // The sky blurred (its reflections' mip for roughness 0.6): a ray stands for a
+            // 64th of the sphere, and one meeting the sun's small, bright disc would light the
+            // probe many times over for a frame (every probe at once where they turn alike).
+            let blurred = f32(textureNumLevels(sky_map) - 1u) * 0.6;
+            radiance = textureSampleLevel(sky_map, sky_sampler, d, blurred).rgb * ddgi_params.sky.x;
         } else {
             let m = rt_material(h.tri);
             let n = rt_normal(h.tri, d);

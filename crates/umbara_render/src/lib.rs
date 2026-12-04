@@ -6584,6 +6584,97 @@ fn surface(in: SurfaceInput) -> Surface {{ return default_surface(); }}
         assert_eq!(renderer.ddgi_lights, kept);
     }
 
+    /// Realtime global illumination under a sky with a sun: no frame flashes. Every probe's
+    /// rays turn the same way each frame, so one of them meeting the sun's tiny, bright disc
+    /// would light every probe at once for a frame; the rays that miss read a blurred sky.
+    #[test]
+    fn realtime_global_illumination_does_not_flash_at_the_sun() {
+        let Some((device, queue, _gpu)) = device() else {
+            return;
+        };
+        let mut renderer = Renderer::new(&device, &queue);
+        let mut target = Target::new(&device, [32, 32]);
+        let eye = Vec3::new(0.0, 3.0, 0.01);
+        let look = glam::camera::rh::view::look_at_mat4(eye, Vec3::ZERO, Vec3::Y);
+        let proj = glam::camera::rh::proj::directx::perspective(1.0, 1.0, 0.1, 100.0);
+        let mut view = View::new(look, proj, false, 0.1, 100.0);
+        view.environment.sky = SkyMode::Procedural;
+        view.environment.sun_size = 0.2;
+        view.environment.ambient = AmbientMode::Color;
+        view.environment.ambient_color = Vec3::ZERO;
+        view.quality.anti_aliasing = AntiAliasing::None;
+        view.quality.ambient_occlusion = AmbientOcclusion::Off;
+        view.quality.ssr = false;
+        view.quality.bloom = false;
+        view.quality.shadow_resolution = 0;
+        view.post.tonemapper = Tonemapper::None;
+        view.lights.push(Light {
+            kind: LightKind::Directional,
+            position: Vec3::ZERO,
+            direction: Vec3::new(0.3, -1.0, 0.2).normalize(),
+            color: Vec3::splat(0.05),
+            range: 0.0,
+            inner_cos: 1.0,
+            outer_cos: 1.0,
+            shadow: None,
+            right: Vec3::X,
+            size: glam::Vec2::ZERO,
+        });
+        let (_, items) = red_cube_view();
+        let Some(plane) = umbara_assets::mesh::builtin("plane") else {
+            unreachable!()
+        };
+        let mut floor = items[0].clone();
+        floor.mesh_key = "builtin:plane".into();
+        floor.mesh = plane;
+        floor.model = Mat4::from_scale(Vec3::splat(0.6));
+        floor.material = Arc::new(Material {
+            key: "grey".into(),
+            base_color: [0.5, 0.5, 0.5, 1.0],
+            ..Default::default()
+        });
+        let all = [floor];
+        let mut floor_light = |view: &View, frames: usize| {
+            let mut each = Vec::new();
+            for _ in 0..frames {
+                renderer.render(&mut target, view, &all);
+                let _ = device.poll(wgpu::PollType::wait_indefinitely());
+                let Some(img) = renderer.read_pixels(&target) else {
+                    unreachable!()
+                };
+                // The middle of the floor.
+                let mut sum = 0.0;
+                for y in 12..20 {
+                    for x in 12..20 {
+                        let at = (y * 32 + x) * 4;
+                        sum += img.rgba[at..at + 3]
+                            .iter()
+                            .map(|&c| f64::from(c))
+                            .sum::<f64>();
+                    }
+                }
+                each.push(sum / 192.0);
+            }
+            each
+        };
+        let off = floor_light(&view, 2)[1];
+        view.realtime_gi = Some(RealtimeGi {
+            spacing: 1.0,
+            intensity: 1.0,
+            keep: 0.0,
+            update: true,
+        });
+        // Its first frames trace nothing (the hierarchy is built on another thread).
+        let mut gi: Vec<f64> = floor_light(&view, 160)[10..]
+            .iter()
+            .map(|l| l - off)
+            .collect();
+        gi.sort_by(f64::total_cmp);
+        let (middle, most) = (gi[gi.len() / 2], gi[gi.len() - 1]);
+        assert!(middle > 2.0, "the sky lights the floor: {middle}");
+        assert!(most < middle * 1.5, "a frame flashed: {middle} -> {most}");
+    }
+
     /// Screen-space global illumination: a sunlit red wall's light bounces onto the grey
     /// floor beside it (redder than without), each setting combination draws, and the
     /// debug view shows the bounce alone (black where nothing bounces).

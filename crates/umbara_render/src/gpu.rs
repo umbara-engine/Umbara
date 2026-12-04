@@ -60,6 +60,22 @@ pub fn instance_descriptor() -> wgpu::InstanceDescriptor {
     }
 }
 
+/// The limits to ask a device for, given its adapter's: wgpu's defaults, with buffers as big
+/// as the adapter makes them. A big scene's hierarchy for rays (realtime global illumination,
+/// the path traced view, the lightmap bake) is past the default 128 MB, and one that doesn't
+/// fit is left empty: the rays would meet nothing, the scene lit by its sky alone. The editor,
+/// the command line and the player ask for the same, so they light a scene alike.
+pub fn limits(adapter: &wgpu::Limits) -> wgpu::Limits {
+    let base = wgpu::Limits::default();
+    wgpu::Limits {
+        max_storage_buffer_binding_size: base
+            .max_storage_buffer_binding_size
+            .max(adapter.max_storage_buffer_binding_size),
+        max_buffer_size: base.max_buffer_size.max(adapter.max_buffer_size),
+        ..base
+    }
+}
+
 /// How frames reach the screen: waiting for its refresh (`vsync`), or as soon as they're
 /// ready (falling back to waiting where the system has no other way).
 pub fn present_mode(vsync: bool) -> wgpu::PresentMode {
@@ -108,5 +124,27 @@ mod tests {
     fn vsync_picks_the_present_mode() {
         assert_eq!(super::present_mode(true), wgpu::PresentMode::AutoVsync);
         assert_eq!(super::present_mode(false), wgpu::PresentMode::AutoNoVsync);
+    }
+
+    /// A device's buffers are as big as its adapter's (never below the defaults); its other
+    /// limits are the defaults.
+    #[test]
+    fn devices_take_the_adapters_buffer_sizes() {
+        let base = wgpu::Limits::default();
+        let big = wgpu::Limits {
+            max_storage_buffer_binding_size: 1 << 31,
+            max_buffer_size: 1 << 32,
+            max_bind_groups: 16,
+            ..base.clone()
+        };
+        let l = super::limits(&big);
+        assert_eq!(l.max_storage_buffer_binding_size, 1 << 31);
+        assert_eq!(l.max_buffer_size, 1 << 32);
+        assert_eq!(l.max_bind_groups, base.max_bind_groups);
+        let small = wgpu::Limits {
+            max_storage_buffer_binding_size: 1 << 20,
+            ..base.clone()
+        };
+        assert_eq!(super::limits(&small), base);
     }
 }

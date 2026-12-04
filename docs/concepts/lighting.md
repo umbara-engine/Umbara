@@ -138,21 +138,26 @@ opaque and not skinned), **Spacing** meters apart (wider in a big scene: 32 768 
 most). Every frame each probe sends 64 rays into the scene, traced on the GPU against it (a
 hierarchy of its triangles, as the [path traced view](rendering.md#debug-views)'s); what a ray
 meets is lit by every light through a shadow ray and by the grid itself as it was the frame
-before, so light bounces on, a bounce more each frame. Each probe keeps the light arriving at
-it (as spherical harmonics) and how far it sees each way (a small map of distances).
+before, so light bounces on, a bounce more each frame; a ray that leaves sees the sky blurred
+(a ray stands for a 64th of the sphere: one meeting the sun's small, bright disc would light
+every probe at once for a frame). Each probe keeps the light arriving at it (as spherical
+harmonics) and how far it sees each way (a small map of distances).
 
 Every pixel of what isn't lightmapped takes its ambient light from the eight probes round it:
 weighted by where it is between them, by whether it faces them, and by whether they see it
 (their distances that way), so light doesn't come through walls. It follows the sun, lights
 turned on and off, doors opening and what moves, a few frames behind (**Smoothing**: how
-much of each frame's light the next keeps; higher, steadier and slower). **Intensity** scales
-it. It's what games use instead of path tracing every pixel (DDGI): a few thousand probes'
-rays a frame, not millions.
+much of each frame's light the next keeps; higher, steadier and slower: at 0 each frame's
+rays alone light it, and it flickers; 0.9 is steady). **Intensity** scales it. It's what
+games use instead of path tracing every pixel (DDGI): a few thousand probes' rays a frame, not
+millions.
 
 Surfaces count by their colour and glow, as in the bake; what's skinned or transparent isn't
 traced (it's still lit). The scene's hierarchy is built again on another thread when
 something moves, at most every couple of seconds: what moves reaches the bounce that late.
-Lightmapped surfaces keep their lightmap.
+The editor, `umbara-cli` and built games ask the GPU for the biggest buffers it has; a
+hierarchy bigger still isn't traced at all, and the probes see only the sky. Lightmapped
+surfaces keep their lightmap.
 
 ## Lightmaps
 
@@ -235,7 +240,7 @@ every probe sends 64 rays a frame into the scene, traced on the GPU against what
 and not skinned (a hierarchy of the scene's triangles, built again when something moves). What
 a ray meets is lit by every light through a shadow ray and by what the probe found the frame
 before, so light bounces round the scene a little more each frame; rays that leave see the
-sky. Each frame's light blends with the last's: it follows the sun as it moves, a light
+sky (blurred, so that the sun's disc doesn't flash). Each frame's light blends with the last's: it follows the sun as it moves, a light
 turned on or a door opened a few frames behind. The probes' light comes back from the GPU a
 frame or two late, and lights objects as baked probes do.
 

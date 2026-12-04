@@ -23,7 +23,7 @@ pub fn options() -> WgpuConfiguration {
         d.required_features |= adapter.features()
             & (umbara_render::wgpu::Features::TIMESTAMP_QUERY
                 | umbara_render::wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
-        let most = adapter.limits();
+        let most = umbara_render::gpu::limits(&adapter.limits());
         let l = &mut d.required_limits;
         l.max_storage_buffer_binding_size = l
             .max_storage_buffer_binding_size

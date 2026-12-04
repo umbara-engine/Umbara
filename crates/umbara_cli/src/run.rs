@@ -412,8 +412,12 @@ fn capture(
     let instance = wgpu::Instance::new(umbara_render::gpu::instance_descriptor());
     let adapter = pollster::block_on(instance.request_adapter(&Default::default()))
         .map_err(|e| format!("no GPU: {e}"))?;
-    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))
-        .map_err(|e| format!("no GPU device: {e}"))?;
+    // Buffers as big as the editor's: a big scene's realtime light is traced as there.
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        required_limits: umbara_render::gpu::limits(&adapter.limits()),
+        ..Default::default()
+    }))
+    .map_err(|e| format!("no GPU device: {e}"))?;
     let mut renderer = umbara_render::Renderer::new(&device, &queue);
     let img = if ui_only {
         umbara_runtime::capture::capture_ui(

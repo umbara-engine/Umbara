@@ -794,6 +794,8 @@ async fn make_gfx(
     let (device, queue) = adapter
         .request_device(&wgpu::DeviceDescriptor {
             required_features: bc,
+            // Buffers as big as the editor's: a big scene's realtime light is traced as there.
+            required_limits: umbara_render::gpu::limits(&adapter.limits()),
             ..Default::default()
         })
         .await
