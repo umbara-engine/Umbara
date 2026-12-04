@@ -689,10 +689,14 @@ fn shade(in: VsOut, front: bool) -> Shaded {
     }
 
     var color = vec3<f32>(0.0);
+    let layers = (objects[in.instance].extra.w >> 8u) & 255u;
     // Directional lights.
     let dirs = u32(frame.counts.x);
     for (var i = 0u; i < dirs; i++) {
         let l = lights[i];
+        if (!light_layered(l, layers)) {
+            continue;
+        }
         var sh = 1.0;
         if (receive) {
             sh = light_shadow(l, in.world, n, view_z, frag) * contact_shadow(l, frag);
@@ -703,6 +707,9 @@ fn shade(in: VsOut, front: bool) -> Shaded {
     let range = cluster_ranges[cluster_index(frag, view_z)];
     for (var k = 0u; k < range.y; k++) {
         let l = lights[cluster_items[range.x + k]];
+        if (!light_layered(l, layers)) {
+            continue;
+        }
         if (u32(l.direction.w) == 3u) {
             color = color + area_light(s, si, l, in.world, highlights);
             continue;

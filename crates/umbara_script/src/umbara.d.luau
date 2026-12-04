@@ -390,6 +390,8 @@ declare extern type MeshRenderer with
 	-- Its component's other fields.
 	texture: string
 	receive_decals: boolean
+	-- The light layers it's on, a bit each (with Light Layers on in the graphics settings).
+	light_layers: number
 end
 
 -- An entity's Wheel Collider: a wheel of the Rigid Body above it.

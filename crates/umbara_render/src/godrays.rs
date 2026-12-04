@@ -218,6 +218,7 @@ mod tests {
             right: Vec3::X,
             size: glam::Vec2::ZERO,
             shadow: None,
+            layers: u8::MAX,
         });
         v
     }

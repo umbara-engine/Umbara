@@ -692,6 +692,7 @@ pub(crate) mod tests {
                     skin: None,
                     shadow_only: false,
                     layer: 0,
+                    light_layers: u8::MAX,
                 }
             })
             .collect()

@@ -344,6 +344,7 @@ pub fn quality(g: &GraphicsSettings) -> Quality {
         bloom: false,
         occlusion_culling: g.occlusion_culling,
         oit: g.order_independent_transparency,
+        light_layers: g.light_layers,
     }
 }
 
@@ -777,6 +778,7 @@ fn lights_in(scene: &Scene, pass: &WorldPass, filtering: ShadowFiltering) -> Vec
             outer_cos: outer.cos(),
             right: m.transform_vector3(Vec3::X).normalize_or(Vec3::X),
             size: l.area_size.max(glam::Vec2::ZERO),
+            layers: l.light_layers,
             shadow: filter.map(|filter| LightShadow {
                 filter,
                 strength: l.shadow_strength.clamp(0.0, 1.0),
@@ -1378,6 +1380,7 @@ fn objects(
             lightmap: None,
             shadow_only: false,
             layer: scene.layer(e),
+            light_layers: mr.light_layers,
         };
         if plain {
             state.renderers.insert(
@@ -1687,9 +1690,9 @@ fn make_batches(
     state: &mut FrameState,
     hidden: &dyn Fn(Entity) -> bool,
 ) {
-    /// What a batch is made by: the material (resolved, by address), layer, shadows and
-    /// decals, tint, and cell.
-    type Key = (usize, u8, [bool; 3], [u32; 4], [i32; 2]);
+    /// What a batch is made by: the material (resolved, by address), layer and light layers,
+    /// shadows and decals, tint, and cell.
+    type Key = (usize, [u8; 2], [bool; 3], [u32; 4], [i32; 2]);
     /// A batch's material and its entities' meshes.
     type Parts = (Arc<Material>, Vec<(Entity, Arc<MeshData>)>);
     let watch = cache.watch_generated();
@@ -1758,7 +1761,7 @@ fn make_batches(
         let tint = linear(mr.color).extend(1.0).to_array().map(f32::to_bits);
         let key: Key = (
             Arc::as_ptr(&material) as usize,
-            scene.layer(e),
+            [scene.layer(e), mr.light_layers],
             [mr.cast_shadows, mr.receive_shadows, mr.receive_decals],
             tint,
             cell,
@@ -1771,7 +1774,8 @@ fn make_batches(
         members.insert(e, (mr, model));
     }
     let mut batches = Vec::with_capacity(groups.len());
-    for ((_, layer, [cast, receive, decals], tint, _), (material, parts)) in groups {
+    for ((_, [layer, light_layers], [cast, receive, decals], tint, _), (material, parts)) in groups
+    {
         let meshes: Vec<(&MeshData, Mat4)> =
             parts.iter().map(|(e, m)| (&**m, pass.matrix(*e))).collect();
         state.batches.made_count += 1;
@@ -1793,6 +1797,7 @@ fn make_batches(
                 lightmap: None,
                 shadow_only: false,
                 layer,
+                light_layers,
             },
             parts.iter().map(|(e, _)| *e).collect(),
         ));
@@ -1974,6 +1979,7 @@ pub fn ribbon_draws(
             lightmap: None,
             shadow_only: false,
             layer: scene.layer(e),
+            light_layers: 1,
         });
     }
     state.ribbons.retain(|e, _| seen.contains(e));
@@ -3289,6 +3295,36 @@ mod tests {
         assert!(!sphere_in_view(&planes, Vec3::new(0.0, 2.0, -130.0), 1.0));
         // Big enough to reach into it from the side: seen.
         assert!(sphere_in_view(&planes, Vec3::new(20.0, 2.0, -10.0), 15.0));
+    }
+
+    /// Light layers reach the renderer: each renderer's and light's, and whether they're on.
+    #[test]
+    fn light_layers_reach_the_renderer() {
+        let mut scene = Scene::default_3d("t");
+        let Some(ground) = scene.find("Ground") else {
+            unreachable!()
+        };
+        let mut mr = scene.get::<MeshRenderer>(ground).unwrap_or_default();
+        assert_eq!(mr.light_layers, 1, "on Default");
+        mr.light_layers = 0b100;
+        scene.insert(ground, mr);
+        let lit = scene.spawn("Lamp", None);
+        scene.insert(
+            lit,
+            LightComponent {
+                light_layers: 0b110,
+                ..Default::default()
+            },
+        );
+        let mut state = FrameState::default();
+        let cams = frame(&scene, &mut state);
+        assert!(cams[0].items.iter().any(|i| i.light_layers == 0b100));
+        let lights = lights(&scene, ShadowFiltering::PerLight);
+        assert!(lights.iter().any(|l| l.layers == 0b110));
+        let mut g = GraphicsSettings::default();
+        assert!(!quality(&g).light_layers, "off by default");
+        g.light_layers = true;
+        assert!(quality(&g).light_layers);
     }
 
     /// The project's shadow settings as the renderer takes them: each light's filter (its own,

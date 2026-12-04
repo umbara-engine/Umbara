@@ -321,7 +321,7 @@ const NOT_RUN: &[(&str, &str)] = &[
 
 /// The components whole scripts use on their entity: added before they run.
 const ON_THEIR_ENTITY: &[(&str, &str)] = &[
-    ("docs/scripting/components.md:122", "Volume"),
+    ("docs/scripting/components.md:123", "Volume"),
     ("docs/scripting/layers-and-log.md:80", "Light"),
     ("docs/scripting/meshes-and-textures.md:11", "Mesh Renderer"),
 ];

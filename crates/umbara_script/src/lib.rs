@@ -865,6 +865,8 @@ fn graphics_from_table(t: &Table, d: &GraphicsSettings) -> GraphicsSettings {
         ),
         vsync: flag("vsync", d.vsync),
         post_profile: d.post_profile.clone(),
+        light_layers: d.light_layers,
+        light_layer_names: d.light_layer_names.clone(),
     }
 }
 

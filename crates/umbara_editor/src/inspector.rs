@@ -166,6 +166,9 @@ pub struct Context<'a> {
     pub clipboard: &'a mut Option<ComponentData>,
     /// The project's tags and layer names, for the Tag and Layer dropdowns.
     pub tags: &'a umbara_scene::tags::TagsAndLayers,
+    /// The light layers' names, with Light Layers on in the graphics settings (empty: off,
+    /// renderers' and lights' Light Layers hidden).
+    pub light_layers: Vec<String>,
     /// The scene's entities, for entity fields (a joint's other body).
     pub entities: std::sync::Arc<Vec<EntityOption>>,
     /// The GPU and the project's graphics, for material thumbnails (none: no thumbnails).
@@ -2752,6 +2755,10 @@ fn reflected_struct(
             .filter(|n| {
                 !umbara_scene::components::field_applies(value.as_partial_reflect(), n)
                     || (lod && matches!(*n, "lod1" | "lod2" | "lod3" | "cull"))
+                    // A renderer's or light's light layers, while they're off.
+                    || (*n == "light_layers"
+                        && ctx.light_layers.is_empty()
+                        && s.field(n).is_some_and(|f| f.try_downcast_ref::<u8>().is_some()))
             })
             .map(str::to_owned)
             .collect(),
@@ -3391,6 +3398,41 @@ pub fn settings_ui<T: Reflect + Clone + PartialEq>(
     *value != before
 }
 
+/// A light layers mask: which of the 8 light layers are in, picked from their names.
+fn light_layers_ui(ui: &mut Ui, mask: &mut u8, id: egui::Id, names: &[String]) {
+    let name = |i: usize| match names.get(i) {
+        Some(n) if !n.trim().is_empty() => n.clone(),
+        _ => format!("Light Layer {i}"),
+    };
+    let shown = match *mask {
+        0 => "Nothing".to_owned(),
+        u8::MAX => "Everything".to_owned(),
+        m if m.count_ones() == 1 => name(m.trailing_zeros() as usize),
+        _ => "Mixed…".to_owned(),
+    };
+    widgets::combo(id)
+        .selected_text(shown)
+        .width(ui.available_width().max(40.0))
+        .show_ui(ui, |ui| {
+            if ui.selectable_label(*mask == 0, "Nothing").clicked() {
+                *mask = 0;
+            }
+            if ui
+                .selectable_label(*mask == u8::MAX, "Everything")
+                .clicked()
+            {
+                *mask = u8::MAX;
+            }
+            ui.separator();
+            for i in 0..8 {
+                let mut on = *mask & (1 << i) != 0;
+                if ui.checkbox(&mut on, name(i)).changed() {
+                    *mask ^= 1 << i;
+                }
+            }
+        });
+}
+
 /// A layer mask: which of the 32 layers are in, picked from their names.
 fn layer_mask_ui(ui: &mut Ui, mask: &mut u32, id: egui::Id, ctx: &Context) {
     let named: Vec<(usize, String)> = ctx
@@ -3501,7 +3543,11 @@ fn field_ui(
     } else if let Some(v) = field.try_downcast_mut::<u16>() {
         int_field(ui, v);
     } else if let Some(v) = field.try_downcast_mut::<u8>() {
-        int_field(ui, v);
+        if name == "light_layers" {
+            light_layers_ui(ui, v, id, &ctx.light_layers);
+        } else {
+            int_field(ui, v);
+        }
     } else if let Some(v) = field.try_downcast_mut::<u32>() {
         if matches!(name, "culling_mask" | "volume_mask" | "mesh_layers") {
             layer_mask_ui(ui, v, id, ctx);

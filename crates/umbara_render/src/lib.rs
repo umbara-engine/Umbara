@@ -1872,9 +1872,15 @@ impl Renderer {
         let oit_batches = batches(items, &oit_list, &slot_of, None);
 
         // Lights and shadows.
-        let casts: Vec<bool> = items
+        let casts: Vec<u8> = items
             .iter()
-            .map(|i| i.cast_shadows && !i.material.blended())
+            .map(|i| {
+                if i.cast_shadows && !i.material.blended() {
+                    i.light_layers
+                } else {
+                    0
+                }
+            })
             .collect();
         let plan = lighting::plan(view, &bounds, &casts);
         drop(planning);
@@ -1940,7 +1946,7 @@ impl Renderer {
                 let plan = lighting::plan(view, &[], &[]);
                 let mut data = plan.data.clone();
                 if data.is_empty() {
-                    data = vec![0.0; 20];
+                    data = vec![0.0; lighting::LIGHT_SIZE];
                 }
                 let bytes = (data.len() * 4) as u64;
                 if self.ddgi_lights.as_ref().is_none_or(|b| b.size() < bytes) {
@@ -3396,8 +3402,13 @@ fn pack_object(
         f32::from_bits(it.id),
         f32::from_bits(first),
         f32::from_bits(count),
-        // Bit 0: decals land on it; bit 1: its back faces lit as its front.
-        f32::from_bits(u32::from(it.receive_decals) | u32::from(it.material.same_back_faces) << 1),
+        // Bit 0: decals land on it; bit 1: its back faces lit as its front; bits 8 to 15: its
+        // light layers.
+        f32::from_bits(
+            u32::from(it.receive_decals)
+                | u32::from(it.material.same_back_faces) << 1
+                | u32::from(it.light_layers) << 8,
+        ),
     ]);
     // The light probes round it: nine colours, the first's w saying there are; the second's
     // w, whether it's a mirror.
@@ -3772,6 +3783,7 @@ pub(crate) mod tests {
             right: Vec3::X,
             size: glam::Vec2::ZERO,
             shadow: None,
+            layers: u8::MAX,
         });
         view.environment.ambient = AmbientMode::Color;
         view.environment.ambient_color = Vec3::splat(0.02);
@@ -3803,6 +3815,7 @@ pub(crate) mod tests {
             lightmap: None,
             shadow_only: false,
             layer: 0,
+            light_layers: u8::MAX,
         };
         (view, vec![item])
     }
@@ -4327,6 +4340,7 @@ pub(crate) mod tests {
                 right: Vec3::X,
                 size: glam::Vec2::ZERO,
                 shadow: shadow(ShadowFilter::Soft),
+                layers: u8::MAX,
             });
             view.lights.push(Light {
                 kind: LightKind::Spot,
@@ -4339,6 +4353,7 @@ pub(crate) mod tests {
                 right: Vec3::X,
                 size: glam::Vec2::ZERO,
                 shadow: shadow(ShadowFilter::Pcss),
+                layers: u8::MAX,
             });
             variant(&mut view);
             let mut target = Target::new(&device, [96, 96]);
@@ -4392,6 +4407,7 @@ pub(crate) mod tests {
                     normal_bias: 0.2,
                     size: 0.1,
                 }),
+                layers: u8::MAX,
             };
             items[0].mesh = plane.clone();
             items[0].mesh_key = "builtin:plane".into();
@@ -4922,6 +4938,7 @@ fn surface(in: SurfaceInput) -> Surface { return default_surface(); }
             lightmap: None,
             shadow_only: false,
             layer: 0,
+            light_layers: u8::MAX,
         };
         let items = vec![
             item("plane", Mat4::IDENTITY),
@@ -5358,6 +5375,7 @@ fn surface(in: SurfaceInput) -> Surface { return default_surface(); }
                 normal_bias: 0.4,
                 size: 0.1,
             }),
+            layers: u8::MAX,
         });
         renderer.render(&mut target, &view, &items);
         assert_eq!(renderer.shadows.redrawn, 6, "drawn the first time");
@@ -5894,6 +5912,7 @@ fn surface(in: SurfaceInput) -> Surface {{ return default_surface(); }}
             right: Vec3::X,
             size: glam::Vec2::ZERO,
             shadow: None,
+            layers: u8::MAX,
         });
         let mut floor = items[0].clone();
         floor.model = Mat4::from_scale_rotation_translation(
@@ -5970,6 +5989,7 @@ fn surface(in: SurfaceInput) -> Surface {{ return default_surface(); }}
             right: Vec3::X,
             size: glam::Vec2::ZERO,
             shadow,
+            layers: u8::MAX,
         });
         let mut floor = items[0].clone();
         floor.model = Mat4::from_scale_rotation_translation(
@@ -6038,6 +6058,7 @@ fn surface(in: SurfaceInput) -> Surface {{ return default_surface(); }}
             right: Vec3::X,
             size: glam::Vec2::ZERO,
             shadow: None,
+            layers: u8::MAX,
         });
         let mut floor = items[0].clone();
         floor.model = Mat4::from_scale_rotation_translation(
@@ -6529,6 +6550,7 @@ fn surface(in: SurfaceInput) -> Surface {{ return default_surface(); }}
             shadow: None,
             right: Vec3::X,
             size: glam::Vec2::ZERO,
+            layers: u8::MAX,
         });
         let (_, items) = red_cube_view();
         let Some(plane) = umbara_assets::mesh::builtin("plane") else {
@@ -6582,6 +6604,78 @@ fn surface(in: SurfaceInput) -> Surface {{ return default_surface(); }}
         assert!(kept.is_some());
         renderer.render(&mut target, &view, &all);
         assert_eq!(renderer.ddgi_lights, kept);
+    }
+
+    /// Light layers: with them on, a light lights only what's on its layers (the floor on
+    /// layer 2 lit, the one on layer 1 not); off, every light lights everything.
+    #[test]
+    fn light_layers_choose_what_lights_light() {
+        let Some((device, queue, _gpu)) = device() else {
+            return;
+        };
+        let mut renderer = Renderer::new(&device, &queue);
+        let mut target = Target::new(&device, [32, 16]);
+        let eye = Vec3::new(0.0, 4.0, 0.01);
+        let look = glam::camera::rh::view::look_at_mat4(eye, Vec3::ZERO, Vec3::Y);
+        let proj = glam::camera::rh::proj::directx::orthographic(-4.0, 4.0, -2.0, 2.0, 0.1, 10.0);
+        let mut view = View::new(look, proj, true, 0.1, 10.0);
+        view.clear = Clear::Color(Vec3::ZERO);
+        view.environment.ambient = AmbientMode::Color;
+        view.environment.ambient_color = Vec3::ZERO;
+        view.environment.sky = SkyMode::Color;
+        view.environment.sky_color = Vec3::ZERO;
+        view.quality.anti_aliasing = AntiAliasing::None;
+        view.quality.ambient_occlusion = AmbientOcclusion::Off;
+        view.quality.ssr = false;
+        view.quality.bloom = false;
+        view.quality.shadow_resolution = 0;
+        view.post.tonemapper = Tonemapper::None;
+        view.lights.push(Light {
+            kind: LightKind::Directional,
+            position: Vec3::ZERO,
+            direction: Vec3::NEG_Y,
+            color: Vec3::splat(1.0),
+            range: 0.0,
+            inner_cos: 1.0,
+            outer_cos: 1.0,
+            shadow: None,
+            right: Vec3::X,
+            size: glam::Vec2::ZERO,
+            layers: 0b10,
+        });
+        let (_, items) = red_cube_view();
+        let Some(plane) = umbara_assets::mesh::builtin("plane") else {
+            unreachable!()
+        };
+        let floor = |x: f32, layers: u8| {
+            let mut f = items[0].clone();
+            f.mesh_key = "builtin:plane".into();
+            f.mesh = plane.clone();
+            f.model = Mat4::from_translation(Vec3::new(x, 0.0, 0.0))
+                * Mat4::from_scale(Vec3::splat(0.35));
+            f.light_layers = layers;
+            f.material = Arc::new(Material {
+                key: "white".into(),
+                base_color: [1.0, 1.0, 1.0, 1.0],
+                ..Default::default()
+            });
+            f
+        };
+        let all = [floor(-2.0, 0b01), floor(2.0, 0b10)];
+        let mut sides = |view: &View| {
+            renderer.render(&mut target, view, &all);
+            let Some(img) = renderer.read_pixels(&target) else {
+                unreachable!()
+            };
+            let at = |x: usize| u32::from(img.rgba[(8 * 32 + x) * 4]);
+            (at(8), at(24))
+        };
+        let (left, right) = sides(&view);
+        assert!(left > 100 && right > 100, "off: both lit ({left}, {right})");
+        view.quality.light_layers = true;
+        let (left, right) = sides(&view);
+        assert!(left < 10, "layer 1, unlit: {left}");
+        assert!(right > 100, "layer 2, lit: {right}");
     }
 
     /// Lookup tables finish the image: tonemapping's takes it in LogC (a table that gives back
@@ -6683,6 +6777,7 @@ fn surface(in: SurfaceInput) -> Surface {{ return default_surface(); }}
             shadow: None,
             right: Vec3::X,
             size: glam::Vec2::ZERO,
+            layers: u8::MAX,
         });
         let (_, items) = red_cube_view();
         let Some(plane) = umbara_assets::mesh::builtin("plane") else {
@@ -6775,6 +6870,7 @@ fn surface(in: SurfaceInput) -> Surface {{ return default_surface(); }}
             shadow: None,
             right: Vec3::X,
             size: glam::Vec2::ZERO,
+            layers: u8::MAX,
         });
         let (_, items) = red_cube_view();
         let Some(plane) = umbara_assets::mesh::builtin("plane") else {
@@ -7375,6 +7471,7 @@ fn surface(in: SurfaceInput) -> Surface {{ return default_surface(); }}
             shadow: None,
             right: Vec3::X,
             size: glam::Vec2::splat(size),
+            layers: u8::MAX,
         };
         view.lights.clear();
         let unlit = look(&view);
@@ -7432,6 +7529,7 @@ fn ambient(in: AmbientInput) -> vec3<f32> {
             shadow: None,
             right: Vec3::X,
             size: glam::Vec2::splat(2.0),
+            layers: u8::MAX,
         }];
         renderer.render(&mut target, &view, &items);
         let Some(img) = renderer.read_pixels(&target) else {

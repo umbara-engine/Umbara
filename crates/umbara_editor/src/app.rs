@@ -4920,12 +4920,14 @@ impl App {
             .unwrap_or_else(|| self.selection.clone());
         let tags = self.tags_and_layers();
         let graphics = self.graphics_settings();
+        let light_layers = self.light_layer_names();
         let mut ictx = inspector::Context {
             db: &self.db,
             cache: &mut self.cache,
             scripts: &mut self.script_fields,
             clipboard: &mut self.component_clipboard,
             tags: &tags,
+            light_layers: light_layers.clone(),
             entities: Default::default(),
             gpu: self.gpu.as_mut().map(|g| (g, graphics)),
             pending: None,
@@ -5665,12 +5667,14 @@ impl App {
                 let tags = self.tags_and_layers();
                 let selected = self.selection.as_slice().first().copied();
                 let dt = ui.ctx().input(|i| i.stable_dt);
+                let light_layers = self.light_layer_names();
                 let mut ictx = inspector::Context {
                     db: &self.db,
                     cache: &mut self.cache,
                     scripts: &mut self.script_fields,
                     clipboard: &mut self.component_clipboard,
                     tags: &tags,
+                    light_layers: light_layers.clone(),
                     entities: Default::default(),
                     gpu: None,
                     pending: None,
@@ -6041,12 +6045,14 @@ impl App {
             .zip(self.selection.primary())
             .and_then(|(rt, e)| rt.animator_live(self.scene.id(e)));
         let tags = self.tags_and_layers();
+        let light_layers = self.light_layer_names();
         let mut ictx = inspector::Context {
             db: &self.db,
             cache: &mut self.cache,
             scripts: &mut self.script_fields,
             clipboard: &mut self.component_clipboard,
             tags: &tags,
+            light_layers: light_layers.clone(),
             entities: Default::default(),
             gpu: None,
             pending: None,
@@ -6154,12 +6160,14 @@ impl App {
             .collect();
         let current = self.input_actions_path();
         let tags = self.tags_and_layers();
+        let light_layers = self.light_layer_names();
         let mut ictx = inspector::Context {
             db: &self.db,
             cache: &mut self.cache,
             scripts: &mut self.script_fields,
             clipboard: &mut self.component_clipboard,
             tags: &tags,
+            light_layers: light_layers.clone(),
             entities: Default::default(),
             gpu: None,
             pending: None,
@@ -6352,6 +6360,18 @@ impl App {
     }
 
     /// The project's graphics settings, from its settings asset (the defaults without one).
+    /// The light layers' names when they're on in the graphics settings (empty: off).
+    fn light_layer_names(&mut self) -> Vec<String> {
+        let g = self.graphics_settings();
+        if g.light_layers {
+            (0..umbara_scene::settings::LIGHT_LAYERS)
+                .map(|i| g.light_layer_name(i))
+                .collect()
+        } else {
+            Vec::new()
+        }
+    }
+
     fn graphics_settings(&mut self) -> umbara_scene::settings::GraphicsSettings {
         let guid = self
             .project
@@ -6987,12 +7007,14 @@ impl App {
             self.history.touch_settings(&self.scene);
         }
         let tags = self.tags_and_layers();
+        let light_layers = self.light_layer_names();
         let mut ictx = inspector::Context {
             db: &self.db,
             cache: &mut self.cache,
             scripts: &mut self.script_fields,
             clipboard: &mut self.component_clipboard,
             tags: &tags,
+            light_layers: light_layers.clone(),
             entities: Default::default(),
             gpu: None,
             pending: None,

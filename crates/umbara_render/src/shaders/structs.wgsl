@@ -67,7 +67,15 @@ struct GpuLight {
     // x bias, y normal bias, z size, w its contact shadows' channel (-1 none). An area
     // light: xyz its width's direction.
     shadow: vec4<f32>,
+    // x: its light layers, 256 over the mask (0: it lights everything, layers off).
+    extra: vec4<f32>,
 };
+
+// Whether light `l` lights a surface on the light layers `layers` (its object's bits 8 to 15).
+fn light_layered(l: GpuLight, layers: u32) -> bool {
+    let m = u32(l.extra.x);
+    return m < 256u || (m & layers) != 0u;
+}
 
 struct ShadowTile {
     view_proj: mat4x4<f32>,
@@ -101,7 +109,8 @@ struct Object {
     // x: probe A (-1 none), y: probe B, z: blend towards B, w: receive shadows.
     probes: vec4<f32>,
     // x: picking id; y: its first bone (skinned meshes), z: how many bones (0: no skin);
-    // w: bit 0, decals land on it; bit 1, its back faces are lit as its front (foliage).
+    // w: bit 0, decals land on it; bit 1, its back faces are lit as its front (foliage);
+    // bits 8 to 15, its light layers.
     extra: vec4<u32>,
     // The light probes round it: nine colours of spherical harmonics (sh[0].w 1: there are).
     // sh[1].w: above 0, it's a mirror reflecting the view's planar reflection, that strong.

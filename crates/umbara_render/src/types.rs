@@ -140,6 +140,9 @@ pub struct DrawItem {
     pub shadow_only: bool,
     /// Its entity's layer (0 to 31): what a reflection probe's culling mask picks by.
     pub layer: u8,
+    /// The light layers it's on (a bit each, of 8): lit only by lights on one of them, with
+    /// [`Quality::light_layers`] on.
+    pub light_layers: u8,
 }
 
 impl DrawItem {
@@ -211,6 +214,9 @@ pub struct Light {
     /// An area light's rectangle: its width's direction, and its width and height.
     pub right: Vec3,
     pub size: glam::Vec2,
+    /// The light layers it lights (a bit each, of 8), with [`Quality::light_layers`] on: only
+    /// surfaces on one of them, and only they cast its shadows.
+    pub layers: u8,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -396,6 +402,9 @@ pub struct Quality {
     pub bloom: bool,
     /// Objects hidden behind others aren't drawn (found against a depth pyramid, Hi-Z).
     pub occlusion_culling: bool,
+    /// Light layers: lights light only the surfaces on their layers (off: every light
+    /// lights everything, whatever the layers say).
+    pub light_layers: bool,
     /// Transparent surfaces (not additive ones) blended in any order, weighted by their
     /// opacity and distance (weighted blended order-independent transparency).
     pub oit: bool,
@@ -426,6 +435,7 @@ impl Default for Quality {
             bloom: true,
             msaa: 1,
             occlusion_culling: true,
+            light_layers: false,
             oit: false,
         }
     }

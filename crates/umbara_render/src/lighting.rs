@@ -16,7 +16,7 @@ const PASS_SIZE: u64 = 96;
 /// The atlas is cut into 4×4 tiles: a spot light takes one, a point light six.
 pub(crate) const ATLAS_TILES: u32 = 16;
 pub(crate) const MAX_TILES: usize = (MAX_CASCADES + ATLAS_TILES) as usize;
-const LIGHT_SIZE: usize = 20;
+pub(crate) const LIGHT_SIZE: usize = 24;
 const TILE_SIZE: usize = 24;
 
 /// A tile of a shadow map to draw: where, from where, and which casters.
@@ -118,8 +118,13 @@ pub(crate) fn cascade_splits(near: f32, distance: f32, cascades: u32, split: f32
     splits
 }
 
-pub(crate) fn plan(view: &View, bounds: &[Bounds], casts: &[bool]) -> LightPlan {
+/// The lights' plan: their data for the GPU, and their shadow maps' tiles with what casts on
+/// each. `casts`: per object, the light layers it casts shadows for (0: none).
+pub(crate) fn plan(view: &View, bounds: &[Bounds], casts: &[u8]) -> LightPlan {
     let q = &view.quality;
+    // Whether an object casting for `mask` casts a light's shadow.
+    let layered = q.light_layers;
+    let casts_for = |mask: u8, l: &Light| mask != 0 && (!layered || mask & l.layers != 0);
     let shadows_on = q.shadow_resolution > 0;
     let mut lights: Vec<&Light> = view.lights.iter().collect();
     lights.sort_by_key(|l| l.kind != LightKind::Directional);
@@ -172,7 +177,7 @@ pub(crate) fn plan(view: &View, bounds: &[Bounds], casts: &[bool]) -> LightPlan 
                 .iter()
                 .enumerate()
                 .filter(|(i, b)| {
-                    casts[*i] && {
+                    casts_for(casts[*i], sun) && {
                         let p = light_view.transform_point3(b.center);
                         p.x.abs() < radius + b.radius
                             && p.y.abs() < radius + b.radius
@@ -262,7 +267,7 @@ pub(crate) fn plan(view: &View, bounds: &[Bounds], casts: &[bool]) -> LightPlan 
                 .iter()
                 .enumerate()
                 .filter(|(i, b)| {
-                    casts[*i]
+                    casts_for(casts[*i], l)
                         && b.center.distance(l.position) < l.range + b.radius
                         && crate::sphere_visible(&planes, b)
                 })
@@ -370,6 +375,13 @@ pub(crate) fn plan(view: &View, bounds: &[Bounds], casts: &[bool]) -> LightPlan 
         } else {
             data.extend_from_slice(&[bias, normal_bias, size, channel[i]]);
         }
+        // Its light layers, 256 over the mask (none when they're off: it lights everything).
+        let layers = if layered {
+            256.0 + f32::from(l.layers)
+        } else {
+            0.0
+        };
+        data.extend_from_slice(&[layers, 0.0, 0.0, 0.0]);
     }
     LightPlan {
         data,
@@ -775,6 +787,7 @@ mod tests {
             right: Vec3::X,
             size: glam::Vec2::ZERO,
             shadow: None,
+            layers: u8::MAX,
         }];
         let plan = plan(&view, &[], &[]);
         // Its third row's w is the inner edge, the fourth's x the outer.
@@ -813,6 +826,7 @@ mod tests {
                 size: 0.0,
                 contact: 0.0,
             }),
+            layers: u8::MAX,
         }];
         let at = |center: Vec3, radius: f32| Bounds { center, radius };
         let bounds = [
@@ -825,7 +839,7 @@ mod tests {
             // Far beyond the view along the sun: past the cascades' far side.
             at(Vec3::new(0.0, -100.0, -600.0), 1.0),
         ];
-        let plan = plan(&view, &bounds, &[true; 4]);
+        let plan = plan(&view, &bounds, &[u8::MAX; 4]);
         let cascades: Vec<&TilePlan> = plan.tiles.iter().filter(|t| t.cascade.is_some()).collect();
         assert_eq!(cascades.len(), 2);
         for t in &cascades {
@@ -838,5 +852,18 @@ mod tests {
             assert!(!t.casters.contains(&3), "beyond");
         }
         assert!(cascades[0].casters.contains(&1), "in view");
+        // With light layers on, only what's on the light's layers casts its shadow.
+        view.lights[0].layers = 0b10;
+        let first = |view: &View| {
+            let plan = super::plan(view, &bounds, &[0b01, 0b11, 0, 0]);
+            let first = plan.tiles.iter().find(|t| t.cascade == Some(0));
+            first.map(|t| t.casters.clone()).unwrap_or_default()
+        };
+        view.quality.light_layers = true;
+        let casters = first(&view);
+        assert!(!casters.contains(&0), "on layer 1 only: {casters:?}");
+        assert!(casters.contains(&1), "on layer 2 too: {casters:?}");
+        view.quality.light_layers = false;
+        assert!(first(&view).contains(&0), "layers off: it casts");
     }
 }

@@ -1741,6 +1741,9 @@ pub struct Light {
     /// An area light's rectangle: its width (along the entity's right) and height (its up),
     /// in meters.
     pub area_size: glam::Vec2,
+    /// With Light Layers on in the graphics settings: the light layers it lights (a bit each,
+    /// of 8). Only renderers on one of them are lit by it, and cast its shadows.
+    pub light_layers: u8,
 }
 
 impl Default for Light {
@@ -1761,6 +1764,7 @@ impl Default for Light {
             contact_shadows: false,
             contact_shadow_length: 0.4,
             area_size: glam::Vec2::ONE,
+            light_layers: 1,
         }
     }
 }
@@ -3273,6 +3277,9 @@ pub struct MeshRenderer {
     pub receive_shadows: bool,
     /// Decals land on it (off: on characters, moving things, what decals shouldn't mark).
     pub receive_decals: bool,
+    /// With Light Layers on in the graphics settings: the light layers it's on (a bit each,
+    /// of 8), lit only by the lights on one of them.
+    pub light_layers: u8,
 }
 
 impl Default for MeshRenderer {
@@ -3286,6 +3293,7 @@ impl Default for MeshRenderer {
             cast_shadows: true,
             receive_shadows: true,
             receive_decals: true,
+            light_layers: 1,
         }
     }
 }
@@ -3637,6 +3645,7 @@ pub fn field_applies(value: &dyn bevy_reflect::PartialReflect, field: &str) -> b
             "shadow_softness" => {
                 g.shadows != ShadowQuality::Off && g.shadow_filtering != ShadowFiltering::Hard
             }
+            "light_layer_names" => g.light_layers,
             _ => true,
         };
     }

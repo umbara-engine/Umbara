@@ -227,7 +227,7 @@ impl Renderer {
         let plan = crate::lighting::plan(template, &[], &[]);
         let mut light_data = plan.data.clone();
         if light_data.is_empty() {
-            light_data = vec![0.0; 20];
+            light_data = vec![0.0; crate::lighting::LIGHT_SIZE];
         }
         let lights =
             util::storage_buffer(&device, "lightmap lights", (light_data.len() * 4) as u64);

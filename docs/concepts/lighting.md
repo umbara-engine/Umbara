@@ -28,6 +28,20 @@ The **Lighting** tab (*Window > Lighting*) counts the scene's enabled lights of 
 those casting shadows (a point light's cost six shadow views, a spot light's one) and the
 reflection probes, baked, realtime or not baked yet.
 
+### Light layers
+
+Light layers keep a light to the things it's for: a character's rim light that shouldn't
+touch the set, a lamp that lights the shop window and not the street. They're off in a new
+project (every light lights everything): switch on **Light Layers** in *Project Settings >
+Graphics*, and name the 8 layers there. Then each Light and Mesh Renderer shows its **Light
+Layers**, both on *Default* to begin with: a light lights only the renderers on one of its
+layers, and only they cast its shadows.
+
+They choose direct light only: realtime global illumination, light probes and lightmaps carry
+every light's bounce to everything. Off, they cost nothing; on, a light's check is a bit test
+per light and pixel. Scripts read and set them as numbers, a bit each (`1` the first layer,
+`2` the second, `3` both).
+
 ## Shadows
 
 Each light chooses its **Shadows**:

@@ -327,6 +327,11 @@ pub struct GraphicsSettings {
     /// The post-processing profile under every volume: what cameras show where no volume
     /// reaches (anti-aliasing and ambient occlusion included).
     pub post_profile: PostProfileRef,
+    /// Light layers: lights light only the renderers on their layers (each light's and
+    /// renderer's Light Layers). Off, every light lights everything.
+    pub light_layers: bool,
+    /// The light layers' names (8).
+    pub light_layer_names: Vec<String>,
 }
 
 /// A post-processing effect's setting a script set on a volume (`volume.bloom.intensity =
@@ -348,6 +353,26 @@ pub enum PostValue {
     Choice(String),
 }
 
+/// The light layers as a new project names them: the first "Default", the rest unnamed.
+pub fn default_light_layer_names() -> Vec<String> {
+    let mut names = vec![String::new(); LIGHT_LAYERS];
+    names[0] = "Default".to_owned();
+    names
+}
+
+/// How many light layers there are (a bit each of a `u8`).
+pub const LIGHT_LAYERS: usize = 8;
+
+impl GraphicsSettings {
+    /// Light layer `i`'s name: its own, or "Light Layer i".
+    pub fn light_layer_name(&self, i: usize) -> String {
+        match self.light_layer_names.get(i) {
+            Some(n) if !n.trim().is_empty() => n.clone(),
+            _ => format!("Light Layer {i}"),
+        }
+    }
+}
+
 impl Default for GraphicsSettings {
     fn default() -> Self {
         GraphicsSettings {
@@ -365,6 +390,8 @@ impl Default for GraphicsSettings {
             order_independent_transparency: false,
             vsync: false,
             post_profile: PostProfileRef::default(),
+            light_layers: false,
+            light_layer_names: default_light_layer_names(),
         }
     }
 }
@@ -437,6 +464,24 @@ mod tests {
             ["Point", "Bilinear", "DittoSr"]
         );
         assert_eq!(Upscaler::default(), Upscaler::Bilinear);
+    }
+
+    /// Light layers: off in a new project, their names shown only while they're on; an
+    /// unnamed one goes by its number.
+    #[test]
+    fn light_layers_are_off_and_named() {
+        use crate::components::field_applies;
+        let mut g = GraphicsSettings::default();
+        assert!(!g.light_layers);
+        assert_eq!(g.light_layer_names.len(), LIGHT_LAYERS);
+        assert!(!field_applies(&g, "light_layer_names"));
+        g.light_layers = true;
+        assert!(field_applies(&g, "light_layer_names"));
+        assert_eq!(g.light_layer_name(0), "Default");
+        assert_eq!(g.light_layer_name(3), "Light Layer 3");
+        g.light_layer_names[3] = "Characters".to_owned();
+        assert_eq!(g.light_layer_name(3), "Characters");
+        assert_eq!(g.light_layer_name(12), "Light Layer 12");
     }
 
     #[test]
