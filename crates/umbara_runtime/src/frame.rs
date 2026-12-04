@@ -805,6 +805,10 @@ fn lights_in(scene: &Scene, pass: &WorldPass, filtering: ShadowFiltering) -> Vec
             SceneLightKind::Point => LightKind::Point,
             SceneLightKind::Spot => LightKind::Spot,
             SceneLightKind::Area => LightKind::Area,
+            SceneLightKind::Disc => LightKind::Disc,
+            SceneLightKind::Tube => LightKind::Tube,
+            SceneLightKind::Pyramid => LightKind::Pyramid,
+            SceneLightKind::Box => LightKind::Box,
         };
         let spot = l.spot_angle.clamp(1.0, 179.0);
         let outer = (spot * 0.5).to_radians();
@@ -838,8 +842,12 @@ fn lights_in(scene: &Scene, pass: &WorldPass, filtering: ShadowFiltering) -> Vec
                 normal_bias: l.shadow_normal_bias.max(0.0),
                 size: match kind {
                     LightKind::Directional => l.light_size.max(0.0).to_radians(),
-                    // Its rectangle's own size (half its sides, on average).
-                    LightKind::Area => (l.area_size.x + l.area_size.y).max(0.0) * 0.25,
+                    // Its rectangle's or disc's own size (half its sides, on average).
+                    LightKind::Area | LightKind::Disc => {
+                        (l.area_size.x + l.area_size.y).max(0.0) * 0.25
+                    }
+                    // A tube's: a quarter of its length, and its thickness.
+                    LightKind::Tube => (l.area_size.x * 0.25 + l.area_size.y * 0.5).max(0.0),
                     _ => l.light_size.max(0.0),
                 },
                 contact: if l.contact_shadows {

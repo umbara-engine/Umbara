@@ -231,8 +231,13 @@ pub(crate) fn plan(view: &View, bounds: &[Bounds], casts: &[u8]) -> LightPlan {
         }
         let l = lights[li];
         let faces: Vec<(Vec3, Vec3)> = match l.kind {
-            // An area light: one view from its middle, the way it faces.
-            LightKind::Spot | LightKind::Area => {
+            // A rectangle or disc: one view from its middle, the way it faces (a tube shines
+            // all round, as a point light).
+            LightKind::Spot
+            | LightKind::Area
+            | LightKind::Disc
+            | LightKind::Pyramid
+            | LightKind::Box => {
                 vec![(l.direction.normalize_or(Vec3::NEG_Z), up_for(l.direction))]
             }
             _ => vec![
@@ -253,15 +258,27 @@ pub(crate) fn plan(view: &View, bounds: &[Bounds], casts: &[u8]) -> LightPlan {
             }
             // It lights all in front of it, most within 70 degrees of its middle (past that,
             // its light comes in at a slant): its shadow is that wide.
-            LightKind::Area => 140f32.to_radians(),
+            LightKind::Area | LightKind::Disc => 140f32.to_radians(),
+            // As wide as its wider side, square.
+            LightKind::Pyramid => {
+                let (tw, th) = pyramid_slopes(l);
+                (2.0 * tw.max(th).atan() + 0.1).min(170f32.to_radians())
+            }
             _ => 92f32.to_radians(),
         };
+        let boxed = l.kind == LightKind::Box;
         let near_ = (l.range * 0.002).max(0.02);
         let far_ = l.range.max(near_ * 2.0);
         first_tile[li] = (MAX_CASCADES + next) as f32;
         for (dir, up) in faces {
             let light_view = glam::camera::rh::view::look_to_mat4(l.position, dir, up);
-            let proj = directx::perspective(fov, 1.0, near_, far_);
+            // A box: straight along it, as wide as the wider of its sides.
+            let half = l.size.max_element().max(1e-3) * 0.5;
+            let proj = if boxed {
+                directx::orthographic(-half, half, -half, half, 0.0, far_)
+            } else {
+                directx::perspective(fov, 1.0, near_, far_)
+            };
             let vp = proj * light_view;
             let k = next;
             next += 1;
@@ -282,14 +299,22 @@ pub(crate) fn plan(view: &View, bounds: &[Bounds], casts: &[u8]) -> LightPlan {
             let mut gpu = [0.0; TILE_SIZE];
             gpu[..16].copy_from_slice(&vp.to_cols_array());
             gpu[16..20].copy_from_slice(&rect);
-            gpu[20..24].copy_from_slice(&[0.5 / (fov * 0.5).tan(), near_, far_, 0.0]);
+            gpu[20..24].copy_from_slice(&if boxed {
+                [half * 2.0, 0.0, far_, 1.0]
+            } else {
+                [0.5 / (fov * 0.5).tan(), near_, far_, 0.0]
+            });
             tiles.push(TilePlan {
                 view_proj: vp,
                 cascade: None,
                 atlas_rect: [(k % 4) * tile_px, (k / 4) * tile_px, tile_px, tile_px],
                 casters,
                 gpu,
-                eye: l.position.extend(0.0),
+                eye: if boxed {
+                    (-dir).extend(1.0)
+                } else {
+                    l.position.extend(0.0)
+                },
             });
         }
     }
@@ -324,7 +349,8 @@ pub(crate) fn plan(view: &View, bounds: &[Bounds], casts: &[u8]) -> LightPlan {
         };
         channel[i] = c as f32;
         contact.push(crate::contact::ContactLight {
-            directional: l.kind == LightKind::Directional,
+            // A box's light comes straight, as the sun's.
+            directional: matches!(l.kind, LightKind::Directional | LightKind::Box),
             direction: l.direction,
             position: l.position,
             range: l.range,
@@ -334,17 +360,15 @@ pub(crate) fn plan(view: &View, bounds: &[Bounds], casts: &[u8]) -> LightPlan {
     }
     let mut data = Vec::with_capacity(lights.len() * LIGHT_SIZE);
     for (i, l) in lights.iter().enumerate() {
-        let kind = match l.kind {
-            LightKind::Directional => 0.0,
-            LightKind::Point => 1.0,
-            LightKind::Spot => 2.0,
-            LightKind::Area => 3.0,
-        };
-        // An area light: its half width and height where a spot's cone goes, its width's
-        // direction after its layers.
-        let area = l.kind == LightKind::Area;
-        let (cone_in, cone_out) = if area {
+        let kind = l.kind.gpu_kind();
+        // An area light (rectangle, disc, tube): its half width and height where a spot's
+        // cone goes, its width's direction after its layers.
+        let area = l.kind.is_area();
+        let (cone_in, cone_out) = if area || l.kind == LightKind::Box {
             (l.size.x.max(0.0) * 0.5, l.size.y.max(0.0) * 0.5)
+        } else if l.kind == LightKind::Pyramid {
+            // Its sides' slopes: across (right) and up.
+            pyramid_slopes(l)
         } else if l.kind == LightKind::Spot {
             // A hard edge (inner as wide as outer) a hair softer: the shaders' smoothstep
             // between two equal edges is undefined (black or not a number on some GPUs).
@@ -352,12 +376,14 @@ pub(crate) fn plan(view: &View, bounds: &[Bounds], casts: &[u8]) -> LightPlan {
         } else {
             (l.inner_cos, l.outer_cos)
         };
-        let (strength, filter, bias, normal_bias, size) = match l.shadow {
+        let (strength, filter, bias, normal_bias, mut size) = match l.shadow {
             Some(s) => (
                 s.strength,
                 match (s.filter, q.soft_shadows) {
                     (_, false) | (ShadowFilter::Hard, _) => 0.0,
                     (ShadowFilter::Soft, _) => 1.0,
+                    // A box's light comes straight: its shadows' edges as soft as Soft's.
+                    (ShadowFilter::Pcss, _) if l.kind == LightKind::Box => 1.0,
                     (ShadowFilter::Pcss, _) => 2.0,
                 },
                 s.bias,
@@ -371,7 +397,14 @@ pub(crate) fn plan(view: &View, bounds: &[Bounds], casts: &[u8]) -> LightPlan {
         } else {
             -1.0
         };
-        data.extend_from_slice(&[l.position.x, l.position.y, l.position.z, l.range]);
+        // A box: its depth where a shadow's size goes, and as its reach (what clusters it's
+        // in) the sphere round the box.
+        let mut reach = l.range;
+        if l.kind == LightKind::Box {
+            size = l.range;
+            reach = (l.range * l.range + cone_in * cone_in + cone_out * cone_out).sqrt();
+        }
+        data.extend_from_slice(&[l.position.x, l.position.y, l.position.z, reach]);
         data.extend_from_slice(&[l.direction.x, l.direction.y, l.direction.z, kind]);
         data.extend_from_slice(&[l.color.x, l.color.y, l.color.z, cone_in]);
         data.extend_from_slice(&[cone_out, first, strength, filter]);
@@ -382,7 +415,7 @@ pub(crate) fn plan(view: &View, bounds: &[Bounds], casts: &[u8]) -> LightPlan {
         } else {
             0.0
         };
-        let r = if area {
+        let r = if area || matches!(l.kind, LightKind::Pyramid | LightKind::Box) {
             l.right.normalize_or(Vec3::X)
         } else {
             Vec3::ZERO
@@ -399,6 +432,18 @@ pub(crate) fn plan(view: &View, bounds: &[Bounds], casts: &[u8]) -> LightPlan {
         shadow_distance: if shadows_on { distance } else { 0.0 },
         contact,
     }
+}
+
+/// A pyramid light's sides' slopes (the tangents of its half angles): across its right, and
+/// up; its spot angle the up one, its size's width over height their ratio.
+fn pyramid_slopes(l: &Light) -> (f32, f32) {
+    let up = l.outer_cos.clamp(-1.0, 1.0).acos().tan().clamp(0.0, 50.0);
+    let aspect = if l.size.x > 0.0 && l.size.y > 0.0 {
+        l.size.x / l.size.y
+    } else {
+        1.0
+    };
+    (up * aspect, up)
 }
 
 /// The shadow maps and what draws into them.

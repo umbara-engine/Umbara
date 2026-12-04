@@ -269,7 +269,7 @@ after them, as always.
 | `direction` | Unit vector from the point towards the light. |
 | `color` | The light's colour times its intensity, with its falloff (linear). |
 | `shadow` | 1 lit, 0 in the light's shadow, soft in between (contact shadows included). |
-| `kind` | 0 directional, 1 point, 2 spot. |
+| `kind` | 0 directional, 1 point, 2 spot, 3 rectangle, 4 disc, 5 tube, 6 pyramid, 7 box (an area light's `direction` points at the middle of its light on the point). |
 | `normal`, `view_dir`, `world` | The surface's world normal (as `surface()` bent it), the way to the camera, the point. |
 | `tangent`, `bitangent` | Along the surface, square to `normal`: along its texture's U and V (world). Light along a grain (brushed metal, satin) needs them. |
 | `albedo`, `metallic`, `smoothness` | What `surface()` returned. |

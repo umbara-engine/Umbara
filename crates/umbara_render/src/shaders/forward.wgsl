@@ -313,8 +313,8 @@ fn light_shadow(l: GpuLight, world: vec3<f32>, n: vec3<f32>, view_z: f32, frag: 
     } else {
         var tile = u32(first);
         let to = world - l.position.xyz;
-        if (kind == 1u) {
-            // The cube face the point is on: +X, -X, +Y, -Y, +Z, -Z.
+        if (kind == 1u || kind == 5u) {
+            // The cube face the point is on (a point or tube light's): +X, -X, +Y, -Y, +Z, -Z.
             let a = abs(to);
             if (a.x >= a.y && a.x >= a.z) {
                 tile = tile + select(1u, 0u, to.x > 0.0);
@@ -326,7 +326,11 @@ fn light_shadow(l: GpuLight, world: vec3<f32>, n: vec3<f32>, view_z: f32, frag: 
         }
         let dist = length(to);
         let t = shadow_tiles[tile];
-        let texel_world = dist / (t.params.x * f32(textureDimensions(shadow_atlas).x) * t.rect.z);
+        // Straight (a box's): its texels as wide everywhere.
+        var texel_world = dist / (t.params.x * f32(textureDimensions(shadow_atlas).x) * t.rect.z);
+        if (t.params.w > 0.5) {
+            texel_world = t.params.x / (f32(textureDimensions(shadow_atlas).x) * t.rect.z);
+        }
         let p = world + n * l.shadow.y * texel_world * 1.5;
         s = shadow_tile(tile, false, 0, p, filter_mode, l.shadow.z, l.shadow.x * 0.0005, frag);
     }
@@ -451,7 +455,7 @@ fn subsurface_parts(s: Lit, l_dir: vec3<f32>, radiance: vec3<f32>, shadow: f32, 
     return SubsurfaceParts(diffuse * radiance, (spec + back) * radiance);
 }
 
-// A rectangle light's light on a surface: the diffuse part from the rectangle's exact shape
+// A rectangle or disc light's light on a surface: the diffuse part from its exact shape
 // (Lambert's form factor of a polygon), the highlight from the point on it the reflection
 // meets (Karis's representative point), widened as a sphere as big would and kept as bright
 // overall. Its colour is its brightness: a white surface it fills the view of shows it.
@@ -478,19 +482,29 @@ fn area_light(s: Lit, si: SurfaceInput, l: GpuLight, world: vec3<f32>, highlight
         return none;
     }
     let radiance = l.color.rgb / PI;
-    var corners = array<vec3<f32>, 4>(
-        center - right * hw - up * hh,
-        center + right * hw - up * hh,
-        center + right * hw + up * hh,
-        center - right * hw + up * hh,
-    );
-    // Its sign as seen facing the light square on (the corners' winding): a rectangle mostly
+    // A disc: an ellipse, as a polygon of 12 sides as big (its corners a little further out).
+    let disc = u32(l.direction.w) == 4u;
+    let sides = select(4u, 12u, disc);
+    var corners: array<vec3<f32>, 12>;
+    if (disc) {
+        let grow = 1.0233;
+        for (var i = 0u; i < 12u; i++) {
+            let a = f32(i) * (2.0 * PI / 12.0);
+            corners[i] = center + right * (cos(a) * hw * grow) + up * (sin(a) * hh * grow);
+        }
+    } else {
+        corners[0] = center - right * hw - up * hh;
+        corners[1] = center + right * hw - up * hh;
+        corners[2] = center + right * hw + up * hh;
+        corners[3] = center - right * hw + up * hh;
+    }
+    // Its sign as seen facing the light square on (the corners' winding): a shape mostly
     // below the surface's horizon comes out the other way, and lights nothing.
     var form = 0.0;
     var square = 0.0;
-    for (var i = 0u; i < 4u; i++) {
+    for (var i = 0u; i < sides; i++) {
         let a = normalize(corners[i] - world);
-        let b = normalize(corners[(i + 1u) % 4u] - world);
+        let b = normalize(corners[(i + 1u) % sides] - world);
         let cr = cross(a, b);
         let len = length(cr);
         if (len > 1e-6) {
@@ -525,7 +539,22 @@ fn area_light(s: Lit, si: SurfaceInput, l: GpuLight, world: vec3<f32>, highlight
             }
         }
         let d = q - center;
-        q = center + right * clamp(dot(d, right), -hw, hw) + up * clamp(dot(d, up), -hh, hh);
+        var x = dot(d, right);
+        var y = dot(d, up);
+        // Kept on the shape: the rectangle, or the ellipse.
+        var shape_area = 4.0 * hw * hh;
+        if (disc) {
+            let e = length(vec2<f32>(x / hw, y / hh));
+            if (e > 1.0) {
+                x = x / e;
+                y = y / e;
+            }
+            shape_area = PI * hw * hh;
+        } else {
+            x = clamp(x, -hw, hw);
+            y = clamp(y, -hh, hh);
+        }
+        q = center + right * x + up * y;
         let to_q = q - world;
         let dq = max(length(to_q), 1e-3);
         let ld = to_q / dq;
@@ -536,10 +565,107 @@ fn area_light(s: Lit, si: SurfaceInput, l: GpuLight, world: vec3<f32>, highlight
         sp.alpha = alpha;
         sp.roughness = sqrt(alpha);
         let keep = (s.alpha / alpha) * (s.alpha / alpha);
-        let eq = radiance * (4.0 * hw * hh) * max(dot(-ld, facing), 0.0) / (dq * dq);
+        let eq = radiance * shape_area * max(dot(-ld, facing), 0.0) / (dq * dq);
         out.rest = out.rest + material_light(sp, si, ld, eq * keep * fade, shadow, 3u, true);
     }
     return out;
+}
+
+// A tube light's light on a surface: its colour as a point light's, spread evenly along its
+// length (`right`, half of it in `color.w`; its radius in `params.x`). The diffuse part is
+// the line's exactly (the integral of its points' light, their direction summed; its
+// radius keeps it finite on its axis), the highlight from the point on it nearest the
+// reflection (Karis's), widened by its radius and dimmed by how much of the line the
+// highlight's lobe takes in.
+fn tube_light(s: Lit, si: SurfaceInput, l: GpuLight, world: vec3<f32>, highlights: bool, shadow: f32, split: bool) -> SubsurfaceParts {
+    var none: SubsurfaceParts;
+    none.diffuse = vec3<f32>(0.0);
+    none.rest = vec3<f32>(0.0);
+    let u = normalize(l.extra.yzw);
+    let half_len = max(l.color.w, 1e-4);
+    let radius = max(l.params.x, 0.0);
+    let center = l.position.xyz;
+    let r = length(world - center) / max(l.position.w, 1e-3);
+    let window = saturate(1.0 - r * r * r * r);
+    let fade = window * window;
+    if (fade <= 0.0) {
+        return none;
+    }
+    // From the surface: the line's start, along it to its end.
+    let a = center - u * half_len - world;
+    let along = dot(a, u);
+    let h = a - u * along;
+    let h2 = dot(h, h) + radius * radius + 1e-6;
+    let s0 = along;
+    let s1 = along + 2.0 * half_len;
+    let p0 = sqrt(s0 * s0 + h2);
+    let p1 = sqrt(s1 * s1 + h2);
+    // The sum of (point - surface) / distance³ along it.
+    let v = h * ((s1 / p1 - s0 / p0) / h2) + u * (1.0 / p0 - 1.0 / p1);
+    let per_meter = l.color.rgb / (2.0 * half_len);
+    let vl = length(v);
+    let to_c = select(normalize(center - world), v / max(vl, 1e-8), vl > 1e-8);
+    let e_n = per_meter * max(dot(s.n, v), 0.0) * fade;
+    let skin = s.subsurface.w > 0.0;
+    let nol = select(max(dot(s.n, to_c), 1e-3), max(dot(s.n, to_c), 0.25), skin);
+    let e = e_n / nol;
+    var out = none;
+    if (split) {
+        out = subsurface_parts(s, to_c, e, shadow, false, 0.3);
+    } else {
+        out.rest = material_light(s, si, to_c, e, shadow, 5u, false);
+    }
+    if (highlights) {
+        let refl = reflect(-s.v, s.n);
+        let l0 = a;
+        let ld = u * (2.0 * half_len);
+        let rold = dot(refl, ld);
+        let denom = dot(ld, ld) - rold * rold;
+        var t = 0.5;
+        if (abs(denom) > 1e-6) {
+            t = saturate((dot(refl, l0) * rold - dot(l0, ld)) / denom);
+        }
+        let to_q = l0 + ld * t;
+        let dq = max(length(to_q), 1e-3);
+        let lq = to_q / dq;
+        let alpha = clamp(s.alpha + radius / (2.0 * dq), s.alpha, 1.0);
+        let along_lobe = min(s.alpha + half_len / dq, 1.0);
+        var sp = s;
+        sp.albedo = vec3<f32>(0.0);
+        sp.color = vec3<f32>(0.0);
+        sp.alpha = alpha;
+        sp.roughness = sqrt(alpha);
+        let keep = (s.alpha / alpha) * (s.alpha / alpha) * (s.alpha / along_lobe);
+        let eq = l.color.rgb / (dq * dq);
+        out.rest = out.rest + material_light(sp, si, lq, eq * keep * fade, shadow, 5u, true);
+    }
+    return out;
+}
+
+// How much of a pyramid's (6) or box's (7) beam reaches `world`: 1 inside, 0 outside, its
+// edges a hair soft (against aliasing). A pyramid's sides' slopes in `color.w` (across, along
+// `extra.yzw`) and `params.x` (up); a box's half width and height there, its depth in
+// `shadow.z`.
+fn shaped_beam(l: GpuLight, world: vec3<f32>) -> f32 {
+    let f = normalize(l.direction.xyz);
+    let right = normalize(l.extra.yzw);
+    let up = normalize(cross(f, right));
+    let rel = world - l.position.xyz;
+    let z = dot(rel, f);
+    if (z <= 0.0) {
+        return 0.0;
+    }
+    var x = abs(dot(rel, right));
+    var y = abs(dot(rel, up));
+    if (u32(l.direction.w) == 6u) {
+        x = x / z;
+        y = y / z;
+    } else if (z > l.shadow.z) {
+        return 0.0;
+    }
+    let ex = 1.0 - smoothstep(l.color.w * 0.98, l.color.w, x);
+    let ey = 1.0 - smoothstep(l.params.x * 0.98, l.params.x, y);
+    return ex * ey;
 }
 
 fn attenuation(dist: f32, range: f32) -> f32 {
@@ -798,23 +924,35 @@ fn shade(in: VsOut, front: bool) -> Shaded {
         if (!light_layered(l, layers)) {
             continue;
         }
-        if (u32(l.direction.w) == 3u) {
+        let lk = u32(l.direction.w);
+        if (lk >= 3u && lk <= 5u) {
             var ash = 1.0;
             if (receive) {
                 ash = light_shadow(l, in.world, n, view_z, frag) * contact_shadow(l, frag);
             }
-            let a = area_light(s, si, l, in.world, highlights, ash, split);
+            var a: SubsurfaceParts;
+            if (lk == 5u) {
+                a = tube_light(s, si, l, in.world, highlights, ash, split);
+            } else {
+                a = area_light(s, si, l, in.world, highlights, ash, split);
+            }
             scatter += a.diffuse;
             color += a.rest;
             continue;
         }
         let to = l.position.xyz - in.world;
         let dist = length(to);
-        let ld = to / max(dist, 1e-4);
+        var ld = to / max(dist, 1e-4);
         var att = attenuation(dist, l.position.w);
-        if (u32(l.direction.w) == 2u) {
+        if (lk == 2u) {
             let cd = dot(-ld, normalize(l.direction.xyz));
             att = att * smoothstep(l.params.x, l.color.w, cd);
+        } else if (lk >= 6u) {
+            let box_light = shaped_beam(l, in.world);
+            att = select(att, 1.0, lk == 7u) * box_light;
+            if (lk == 7u) {
+                ld = -normalize(l.direction.xyz);
+            }
         }
         if (att <= 0.0) {
             continue;

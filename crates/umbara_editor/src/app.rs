@@ -7179,8 +7179,8 @@ fn lights_summary(scene: &Scene) -> Vec<(&'static str, String, Option<&'static s
         match l.kind {
             LightKind::Directional => dir += 1,
             LightKind::Point => point += 1,
-            LightKind::Spot => spot += 1,
-            LightKind::Area => area += 1,
+            LightKind::Spot | LightKind::Pyramid => spot += 1,
+            LightKind::Area | LightKind::Disc | LightKind::Tube | LightKind::Box => area += 1,
         }
         shadows += usize::from(l.shadows != ShadowType::None);
     }
@@ -7231,11 +7231,15 @@ fn lights_summary(scene: &Scene) -> Vec<(&'static str, String, Option<&'static s
             Some("The first is the sun: the procedural sky follows it"),
         ),
         ("Point", point.to_string(), None),
-        ("Spot", spot.to_string(), None),
+        (
+            "Spot",
+            spot.to_string(),
+            Some("Cones and pyramids of light"),
+        ),
         (
             "Area",
             area.to_string(),
-            Some("Rectangles of soft light; they cast no shadows"),
+            Some("Rectangles, discs, tubes and boxes of light"),
         ),
         (
             "Casting Shadows",

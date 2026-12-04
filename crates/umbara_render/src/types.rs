@@ -198,6 +198,39 @@ pub enum LightKind {
     /// A rectangle `size` big (along `right` and the up between it and `direction`),
     /// shining towards `direction`.
     Area,
+    /// An ellipse as wide and high as `size` (as a rectangle's), shining towards `direction`;
+    /// as bright as a rectangle.
+    Disc,
+    /// A tube `size.x` long along `right`, `size.y` thick, shining all round: as much light
+    /// as a point light of its colour, spread along it.
+    Tube,
+    /// A spot light whose beam is a rectangle: `outer_cos` its half angle up, `size`'s width
+    /// over height how much wider it is across (`right`). Hard-edged.
+    Pyramid,
+    /// Light along `direction` as a directional light's (no falloff), only within a box
+    /// `size` wide and high and `range` deep in front of `position`. Hard-edged.
+    Box,
+}
+
+impl LightKind {
+    /// A rectangle, disc or tube: sized by `size`.
+    pub fn is_area(self) -> bool {
+        matches!(self, LightKind::Area | LightKind::Disc | LightKind::Tube)
+    }
+
+    /// Its number in the shaders' lights (`GpuLight`'s `direction.w`).
+    pub fn gpu_kind(self) -> f32 {
+        match self {
+            LightKind::Directional => 0.0,
+            LightKind::Point => 1.0,
+            LightKind::Spot => 2.0,
+            LightKind::Area => 3.0,
+            LightKind::Disc => 4.0,
+            LightKind::Tube => 5.0,
+            LightKind::Pyramid => 6.0,
+            LightKind::Box => 7.0,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

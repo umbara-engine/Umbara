@@ -25,8 +25,30 @@ big would make them. Its shadows (off when it's made: **Shadows** turns them on)
 from its middle, as wide as what it faces within 70 degrees; with **PCSS** they soften as
 its rectangle is big (its **Light Size** isn't used), sharp where things touch.
 
+Two more area lights take their size from **Area Size** too (choose them in the light's
+**Kind**):
+
+| Kind | Its shape | Used for |
+|---|---|---|
+| Disc | An ellipse as wide and tall as its Area Size (a circle when they're equal), shining from its front as a rectangle does, as bright for its area | Round softboxes, ceiling lights, a lamp's diffuser. Its highlights are round. |
+| Tube | A tube along the entity's right, its Area Size's width long and its height thick, shining all round out to its **Range** (from its middle) | Fluorescent tubes, neons, strip lights. Its intensity counts as a point light's, spread evenly along it: a short tube lights as a point light, a long one as a line of them. |
+
+A disc's shadows are drawn as a rectangle's; a tube's as a point light's (six views), softened
+by its length with **PCSS**.
+
+Two more shape a beam, hard-edged:
+
+| Kind | Its beam | Used for |
+|---|---|---|
+| Pyramid | A spot light's whose cross-section is a rectangle: its **Spot Angle** up and down, as much wider across as its Area Size's width is to its height | A projector, light through a doorway or a window frame. |
+| Box | A box its Area Size wide and high and its **Range** deep in front of it; inside, light along its forward as a directional light's: its intensity counts as one's, and it doesn't fade with distance | Sunlight through one window, a rim or back light kept to one character, a moon lighting one part of a garden. |
+
+A pyramid's shadows are drawn as a spot light's; a box's straight along it (as the sun's,
+evenly blurred with **PCSS**).
+
 The **Lighting** tab (*Window > Lighting*) counts the scene's enabled lights of each kind,
-those casting shadows (a point light's cost six shadow views, a spot or area light's one)
+those casting shadows (a point or tube light's cost six shadow views, a spot, rectangle or
+disc light's one)
 and the reflection probes, baked, realtime or not baked yet.
 
 ### Light layers

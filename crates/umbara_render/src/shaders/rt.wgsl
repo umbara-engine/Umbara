@@ -201,16 +201,54 @@ fn rt_direct(p: vec3<f32>, n: vec3<f32>, count: u32, nodes: u32) -> vec3<f32> {
         }
         var aim = l.position.xyz;
         var scale = 1.0;
-        if (kind == 3u) {
-            // A point on the rectangle, its light by the part of the sphere it covers.
+        if (kind == 3u || kind == 4u) {
+            // A point on the rectangle or disc, its light by the part of the sphere it
+            // covers.
             let facing = normalize(l.direction.xyz);
             let right = normalize(l.extra.yzw);
             let up = normalize(cross(facing, right));
             let hw = l.color.w;
             let hh = l.params.x;
-            aim = l.position.xyz + right * ((rt_random() * 2.0 - 1.0) * hw) + up * ((rt_random() * 2.0 - 1.0) * hh);
+            var area = 4.0 * hw * hh;
+            if (kind == 4u) {
+                let r = sqrt(rt_random());
+                let a = 6.2831853 * rt_random();
+                aim = l.position.xyz + right * (r * cos(a) * hw) + up * (r * sin(a) * hh);
+                area = 3.14159265 * hw * hh;
+            } else {
+                aim = l.position.xyz + right * ((rt_random() * 2.0 - 1.0) * hw) + up * ((rt_random() * 2.0 - 1.0) * hh);
+            }
             let back = normalize(p - aim);
-            scale = max(dot(back, facing), 0.0) * 4.0 * hw * hh / 3.14159265;
+            scale = max(dot(back, facing), 0.0) * area / 3.14159265;
+        }
+        if (kind == 5u) {
+            // A point along the tube: its light a point light's, spread along it.
+            aim = l.position.xyz + normalize(l.extra.yzw) * ((rt_random() * 2.0 - 1.0) * l.color.w);
+        }
+        if (kind >= 6u) {
+            // A pyramid or box: within its beam. A box's light comes straight along it, back
+            // to its near side.
+            let f = normalize(l.direction.xyz);
+            let right = normalize(l.extra.yzw);
+            let up = normalize(cross(f, right));
+            let rel = p - l.position.xyz;
+            let z = dot(rel, f);
+            var x = abs(dot(rel, right));
+            var y = abs(dot(rel, up));
+            if (kind == 6u) {
+                x = x / max(z, 1e-4);
+                y = y / max(z, 1e-4);
+            }
+            if (z <= 0.0 || x > l.color.w || y > l.params.x || (kind == 7u && z > l.shadow.z)) {
+                continue;
+            }
+            if (kind == 7u) {
+                let nol = dot(n, -f);
+                if (nol > 0.0 && !rt_trace(start, -f, z, true, nodes).found) {
+                    c = c + l.color.rgb * nol;
+                }
+                continue;
+            }
         }
         let to = aim - start;
         let dist = length(to);

@@ -90,8 +90,8 @@ Shader.set_global_float("wind_strength", 0.5 + math.sin(Time.time) * 0.3)
 
 ### Light
 
-`kind` (`"Directional"`, `"Point"`, `"Spot"`), `color`, `intensity`, `range`, `spot_angle`,
-`inner_spot_angle`, `shadows` (`"None"`, `"Hard"`, `"Soft"`, `"Pcss"`), `shadow_strength`,
+`kind` (`"Directional"`, `"Point"`, `"Spot"`, `"Area"`, `"Disc"`, `"Tube"`, `"Pyramid"`,
+`"Box"`), `color`, `intensity`, `range`, `spot_angle`, `inner_spot_angle`, `area_size`, `shadows` (`"None"`, `"Hard"`, `"Soft"`, `"Pcss"`), `shadow_strength`,
 `shadow_bias`, `shadow_normal_bias`, `light_size`, `contact_shadows`, `contact_shadow_length`,
 `light_layers` (a bit each), `enabled`.
 

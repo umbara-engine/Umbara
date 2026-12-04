@@ -8069,6 +8069,106 @@ fn surface(in: SurfaceInput) -> Surface {{ return default_surface(); }}
         assert_eq!(away, unlit);
     }
 
+    /// A disc lights as much as its area: a disc as wide as a square, far off, a quarter of
+    /// π of the square's light; facing away, none.
+    #[test]
+    fn disc_lights_light_by_their_area() {
+        let Some((device, queue, _gpu)) = device() else {
+            return;
+        };
+        let mut renderer = Renderer::new(&device, &queue);
+        let mut target = Target::new(&device, [64, 64]);
+        let (mut view, items) = red_cube_view();
+        view.quality.anti_aliasing = AntiAliasing::None;
+        view.post.tonemapper = Tonemapper::None;
+        view.environment.ambient_color = Vec3::ZERO;
+        let mut look = |view: &View| {
+            renderer.render(&mut target, view, &items);
+            let Some(img) = renderer.read_pixels(&target) else {
+                unreachable!()
+            };
+            f32::from(img.rgba[(32 * 64 + 32) * 4])
+        };
+        let light = |kind: LightKind, towards: f32| Light {
+            kind,
+            position: Vec3::new(0.0, 0.0, 5.0),
+            direction: Vec3::new(0.0, 0.0, towards),
+            color: Vec3::splat(6.0),
+            range: 20.0,
+            inner_cos: 1.0,
+            outer_cos: 1.0,
+            shadow: None,
+            right: Vec3::X,
+            size: glam::Vec2::splat(1.5),
+            layers: u8::MAX,
+        };
+        view.lights.clear();
+        let unlit = look(&view);
+        view.lights = vec![light(LightKind::Area, -1.0)];
+        let square = look(&view) - unlit;
+        view.lights = vec![light(LightKind::Disc, -1.0)];
+        let disc = look(&view) - unlit;
+        let ratio = disc / square.max(1.0);
+        assert!(
+            square > 40.0 && (0.65..0.92).contains(&ratio),
+            "square {square}, disc {disc}: {ratio}"
+        );
+        view.lights = vec![light(LightKind::Disc, 1.0)];
+        assert_eq!(look(&view), unlit);
+    }
+
+    /// A tube shines all round with a point light's light spread along it: a very short one
+    /// is the point light, a long one lights the middle of what faces it less (its light
+    /// further off), and one behind the cube's face lights it no more.
+    #[test]
+    fn tube_lights_spread_a_point_lights_light_along_them() {
+        let Some((device, queue, _gpu)) = device() else {
+            return;
+        };
+        let mut renderer = Renderer::new(&device, &queue);
+        let mut target = Target::new(&device, [64, 64]);
+        let (mut view, items) = red_cube_view();
+        view.quality.anti_aliasing = AntiAliasing::None;
+        view.post.tonemapper = Tonemapper::None;
+        view.environment.ambient_color = Vec3::ZERO;
+        let mut look = |view: &View| {
+            renderer.render(&mut target, view, &items);
+            let Some(img) = renderer.read_pixels(&target) else {
+                unreachable!()
+            };
+            f32::from(img.rgba[(32 * 64 + 32) * 4])
+        };
+        let light = |kind: LightKind, z: f32, length: f32| Light {
+            kind,
+            position: Vec3::new(0.0, 0.0, z),
+            direction: Vec3::NEG_Z,
+            color: Vec3::splat(4.0),
+            range: 20.0,
+            inner_cos: 1.0,
+            outer_cos: 1.0,
+            shadow: None,
+            right: Vec3::X,
+            size: glam::Vec2::new(length, 0.02),
+            layers: u8::MAX,
+        };
+        view.lights.clear();
+        let unlit = look(&view);
+        view.lights = vec![light(LightKind::Point, 2.0, 0.0)];
+        let point = look(&view);
+        view.lights = vec![light(LightKind::Tube, 2.0, 0.01)];
+        let short = look(&view);
+        view.lights = vec![light(LightKind::Tube, 2.0, 4.0)];
+        let long = look(&view);
+        assert!(
+            point > unlit + 40.0 && (short - point).abs() <= 4.0,
+            "{unlit} {point} {short}"
+        );
+        assert!(long < short - 10.0 && long > unlit + 10.0, "{short} {long}");
+        // Behind the cube's front face (inside it): nothing on that face.
+        view.lights = vec![light(LightKind::Tube, -0.2, 0.5)];
+        assert_eq!(look(&view), unlit);
+    }
+
     /// An area light above the cube, edge on to its front face, doesn't blow out a shader's
     /// own half-Lambert light() there (its light isn't divided by nearly nothing).
     #[test]
@@ -8195,6 +8295,157 @@ fn ambient(in: AmbientInput) -> vec3<f32> {
             "a shadow on the floor, the rest as lit ({dark} dark, {same} the same of {})",
             floor_px.len()
         );
+    }
+
+    /// Discs, tubes, pyramids and boxes cast the cube's shadow on the floor (a box's
+    /// straight down its beam), the rest of the floor as lit without.
+    #[test]
+    fn every_light_shape_casts_shadows() {
+        let Some((device, queue, _gpu)) = device() else {
+            return;
+        };
+        let mut renderer = Renderer::new(&device, &queue);
+        let mut target = Target::new(&device, [96, 96]);
+        let (mut view, items) = red_cube_view();
+        let eye = Vec3::new(0.0, 3.0, 4.0);
+        view.view = glam::camera::rh::view::look_at_mat4(eye, Vec3::ZERO, Vec3::Y);
+        view.eye = eye;
+        view.quality.anti_aliasing = AntiAliasing::None;
+        view.quality.shadow_resolution = 1024;
+        view.post.tonemapper = Tonemapper::None;
+        view.environment.ambient_color = Vec3::ZERO;
+        let mut floor = items[0].clone();
+        floor.model = Mat4::from_scale_rotation_translation(
+            Vec3::new(10.0, 0.1, 10.0),
+            glam::Quat::IDENTITY,
+            Vec3::new(0.0, -0.55, 0.0),
+        );
+        floor.id = 8;
+        floor.material = Arc::new(Material {
+            key: "white floor".into(),
+            base_color: [1.0, 1.0, 1.0, 1.0],
+            specular_highlights: false,
+            reflections: false,
+            ..Default::default()
+        });
+        let scene = [items[0].clone(), floor];
+        for (kind, color, size) in [
+            (LightKind::Disc, 30.0, glam::Vec2::splat(1.0)),
+            (LightKind::Tube, 60.0, glam::Vec2::new(1.0, 0.05)),
+            (LightKind::Pyramid, 60.0, glam::Vec2::splat(1.0)),
+            (LightKind::Box, 3.0, glam::Vec2::splat(4.0)),
+        ] {
+            let mut shade = |shadow: Option<LightShadow>| -> Vec<u8> {
+                view.lights = vec![Light {
+                    kind,
+                    position: Vec3::new(-2.0, 3.0, 0.0),
+                    direction: Vec3::new(2.0, -3.0, 0.0).normalize(),
+                    color: Vec3::splat(color),
+                    range: 20.0,
+                    inner_cos: 0.7,
+                    outer_cos: 0.7,
+                    shadow,
+                    right: Vec3::Z,
+                    size,
+                    layers: u8::MAX,
+                }];
+                renderer.render(&mut target, &view, &scene);
+                let Some(img) = renderer.read_pixels(&target) else {
+                    unreachable!()
+                };
+                img.rgba
+            };
+            let lit = shade(None);
+            let shadowed = shade(Some(LightShadow {
+                filter: ShadowFilter::Pcss,
+                strength: 1.0,
+                bias: 0.02,
+                normal_bias: 0.02,
+                size: 0.1,
+                contact: 0.0,
+            }));
+            let floor_px: Vec<usize> = (0..lit.len() / 4).filter(|i| lit[i * 4 + 1] > 20).collect();
+            let dark = floor_px
+                .iter()
+                .filter(|&&i| u32::from(shadowed[i * 4 + 1]) * 2 < u32::from(lit[i * 4 + 1]))
+                .count();
+            let same = floor_px
+                .iter()
+                .filter(|&&i| shadowed[i * 4 + 1].abs_diff(lit[i * 4 + 1]) <= 3)
+                .count();
+            assert!(
+                dark > 40 && same > floor_px.len() / 2,
+                "{kind:?}: a shadow on the floor, the rest as lit ({dark} dark, {same} the \
+                 same of {})",
+                floor_px.len()
+            );
+        }
+    }
+
+    /// A box light lights what's inside its box and nothing outside it (aside, past its
+    /// depth), as brightly however far along it; a pyramid's beam is a rectangle, wider
+    /// across as its size is wider.
+    #[test]
+    fn box_and_pyramid_lights_light_within_their_beams() {
+        let Some((device, queue, _gpu)) = device() else {
+            return;
+        };
+        let mut renderer = Renderer::new(&device, &queue);
+        let mut target = Target::new(&device, [64, 64]);
+        let (mut view, items) = red_cube_view();
+        view.quality.anti_aliasing = AntiAliasing::None;
+        view.post.tonemapper = Tonemapper::None;
+        view.environment.ambient_color = Vec3::ZERO;
+        let mut look = |view: &View| {
+            renderer.render(&mut target, view, &items);
+            let Some(img) = renderer.read_pixels(&target) else {
+                unreachable!()
+            };
+            img.rgba[(32 * 64 + 32) * 4]
+        };
+        let light = |kind: LightKind, at: Vec3, range: f32, size: glam::Vec2| Light {
+            kind,
+            position: at,
+            direction: Vec3::NEG_Z,
+            color: Vec3::splat(1.5),
+            range,
+            inner_cos: 10f32.to_radians().cos(),
+            outer_cos: 10f32.to_radians().cos(),
+            shadow: None,
+            right: Vec3::X,
+            size,
+            layers: u8::MAX,
+        };
+        view.lights.clear();
+        let unlit = look(&view);
+        let small = glam::Vec2::splat(0.2);
+        let mut shine = |l: Light| {
+            view.lights = vec![l];
+            look(&view)
+        };
+        let near = shine(light(LightKind::Box, Vec3::new(0.0, 0.0, 2.0), 5.0, small));
+        let far = shine(light(LightKind::Box, Vec3::new(0.0, 0.0, 4.0), 5.0, small));
+        let aside = shine(light(LightKind::Box, Vec3::new(0.5, 0.0, 2.0), 5.0, small));
+        let short = shine(light(LightKind::Box, Vec3::new(0.0, 0.0, 2.0), 1.0, small));
+        assert!(
+            near > unlit + 60 && near.abs_diff(far) <= 2,
+            "{unlit} {near} {far}"
+        );
+        assert_eq!((aside, short), (unlit, unlit));
+        let square = glam::Vec2::ONE;
+        let wide = glam::Vec2::new(3.0, 1.0);
+        let at = Vec3::new(0.4, 0.0, 2.0);
+        let centred = shine(light(
+            LightKind::Pyramid,
+            Vec3::new(0.0, 0.0, 2.0),
+            20.0,
+            square,
+        ));
+        let off = shine(light(LightKind::Pyramid, at, 20.0, square));
+        let widened = shine(light(LightKind::Pyramid, at, 20.0, wide));
+        assert!(centred > unlit + 40, "{unlit} {centred}");
+        assert_eq!(off, unlit);
+        assert!(widened > unlit + 40, "{unlit} {widened}");
     }
 
     /// Skin under an area light just past edge on to it (its middle a little behind the

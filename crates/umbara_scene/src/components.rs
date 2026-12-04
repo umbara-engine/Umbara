@@ -1694,8 +1694,32 @@ pub enum LightKind {
     Point,
     Spot,
     /// A rectangle (its Area Size) shining from its front (the entity's forward): soft light
-    /// and long, soft highlights, as from a window, a screen or a softbox. No shadows.
+    /// and long, soft highlights, as from a window, a screen or a softbox.
     Area,
+    /// A disc (an ellipse as wide and high as its Area Size) shining from its front: soft
+    /// light and round highlights, as from a round softbox, a lamp's diffuser or a ceiling
+    /// light. Its brightness counts as an area light's.
+    Disc,
+    /// A tube along the entity's right, its Area Size's width long and its height across,
+    /// shining all round: a fluorescent tube, a neon or a strip light. Its intensity counts
+    /// as a point light's, spread along its length.
+    Tube,
+    /// A spot light whose beam is a rectangle, hard-edged: its Spot Angle up and down, as
+    /// much wider across as its Area Size's width is to its height. A projector, a light
+    /// through a doorway.
+    Pyramid,
+    /// Light along the entity's forward as a directional light's (it doesn't fade with
+    /// distance), only within a box its Area Size wide and high and its Range deep: sunlight
+    /// through one window, a rim light kept to one character.
+    Box,
+}
+
+impl LightKind {
+    /// Whether it's one of the area lights (rectangle, disc or tube): sized by its Area Size,
+    /// shadowed from its middle and as wide as it.
+    pub fn is_area(self) -> bool {
+        matches!(self, LightKind::Area | LightKind::Disc | LightKind::Tube)
+    }
 }
 
 /// How a light's shadows look.
@@ -1721,7 +1745,7 @@ pub struct Light {
     pub kind: LightKind,
     pub color: Color,
     pub intensity: f32,
-    /// How far point and spot lights reach (meters).
+    /// How far point, spot and area lights reach (meters); a box light's depth.
     pub range: f32,
     /// Spot lights: the cone's full angle, and the inner one where it starts to fade
     /// (degrees).
@@ -1742,8 +1766,8 @@ pub struct Light {
     pub contact_shadows: bool,
     /// How far they reach, in meters.
     pub contact_shadow_length: f32,
-    /// An area light's rectangle: its width (along the entity's right) and height (its up),
-    /// in meters.
+    /// An area light's size in meters: a rectangle's or a disc's width (along the entity's
+    /// right) and height (its up); a tube's length (along its right) and thickness.
     pub area_size: glam::Vec2,
     /// With Light Layers on in the graphics settings: the light layers it lights (a bit each,
     /// of 8). Only renderers on one of them are lit by it, and cast its shadows.
@@ -3550,14 +3574,18 @@ pub fn field_applies(value: &dyn bevy_reflect::PartialReflect, field: &str) -> b
     if let Some(l) = value.try_downcast_ref::<Light>() {
         return match field {
             "range" => l.kind != LightKind::Directional,
-            "spot_angle" | "inner_spot_angle" => l.kind == LightKind::Spot,
+            "spot_angle" => matches!(l.kind, LightKind::Spot | LightKind::Pyramid),
+            "inner_spot_angle" => l.kind == LightKind::Spot,
             "shadow_strength" | "shadow_bias" | "shadow_normal_bias" => {
                 l.shadows != ShadowType::None
             }
-            "light_size" => l.shadows == ShadowType::Pcss && l.kind != LightKind::Area,
-            "area_size" => l.kind == LightKind::Area,
-            // Area lights cast no shadows.
-            "shadows" | "contact_shadows" | "contact_shadow_length" => l.kind != LightKind::Area,
+            // An area light's shadows are as soft as its own size.
+            "light_size" => {
+                l.shadows == ShadowType::Pcss && !l.kind.is_area() && l.kind != LightKind::Box
+            }
+            "area_size" => {
+                l.kind.is_area() || matches!(l.kind, LightKind::Pyramid | LightKind::Box)
+            }
             _ => true,
         };
     }

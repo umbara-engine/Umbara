@@ -2654,6 +2654,90 @@ fn paint_light_range(ui: &Ui, view: &Proj, m: Mat4, light: &Light) {
                 s,
             );
         }
+        LightKind::Disc => {
+            // Its ellipse, and where it shines.
+            let (_, rot, _) = m.to_scale_rotation_translation();
+            let (r, u, f) = (rot * Vec3::X, rot * Vec3::Y, rot * Vec3::NEG_Z);
+            let (w, h) = (light.area_size.x * 0.5, light.area_size.y * 0.5);
+            let rim: Vec<Vec3> = (0..=48)
+                .map(|i| {
+                    let a = i as f32 / 48.0 * std::f32::consts::TAU;
+                    pos + r * a.cos() * w + u * a.sin() * h
+                })
+                .collect();
+            polyline(ui, view, Mat4::IDENTITY, &rim, s);
+            polyline(
+                ui,
+                view,
+                Mat4::IDENTITY,
+                &[pos, pos + f * w.max(h).max(0.5)],
+                s,
+            );
+        }
+        LightKind::Tube => {
+            // Its axis, a ring round each end and its reach round the middle.
+            let (_, rot, _) = m.to_scale_rotation_translation();
+            let (r, u, f) = (rot * Vec3::X, rot * Vec3::Y, rot * Vec3::NEG_Z);
+            let half = light.area_size.x * 0.5;
+            let thick = (light.area_size.y * 0.5).max(0.02);
+            polyline(
+                ui,
+                view,
+                Mat4::IDENTITY,
+                &[pos - r * half, pos + r * half],
+                s,
+            );
+            for end in [pos - r * half, pos + r * half] {
+                polyline(ui, view, Mat4::IDENTITY, &ring(end, u, f, thick, 16), s);
+            }
+            polyline(
+                ui,
+                view,
+                Mat4::IDENTITY,
+                &ring(pos, u, f, light.range, 48),
+                s,
+            );
+        }
+        LightKind::Pyramid | LightKind::Box => {
+            // Its beam: a pyramid out to its range, or a box as deep.
+            let (_, rot, _) = m.to_scale_rotation_translation();
+            let (r, u, f) = (rot * Vec3::X, rot * Vec3::Y, rot * Vec3::NEG_Z);
+            let end = pos + f * light.range;
+            let (w, h) = if light.kind == LightKind::Box {
+                (light.area_size.x * 0.5, light.area_size.y * 0.5)
+            } else {
+                let up = (light.spot_angle.clamp(1.0, 179.0) * 0.5)
+                    .to_radians()
+                    .tan();
+                let aspect = if light.area_size.y > 0.0 {
+                    light.area_size.x / light.area_size.y
+                } else {
+                    1.0
+                };
+                (up * aspect * light.range, up * light.range)
+            };
+            let rect = |c: Vec3, w: f32, h: f32| {
+                [
+                    c - r * w - u * h,
+                    c + r * w - u * h,
+                    c + r * w + u * h,
+                    c - r * w + u * h,
+                    c - r * w - u * h,
+                ]
+            };
+            let far = rect(end, w, h);
+            polyline(ui, view, Mat4::IDENTITY, &far, s);
+            let near = if light.kind == LightKind::Box {
+                let near = rect(pos, w, h);
+                polyline(ui, view, Mat4::IDENTITY, &near, s);
+                near
+            } else {
+                [pos; 5]
+            };
+            for i in 0..4 {
+                polyline(ui, view, Mat4::IDENTITY, &[near[i], far[i]], s);
+            }
+        }
         LightKind::Directional => {}
     }
 }

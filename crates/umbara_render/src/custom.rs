@@ -304,10 +304,10 @@ fn material_light(s: Lit, si: SurfaceInput, l_dir: vec3<f32>, radiance: vec3<f32
     var li: LightInput;
     li.direction = l_dir;
     li.color = radiance;
-    // An area light's comes divided by how square on it is (Standard's own cosine takes it
+    // An area light's (rectangle, disc, tube) comes divided by how square on it is (Standard's own cosine takes it
     // back): a shader's own light() (half Lambert, translucency) lights where that's near
     // nothing, so it's kept within four times, and none where it's behind.
-    if (kind == 3u) {
+    if (kind >= 3u) {
         let nol = dot(s.n, l_dir);
         li.color = select(vec3<f32>(0.0), radiance * max(nol, 1e-3) / max(nol, 0.25), nol > 0.0);
     }
