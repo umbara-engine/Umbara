@@ -123,7 +123,9 @@ umbara-cli shot <project> [scene] -o PNG [--size WxH[,WxH…]] [--edit FILE]... 
 ```
 
 The scene as the game shows it when it starts: its first two frames played (the scripts
-started, the animation posed), then its cameras drawn and its interface over them. Only
+started, the animation posed), then its cameras drawn and its interface over them (with
+[realtime global illumination](concepts/lighting.md#realtime-global-illumination), its light
+settled first). Only
 warnings and errors from the scripts are printed; it exits with 1 when a script failed.
 
 To look at an interface's layout:

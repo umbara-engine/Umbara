@@ -10,8 +10,9 @@ use crate::frame::{self, FrameInput, FrameState};
 use crate::ui::{self, UiPainter, UiState};
 
 /// The scene's cameras at `size` pixels and its interface over them, as RGBA. Drawn a few
-/// times first, so temporal effects (anti-aliasing, exposure) settle. `None` when nothing
-/// could be read back.
+/// times first, so temporal effects (anti-aliasing, exposure) settle; with realtime global
+/// illumination or realtime light probes, as many times as their light takes to settle (see
+/// [`SETTLE_TRACED`]). `None` when nothing could be read back.
 #[allow(clippy::too_many_arguments)]
 pub fn capture(
     renderer: &mut Renderer,
@@ -79,12 +80,19 @@ pub fn capture_with_stats(
     let mut stats = CaptureStats::default();
     let size = [size[0].max(1), size[1].max(1)];
     let mut target = Target::new(device, size);
+    // What traces light builds the scene's hierarchy for it now, not over the next frames.
+    renderer.build_rays_at_once(true);
     // The particle systems' last moments first (the capture's views have never simulated
     // them): their particles as the game had them, not as if they'd just started.
     let replay = frame::particles_replay(scene, 4.0);
     let steps = (replay * 30.0).ceil() as u32;
     // The last of the frames drawn is at `time`.
-    let mut state = FrameState::at((time - 8.0 / 60.0 - replay as f32).max(0.0));
+    let settle = if traces_light(scene) {
+        SETTLE_TRACED
+    } else {
+        8
+    };
+    let mut state = FrameState::at((time - settle as f32 / 60.0 - replay as f32).max(0.0));
     // As the game draws: static batches made.
     state.set_static_batching(true);
     for i in 0..steps {
@@ -104,7 +112,7 @@ pub fn capture_with_stats(
         frame::draw(renderer, &mut target, &mut state, &cams);
     }
     state.set_particles_back(0.0);
-    for k in 0..8 {
+    for k in 0..settle {
         let cams = frame::cameras(
             scene,
             src,
@@ -117,7 +125,7 @@ pub fn capture_with_stats(
             },
             &|_| false,
         );
-        if k == 7 {
+        if k == settle - 1 {
             stats = frame_stats(&cams, &state);
         }
         frame::draw(renderer, &mut target, &mut state, &cams);
@@ -136,7 +144,27 @@ pub fn capture_with_stats(
             Some(target.texture()),
         );
     }
+    renderer.build_rays_at_once(false);
     renderer.read_pixels(&target).map(|img| (img, stats))
+}
+
+/// The frames a capture draws when the scene traces its light (realtime global illumination,
+/// realtime light probes): each frame bounces it once more and keeps most of the last's (0.9
+/// by default), so it takes a second and a half of frames to come within a percent or so of
+/// what the game shows after a while.
+pub const SETTLE_TRACED: u32 = 90;
+
+/// Whether the scene traces its light as it runs: realtime global illumination, or a
+/// realtime light probe group.
+fn traces_light(scene: &Scene) -> bool {
+    use umbara_scene::components::{LightProbeGroup, LightProbeMode};
+    scene.settings.realtime_gi.enabled
+        || scene.walk().into_iter().any(|e| {
+            scene
+                .get::<LightProbeGroup>(e)
+                .is_some_and(|g| g.enabled && g.mode == LightProbeMode::Realtime)
+                && scene.active_in_hierarchy(e)
+        })
 }
 
 /// What the screen's cameras draw: the objects in their frustums and their triangles (not

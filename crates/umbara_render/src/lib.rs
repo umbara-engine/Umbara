@@ -466,6 +466,9 @@ pub struct Renderer {
     /// the last was built at.
     bvh_job: Option<std::sync::Arc<std::sync::Mutex<Option<bvh::SceneBvh>>>>,
     bvh_built: u64,
+    /// The first hierarchy built at once, not on another thread (captures: see
+    /// [`Renderer::build_rays_at_once`]).
+    bvh_at_once: bool,
     /// Realtime light probes, made the first time a view asks for them.
     gi: Option<gi::Gi>,
     /// Realtime global illumination, made the first time a view has it; and what views
@@ -971,6 +974,7 @@ impl Renderer {
             scene_bvh: None,
             bvh_job: None,
             bvh_built: 0,
+            bvh_at_once: false,
             gi: None,
             ddgi: None,
             no_ddgi: (
@@ -1363,6 +1367,12 @@ impl Renderer {
             self.bvh_job = None;
             self.bvh_built = self.frame;
         }
+        if self.bvh_at_once && self.scene_bvh.is_none() {
+            self.bvh_job = None;
+            self.ensure_bvh(items);
+            self.bvh_built = self.frame;
+            return;
+        }
         if self.bvh_job.is_some() {
             return;
         }
@@ -1389,6 +1399,13 @@ impl Renderer {
             self.scene_bvh = Some(pathtrace::upload_bvh(&self.device, &self.queue, &built));
             self.bvh_built = self.frame;
         }
+    }
+
+    /// Builds the scene's first hierarchy for rays (realtime global illumination and light
+    /// probes) at once, not on another thread: for captures, whose few frames would all go by
+    /// before one's built, tracing nothing. Later ones are built on another thread still.
+    pub fn build_rays_at_once(&mut self, on: bool) {
+        self.bvh_at_once = on;
     }
 
     /// How many pipelines it has made.

@@ -175,6 +175,10 @@ The editor, `umbara-cli` and built games ask the GPU for the biggest buffers it 
 hierarchy bigger still isn't traced at all, and the probes see only the sky. Lightmapped
 surfaces keep their lightmap.
 
+Screenshots (the editor's, `umbara-cli shot`, `--shot`) build the hierarchy in their first
+frame and draw a second and a half of frames before the one they keep, so the bounce is
+there and settled, as the game shows it after a while (the same with realtime light probes).
+
 ## Lightmaps
 
 Probes light a whole object with the light round its centre: a wall's bright side and its

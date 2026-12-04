@@ -84,12 +84,22 @@ fn draw_with(
     graphics: &GraphicsSettings,
     src: &dyn AssetSource,
 ) -> Option<ImageData> {
+    draw_for(scene, graphics, src, 8)
+}
+
+/// [`draw_with`], for `frames` frames.
+fn draw_for(
+    scene: &Scene,
+    graphics: &GraphicsSettings,
+    src: &dyn AssetSource,
+    frames: u32,
+) -> Option<ImageData> {
     let (device, queue) = gpu()?;
     let mut renderer = Renderer::new(&device, &queue);
     let mut target = Target::new(&device, SIZE);
     let mut state = FrameState::default();
     let mut cache = AssetCache::default();
-    for _ in 0..8 {
+    for _ in 0..frames {
         let input = FrameInput {
             size: SIZE,
             dt: 1.0 / 60.0,
@@ -334,6 +344,85 @@ fn screenshots_show_the_game_and_its_interface() {
     assert_eq!(px(40, 40), [255, 0, 0], "the interface");
     let sky = px(600, 20);
     assert!(sky[2] > sky[0], "the scene's sky behind: {sky:?}");
+}
+
+/// A screenshot of a scene with realtime global illumination shows its light: the renderer
+/// builds the scene's hierarchy for rays in its first frame (not on another thread, which
+/// a big scene's takes longer than a capture's frames), and the capture draws enough frames
+/// for the bounces to settle, as the game shows them after a while.
+#[test]
+fn screenshots_show_realtime_gi() {
+    let _gpu = gpu_lock();
+    let Some((device, queue)) = gpu() else {
+        return;
+    };
+    let g = GraphicsSettings::default();
+    let scene = |on: bool| {
+        let mut scene = Scene::default_3d("GI");
+        scene.settings.realtime_gi.enabled = on;
+        scene.settings.realtime_gi.intensity = 4.0;
+        scene
+    };
+    // One frame, its hierarchy built at once or on another thread.
+    let first = |on: bool, at_once: bool| {
+        let mut renderer = Renderer::new(&device, &queue);
+        renderer.build_rays_at_once(at_once);
+        let mut target = Target::new(&device, SIZE);
+        let mut state = FrameState::default();
+        let mut cache = AssetCache::default();
+        let input = FrameInput {
+            size: SIZE,
+            dt: 1.0 / 60.0,
+        };
+        let cams = frame::cameras(
+            &scene(on),
+            &NoAssets,
+            &mut cache,
+            &mut state,
+            &g,
+            input,
+            &|_| false,
+        );
+        frame::draw(&mut renderer, &mut target, &mut state, &cams);
+        let Some(img) = renderer.read_pixels(&target) else {
+            unreachable!("read back");
+        };
+        img
+    };
+    let off = first(false, false);
+    let threaded = difference(&first(true, false), &off);
+    let at_once = difference(&first(true, true), &off);
+    assert!(
+        at_once > 100_000 && threaded * 10 < at_once,
+        "the first frame's bounce: built at once {at_once}, on another thread {threaded}"
+    );
+    let shoot = |on: bool| {
+        let mut renderer = Renderer::new(&device, &queue);
+        let mut cache = AssetCache::default();
+        let shot = umbara_runtime::capture::capture(
+            &mut renderer,
+            &device,
+            &queue,
+            &scene(on),
+            &NoAssets,
+            &mut cache,
+            &g,
+            SIZE,
+        );
+        let Some(shot) = shot else {
+            unreachable!("read back");
+        };
+        shot
+    };
+    let Some(settled) = draw_for(&scene(true), &g, &NoAssets, 240) else {
+        return;
+    };
+    let lit = difference(&settled, &shoot(false));
+    let shot = difference(&settled, &shoot(true));
+    assert!(
+        shot * 20 < lit,
+        "the shot {shot} from the settled light, without it {lit}"
+    );
 }
 
 /// A source whose one font, "mono", is a monospaced one (the editor's code font).
