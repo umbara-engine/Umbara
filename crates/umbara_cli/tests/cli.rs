@@ -818,6 +818,73 @@ set "Main Camera" --remove "Audio Listener"
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Reflection probes baked from the command line: none to bake in a new scene; a probe
+/// spawned is baked into a `.uprobe` beside the scene (when there's a GPU), the probe pointed
+/// at it, and `--clear` points it at nothing again.
+#[test]
+fn reflection_probes_are_baked_from_the_command_line() {
+    let dir = std::env::temp_dir().join(format!("umbara-cli-probes-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let parent = dir.to_string_lossy().into_owned();
+    let (code, out) = cli(&["new", &parent, "Demo"]);
+    assert_eq!(code, 0, "{out}");
+    let project = dir.join("Demo").to_string_lossy().into_owned();
+    let (code, out) = cli(&["probes", &project, "Main"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("no reflection probes to bake"), "{out}");
+    let (code, out) = cli(&[
+        "spawn",
+        &project,
+        "Main",
+        "Probe",
+        "--at",
+        "0,1,0",
+        "--component",
+        "ReflectionProbe((mode: Baked, size: (4.0, 4.0, 4.0)))",
+    ]);
+    assert_eq!(code, 0, "{out}");
+    let (code, out) = cli(&["probes", &project, "Main"]);
+    if out.contains("no GPU") {
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("baked 1 reflection probe into"), "{out}");
+    let probes = dir.join("Demo/Assets/Scenes/Main Probes");
+    let files: Vec<_> = std::fs::read_dir(&probes)
+        .map(|d| d.flatten().map(|f| f.path()).collect())
+        .unwrap_or_default();
+    let Some(image) = files
+        .iter()
+        .find(|f| f.extension().is_some_and(|x| x == "uprobe"))
+    else {
+        unreachable!("a .uprobe in {}: {files:?}", probes.display())
+    };
+    let bytes = std::fs::read(image).unwrap_or_default();
+    assert!(bytes.starts_with(b"UPRB"), "a baked probe");
+    let scene_file = dir.join("Demo/Assets/Scenes/Main.uscene");
+    let baked = |text: &str| -> String {
+        text.split("baked: \"")
+            .nth(1)
+            .and_then(|r| r.split('"').next())
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let text = std::fs::read_to_string(&scene_file).unwrap_or_default();
+    assert_eq!(
+        baked(&text).len(),
+        32,
+        "the probe points at its bake: {text}"
+    );
+    let (code, out) = cli(&["check", &project, "--no-types"]);
+    assert_eq!(code, 0, "{out}");
+    let (code, out) = cli(&["probes", &project, "Main", "--clear"]);
+    assert_eq!(code, 0, "{out}");
+    let text = std::fs::read_to_string(&scene_file).unwrap_or_default();
+    assert_eq!(baked(&text), "", "cleared: {text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A shot of the interface alone, of a copy of the scene changed first (a canvas with a red
 /// bar on its left and a line on its right), at two sizes: a PNG each, the bar and the line
 /// where their anchors put them; the scene's file as it was.

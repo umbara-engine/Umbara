@@ -293,6 +293,19 @@ Occlusion.uocc` beside the scene, and points the scene at it. `--cell` (meters) 
 `--plan` only says what would be baked (occluders, occludees, cells). It needs a GPU. See
 [Occlusion culling](concepts/rendering.md#occlusion-culling).
 
+## probes
+
+```text
+umbara-cli probes <project> <scene> [--clear]
+```
+
+Bakes the scene's reflection probes as **Bake Reflection Probes** in *Window > Lighting*
+does: each enabled, active probe's surroundings, the scene as it's saved (a scene changed
+from one moment to the next, a set that moves, reflects the one saved), into `<Scene>
+Probes/Probe <id>.uprobe` beside the scene, each probe pointed at its own. A **Baked** probe
+reflects it; a Realtime one keeps capturing its own. `--clear` points them at nothing. It
+needs a GPU. See [Reflection probes](concepts/lighting.md#reflection-probes).
+
 ## import
 
 ```text

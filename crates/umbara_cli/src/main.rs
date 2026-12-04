@@ -26,6 +26,7 @@ mod edit;
 mod impostor;
 mod occlusion;
 mod package;
+mod probes;
 mod refs;
 mod run;
 mod session;
@@ -148,6 +149,12 @@ umbara-cli: Umbara projects without the editor.
       and --resolution change and keep the scene's settings; --clear stops culling; --plan
       only says what would be baked.
 
+  probes <project> <scene> [--clear]
+      Bakes the scene's reflection probes (as Lighting > Bake Reflection Probes does): each
+      enabled, active probe's surroundings, the scene as it's saved, into \"<Scene>
+      Probes/Probe <id>.uprobe\" beside it, the probe pointed at it (a Baked probe reflects
+      it). --clear points them at nothing.
+
   import <project> <model> [--scale S] [--forward -Z|+Z|+X|-X] [--normals import|smooth|flat]
          [--materials true|false] [--bake-scale true|false] [--root-at-origin true|false]
          [--hide PATH]... [--show PATH]...
@@ -196,6 +203,7 @@ fn main() {
         Some("build") => build::main(&all[1..]),
         Some("impostor") => impostor::main(&all[1..]),
         Some("occlusion") => occlusion::main(&all[1..]),
+        Some("probes") => probes::main(&all[1..]),
         Some("package") => package::main(&all[1..]),
         Some("check") => check::main(&all[1..]),
         Some("dump") => dump::main(&all[1..]),

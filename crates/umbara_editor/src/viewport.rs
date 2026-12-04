@@ -587,39 +587,12 @@ impl Gpu {
     }
 }
 
-/// What reflection probes bake: the scene lit as the game is, every mesh (no camera's
-/// culling), seen from no camera in particular (the bake places it).
+/// What reflection probes bake (see [`frame::bake_view`]).
 pub fn bake_view(
     scene: &Scene,
     assets: &mut Assets,
 ) -> (umbara_render::View, Vec<umbara_render::DrawItem>) {
-    let mut view = umbara_render::View::new(Mat4::IDENTITY, Mat4::IDENTITY, false, 0.05, 1000.0);
-    view.environment = frame::environment(
-        &scene.settings.lighting,
-        frame::sun(scene),
-        assets.db,
-        assets.cache,
-    );
-    view.lights = frame::lights(scene, assets.graphics.shadow_filtering);
-    view.quality = frame::quality(assets.graphics);
-    let mut state = FrameState::default();
-    let mut items = frame::free_view_items(
-        scene,
-        &scene.world_pass(),
-        assets.db,
-        assets.cache,
-        &mut state,
-        &|_| false,
-        Vec3::ZERO,
-        1.6,
-        None,
-    );
-    // Without what light probes baked before give it: a bake is the same however many
-    // came before it.
-    for it in &mut items {
-        it.light = None;
-    }
-    (view, items)
+    frame::bake_view(scene, assets.db, assets.cache, assets.graphics)
 }
 
 /// The nearest the Scene view's far plane comes, in metres (a circuit's mountains).

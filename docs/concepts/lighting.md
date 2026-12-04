@@ -121,7 +121,8 @@ from a point, and shiny surfaces inside its box reflect that instead of the sky.
 
 1. Add one (**Entity > Light > Reflection Probe**) and size its **box** to cover the
    room.
-2. Press **Bake** in its inspector (or **Bake Reflection Probes** in **Window > Lighting**).
+2. Press **Bake** in its inspector (or **Bake Reflection Probes** in **Window > Lighting**,
+   or `umbara-cli probes` from the [command line](../command-line.md#probes)).
    Every enabled probe draws the scene around it in six directions, filters it like the sky,
    and saves it as a `.uprobe` next to the scene (in "*Scene* Probes/"). Until then, a
    baked probe reflects nothing: its inspector says so.

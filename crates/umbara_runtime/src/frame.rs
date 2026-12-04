@@ -3389,6 +3389,39 @@ pub fn cameras(
     out
 }
 
+/// What reflection probes bake: the scene lit as the game is, every mesh (no camera's
+/// culling), seen from no camera in particular (the bake places it). The editor's Bake
+/// Reflection Probes and `umbara-cli probes` bake from it.
+pub fn bake_view(
+    scene: &Scene,
+    src: &dyn AssetSource,
+    cache: &mut AssetCache,
+    graphics: &GraphicsSettings,
+) -> (View, Vec<DrawItem>) {
+    let mut view = View::new(Mat4::IDENTITY, Mat4::IDENTITY, false, 0.05, 1000.0);
+    view.environment = environment(&scene.settings.lighting, sun(scene), src, cache);
+    view.lights = lights(scene, graphics.shadow_filtering);
+    view.quality = quality(graphics);
+    let mut state = FrameState::default();
+    let mut items = free_view_items(
+        scene,
+        &scene.world_pass(),
+        src,
+        cache,
+        &mut state,
+        &|_| false,
+        Vec3::ZERO,
+        1.6,
+        None,
+    );
+    // Without what light probes baked before give it: a bake is the same however many
+    // came before it.
+    for it in &mut items {
+        it.light = None;
+    }
+    (view, items)
+}
+
 /// What a free camera (the editor's Scene view) at `eye` sees: every layer, each LOD group's
 /// level chosen for it (vertical field of view `fov` radians, or orthographic with
 /// half-height `ortho`).
