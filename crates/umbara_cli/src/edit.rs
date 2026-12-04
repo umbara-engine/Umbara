@@ -406,44 +406,77 @@ fn terrain_op(s: &mut Session, scene: &mut Scene, args: &Args) -> Result<String,
     Ok(out)
 }
 
-/// `scene <project> <scene> [--lighting RON]`: the scene's own settings, the fields named
-/// changed and the rest kept (`--lighting '(sky: Hdri, hdri: "path:Sky.hdr")'`).
+/// `scene <project> <scene> [--lighting RON] [--realtime-gi RON]`: the scene's own
+/// settings, the fields named changed and the rest kept (`--lighting '(sky: Hdri, hdri:
+/// "path:Sky.hdr")'`, `--realtime-gi '(enabled: false)'`).
 pub fn scene_cmd(all: &[String]) -> i32 {
-    run(all, "scene <project> <scene> [--lighting RON]", scene_op)
+    run(
+        all,
+        "scene <project> <scene> [--lighting RON] [--realtime-gi RON]",
+        scene_op,
+    )
 }
 
 fn scene_op(s: &mut Session, scene: &mut Scene, args: &Args) -> Result<String, String> {
-    use bevy_reflect::structs::Struct;
     let mut said = Vec::new();
     if let Some(text) = args.get("lighting") {
         let text = resolve_paths(s, text)?;
         let given: umbara_scene::settings::Lighting =
             ron::from_str(&text).map_err(|e| format!("--lighting: {e}"))?;
-        // The fields it names (the others keep their values).
-        let named: Vec<String> = match ron::from_str::<ron::Value>(&text) {
-            Ok(ron::Value::Map(m)) => m
-                .keys()
-                .filter_map(|k| match k {
-                    ron::Value::String(n) => Some(n.clone()),
-                    _ => None,
-                })
-                .collect(),
-            _ => return Err("--lighting: (field: value, …) expected".to_owned()),
-        };
-        let lighting = &mut scene.settings.lighting;
-        for n in named {
-            let (Some(from), Some(to)) = (given.field(&n), lighting.field_mut(&n)) else {
-                return Err(format!("--lighting: no field {n:?}"));
-            };
-            to.try_apply(from.as_partial_reflect())
-                .map_err(|e| format!("--lighting: {n}: {e}"))?;
-            said.push(n);
-        }
+        said.extend(apply_named(
+            "--lighting",
+            &text,
+            &given,
+            &mut scene.settings.lighting,
+        )?);
+    }
+    if let Some(text) = args.get("realtime-gi") {
+        let given: umbara_scene::settings::RealtimeGiSettings =
+            ron::from_str(text).map_err(|e| format!("--realtime-gi: {e}"))?;
+        said.extend(
+            apply_named(
+                "--realtime-gi",
+                text,
+                &given,
+                &mut scene.settings.realtime_gi,
+            )?
+            .into_iter()
+            .map(|n| format!("realtime_gi.{n}")),
+        );
     }
     if said.is_empty() {
-        return Err("nothing to change (--lighting RON)".to_owned());
+        return Err("nothing to change (--lighting RON, --realtime-gi RON)".to_owned());
     }
     Ok(format!("changed {}", said.join(", ")))
+}
+
+/// The fields `text` names (RON: `(field: value, …)`, read as `given`) set in `to` from
+/// `given`, the others keeping their values; their names.
+fn apply_named(
+    flag: &str,
+    text: &str,
+    given: &dyn bevy_reflect::structs::Struct,
+    to: &mut dyn bevy_reflect::structs::Struct,
+) -> Result<Vec<String>, String> {
+    let named: Vec<String> = match ron::from_str::<ron::Value>(text) {
+        Ok(ron::Value::Map(m)) => m
+            .keys()
+            .filter_map(|k| match k {
+                ron::Value::String(n) => Some(n.clone()),
+                _ => None,
+            })
+            .collect(),
+        _ => return Err(format!("{flag}: (field: value, …) expected")),
+    };
+    for n in &named {
+        let (Some(from), Some(field)) = (given.field(n), to.field_mut(n)) else {
+            return Err(format!("{flag}: no field {n:?}"));
+        };
+        field
+            .try_apply(from.as_partial_reflect())
+            .map_err(|e| format!("{flag}: {n}: {e}"))?;
+    }
+    Ok(named)
 }
 
 /// `prefab <project> <scene> <entity> [--path Folder/Name.uprefab]`: a prefab made of the

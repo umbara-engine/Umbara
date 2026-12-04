@@ -94,9 +94,10 @@ umbara-cli: Umbara projects without the editor.
       Changes an entity (by name, Parent/Child path or id): components added or replaced,
       removed, renamed, moved under another, or deleted.
 
-  scene <project> <scene> [--lighting RON]
+  scene <project> <scene> [--lighting RON] [--realtime-gi RON]
       Changes the scene's own settings: the lighting fields named (sky, hdri, ambient,
-      fog…), the rest kept: --lighting '(sky: Hdri, hdri: \"path:Sky.hdr\", fog: true)'.
+      fog…) or realtime GI's (enabled, spacing, intensity, smoothing), the rest kept:
+      --lighting '(sky: Hdri, hdri: \"path:Sky.hdr\", fog: true)'.
 
   terrain <project> <scene> <entity> [--at X,Y,Z] [--size W,H,L] [--resolution N]
           [--heightmap FILE] [--splat FILE] [--layers RON] [--height-blend B] [--cliffs C]
@@ -150,10 +151,11 @@ umbara-cli: Umbara projects without the editor.
       only says what would be baked.
 
   probes <project> <scene> [--clear]
-      Bakes the scene's reflection probes (as Lighting > Bake Reflection Probes does): each
-      enabled, active probe's surroundings, the scene as it's saved, into \"<Scene>
-      Probes/Probe <id>.uprobe\" beside it, the probe pointed at it (a Baked probe reflects
-      it). --clear points them at nothing.
+      Bakes the scene's reflection probes and light probe groups (as Lighting > Bake
+      Reflection Probes and Bake Light Probes do), the scene as it's saved: each enabled,
+      active probe's surroundings into \"<Scene> Probes/Probe <id>.uprobe\" beside it, the
+      probe pointed at it (a Baked probe reflects it); each Baked group's light, kept in it.
+      --clear points the probes at nothing and empties the groups.
 
   import <project> <model> [--scale S] [--forward -Z|+Z|+X|-X] [--normals import|smooth|flat]
          [--materials true|false] [--bake-scale true|false] [--root-at-origin true|false]

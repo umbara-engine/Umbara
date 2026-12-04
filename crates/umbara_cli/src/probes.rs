@@ -1,9 +1,10 @@
-//! `umbara-cli probes`: a scene's reflection probes baked, as Lighting > Bake Reflection
-//! Probes bakes them (see `umbara_runtime::frame::bake_view`).
+//! `umbara-cli probes`: a scene's reflection probes and light probe groups baked, as
+//! Lighting > Bake Reflection Probes and Bake Light Probes bake them (see
+//! `umbara_runtime::frame::bake_view`).
 
 use umbara_render::wgpu;
-use umbara_scene::Entity;
-use umbara_scene::components::{ProbeRef, ReflectionProbe};
+use umbara_scene::components::{LightProbeGroup, LightProbeMode, ProbeRef, ReflectionProbe};
+use umbara_scene::{Entity, Scene};
 
 use crate::args::Args;
 use crate::session;
@@ -35,15 +36,25 @@ fn run(s: &mut session::Session, args: &Args) -> Result<(), String> {
     let path = s.scene_path(args.positional.get(1).map(String::as_str))?;
     let mut scene = s.load_scene(&path)?;
     let rel = s.rel(&path);
-    let save = |scene: &umbara_scene::Scene| -> Result<(), String> {
+    let save = |scene: &Scene| -> Result<(), String> {
         umbara_assets::write_atomic(&path, scene.to_ron()?).map_err(|e| format!("{rel}: {e}"))
     };
-    // As the editor bakes: every enabled probe that's active.
+    // As the editor bakes: every enabled probe and baked group that's active.
     let probes: Vec<Entity> = scene
         .walk()
         .into_iter()
         .filter(|&e| {
             scene.get::<ReflectionProbe>(e).is_some_and(|p| p.enabled)
+                && scene.active_in_hierarchy(e)
+        })
+        .collect();
+    let groups: Vec<Entity> = scene
+        .walk()
+        .into_iter()
+        .filter(|&e| {
+            scene
+                .get::<LightProbeGroup>(e)
+                .is_some_and(|g| g.enabled && g.mode == LightProbeMode::Baked)
                 && scene.active_in_hierarchy(e)
         })
         .collect();
@@ -54,12 +65,23 @@ fn run(s: &mut session::Session, args: &Args) -> Result<(), String> {
                 scene.insert(e, p);
             }
         }
+        for &e in &groups {
+            if let Some(mut g) = scene.get::<LightProbeGroup>(e) {
+                g.baked = Vec::new();
+                g.baked_grid = [0; 3];
+                scene.insert(e, g);
+            }
+        }
         save(&scene)?;
-        println!("{rel}: {} cleared", probes_count(probes.len()));
+        println!(
+            "{rel}: {} and {} cleared",
+            probes_count(probes.len()),
+            groups_count(groups.len())
+        );
         return Ok(());
     }
-    if probes.is_empty() {
-        println!("{rel}: no reflection probes to bake");
+    if probes.is_empty() && groups.is_empty() {
+        println!("{rel}: no reflection probes or light probe groups to bake");
         return Ok(());
     }
     let started = std::time::Instant::now();
@@ -75,47 +97,81 @@ fn run(s: &mut session::Session, args: &Args) -> Result<(), String> {
     }))
     .map_err(|e| format!("no GPU device: {e}"))?;
     let mut renderer = umbara_render::Renderer::new(&device, &queue);
-    let stem = path
-        .file_stem()
-        .map_or_else(|| "Scene".to_owned(), |s| s.to_string_lossy().into_owned());
-    let dir = path.with_file_name(format!("{stem} Probes"));
-    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", s.rel(&dir)))?;
-    let mut written = Vec::new();
-    for &e in &probes {
-        let center = scene.global_matrix(e).transform_point3(glam::Vec3::ZERO);
-        let mask = scene
-            .get::<ReflectionProbe>(e)
-            .map_or(u32::MAX, |p| p.culling_mask);
-        let image = renderer
-            .bake_probe(&template, &items, center, mask)
-            .ok_or_else(|| format!("{}: the probe couldn't be read back", scene.name(e)))?;
-        let file = dir.join(format!("Probe {}.uprobe", scene.id(e).0));
-        umbara_assets::write_atomic(&file, image.to_bytes())
-            .map_err(|err| format!("{}: {err}", s.rel(&file)))?;
-        written.push((e, file));
-    }
-    s.db.refresh();
-    for (e, file) in &written {
-        let guid =
-            s.db.guid(file)
-                .map(str::to_owned)
-                .ok_or_else(|| format!("{}: not an asset", s.rel(file)))?;
-        if let Some(mut p) = scene.get::<ReflectionProbe>(*e) {
-            p.baked = ProbeRef::new(guid);
-            scene.insert(*e, p);
+    if !probes.is_empty() {
+        let stem = path
+            .file_stem()
+            .map_or_else(|| "Scene".to_owned(), |s| s.to_string_lossy().into_owned());
+        let dir = path.with_file_name(format!("{stem} Probes"));
+        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", s.rel(&dir)))?;
+        let mut written = Vec::new();
+        for &e in &probes {
+            let center = scene.global_matrix(e).transform_point3(glam::Vec3::ZERO);
+            let mask = scene
+                .get::<ReflectionProbe>(e)
+                .map_or(u32::MAX, |p| p.culling_mask);
+            let image = renderer
+                .bake_probe(&template, &items, center, mask)
+                .ok_or_else(|| format!("{}: the probe couldn't be read back", scene.name(e)))?;
+            let file = dir.join(format!("Probe {}.uprobe", scene.id(e).0));
+            umbara_assets::write_atomic(&file, image.to_bytes())
+                .map_err(|err| format!("{}: {err}", s.rel(&file)))?;
+            written.push((e, file));
         }
+        s.db.refresh();
+        for (e, file) in &written {
+            let guid =
+                s.db.guid(file)
+                    .map(str::to_owned)
+                    .ok_or_else(|| format!("{}: not an asset", s.rel(file)))?;
+            if let Some(mut p) = scene.get::<ReflectionProbe>(*e) {
+                p.baked = ProbeRef::new(guid);
+                scene.insert(*e, p);
+            }
+        }
+        println!("baked {} into {}", probes_count(written.len()), s.rel(&dir));
+    }
+    // Each group's probes, as the editor bakes them: what a reflection probe at each would
+    // see, as spherical harmonics, kept in the group.
+    let mut lit = 0;
+    for &e in &groups {
+        let Some(mut g) = scene.get::<LightProbeGroup>(e) else {
+            continue;
+        };
+        let m = scene.global_matrix(e);
+        let grid = g.grid();
+        let n = grid.iter().product::<u32>() as usize;
+        let mut baked = Vec::with_capacity(n * umbara_scene::components::PROBE_SH);
+        for i in 0..n {
+            let at = m.transform_point3(g.probe_position(i));
+            let sh = renderer
+                .bake_light_probe(&template, &items, at)
+                .ok_or_else(|| format!("{}: a probe couldn't be read back", scene.name(e)))?;
+            baked.extend_from_slice(&sh);
+        }
+        lit += n;
+        g.baked = baked;
+        g.baked_grid = grid;
+        scene.insert(e, g);
+    }
+    if !groups.is_empty() {
+        println!(
+            "baked {} light probe{} in {}",
+            lit,
+            if lit == 1 { "" } else { "s" },
+            groups_count(groups.len())
+        );
     }
     save(&scene)?;
-    println!(
-        "baked {} into {} in {:.1} s",
-        probes_count(written.len()),
-        s.rel(&dir),
-        started.elapsed().as_secs_f64()
-    );
+    println!("in {:.1} s", started.elapsed().as_secs_f64());
     Ok(())
 }
 
 /// "1 reflection probe", "3 reflection probes".
 fn probes_count(n: usize) -> String {
     format!("{n} reflection probe{}", if n == 1 { "" } else { "s" })
+}
+
+/// "1 light probe group", "3 light probe groups".
+fn groups_count(n: usize) -> String {
+    format!("{n} light probe group{}", if n == 1 { "" } else { "s" })
 }

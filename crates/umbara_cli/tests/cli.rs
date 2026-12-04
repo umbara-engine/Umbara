@@ -768,6 +768,7 @@ set Wall --rotation 0,90,0
 prefab Wall --path Prefabs/Wall.uprefab
 place Prefabs/Wall.uprefab --name "Wall 2" --at 5,0.5,-2
 scene --lighting '(fog: true, fog_density: 0.05)'
+scene --realtime-gi '(enabled: true, spacing: 3.0)'
 # Components taken off by the name a scene's file writes, or the one shown.
 set Cube --remove MeshRenderer
 set "Main Camera" --remove "Audio Listener"
@@ -776,7 +777,7 @@ set "Main Camera" --remove "Audio Listener"
     let (code, out) = cli(&["batch", &project, "Main", &batch.to_string_lossy()]);
     assert_eq!(code, 0, "{out}");
     assert!(
-        out.contains("made Assets/Prefabs/Wall.uprefab") && out.contains("(8 changes)"),
+        out.contains("made Assets/Prefabs/Wall.uprefab") && out.contains("(9 changes)"),
         "{out}"
     );
     assert!(dir.join("Demo/Assets/Prefabs/Wall.uprefab").is_file());
@@ -803,6 +804,11 @@ set "Main Camera" --remove "Audio Listener"
         text.contains("ambient_intensity: 1.0"),
         "the rest kept: {text}"
     );
+    let gi = text.split("realtime_gi:").nth(1).unwrap_or_default();
+    assert!(
+        gi.contains("enabled: true") && gi.contains("spacing: 3.0") && gi.contains("smoothing"),
+        "realtime GI on, its spacing set, the rest kept: {text}"
+    );
     let (code, out) = cli(&["check", &project, "--no-types"]);
     assert_eq!(code, 0, "{out}");
     // A bad line: nothing saved.
@@ -818,11 +824,12 @@ set "Main Camera" --remove "Audio Listener"
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Reflection probes baked from the command line: none to bake in a new scene; a probe
+/// Probes baked from the command line: none to bake in a new scene; a reflection probe
 /// spawned is baked into a `.uprobe` beside the scene (when there's a GPU), the probe pointed
-/// at it, and `--clear` points it at nothing again.
+/// at it, and a light probe group's light kept in it; `--clear` points the probe at nothing
+/// again and empties the group.
 #[test]
-fn reflection_probes_are_baked_from_the_command_line() {
+fn probes_are_baked_from_the_command_line() {
     let dir = std::env::temp_dir().join(format!("umbara-cli-probes-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let parent = dir.to_string_lossy().into_owned();
@@ -831,7 +838,10 @@ fn reflection_probes_are_baked_from_the_command_line() {
     let project = dir.join("Demo").to_string_lossy().into_owned();
     let (code, out) = cli(&["probes", &project, "Main"]);
     assert_eq!(code, 0, "{out}");
-    assert!(out.contains("no reflection probes to bake"), "{out}");
+    assert!(
+        out.contains("no reflection probes or light probe groups to bake"),
+        "{out}"
+    );
     let (code, out) = cli(&[
         "spawn",
         &project,
@@ -843,13 +853,29 @@ fn reflection_probes_are_baked_from_the_command_line() {
         "ReflectionProbe((mode: Baked, size: (4.0, 4.0, 4.0)))",
     ]);
     assert_eq!(code, 0, "{out}");
+    // A light probe group: 2 × 2 × 2 probes.
+    let (code, out) = cli(&[
+        "spawn",
+        &project,
+        "Main",
+        "Probes",
+        "--at",
+        "0,1,0",
+        "--component",
+        "LightProbeGroup((size: (2.0, 2.0, 2.0), spacing: 2.0))",
+    ]);
+    assert_eq!(code, 0, "{out}");
     let (code, out) = cli(&["probes", &project, "Main"]);
     if out.contains("no GPU") {
         let _ = std::fs::remove_dir_all(&dir);
         return;
     }
     assert_eq!(code, 0, "{out}");
-    assert!(out.contains("baked 1 reflection probe into"), "{out}");
+    assert!(
+        out.contains("baked 1 reflection probe into")
+            && out.contains("baked 8 light probes in 1 light probe group"),
+        "{out}"
+    );
     let probes = dir.join("Demo/Assets/Scenes/Main Probes");
     let files: Vec<_> = std::fs::read_dir(&probes)
         .map(|d| d.flatten().map(|f| f.path()).collect())
@@ -876,12 +902,15 @@ fn reflection_probes_are_baked_from_the_command_line() {
         32,
         "the probe points at its bake: {text}"
     );
+    let grid = |text: &str| text.contains("baked_grid: (2, 2, 2)");
+    assert!(grid(&text), "the group keeps its bake: {text}");
     let (code, out) = cli(&["check", &project, "--no-types"]);
     assert_eq!(code, 0, "{out}");
     let (code, out) = cli(&["probes", &project, "Main", "--clear"]);
     assert_eq!(code, 0, "{out}");
     let text = std::fs::read_to_string(&scene_file).unwrap_or_default();
     assert_eq!(baked(&text), "", "cleared: {text}");
+    assert!(!grid(&text), "the group emptied: {text}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

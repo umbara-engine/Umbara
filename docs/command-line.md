@@ -163,7 +163,7 @@ umbara-cli spawn <project> <scene> <name> [--parent P] [--at X,Y,Z] [--rotation 
 umbara-cli set <project> <scene> <entity> [--at X,Y,Z] [--rotation X,Y,Z] [--scale X,Y,Z]
                [--component RON]... [--remove COMPONENT]... [--name N] [--parent P]
                [--tag T] [--layer L] [--static FLAGS] [--active true|false] [--delete]
-umbara-cli scene <project> <scene> [--lighting RON]
+umbara-cli scene <project> <scene> [--lighting RON] [--realtime-gi RON]
 umbara-cli terrain <project> <scene> <entity> [--at X,Y,Z] [--size W,H,L] [--resolution N]
                    [--heightmap FILE] [--splat FILE] [--layers RON] [--height-blend B]
                    [--cliffs C]
@@ -195,7 +195,9 @@ Each saves the scene when it's done, as the editor would have saved it.
   the Inspector shows it (`Script`, `"Mesh Renderer"`).
 - `scene` changes the scene's own settings: `--lighting` names the lighting fields to change
   (sky, its HDRI, ambient light, reflections, fog), as the scene file writes them; the others
-  keep their values: `--lighting '(sky: Hdri, hdri: "path:Skies/Day.hdr", fog: true)'`.
+  keep their values: `--lighting '(sky: Hdri, hdri: "path:Skies/Day.hdr", fog: true)'`;
+  `--realtime-gi` the same for realtime global illumination's (`enabled`, `spacing`,
+  `intensity`, `smoothing`): `--realtime-gi '(enabled: false)'`.
 - `prefab` makes a prefab of an entity and everything under it, as *Create Prefab* does: the
   file under `Assets/` (named after the entity, or `--path`), the entity its instance.
 - `batch` makes many changes to one scene, reading and saving it once (a scene of thousands
@@ -301,12 +303,15 @@ Occlusion.uocc` beside the scene, and points the scene at it. `--cell` (meters) 
 umbara-cli probes <project> <scene> [--clear]
 ```
 
-Bakes the scene's reflection probes as **Bake Reflection Probes** in *Window > Lighting*
-does: each enabled, active probe's surroundings, the scene as it's saved (a scene changed
-from one moment to the next, a set that moves, reflects the one saved), into `<Scene>
-Probes/Probe <id>.uprobe` beside the scene, each probe pointed at its own. A **Baked** probe
-reflects it; a Realtime one keeps capturing its own. `--clear` points them at nothing. It
-needs a GPU. See [Reflection probes](concepts/lighting.md#reflection-probes).
+Bakes the scene's reflection probes and light probe groups as **Bake Reflection Probes**
+and **Bake Light Probes** in *Window > Lighting* do, the scene as it's saved (a scene changed
+from one moment to the next, a set that moves, is lit as the one saved): each enabled,
+active probe's surroundings into `<Scene> Probes/Probe <id>.uprobe` beside the scene, each
+probe pointed at its own (a **Baked** probe reflects it; a Realtime one keeps capturing its
+own), and each enabled, active **Baked** light probe group's light, kept in the group.
+`--clear` points the probes at nothing and empties the groups. It needs a GPU. See
+[Reflection probes](concepts/lighting.md#reflection-probes) and
+[Light probes](concepts/lighting.md#light-probes).
 
 ## import
 
