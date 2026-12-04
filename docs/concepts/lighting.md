@@ -137,6 +137,11 @@ editor), moving things included: *Refresh* says when, **On Start** (once, when i
 **Via Scripting** (`entity:get_component("Reflection Probe"):render()`, when a script asks:
 after a door opens, a light changes).
 
+A baked probe with an **Image** is baked from it instead of the scene: a panorama of its
+surroundings made elsewhere (high dynamic range, `.hdr` or `.exr`, 2:1, mapped as a sky's
+HDRI is), filtered as a bake is. For surroundings the scene doesn't have: a set lit as it was
+somewhere else, another tool's bake.
+
 Its **box** is what it covers; **Blend Distance** is how far inside the box's walls it fades
 in, from the sky or the probe next to it (the Scene view draws that inner box when it's
 selected). **Box Projection** bends reflections to the box's walls: right for rooms, so reflections line

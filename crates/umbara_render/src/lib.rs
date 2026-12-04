@@ -1068,6 +1068,69 @@ impl Renderer {
         read_probe(&device, &queue, &filtered)
     }
 
+    /// A reflection probe made from a panorama (`image`: high dynamic range, 2:1, mapped as
+    /// a sky's HDRI is) instead of the scene: its six faces drawn from it, filtered as a bake
+    /// is. `None` when it isn't a high dynamic range image or can't be read back.
+    pub fn bake_probe_from_panorama(&mut self, image: &ImageData) -> Option<probes::ProbeImage> {
+        let (w, h) = (image.width as usize, image.height as usize);
+        if w == 0 || h == 0 || image.hdr.len() != w * h * 4 {
+            return None;
+        }
+        let device = self.device.clone();
+        let queue = self.queue.clone();
+        let size = environment::ENV_SIZE;
+        let cube = util::texture(
+            &device,
+            "probe from panorama",
+            [size; 2],
+            6,
+            environment::ENV_MIPS,
+            util::HDR_FORMAT,
+            wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+        );
+        let face = util::texture(
+            &device,
+            "probe face from panorama",
+            [size; 2],
+            1,
+            1,
+            util::HDR_FORMAT,
+            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        );
+        let face_view = face.create_view(&Default::default());
+        for (f, texels) in panorama_faces(image, size).iter().enumerate() {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &face,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                bytemuck::cast_slice(texels),
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(size * 8),
+                    rows_per_image: Some(size),
+                },
+                wgpu::Extent3d {
+                    width: size,
+                    height: size,
+                    depth_or_array_layers: 1,
+                },
+            );
+            let mut encoder = device.create_command_encoder(&Default::default());
+            self.environment
+                .probe_face(&device, &queue, &mut encoder, &cube, f as u32, &face_view);
+            queue.submit([encoder.finish()]);
+        }
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let filtered = self
+            .environment
+            .filter_probe(&device, &queue, &mut encoder, &cube);
+        queue.submit([encoder.finish()]);
+        read_probe(&device, &queue, &filtered)
+    }
+
     /// Bakes a light probe at `center`: what a reflection probe there sees, as the light a
     /// matte surface facing each way gets (see [`light_probes`]).
     pub fn bake_light_probe(
@@ -3736,6 +3799,75 @@ fn sphere_visible(planes: &[Vec4; 6], b: &Bounds) -> bool {
 }
 
 /// A filtered probe read back: each mip's six faces.
+/// A panorama's six cube faces (+X, -X, +Y, -Y, +Z, -Z), each as a probe's camera draws it
+/// (`size` square, rows top to bottom, half floats), looking up the panorama as the sky does
+/// its HDRI.
+fn panorama_faces(image: &ImageData, size: u32) -> Vec<Vec<u16>> {
+    let (w, h) = (image.width as usize, image.height as usize);
+    let texel = |x: usize, y: usize| -> Vec4 {
+        let i = (y.min(h - 1) * w + x % w) * 4;
+        Vec4::new(
+            half_to_f32(image.hdr[i]),
+            half_to_f32(image.hdr[i + 1]),
+            half_to_f32(image.hdr[i + 2]),
+            1.0,
+        )
+    };
+    // Bilinear, wrapping round the horizon.
+    let sample = |d: Vec3| -> Vec4 {
+        let u = d.x.atan2(-d.z) / std::f32::consts::TAU + 0.5;
+        let v = d.y.clamp(-1.0, 1.0).acos() / std::f32::consts::PI;
+        let fx = u * w as f32 - 0.5;
+        let fy = (v * h as f32 - 0.5).max(0.0);
+        let (x0, y0) = (fx.floor(), fy.floor());
+        let (tx, ty) = (fx - x0, fy - y0);
+        let x0 = (x0 as isize).rem_euclid(w as isize) as usize;
+        let y0 = y0 as usize;
+        let a = texel(x0, y0).lerp(texel(x0 + 1, y0), tx);
+        let b = texel(x0, y0 + 1).lerp(texel(x0 + 1, y0 + 1), tx);
+        a.lerp(b, ty)
+    };
+    // As capture_probe's cameras look: where, and their up.
+    let faces = [
+        (Vec3::X, Vec3::Y),
+        (Vec3::NEG_X, Vec3::Y),
+        (Vec3::Y, Vec3::NEG_Z),
+        (Vec3::NEG_Y, Vec3::Z),
+        (Vec3::Z, Vec3::Y),
+        (Vec3::NEG_Z, Vec3::Y),
+    ];
+    let n = size as usize;
+    faces
+        .iter()
+        .map(|&(dir, up)| {
+            let right = dir.cross(up).normalize();
+            let up = right.cross(dir);
+            let mut out = Vec::with_capacity(n * n * 4);
+            for y in 0..n {
+                for x in 0..n {
+                    let sx = (x as f32 + 0.5) / n as f32 * 2.0 - 1.0;
+                    let sy = 1.0 - (y as f32 + 0.5) / n as f32 * 2.0;
+                    let c = sample((dir + right * sx + up * sy).normalize());
+                    out.extend(c.to_array().map(post::half_bits));
+                }
+            }
+            out
+        })
+        .collect()
+}
+
+/// A half float's value.
+fn half_to_f32(h: u16) -> f32 {
+    let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let exp = i32::from((h >> 10) & 0x1f);
+    let mant = f32::from(h & 0x3ff);
+    sign * match exp {
+        0 => mant * 2f32.powi(-24),
+        31 => f32::INFINITY,
+        _ => (1.0 + mant / 1024.0) * 2f32.powi(exp - 15),
+    }
+}
+
 fn read_probe(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -6467,6 +6599,77 @@ fn surface(in: SurfaceInput) -> Surface {{ return default_surface(); }}
 
     /// God rays: with the sun ahead, behind a cube, light streams out round it (the image
     /// brighter than without); with the sun behind the camera, nothing changes.
+    /// A probe baked from a panorama looks each way where the sky would show it: red above,
+    /// blue below, yellow towards +X, green towards -X; its +Z face, as a cubemap keeps it,
+    /// green on its left (-X) and yellow on its right.
+    #[test]
+    fn probes_baked_from_a_panorama_look_where_the_sky_would() {
+        let Some((device, queue, _gpu)) = device() else {
+            return;
+        };
+        let mut renderer = Renderer::new(&device, &queue);
+        let (w, h) = (64usize, 32usize);
+        let mut hdr = Vec::with_capacity(w * h * 4);
+        for y in 0..h {
+            for x in 0..w {
+                let v = (y as f32 + 0.5) / h as f32;
+                let u = (x as f32 + 0.5) / w as f32;
+                let c: [f32; 4] = if v < 0.25 {
+                    [1.0, 0.0, 0.0, 1.0]
+                } else if v > 0.75 {
+                    [0.0, 0.0, 1.0, 1.0]
+                } else if u >= 0.5 {
+                    [1.0, 1.0, 0.0, 1.0]
+                } else {
+                    [0.0, 1.0, 0.0, 1.0]
+                };
+                hdr.extend(c.map(post::half_bits));
+            }
+        }
+        let image = ImageData {
+            width: w as u32,
+            height: h as u32,
+            rgba: vec![0; w * h * 4],
+            bc: None,
+            hdr,
+        };
+        let Some(probe) = renderer.bake_probe_from_panorama(&image) else {
+            unreachable!("read back");
+        };
+        assert_eq!(
+            (probe.size, probe.mips),
+            (probes::PROBE_SIZE, probes::PROBE_MIPS)
+        );
+        let n = probe.size as usize;
+        let at = |face: usize, x: usize, y: usize| -> [f32; 3] {
+            let i = (face * n * n + y * n + x) * 4;
+            [0, 1, 2].map(|k| half_to_f32(probe.data[i + k]))
+        };
+        let near =
+            |c: [f32; 3], want: [f32; 3]| c.iter().zip(want).all(|(a, b)| (a - b).abs() < 0.2);
+        let mid = n / 2;
+        for (face, want) in [
+            (0, [1.0, 1.0, 0.0]),
+            (1, [0.0, 1.0, 0.0]),
+            (2, [1.0, 0.0, 0.0]),
+            (3, [0.0, 0.0, 1.0]),
+        ] {
+            let c = at(face, mid, mid);
+            assert!(near(c, want), "face {face}: {c:?}, not {want:?}");
+        }
+        let (left, right) = (at(4, n / 8, mid), at(4, n - 1 - n / 8, mid));
+        assert!(
+            near(left, [0.0, 1.0, 0.0]) && near(right, [1.0, 1.0, 0.0]),
+            "+Z: left {left:?}, right {right:?}"
+        );
+        // Not a high dynamic range image: nothing.
+        let ldr = ImageData {
+            hdr: Vec::new(),
+            ..image
+        };
+        assert!(renderer.bake_probe_from_panorama(&ldr).is_none());
+    }
+
     /// Light probes light what's among them: a green probe turns the cube's ambient light
     /// green. A probe baked beside a red cube lit white all round sees red that way.
     #[test]

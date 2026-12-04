@@ -7347,6 +7347,17 @@ impl App {
             graphics: &graphics,
         };
         let (template, items) = viewport::bake_view(&self.scene, &mut assets);
+        // Those baked from a panorama: their images.
+        let panoramas: HashMap<Entity, Arc<umbara_assets::ImageData>> = probes
+            .iter()
+            .filter_map(|&e| {
+                let p = self.scene.get::<ReflectionProbe>(e)?;
+                if p.image.0.is_empty() {
+                    return None;
+                }
+                Some((e, self.cache.image(&self.db, &p.image.0)?))
+            })
+            .collect();
         let Some(gpu) = self.gpu.as_mut() else {
             self.console.error("Baking needs the GPU");
             return;
@@ -7354,11 +7365,21 @@ impl App {
         let mut written = Vec::new();
         for &e in &probes {
             let center = self.scene.global_matrix(e).transform_point3(Vec3::ZERO);
-            let mask = self
-                .scene
-                .get::<ReflectionProbe>(e)
-                .map_or(u32::MAX, |p| p.culling_mask);
-            let Some(image) = gpu.bake_probe(&template, &items, center, mask) else {
+            let Some(p) = self.scene.get::<ReflectionProbe>(e) else {
+                continue;
+            };
+            let baked = match panoramas.get(&e) {
+                Some(panorama) => gpu.bake_probe_from_panorama(panorama),
+                None if p.image.0.is_empty() => {
+                    gpu.bake_probe(&template, &items, center, p.culling_mask)
+                }
+                None => {
+                    self.console
+                        .error(format!("{}: its image can't be read", self.scene.name(e)));
+                    continue;
+                }
+            };
+            let Some(image) = baked else {
                 self.console.error(format!(
                     "{}: the probe couldn't be read back",
                     self.scene.name(e)

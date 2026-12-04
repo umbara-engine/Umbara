@@ -554,6 +554,14 @@ impl Gpu {
             .bake_probe(template, items, center, culling_mask)
     }
 
+    /// A reflection probe baked from a panorama (see [`Renderer::bake_probe_from_panorama`]).
+    pub fn bake_probe_from_panorama(
+        &mut self,
+        image: &umbara_assets::ImageData,
+    ) -> Option<umbara_render::probes::ProbeImage> {
+        self.renderer.bake_probe_from_panorama(image)
+    }
+
     /// Lightmaps baked (see [`umbara_render::lightmap`]).
     #[allow(clippy::too_many_arguments)]
     pub fn bake_lightmap(

@@ -308,7 +308,8 @@ and **Bake Light Probes** in *Window > Lighting* do, the scene as it's saved (a 
 from one moment to the next, a set that moves, is lit as the one saved): each enabled,
 active probe's surroundings into `<Scene> Probes/Probe <id>.uprobe` beside the scene, each
 probe pointed at its own (a **Baked** probe reflects it; a Realtime one keeps capturing its
-own), and each enabled, active **Baked** light probe group's light, kept in the group.
+own; one with an **Image** is baked from that panorama), and each enabled, active **Baked**
+light probe group's light, kept in the group.
 `--clear` points the probes at nothing and empties the groups. It needs a GPU. See
 [Reflection probes](concepts/lighting.md#reflection-probes) and
 [Light probes](concepts/lighting.md#light-probes).

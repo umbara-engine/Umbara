@@ -2678,6 +2678,9 @@ pub struct ReflectionProbe {
     pub culling_mask: u32,
     /// The baked image (none: a baked probe does nothing until it's baked).
     pub baked: ProbeRef,
+    /// A panorama to bake it from instead of the scene (high dynamic range, 2:1, mapped as a
+    /// sky's HDRI): surroundings made elsewhere. None: the scene's.
+    pub image: TextureRef,
 }
 
 /// A flat mirror: the mesh renderer on its entity (a plane, water, a polished floor)
@@ -2896,6 +2899,7 @@ impl Default for ReflectionProbe {
             intensity: 1.0,
             culling_mask: u32::MAX,
             baked: ProbeRef::default(),
+            image: TextureRef::default(),
         }
     }
 }

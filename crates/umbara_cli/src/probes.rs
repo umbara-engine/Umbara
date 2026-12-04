@@ -106,12 +106,19 @@ fn run(s: &mut session::Session, args: &Args) -> Result<(), String> {
         let mut written = Vec::new();
         for &e in &probes {
             let center = scene.global_matrix(e).transform_point3(glam::Vec3::ZERO);
-            let mask = scene
-                .get::<ReflectionProbe>(e)
-                .map_or(u32::MAX, |p| p.culling_mask);
-            let image = renderer
-                .bake_probe(&template, &items, center, mask)
-                .ok_or_else(|| format!("{}: the probe couldn't be read back", scene.name(e)))?;
+            let Some(p) = scene.get::<ReflectionProbe>(e) else {
+                continue;
+            };
+            // From its panorama, or the scene.
+            let image = if p.image.0.is_empty() {
+                renderer.bake_probe(&template, &items, center, p.culling_mask)
+            } else {
+                let panorama = s.cache.image(&s.db, &p.image.0).ok_or_else(|| {
+                    format!("{}: its image {:?} can't be read", scene.name(e), p.image.0)
+                })?;
+                renderer.bake_probe_from_panorama(&panorama)
+            }
+            .ok_or_else(|| format!("{}: the probe couldn't be read back", scene.name(e)))?;
             let file = dir.join(format!("Probe {}.uprobe", scene.id(e).0));
             umbara_assets::write_atomic(&file, image.to_bytes())
                 .map_err(|err| format!("{}: {err}", s.rel(&file)))?;
