@@ -2068,11 +2068,16 @@ impl Default for MotionBlurEffect {
 }
 
 /// How HDR light is brought into what a screen shows.
-#[derive(Clone, Copy, Debug, PartialEq, Reflect, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Reflect, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TonemappingEffect {
     pub enabled: bool,
     pub mode: Tonemapper,
+    /// Lookup mode: the table (a `.cube` file, or a strip image of kind Lookup Table) that
+    /// takes the image in LogC and gives the screen's colours, and how much of it shows over
+    /// Neutral (0 to 1).
+    pub lookup: TextureRef,
+    pub contribution: f32,
 }
 
 impl Default for TonemappingEffect {
@@ -2080,6 +2085,8 @@ impl Default for TonemappingEffect {
         TonemappingEffect {
             enabled: false,
             mode: Tonemapper::Neutral,
+            lookup: TextureRef::default(),
+            contribution: 1.0,
         }
     }
 }
@@ -2218,6 +2225,10 @@ pub struct ColorGradingEffect {
     pub hue_vs_hue: crate::curves::Curve,
     pub hue_vs_saturation: crate::curves::Curve,
     pub luminance_vs_saturation: crate::curves::Curve,
+    /// Last, a lookup table (LUT): a `.cube` file or a strip image of kind Lookup Table,
+    /// taking the graded image as a screen shows it; how much of it shows (0 to 1).
+    pub lookup: TextureRef,
+    pub lookup_contribution: f32,
 }
 
 impl Default for ColorGradingEffect {
@@ -2239,6 +2250,8 @@ impl Default for ColorGradingEffect {
             hue_vs_hue: Curve::linear(0.5, 0.5),
             hue_vs_saturation: Curve::linear(0.5, 0.5),
             luminance_vs_saturation: Curve::linear(0.5, 0.5),
+            lookup: TextureRef::default(),
+            lookup_contribution: 1.0,
         }
     }
 }
@@ -2577,8 +2590,11 @@ impl PostProfile {
         c.saturation = 0.0;
         c.shadows_tint = Color::rgb(1.0, 1.0, 1.0);
         c.highlights_tint = Color::rgb(1.0, 1.0, 1.0);
+        // Its lookup table faded in from none (the table itself taken from what blends in).
         p.color_grading = ColorGradingEffect {
             enabled: p.color_grading.enabled,
+            lookup: p.color_grading.lookup.clone(),
+            lookup_contribution: 0.0,
             ..Default::default()
         };
         p.vignette.intensity = 0.0;
@@ -2614,6 +2630,10 @@ pub enum Tonemapper {
     Agx,
     /// ACES (fitted): contrasty, warm.
     Aces,
+    /// A lookup table (LUT) made for it: the image, encoded in LogC (the log curve grading
+    /// tools take camera footage in), looked up for the screen's colours. What a grading
+    /// tool exports as a "LogC to display" LUT: the tonemapping and the grade in one.
+    Lookup,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Reflect, Serialize, Deserialize)]

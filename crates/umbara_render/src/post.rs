@@ -29,6 +29,8 @@ pub(crate) struct PostPipelines {
     linear: wgpu::Sampler,
     point: wgpu::Sampler,
     black: wgpu::TextureView,
+    /// A lookup table that's none (1 × 1 × 1), bound when a view has none.
+    no_lut: wgpu::TextureView,
 }
 
 fn lut(
@@ -156,6 +158,7 @@ impl PostPipelines {
             linear: sampler(wgpu::FilterMode::Linear),
             point: sampler(wgpu::FilterMode::Nearest),
             black: util::view(&util::target(device, "black", [1, 1], util::HDR_FORMAT)),
+            no_lut: lut_texture(device, queue, &[0; 4], 1),
         }
     }
 }
@@ -190,6 +193,13 @@ pub(crate) struct PostTextures {
     pub exposure_ready: bool,
     /// Local exposure: its areas' brightness (an eighth of the scene's size), then smoothed.
     local: [wgpu::TextureView; 2],
+    /// The lookup tables on the GPU (tonemapping's, colour grading's): what each was made
+    /// from, the texture, its side.
+    luts: [Option<(
+        std::sync::Arc<umbara_assets::mesh::ImageData>,
+        wgpu::TextureView,
+        u32,
+    )>; 2],
 }
 
 impl PostTextures {
@@ -280,6 +290,7 @@ impl PostTextures {
         PostTextures {
             size,
             local,
+            luts: [None, None],
             bloom_down,
             bloom_up,
             ldr,
@@ -303,7 +314,7 @@ impl PostTextures {
                 mapped_at_creation: false,
             }),
             exposure_params: util::uniform(device, "exposure params", 32),
-            composite_params: util::uniform(device, "composite params", 224),
+            composite_params: util::uniform(device, "composite params", 240),
             curves_view: util::view(&curves),
             curves,
             curves_of: None,
@@ -362,6 +373,42 @@ pub(crate) fn half_bits(x: f32) -> u16 {
 }
 
 /// Colour grading's curves into their texture: two rows of [`CURVE_SAMPLES`], as half floats.
+/// A lookup table's 3D texture, `side` a side: half floats, red changing fastest, then green,
+/// then blue.
+fn lut_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    data: &[u16],
+    side: u32,
+) -> wgpu::TextureView {
+    let size = wgpu::Extent3d {
+        width: side,
+        height: side,
+        depth_or_array_layers: side,
+    };
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("lookup table"),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D3,
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        texture.as_image_copy(),
+        bytemuck::cast_slice(data),
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(side * 8),
+            rows_per_image: Some(side),
+        },
+        size,
+    );
+    util::view(&texture)
+}
+
 fn write_curves(queue: &wgpu::Queue, texture: &wgpu::Texture, curves: &[[f32; 4]]) {
     let mut data: Vec<u16> = Vec::with_capacity(CURVE_SAMPLES * 2 * 4);
     for i in 0..CURVE_SAMPLES * 2 {
@@ -572,6 +619,43 @@ impl PostPipelines {
             Tonemapper::Neutral => 1.0,
             Tonemapper::Agx => 2.0,
             Tonemapper::Aces => 3.0,
+            Tonemapper::Lookup => 4.0,
+        };
+        // The lookup tables: each made again when what it's made from changes.
+        let mut lut_sides = [0.0f32; 2];
+        for (i, l) in [&p.tonemap_lookup, &p.grading_lookup]
+            .into_iter()
+            .enumerate()
+        {
+            let Some(l) = l else {
+                t.luts[i] = None;
+                continue;
+            };
+            let img = &l.texture.image;
+            let fresh = t.luts[i]
+                .as_ref()
+                .is_none_or(|(of, _, _)| !std::sync::Arc::ptr_eq(of, img));
+            if fresh {
+                t.luts[i] = umbara_assets::lut::side(img.width, img.height).map(|side| {
+                    let n = side as usize;
+                    let mut data: Vec<u16> = Vec::with_capacity(n * n * n * 4);
+                    for b in 0..side {
+                        for g in 0..side {
+                            for r in 0..side {
+                                let c = umbara_assets::lut::at(img, side, r, g, b);
+                                data.extend([c[0], c[1], c[2], 1.0].map(half_bits));
+                            }
+                        }
+                    }
+                    (img.clone(), lut_texture(device, queue, &data, side), side)
+                });
+            }
+            if let Some((_, _, side)) = &t.luts[i] {
+                lut_sides[i] = *side as f32;
+            }
+        }
+        let contribution = |l: &Option<crate::types::Lookup>| {
+            l.as_ref().map_or(0.0, |l| l.contribution.clamp(0.0, 1.0))
         };
         let wb = white_balance(p.temperature, p.tint);
         let [_, _, vw, vh] = input.viewport;
@@ -587,7 +671,7 @@ impl PostPipelines {
         }
         let on = if p.grading.is_some() { 1.0 } else { 0.0 };
         let m = grading.mixer;
-        let params: [f32; 56] = [
+        let params: [f32; 60] = [
             p.exposure,
             if p.auto_exposure { 1.0 } else { 0.0 },
             tonemapper,
@@ -654,6 +738,10 @@ impl PostPipelines {
             p.local_exposure_limit.clamp(0.5, 4.0),
             0.0,
             0.0,
+            lut_sides[0],
+            contribution(&p.tonemap_lookup),
+            lut_sides[1],
+            contribution(&p.grading_lookup),
         ];
         queue.write_buffer(&t.composite_params, 0, util::f32s(&params));
         let bloom_view = if bloom_on {
@@ -676,6 +764,18 @@ impl PostPipelines {
                 (3, t.composite_params.as_entire_binding()),
                 (4, t.exposure.as_entire_binding()),
                 (5, wgpu::BindingResource::TextureView(&t.curves_view)),
+                (
+                    8,
+                    wgpu::BindingResource::TextureView(
+                        t.luts[0].as_ref().map_or(&self.no_lut, |l| &l.1),
+                    ),
+                ),
+                (
+                    9,
+                    wgpu::BindingResource::TextureView(
+                        t.luts[1].as_ref().map_or(&self.no_lut, |l| &l.1),
+                    ),
+                ),
                 (
                     7,
                     wgpu::BindingResource::TextureView(if local_on {

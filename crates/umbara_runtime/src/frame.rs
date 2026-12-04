@@ -447,7 +447,33 @@ pub fn camera_look(
                 })
         })
         .collect();
-    (post(&p), effects)
+    let mut out = post(&p);
+    lookups(&mut out, &p, src, cache);
+    (out, effects)
+}
+
+/// The finish's lookup tables loaded: tonemapping's (in Lookup mode) and colour grading's.
+/// One that isn't a LUT (not `size²` × `size`) is left out.
+fn lookups(out: &mut Post, p: &PostProfile, src: &dyn AssetSource, cache: &mut AssetCache) {
+    let mut load = |r: &umbara_scene::components::TextureRef, contribution: f32| {
+        if r.is_none() || contribution <= 0.0 {
+            return None;
+        }
+        let t = texture(src, cache, &r.0)?;
+        umbara_assets::lut::side(t.image.width, t.image.height)?;
+        Some(umbara_render::Lookup {
+            texture: t,
+            contribution: contribution.min(1.0),
+        })
+    };
+    let t = &p.tonemapping;
+    if t.enabled && t.mode == SceneTonemapper::Lookup {
+        out.tonemap_lookup = load(&t.lookup, t.contribution);
+    }
+    let g = &p.color_grading;
+    if g.enabled {
+        out.grading_lookup = load(&g.lookup, g.lookup_contribution);
+    }
 }
 
 /// The key materials find a render texture by.
@@ -867,6 +893,7 @@ pub fn post(p: &PostProfile) -> Post {
             SceneTonemapper::Neutral => Tonemapper::Neutral,
             SceneTonemapper::Agx => Tonemapper::Agx,
             SceneTonemapper::Aces => Tonemapper::Aces,
+            SceneTonemapper::Lookup => Tonemapper::Lookup,
         };
     }
     let e = &p.exposure;
@@ -5241,6 +5268,77 @@ fn surface(in: SurfaceInput) -> Surface {
         let out = post(&p);
         assert_eq!((out.ssr_steps, out.dof_samples), (64, 16));
         assert!(out.dof_physical && out.dof_radius == 20.0);
+    }
+
+    /// A profile's lookup tables are loaded: tonemapping's in Lookup mode only, colour
+    /// grading's when it's on; an image that isn't a LUT, or none showing, is left out.
+    #[test]
+    fn lookup_tables_load_with_their_effects() {
+        use umbara_scene::components::{TextureRef, Tonemapper as Mode};
+        struct Luts;
+        impl AssetSource for Luts {
+            fn load_model(&self, g: &str) -> Result<umbara_assets::ModelData, String> {
+                Err(g.to_owned())
+            }
+            fn load_image(&self, g: &str) -> Result<ImageData, String> {
+                match g {
+                    "lut" => Ok(umbara_assets::lut::neutral(4)),
+                    "photo" => Ok(ImageData {
+                        width: 8,
+                        height: 8,
+                        rgba: vec![128; 256],
+                        ..Default::default()
+                    }),
+                    _ => Err(g.to_owned()),
+                }
+            }
+            fn load_material(&self, g: &str) -> Result<MaterialData, String> {
+                Err(g.to_owned())
+            }
+            fn texture_import(&self, _: &str) -> umbara_assets::TextureImport {
+                Default::default()
+            }
+            fn load_render_texture(
+                &self,
+                g: &str,
+            ) -> Result<umbara_assets::RenderTextureData, String> {
+                Err(g.to_owned())
+            }
+            fn load_probe(&self, g: &str) -> Result<Vec<u8>, String> {
+                Err(g.to_owned())
+            }
+            fn load_text(&self, g: &str) -> Result<String, String> {
+                Err(g.to_owned())
+            }
+        }
+        let mut cache = AssetCache::default();
+        let mut p = PostProfile::default();
+        p.tonemapping.enabled = true;
+        p.tonemapping.lookup = TextureRef::new("lut");
+        p.tonemapping.contribution = 0.5;
+        p.color_grading.lookup = TextureRef::new("lut");
+        let looked = |p: &PostProfile, cache: &mut AssetCache| {
+            let mut out = post(p);
+            lookups(&mut out, p, &Luts, cache);
+            out
+        };
+        let out = looked(&p, &mut cache);
+        assert!(out.tonemap_lookup.is_none(), "not in Lookup mode");
+        assert!(out.grading_lookup.is_none(), "grading off");
+        p.tonemapping.mode = Mode::Lookup;
+        p.color_grading.enabled = true;
+        let out = looked(&p, &mut cache);
+        assert_eq!(out.tonemapper, Tonemapper::Lookup);
+        let Some(t) = out.tonemap_lookup else {
+            unreachable!("tonemapping's")
+        };
+        assert_eq!((t.texture.image.width, t.contribution), (16, 0.5));
+        assert!(out.grading_lookup.is_some_and(|g| g.contribution == 1.0));
+        p.color_grading.lookup = TextureRef::new("photo");
+        p.tonemapping.contribution = 0.0;
+        let out = looked(&p, &mut cache);
+        assert!(out.grading_lookup.is_none(), "8 x 8 isn't a LUT");
+        assert!(out.tonemap_lookup.is_none(), "none of it shows");
     }
 
     /// Ambient occlusion and GI at the resolution the profile picks: AO full unless asked,

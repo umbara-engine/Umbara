@@ -15,6 +15,7 @@ pub mod identity;
 pub mod import;
 pub mod library;
 pub mod lightmap;
+pub mod lut;
 pub mod material;
 pub mod mesh;
 pub mod occlusion;
@@ -128,7 +129,7 @@ impl AssetKind {
             "wasm" => AssetKind::WasmModule,
             "uterrain" => AssetKind::TerrainData,
             "png" | "jpg" | "jpeg" | "tga" | "bmp" | "gif" | "webp" | "tif" | "tiff" | "qoi"
-            | "dds" | "hdr" | "exr" | "psd" | "psb" | "svg" => AssetKind::Texture,
+            | "dds" | "hdr" | "exr" | "psd" | "psb" | "svg" | "cube" => AssetKind::Texture,
             "gltf" | "glb" | "fbx" | "obj" | "blend" => AssetKind::Model,
             // A synth (`.usynth`) plays wherever a recorded clip does.
             "wav" | "ogg" | "mp3" | "flac" | "aif" | "aiff" | "m4a" | "usynth" => AssetKind::Audio,
@@ -408,6 +409,19 @@ pub fn plain_path(path: &Path) -> PathBuf {
 }
 
 /// The `.meta` file that goes with `path`.
+/// A new image's `.meta`, written before the project finds it: how it's to be imported (its
+/// GUID given when it's found).
+pub fn write_texture_meta(path: &Path, settings: TextureImport) -> Result<(), String> {
+    let text = toml::to_string(&Meta {
+        guid: String::new(),
+        texture: Some(settings),
+        model: None,
+        audio: None,
+    })
+    .map_err(|e| e.to_string())?;
+    write_atomic(&meta_path(path), text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
 pub fn meta_path(path: &Path) -> PathBuf {
     let mut s = path.as_os_str().to_owned();
     s.push(".");
@@ -587,7 +601,10 @@ impl AssetDb {
                 }
                 _ => None,
             };
-            let texture = read.as_ref().and_then(|m| m.texture).unwrap_or_default();
+            let texture = read
+                .as_ref()
+                .and_then(|m| m.texture)
+                .unwrap_or_else(|| TextureImport::for_path(&path));
             let model = read
                 .as_ref()
                 .and_then(|m| m.model.clone())
@@ -1844,6 +1861,60 @@ Connections:  {
             AssetKind::PhysicsMaterial
         );
         assert_eq!(AssetKind::of(Path::new("sky.EXR")), AssetKind::Texture);
+    }
+
+    /// A `.cube` file is a texture, a lookup table: read as its strip (high dynamic range),
+    /// kept exactly (never compressed), its settings a table's.
+    #[test]
+    fn cube_files_are_lookup_tables() {
+        let dir = std::env::temp_dir().join(format!("umbara-cube-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let mut text = String::from("LUT_3D_SIZE 2\n");
+        for i in 0..8 {
+            text.push_str(&format!("{} 0.5 0.25\n", i as f32 / 8.0));
+        }
+        let path = dir.join("Warm.cube");
+        let _ = std::fs::write(&path, text);
+        assert_eq!(AssetKind::of(&path), AssetKind::Texture);
+        let (db, r) = AssetDb::open(&dir);
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        let Some(guid) = db.guid(&path).map(str::to_owned) else {
+            unreachable!("found")
+        };
+        let settings = db.texture_import(&guid);
+        assert_eq!(settings.kind, TextureKind::Lookup);
+        assert_eq!(settings.compression, TextureCompression::None);
+        assert!(!settings.mipmaps && !settings.srgb());
+        let Ok(img) = import::load_image(&path) else {
+            unreachable!("read")
+        };
+        assert!(img.is_hdr() && (img.width, img.height) == (4, 2));
+        assert!(
+            img.to_bc_with(TextureKind::Lookup, TextureCompression::High)
+                .is_none()
+        );
+        let Ok(same) =
+            pak::decode_image_as(&std::fs::read(&path).unwrap_or_default(), Some("cube"))
+        else {
+            unreachable!("read from its bytes")
+        };
+        assert_eq!(same.hdr, img.hdr);
+        assert_eq!(
+            TextureImport::for_path(Path::new("a.png")),
+            TextureImport::default()
+        );
+        // A neutral strip written with its settings: found as a table.
+        let strip = dir.join("Neutral LUT.png");
+        let png = pak::encode_png(&lut::neutral(4)).unwrap_or_default();
+        let _ = std::fs::write(&strip, png);
+        assert!(write_texture_meta(&strip, TextureImport::lookup()).is_ok());
+        let (db, r) = AssetDb::open(&dir);
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        let guid = db.guid(&strip).map(str::to_owned).unwrap_or_default();
+        assert!(!guid.is_empty(), "given a GUID");
+        assert_eq!(db.texture_import(&guid).kind, TextureKind::Lookup);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

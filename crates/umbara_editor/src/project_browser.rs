@@ -402,6 +402,8 @@ enum Menu {
     NewInputActions(PathBuf),
     NewMaterial(PathBuf),
     NewRenderTexture(PathBuf),
+    /// A lookup table that changes nothing, as an image (to grade in an image editor).
+    NewNeutralLut(PathBuf),
     /// A text asset: its folder, its name and extension, its contents.
     NewText(PathBuf, &'static str, &'static str, fn() -> String),
     Reveal(PathBuf),
@@ -929,6 +931,26 @@ impl ProjectBrowser {
                         Some(Action::Changed)
                     }
                     Err(e) => error(format!("{}: {e}", path.display())),
+                }
+            }
+            Menu::NewNeutralLut(dir) => {
+                let path = unique(&dir, "Neutral LUT", "png");
+                let written = umbara_assets::pak::encode_png(&umbara_assets::lut::neutral(32))
+                    .and_then(|png| {
+                        std::fs::write(&path, png).map_err(|e| format!("{}: {e}", path.display()))
+                    })
+                    .and_then(|()| {
+                        umbara_assets::write_texture_meta(
+                            &path,
+                            umbara_assets::TextureImport::lookup(),
+                        )
+                    });
+                match written {
+                    Ok(()) => {
+                        self.selected = Some(path);
+                        Some(Action::Changed)
+                    }
+                    Err(e) => error(e),
                 }
             }
             Menu::NewRenderTexture(dir) => {
@@ -1537,6 +1559,16 @@ fn folder_menu(ui: &mut Ui, dir: &Path, menu: &mut Option<Menu>) {
         }
         if ui.button("Render Texture").clicked() {
             *menu = Some(Menu::NewRenderTexture(dir.to_owned()));
+        }
+        if ui
+            .button("Neutral LUT")
+            .on_hover_text(
+                "A lookup table that changes nothing, as an image: grade a screenshot with it \
+                 beside in an image editor, then use the graded strip in Color Grading.",
+            )
+            .clicked()
+        {
+            *menu = Some(Menu::NewNeutralLut(dir.to_owned()));
         }
         if ui.button("Animation Clip").clicked() {
             *menu = Some(Menu::NewText(

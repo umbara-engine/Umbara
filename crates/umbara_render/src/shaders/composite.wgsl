@@ -4,7 +4,7 @@
 
 struct CompositeParams {
     // x: exposure (stops), y: auto exposure (1), z: tonemapper (0 none, 1 neutral, 2 agx,
-    // 3 aces), w: bloom intensity.
+    // 3 aces, 4 lookup), w: bloom intensity.
     a: vec4<f32>,
     // rgb: white balance multipliers, w: contrast.
     balance: vec4<f32>,
@@ -30,6 +30,9 @@ struct CompositeParams {
     gain: vec4<f32>,
     // Local exposure: x strength (0: off), y the most it changes (stops).
     local: vec4<f32>,
+    // Lookup tables: x tonemapping's side (0: none), y how much of it shows; z colour
+    // grading's side (0: none), w how much of it shows.
+    lut: vec4<f32>,
 };
 
 @group(0) @binding(0) var scene: texture_2d<f32>;
@@ -44,6 +47,32 @@ struct CompositeParams {
 @group(0) @binding(6) var scene_smp: sampler;
 // Local exposure: its areas' brightness (local_exposure.wgsl), an eighth of the scene's size.
 @group(0) @binding(7) var local_tex: texture_2d<f32>;
+// Lookup tables (red along x, green along y, blue along z): tonemapping's, colour grading's.
+@group(0) @binding(8) var tonemap_lut: texture_3d<f32>;
+@group(0) @binding(9) var grade_lut: texture_3d<f32>;
+
+// A lookup table's colour for `c` (0 to 1 each), between its colours' centres.
+fn lut_at(t: texture_3d<f32>, side: f32, c: vec3<f32>) -> vec3<f32> {
+    let uvw = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)) * ((side - 1.0) / side) + 0.5 / side;
+    return max(textureSampleLevel(t, smp, uvw, 0.0).rgb, vec3<f32>(0.0));
+}
+
+// Linear light in LogC (EI 800), the log curve LUTs made for tonemapping take: mid grey at
+// 0.39, 0 to 1 covering about -0.02 to 59.
+fn to_logc(x: vec3<f32>) -> vec3<f32> {
+    let lg = 0.244161 * log2(5.555556 * max(x, vec3<f32>(0.0)) + 0.047996) / log2(10.0) + 0.386036;
+    return select(5.301883 * x + 0.092819, lg, x > vec3<f32>(0.011361));
+}
+
+fn srgb_encode(c: vec3<f32>) -> vec3<f32> {
+    let x = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+    return select(1.055 * pow(x, vec3<f32>(1.0 / 2.4)) - 0.055, x * 12.92, x <= vec3<f32>(0.0031308));
+}
+
+fn srgb_decode(c: vec3<f32>) -> vec3<f32> {
+    let x = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+    return select(pow((x + 0.055) / 1.055, vec3<f32>(2.4)), x / 12.92, x <= vec3<f32>(0.04045));
+}
 
 // The brightness of the area a pixel of brightness `lp` at `uv` is in: its four nearest areas,
 // bilinearly, each by how many stops it is from the pixel (a much brighter or darker one
@@ -225,11 +254,24 @@ fn fs_composite(v: FsOut) -> @location(0) vec4<f32> {
         c = tonemap_agx(c);
     } else if (mode == 3u) {
         c = tonemap_aces(c);
+    } else if (mode == 4u) {
+        // The table in place of a curve, over Neutral by how much of it shows.
+        let neutral = tonemap_neutral(c);
+        if (params.lut.x > 0.0) {
+            c = mix(neutral, lut_at(tonemap_lut, params.lut.x, to_logc(c)), params.lut.y);
+        } else {
+            c = neutral;
+        }
     } else {
         c = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
     }
     if (grading) {
         c = grade(c);
+    }
+    if (params.lut.z > 0.0) {
+        // Colour grading's table: the image as a screen shows it, in and out.
+        let looked = srgb_decode(lut_at(grade_lut, params.lut.z, srgb_encode(c)));
+        c = mix(c, looked, params.lut.w);
     }
     if (params.highlights.w > 0.0) {
         let d = (v.uv - 0.5) * vec2<f32>(params.uv.z, 1.0);

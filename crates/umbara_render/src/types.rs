@@ -458,6 +458,16 @@ pub enum Tonemapper {
     Neutral,
     Agx,
     Aces,
+    /// [`Post::tonemap_lookup`]: the image in LogC looked up (Neutral without one).
+    Lookup,
+}
+
+/// A colour lookup table (LUT) for the finish: its image (a strip, see
+/// `umbara_assets::lut`) and how much of it shows (0 to 1).
+#[derive(Clone, Debug)]
+pub struct Lookup {
+    pub texture: Texture,
+    pub contribution: f32,
 }
 
 /// Colour grading beyond the adjustments (see the scene's `ColorGradingEffect`).
@@ -513,6 +523,10 @@ pub struct Post {
     pub highlights_tint: Vec3,
     /// Colour grading: none when off.
     pub grading: Option<Grading>,
+    /// Tonemapping by a lookup table (with [`Tonemapper::Lookup`]).
+    pub tonemap_lookup: Option<Lookup>,
+    /// Colour grading's lookup table, last (the image as a screen shows it).
+    pub grading_lookup: Option<Lookup>,
     pub vignette_intensity: f32,
     pub vignette_smoothness: f32,
     pub vignette_color: Vec3,
@@ -662,6 +676,8 @@ impl Default for Post {
             shadows_tint: Vec3::ONE,
             highlights_tint: Vec3::ONE,
             grading: None,
+            tonemap_lookup: None,
+            grading_lookup: None,
             vignette_intensity: 0.0,
             vignette_smoothness: 0.4,
             vignette_color: Vec3::ZERO,

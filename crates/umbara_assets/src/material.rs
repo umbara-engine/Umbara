@@ -178,6 +178,9 @@ pub enum TextureKind {
     NormalMap,
     /// Other numbers: masks, heights (linear).
     Data,
+    /// A colour lookup table (LUT) for colour grading or tonemapping: its numbers kept as
+    /// they are (linear; never compressed, scaled down or mipmapped). `.cube` files are these.
+    Lookup,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -248,6 +251,34 @@ impl Default for TextureImport {
 }
 
 impl TextureImport {
+    /// A new file's settings: a `.cube` file is a lookup table (kept as it is, read smoothly
+    /// between its colours, clamped at its edges); other images the defaults.
+    pub fn for_path(path: &std::path::Path) -> TextureImport {
+        let cube = path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("cube"));
+        if cube {
+            TextureImport::lookup()
+        } else {
+            TextureImport::default()
+        }
+    }
+
+    /// A lookup table's settings: kept as it is, read smoothly between its colours, clamped
+    /// at its edges.
+    pub fn lookup() -> TextureImport {
+        TextureImport {
+            kind: TextureKind::Lookup,
+            max_size: 0,
+            filter: TextureFilter::Bilinear,
+            wrap: TextureWrap::Clamp,
+            anisotropy: 1,
+            mipmaps: false,
+            compression: TextureCompression::None,
+            ..TextureImport::default()
+        }
+    }
+
     pub fn srgb(&self) -> bool {
         self.kind == TextureKind::Color
     }

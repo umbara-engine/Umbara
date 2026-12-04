@@ -474,6 +474,20 @@ mod tests {
 
     /// A volume's own effects fade in by its weight; one the base has too moves towards the
     /// volume's strength.
+    /// A volume's lookup table fades in: the table its own, how much of it shows blended from
+    /// none.
+    #[test]
+    fn lookup_tables_fade_in() {
+        let mut acc = PostProfile::default();
+        let mut over = PostProfile::default();
+        over.color_grading.enabled = true;
+        over.color_grading.lookup = crate::components::TextureRef::new("warm");
+        blend(&mut acc, &over, 0.25);
+        assert!(acc.color_grading.enabled);
+        assert_eq!(acc.color_grading.lookup.0, "warm");
+        assert!((acc.color_grading.lookup_contribution - 0.25).abs() < 1e-6);
+    }
+
     #[test]
     fn custom_effects_blend_by_weight() {
         use crate::components::{CustomEffect, MaterialRef};

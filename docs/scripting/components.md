@@ -176,12 +176,12 @@ return Options
 
 | Effect | Settings |
 |---|---|
-| `tonemapping` | `enabled`, `mode` (None, Neutral, Agx, Aces) |
+| `tonemapping` | `enabled`, `mode` (None, Neutral, Agx, Aces, Lookup), `contribution` |
 | `exposure` | `enabled`, `mode` (Fixed, Automatic), `compensation`, `min_ev`, `max_ev`, `adaptation_speed` |
 | `local_exposure` | `enabled`, `strength`, `limit` |
 | `bloom` | `enabled`, `intensity`, `threshold`, `scatter`, `tint` (colour) |
 | `color_adjustments` | `enabled`, `temperature`, `tint`, `contrast`, `saturation`, `shadows_tint` (colour), `highlights_tint` (colour) |
-| `color_grading` | `enabled`, `red_out` (vector), `green_out` (vector), `blue_out` (vector), `lift` (vector), `gamma` (vector), `gain` (vector), `hue_shift` |
+| `color_grading` | `enabled`, `red_out` (vector), `green_out` (vector), `blue_out` (vector), `lift` (vector), `gamma` (vector), `gain` (vector), `hue_shift`, `lookup_contribution` |
 | `vignette` | `enabled`, `intensity`, `smoothness`, `color` (colour), `rounded` |
 | `chromatic_aberration` | `enabled`, `intensity` |
 | `ambient_occlusion` | `enabled`, `mode` (Off, Gtao, Cortao), `quality` (Low, Medium, High), `intensity`, `radius`, `denoise`, `resolution` (Full, Half) |

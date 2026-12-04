@@ -190,7 +190,11 @@ impl ImageData {
         compression: crate::material::TextureCompression,
     ) -> Option<BcImage> {
         use crate::material::TextureCompression as C;
-        if !compressible(self) || compression == C::None {
+        // A lookup table's numbers are kept exactly.
+        if !compressible(self)
+            || compression == C::None
+            || kind == crate::material::TextureKind::Lookup
+        {
             return None;
         }
         if self.is_hdr() {

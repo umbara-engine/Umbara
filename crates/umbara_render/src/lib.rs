@@ -61,7 +61,7 @@ pub use types::{
     Quality, Shading, ShadowFilter, Skinning, SkyMode, Surface, Texture, Tonemapper, Upscaler,
     View,
 };
-pub use types::{DecalDraw, PlanarView, Ssgi};
+pub use types::{DecalDraw, Lookup, PlanarView, Ssgi};
 
 use cache::Caches;
 use lighting::{Bounds, Clusters, Shadows};
@@ -6582,6 +6582,70 @@ fn surface(in: SurfaceInput) -> Surface {{ return default_surface(); }}
         assert!(kept.is_some());
         renderer.render(&mut target, &view, &all);
         assert_eq!(renderer.ddgi_lights, kept);
+    }
+
+    /// Lookup tables finish the image: tonemapping's takes it in LogC (a table that gives back
+    /// what it's given shows mid grey at LogC's 0.39), colour grading's last (a table making
+    /// everything blue, half of it showing, half blue).
+    #[test]
+    fn lookup_tables_finish_the_image() {
+        let Some((device, queue, _gpu)) = device() else {
+            return;
+        };
+        let mut renderer = Renderer::new(&device, &queue);
+        let mut target = Target::new(&device, [8, 8]);
+        let proj = glam::camera::rh::proj::directx::perspective(1.0, 1.0, 0.1, 100.0);
+        let mut view = View::new(Mat4::IDENTITY, proj, false, 0.1, 100.0);
+        view.clear = Clear::Color(Vec3::splat(0.18));
+        view.quality.anti_aliasing = AntiAliasing::None;
+        view.quality.bloom = false;
+        view.post.tonemapper = Tonemapper::None;
+        // A 2 × 2 × 2 table, each colour from `f` of where it is (0 or 1 a channel).
+        let table = |key: &str, f: &dyn Fn([f32; 3]) -> [f32; 3]| {
+            let mut rgba = Vec::new();
+            for g in 0..2 {
+                for x in 0..4 {
+                    let c = f([(x % 2) as f32, g as f32, (x / 2) as f32]);
+                    rgba.extend([c[0], c[1], c[2], 1.0]);
+                }
+            }
+            Lookup {
+                texture: Texture {
+                    key: key.into(),
+                    image: Arc::new(umbara_assets::mesh::ImageData::from_hdr(4, 2, &rgba)),
+                    import: Default::default(),
+                },
+                contribution: 1.0,
+            }
+        };
+        let mut middle = |view: &View| {
+            renderer.render(&mut target, view, &[]);
+            let Some(img) = renderer.read_pixels(&target) else {
+                unreachable!()
+            };
+            let at = (4 * 8 + 4) * 4;
+            [img.rgba[at], img.rgba[at + 1], img.rgba[at + 2]]
+        };
+        let plain = middle(&view);
+        // 0.18 shown in sRGB.
+        assert!(plain.iter().all(|&c| c.abs_diff(118) <= 2), "{plain:?}");
+        view.post.tonemapper = Tonemapper::Lookup;
+        view.post.tonemap_lookup = Some(table("same", &|c| c));
+        let logc = middle(&view);
+        // 0.391, linear, shown in sRGB: 167.
+        assert!(logc.iter().all(|&c| c.abs_diff(167) <= 3), "{logc:?}");
+        view.post.tonemapper = Tonemapper::None;
+        view.post.tonemap_lookup = None;
+        let mut blue = table("blue", &|_| [0.0, 0.0, 1.0]);
+        blue.contribution = 0.5;
+        view.post.grading_lookup = Some(blue);
+        let half = middle(&view);
+        // Half of 0.18 and half of blue (0.09, 0.09, 0.59) in sRGB.
+        assert!(
+            half[0].abs_diff(84) <= 3 && half[1].abs_diff(84) <= 3,
+            "{half:?}"
+        );
+        assert!(half[2].abs_diff(201) <= 3, "{half:?}");
     }
 
     /// Realtime global illumination under a sky with a sun: no frame flashes. Every probe's

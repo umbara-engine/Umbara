@@ -1134,6 +1134,7 @@ fn texture_ui(ui: &mut Ui, guid: &str, ctx: &mut Context) -> Option<AssetAction>
                         (TextureKind::Color, "Color"),
                         (TextureKind::NormalMap, "Normal Map"),
                         (TextureKind::Data, "Data (masks)"),
+                        (TextureKind::Lookup, "Lookup Table (LUT)"),
                     ],
                 );
             },

@@ -26,6 +26,10 @@ pub fn load_image(path: &Path) -> Result<ImageData, String> {
         let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         return decode_dds(&bytes).map_err(|e| format!("{}: {e}", path.display()));
     }
+    if ext == "cube" {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        return crate::lut::parse_cube(&text).map_err(|e| format!("{}: {e}", path.display()));
+    }
     if ext == "svg" {
         let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         return crate::svg::decode(&bytes).map_err(|e| format!("{}: {e}", path.display()));

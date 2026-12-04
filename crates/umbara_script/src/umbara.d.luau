@@ -439,7 +439,8 @@ declare extern type PostVolume with
 	-- Set for it alone (the profile asset and other volumes using it stay as they are).
 	tonemapping: {
 		enabled: boolean,
-		mode: "None" | "Neutral" | "Agx" | "Aces",
+		mode: "None" | "Neutral" | "Agx" | "Aces" | "Lookup",
+		contribution: number,
 	}
 	exposure: {
 		enabled: boolean,
@@ -479,6 +480,7 @@ declare extern type PostVolume with
 		gamma: vector,
 		gain: vector,
 		hue_shift: number,
+		lookup_contribution: number,
 	}
 	vignette: {
 		enabled: boolean,

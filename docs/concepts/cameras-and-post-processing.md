@@ -93,6 +93,12 @@ screen:
 | **Neutral** (the default) | Khronos PBR Neutral: colours as they are, highlights rolled off gently. Good for products and stylised games. |
 | AgX | Filmic: bright colours go towards white as in photographs; very natural with strong light. |
 | ACES | Contrasty and warm, a classic film look. |
+| Lookup | A lookup table made for it (*Lookup*): the tonemapping and the grade in one, as a grading tool made them. |
+
+**Lookup** takes the image encoded in LogC (the log curve camera footage is graded in: mid
+grey at 0.39, 0 to 1 covering linear light from black to about 59) and looks up
+the screen's colours in the table: what grading tools export as a "LogC to Rec.709" LUT.
+*Contribution* (0 to 1) shows that much of it over Neutral; without a table it's Neutral.
 
 **Exposure** (in stops: +1 doubles the brightness) is **Fixed** or **Automatic**: measured from
 the image (a histogram of its brightness, the darkest and brightest tenths left out) and
@@ -145,8 +151,28 @@ copies of the image, blurred and added back.
    0 grey, 1 twice as much). *Luminance Vs Saturation* does the same by brightness (to keep
    the shadows from getting too colourful, for instance).
 
+5. **Lookup** (a lookup table, LUT), last: every colour of the graded image, as a screen shows
+   it, replaced by the table's. *Lookup Contribution* (0 to 1) is how much of it shows.
+
 Curves left straight cost nothing. Volumes blend lift, gamma, gain, the mixer and the hue
-shift smoothly; curves change as soon as the volume counts.
+shift smoothly; curves change as soon as the volume counts. A volume's lookup table fades in
+by its weight (its contribution blended from none).
+
+### Lookup tables (LUTs)
+
+A lookup table is a cube of colours: what each colour in becomes. Grading tools export them as
+`.cube` files: dropped into the project, one is a texture of kind **Lookup Table (LUT)**, read
+in high dynamic range and kept exactly as it is (never compressed or scaled down, in the
+editor or in a build). Sizes from 2 to 128 a side; 3D tables only, over the domain 0 to 1.
+
+An image can be one too: a strip `size²` wide and `size` tall (1024 × 32 for 32 a side),
+slice after slice along blue, red across each slice and green down it. Set its **Texture
+Type** to *Lookup Table (LUT)*, or it's compressed in builds like any image. **Create >
+Neutral LUT** in the Project window makes one that changes nothing: put it beside a
+screenshot in an image editor, grade both alike, and the graded strip grades the game the
+same way.
+
+A table costs a look-up a pixel: it's the cheapest way to a complex grade.
 
 ### Ambient occlusion
 

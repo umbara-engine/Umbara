@@ -592,6 +592,9 @@ pub fn decode_image(bytes: &[u8]) -> Result<ImageData, String> {
 /// [`decode_image`], told the file's extension: what its bytes can't say (a TGA image has no
 /// signature to know it by).
 pub fn decode_image_as(bytes: &[u8], extension: Option<&str>) -> Result<ImageData, String> {
+    if extension.is_some_and(|e| e.eq_ignore_ascii_case("cube")) {
+        return crate::lut::parse_cube(&String::from_utf8_lossy(bytes));
+    }
     if crate::svg::is_svg(bytes) {
         return crate::svg::decode(bytes);
     }
@@ -751,6 +754,7 @@ fn encode_model_as(model: &ModelData, images: ModelImages) -> Result<Vec<u8>, St
         out.push(match kind {
             TextureKind::NormalMap => 1,
             TextureKind::Data => 2,
+            TextureKind::Lookup => 3,
             TextureKind::Color => 0,
         });
         let (filter, wrap) = model.image_samplers.get(i).copied().unwrap_or_default();
@@ -927,6 +931,7 @@ pub fn decode_model(bytes: &[u8]) -> Result<ModelData, String> {
         model.image_kinds.push(match r.array::<1>()?[0] {
             1 => TextureKind::NormalMap,
             2 => TextureKind::Data,
+            3 => TextureKind::Lookup,
             _ => TextureKind::Color,
         });
         let [f, w] = r.array::<2>()?;
