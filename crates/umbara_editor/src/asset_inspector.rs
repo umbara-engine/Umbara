@@ -593,8 +593,8 @@ fn material_ui(ui: &mut Ui, path: &Path, guid: &str, ctx: &mut Context) -> Optio
         false,
         Some(
             "Standard: lit, physically based. Unlit: its colour as it is. Vegetation, \
-              Triplanar, Terrain, Toon, Matcap and Impostor: the engine's, written as a \
-              project's are. Or one of the project's shaders (.ushader).",
+              Triplanar, Terrain, Toon, Hair, Matcap and Impostor: the engine's, written as \
+              a project's are. Or one of the project's shaders (.ushader).",
         ),
         |ui| {
             let current = choices

@@ -41,7 +41,7 @@ pub const TEXT: &str = "builtin:text";
 
 /// The engine's shaders written as a project's are (`.ushader`), by reference: their name and
 /// their source. They can be copied into a project to change them.
-pub const BUILTIN_SHADERS: [(&str, &str, &str); 7] = [
+pub const BUILTIN_SHADERS: [(&str, &str, &str); 8] = [
     (
         "builtin:vegetation",
         "Vegetation",
@@ -58,6 +58,7 @@ pub const BUILTIN_SHADERS: [(&str, &str, &str); 7] = [
         include_str!("shaders/terrain.ushader"),
     ),
     ("builtin:toon", "Toon", include_str!("shaders/toon.ushader")),
+    ("builtin:hair", "Hair", include_str!("shaders/hair.ushader")),
     (
         "builtin:matcap",
         "Matcap",

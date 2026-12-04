@@ -57,7 +57,7 @@ GUID, not by path, so you can rename and move files freely: keep the `.meta` wit
 | Data file | `.json`, `.csv`, `.txt` | Data scripts read: levels, dialogue, tables of stats. See [Data files](../scripting/data.md). |
 | Font | `.ttf`, `.otf`, `.ufont` | Letters for the game's interface and 3D text; a `.ufont` is a [font family](ui.md#font-families) (faces and fallbacks). See [Game UI](ui.md#ui-text). |
 | Text style sheet | `.utextstyle` | Named styles, fonts and sprites for rich text. See [Game UI](ui.md#text-style-sheets). |
-| Model | `.gltf`, `.glb`, `.fbx`, `.obj`, `.blend` | Meshes, their materials and textures; skeletons and animations (see [Skeletal animation](animation.md#skeletal-animation)). |
+| Model | `.gltf`, `.glb`, `.fbx`, `.obj`, `.blend`, `.hair` | Meshes, their materials and textures; skeletons and animations (see [Skeletal animation](animation.md#skeletal-animation)). Strands of hair (see [Hair strands](#hair-strands)). |
 | Render texture | `.urt` | An image a camera draws into. See [Cameras](cameras-and-post-processing.md). |
 | Reflection probe | `.uprobe` | A baked reflection, made by *Bake Reflection Probes*. |
 | Input actions | `.uinput` | The game's actions and their bindings. |
@@ -95,6 +95,16 @@ the `PATH` or where its installer put it (or set it in *Preferences > External T
 exports the file in the background as glTF, with its modifiers applied and its lights and
 cameras, and that is imported. It takes a few seconds, once: the result is kept in `Library/`
 until the file changes. Without Blender, export the model as glTF or FBX from it instead.
+
+### Hair strands
+
+A **`.hair` file** (Cem Yuksel's HAIR format, which hair tools export and published hair
+models come in) holds strands of hair, each a line of points from its root to its tip. It
+imports as a model of one mesh: a ribbon along each strand, both its sides at each point,
+which the built-in [Hair shader](shaders.md#the-built-in-shaders) widens to face the camera
+(*face camera* on). Its colours come too, as vertex colours. Give it a material with the Hair
+shader. A [Cloth](physics.md#cloth) with its pins on **Roots** makes it move: each strand
+hangs from its root, swings and is blown by the wind.
 
 What else comes in:
 

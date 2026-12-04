@@ -215,6 +215,10 @@ struct LightInput {
     normal: vec3<f32>,
     view_dir: vec3<f32>,
     world: vec3<f32>,
+    // Along the surface, square to the normal: its tangent (along the texture's U) and
+    // bitangent (along V), in the world. Hair and brushed metal are lit along their grain.
+    tangent: vec3<f32>,
+    bitangent: vec3<f32>,
     // What `surface()` returned: base colour (linear), metallic, smoothness.
     albedo: vec3<f32>,
     metallic: f32,
@@ -228,6 +232,8 @@ struct AmbientInput {
     normal: vec3<f32>,
     view_dir: vec3<f32>,
     world: vec3<f32>,
+    tangent: vec3<f32>,
+    bitangent: vec3<f32>,
     albedo: vec3<f32>,
     metallic: f32,
     smoothness: f32,
@@ -275,6 +281,21 @@ fn material_alpha(si: SurfaceInput) -> f32 {
 /// `ambient()`), and what such shaders may call: the engine's own (Standard) lighting and
 /// what's behind them.
 const LIGHT_ADAPTER: &str = r#"
+// The surface's tangent square to its (bent) normal `n`, from the mesh's `t` (w: the
+// bitangent's sign); any such when the mesh has none.
+fn surface_tangent(n: vec3<f32>, t: vec4<f32>) -> vec3<f32> {
+    let along = t.xyz - n * dot(n, t.xyz);
+    if (dot(along, along) > 1.0e-12) {
+        return normalize(along);
+    }
+    let other = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(n.x) > 0.9);
+    return normalize(cross(n, other));
+}
+
+fn surface_bitangent(n: vec3<f32>, t: vec4<f32>) -> vec3<f32> {
+    return cross(n, surface_tangent(n, t)) * select(1.0, -1.0, t.w < 0.0);
+}
+
 fn material_light(s: Lit, si: SurfaceInput, l_dir: vec3<f32>, radiance: vec3<f32>, shadow: f32, kind: u32, highlights: bool) -> vec3<f32> {
     // A surface light goes under: the engine's subsurface lighting.
     if (s.subsurface.w > 0.0) {
@@ -295,6 +316,8 @@ fn material_light(s: Lit, si: SurfaceInput, l_dir: vec3<f32>, radiance: vec3<f32
     li.normal = s.n;
     li.view_dir = s.v;
     li.world = s.world;
+    li.tangent = surface_tangent(s.n, si.tangent);
+    li.bitangent = surface_bitangent(s.n, si.tangent);
     li.albedo = s.color;
     li.metallic = s.metallic;
     li.smoothness = s.smoothness;
@@ -314,6 +337,8 @@ fn material_ambient(s: Lit, si: SurfaceInput, occlusion: f32, diffuse: vec3<f32>
     ai.normal = s.n;
     ai.view_dir = s.v;
     ai.world = s.world;
+    ai.tangent = surface_tangent(s.n, si.tangent);
+    ai.bitangent = surface_bitangent(s.n, si.tangent);
     ai.albedo = s.color;
     ai.metallic = s.metallic;
     ai.smoothness = s.smoothness;
@@ -1194,6 +1219,8 @@ fn ambient(in: AmbientInput) -> vec3<f32> {
         assert!(toon.is_some_and(|d| d.has_light && d.has_ambient && !d.reads_scene));
         let veg = ShaderDecl::builtin("builtin:vegetation");
         assert!(veg.is_some_and(|d| d.has_light && !d.has_ambient && d.has_vertex));
+        let hair = ShaderDecl::builtin("builtin:hair");
+        assert!(hair.is_some_and(|d| d.has_light && !d.has_ambient && d.has_vertex));
         Ok(())
     }
 

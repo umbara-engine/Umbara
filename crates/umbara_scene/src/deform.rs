@@ -77,13 +77,17 @@ pub enum ClothPins {
     Top,
     /// The vertices whose colour's red is under a half, as painted in a modelling tool.
     VertexColor,
+    /// Strands' roots: the vertices at the start of their texture's V (0), as hair's ribbons
+    /// have them.
+    Roots,
     /// Nothing: it falls whole.
     None,
 }
 
 /// Simulates the entity's Mesh Renderer's mesh as cloth while the game runs: its vertices
 /// fall and swing, held together by its edges and folds, blown by the wind and kept out of
-/// colliders (vertices split at seams move as one). Some are held where the mesh puts them
+/// colliders (vertices split at seams move as one). Strands of hair too (their ribbons' points
+/// chained, held by their roots). Some are held where the mesh puts them
 /// (`pins`), carried as the entity moves. Its cost grows with the mesh's vertices and
 /// `substeps`: a few hundred to a couple of thousand vertices suit it.
 #[derive(Clone, Debug, PartialEq, Reflect, Serialize, Deserialize)]

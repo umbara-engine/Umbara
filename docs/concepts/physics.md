@@ -174,12 +174,13 @@ joints, and how long the last physics step took.
 A **Cloth** component on an entity with a Mesh Renderer simulates its mesh as cloth while the
 game runs: curtains, flags, banners, capes, a tablecloth. Its vertices fall and swing, held
 together by the mesh's edges (stretch) and by the edges across its folds (bending), blown by
-the wind and kept out of the colliders around it. Vertices split at seams move as one. It's
-stepped with the physics, after the bodies, and drawn between steps as bodies are.
+the wind and kept out of the colliders around it. Vertices split at seams move as one.
+Strands of hair move too, each a chain of points bent across each. It's stepped with the
+physics, after the bodies, and drawn between steps as bodies are.
 
 | Setting | Meaning |
 |---|---|
-| Pins | What holds it: **Top**, its highest vertices as it starts (within *Pin Band* of its height: a curtain's rail, a flag's pole); **Vertex Color**, the vertices whose colour's red is under a half (painted in a modelling tool); **None**, it falls whole. Held vertices go where the entity takes them. |
+| Pins | What holds it: **Top**, its highest vertices as it starts (within *Pin Band* of its height: a curtain's rail, a flag's pole); **Vertex Color**, the vertices whose colour's red is under a half (painted in a modelling tool); **Roots**, strands' roots (the vertices at the start of their texture's V: [hair strands](projects-and-assets.md#hair-strands)); **None**, it falls whole. Held vertices go where the entity takes them. |
 | Stretch | How much its edges hold their length, 0 to 1. |
 | Bend | How much its folds hold their angle: silk low, canvas high. |
 | Damping | How quickly it settles (the share of its speed lost a second, about). |

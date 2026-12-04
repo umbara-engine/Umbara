@@ -1,6 +1,8 @@
 //! Cloth: a mesh's vertices as particles held by its edges (stretch) and by the edges across
 //! its folds (bending), falling, blown by the wind and pushed out of colliders, a small step
-//! at a time (position-based dynamics). Vertices split at seams are one particle.
+//! at a time (position-based dynamics). Vertices split at seams are one particle. Strands
+//! (ribbons whose two sides are at the same points: triangles with two corners at one) are
+//! chains of particles, bent across each point.
 
 use std::collections::HashMap;
 
@@ -31,6 +33,8 @@ pub struct ClothParams {
 const DENSITY: f32 = 0.3;
 /// The air's, kilograms a cubic meter.
 const AIR: f32 = 1.2;
+/// Kilograms a meter of strand (a lock's, as one strand stands for many).
+const STRAND_DENSITY: f32 = 0.002;
 
 /// A cloth as it moves: its particles in the world.
 pub struct ClothSim {
@@ -46,6 +50,8 @@ pub struct ClothSim {
     tris: Vec<[u32; 3]>,
     /// Each mesh vertex's particle.
     of_vertex: Vec<u32>,
+    /// The particles on strands (the air holds them back as it does a thin thread).
+    strand: Vec<bool>,
     /// Its entity's matrix at the last step (held particles go from there to the next).
     at: Mat4,
     time: f32,
@@ -80,17 +86,23 @@ impl ClothSim {
                     })
             })
             .collect();
-        let tris: Vec<[u32; 3]> = mesh
-            .indices
-            .as_chunks::<3>()
-            .0
-            .iter()
-            .filter_map(|t| {
-                let p = |k: usize| of_vertex.get(t[k] as usize).copied();
-                let (a, b, c) = (p(0)?, p(1)?, p(2)?);
-                (a != b && b != c && a != c).then_some([a, b, c])
-            })
-            .collect();
+        let mut tris: Vec<[u32; 3]> = Vec::new();
+        // Strands' segments: triangles with two corners at one particle.
+        let mut lines: Vec<(u32, u32)> = Vec::new();
+        for t in mesh.indices.as_chunks::<3>().0 {
+            let p = |k: usize| of_vertex.get(t[k] as usize).copied();
+            let (Some(a), Some(b), Some(c)) = (p(0), p(1), p(2)) else {
+                continue;
+            };
+            if a != b && b != c && a != c {
+                tris.push([a, b, c]);
+            } else if let Some((x, y)) = [(a, b), (b, c), (a, c)].into_iter().find(|(x, y)| x != y)
+            {
+                lines.push((x.min(y), x.max(y)));
+            }
+        }
+        lines.sort_unstable();
+        lines.dedup();
         // Edges, and the two corners across each edge two triangles share (a fold).
         let mut across: HashMap<(u32, u32), Vec<u32>> = HashMap::new();
         for t in &tris {
@@ -102,18 +114,33 @@ impl ClothSim {
         let length = |a: u32, b: u32| rest[a as usize].distance(rest[b as usize]);
         let mut edges: Vec<_> = across.iter().collect();
         edges.sort_by_key(|(k, _)| **k);
-        let stretch = edges
+        let mut stretch: Vec<(u32, u32, f32)> = edges
             .iter()
             .map(|((a, b), _)| (*a, *b, length(*a, *b)))
             .collect();
-        let bend = edges
+        let mut bend: Vec<(u32, u32, f32)> = edges
             .iter()
             .filter_map(|(_, c)| match c.as_slice() {
                 [c, d] if c != d => Some((*c, *d, length(*c, *d))),
                 _ => None,
             })
             .collect();
-        // Mass: a third of each triangle's area to each corner.
+        // Strands: each segment held, and each point between two bent across it.
+        let mut chained: Vec<Vec<u32>> = vec![Vec::new(); rest.len()];
+        for &(a, b) in &lines {
+            if !across.contains_key(&(a, b)) {
+                stretch.push((a, b, length(a, b)));
+                chained[a as usize].push(b);
+                chained[b as usize].push(a);
+            }
+        }
+        for c in &chained {
+            if let [a, b] = c.as_slice() {
+                bend.push((*a, *b, length(*a, *b)));
+            }
+        }
+        // Mass: a third of each triangle's area to each corner; a strand's points, half
+        // of each segment's length.
         let mut mass = vec![0.0f32; rest.len()];
         for t in &tris {
             let p = |k: usize| rest[t[k] as usize];
@@ -122,6 +149,12 @@ impl ClothSim {
                 mass[i as usize] += area * DENSITY / 3.0;
             }
         }
+        let strand: Vec<bool> = chained.iter().map(|c| !c.is_empty()).collect();
+        for &(a, b) in &lines {
+            let m = length(a, b) * STRAND_DENSITY * 0.5;
+            mass[a as usize] += m;
+            mass[b as usize] += m;
+        }
         let x: Vec<Vec3> = rest.iter().map(|p| at.transform_point3(*p)).collect();
         let top = x.iter().fold(f32::MIN, |m, p| m.max(p.y));
         let bottom = x.iter().fold(f32::MAX, |m, p| m.min(p.y));
@@ -129,6 +162,10 @@ impl ClothSim {
             ClothPins::None => false,
             ClothPins::Top => x[i].y >= top - (top - bottom) * band.max(0.0) - 1e-3,
             ClothPins::VertexColor => mesh.colors.get(first_vertex[i]).is_some_and(|c| c[0] < 0.5),
+            ClothPins::Roots => mesh
+                .uvs
+                .get(first_vertex[i])
+                .is_some_and(|uv| uv[1] <= 1e-4),
         };
         let w = (0..rest.len())
             .map(|i| {
@@ -148,6 +185,7 @@ impl ClothSim {
             bend,
             tris,
             of_vertex,
+            strand,
             at,
             time: 0.0,
         }
@@ -218,6 +256,15 @@ impl ClothSim {
                 let f = normal * (0.5 * AIR * p.drag * along * along.abs() * area);
                 for i in [a, b, c] {
                     push[i] += f / 3.0;
+                }
+            }
+        }
+        // Strands: dragged towards the wind's speed.
+        if p.drag > 0.0 {
+            for (i, push) in push.iter_mut().enumerate() {
+                if self.strand[i] && self.w[i] > 0.0 {
+                    let air = Self::wind_at(p.wind, p.turbulence, self.x[i], self.time) - self.v[i];
+                    *push += air * (p.drag * 3.0 / self.w[i]);
                 }
             }
         }
@@ -390,6 +437,42 @@ mod tests {
         assert!(sim.x[0].abs_diff_eq(Vec3::new(-2.0, 0.0, -5.0), 1e-4));
         let (lo, hi) = sim.bounds();
         assert!(lo.x > -2.5 && hi.x < 8.5, "{lo} {hi}");
+    }
+
+    /// Strands (ribbons whose two sides share their points) hang from their roots, each
+    /// segment as long as it was.
+    #[test]
+    fn strands_hang_from_their_roots() {
+        let strands = umbara_assets::hair::Strands {
+            strands: (0..3)
+                .map(|k| {
+                    (0..6)
+                        .map(|i| [k as f32 * 0.1, 0.0, i as f32 * 0.05])
+                        .collect()
+                })
+                .collect(),
+            colors: Vec::new(),
+        };
+        let mesh = strands.ribbons();
+        let mut sim = ClothSim::new(&mesh, Mat4::IDENTITY, ClothPins::Roots, 0.0);
+        assert_eq!(sim.particles(), 18);
+        assert_eq!(sim.stretch.len(), 15);
+        assert_eq!(sim.bend.len(), 12);
+        assert_eq!((0..18).filter(|&i| sim.is_held(i)).count(), 3);
+        for _ in 0..240 {
+            sim.step(1.0 / 60.0, Mat4::IDENTITY, &params(), &mut |_| None);
+        }
+        let (lo, hi) = sim.bounds();
+        assert!(lo.y < -0.2 && hi.y < 0.01, "hanging: {lo} {hi}");
+        for &(a, b, length) in &sim.stretch {
+            let now = sim.x[a as usize].distance(sim.x[b as usize]);
+            assert!((now - length).abs() < length * 0.05, "{now} {length}");
+        }
+        let (positions, _) = sim.pose(&sim.x, Mat4::IDENTITY);
+        assert_eq!(
+            positions[0], positions[1],
+            "both sides of a ribbon at its point"
+        );
     }
 
     /// The top of a hanging sheet holds it by default; the wind blows the rest along.

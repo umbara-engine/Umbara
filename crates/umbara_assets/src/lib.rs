@@ -11,6 +11,7 @@ pub mod blender;
 pub mod generated;
 mod gltf_io;
 pub mod graph;
+pub mod hair;
 pub mod identity;
 pub mod import;
 pub mod library;
@@ -134,7 +135,7 @@ impl AssetKind {
             "pc2" => AssetKind::VertexCache,
             "png" | "jpg" | "jpeg" | "tga" | "bmp" | "gif" | "webp" | "tif" | "tiff" | "qoi"
             | "dds" | "hdr" | "exr" | "psd" | "psb" | "svg" | "cube" => AssetKind::Texture,
-            "gltf" | "glb" | "fbx" | "obj" | "blend" => AssetKind::Model,
+            "gltf" | "glb" | "fbx" | "obj" | "blend" | "hair" => AssetKind::Model,
             // A synth (`.usynth`) plays wherever a recorded clip does.
             "wav" | "ogg" | "mp3" | "flac" | "aif" | "aiff" | "m4a" | "usynth" => AssetKind::Audio,
             "ttf" | "otf" | "ufont" => AssetKind::Font,
