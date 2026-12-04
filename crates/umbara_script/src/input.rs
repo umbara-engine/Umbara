@@ -63,6 +63,140 @@ pub enum Phase {
     Released,
 }
 
+/// Every key's name as scripts read it (egui's, lower-cased), but the mouse's buttons
+/// ("mouse0", "mouse1"…).
+pub const KEY_NAMES: &[&str] = &[
+    "a",
+    "b",
+    "c",
+    "d",
+    "e",
+    "f",
+    "g",
+    "h",
+    "i",
+    "j",
+    "k",
+    "l",
+    "m",
+    "n",
+    "o",
+    "p",
+    "q",
+    "r",
+    "s",
+    "t",
+    "u",
+    "v",
+    "w",
+    "x",
+    "y",
+    "z",
+    "0",
+    "1",
+    "2",
+    "3",
+    "4",
+    "5",
+    "6",
+    "7",
+    "8",
+    "9",
+    "left",
+    "right",
+    "up",
+    "down",
+    "space",
+    "enter",
+    "escape",
+    "tab",
+    "backspace",
+    "delete",
+    "insert",
+    "home",
+    "end",
+    "pageup",
+    "pagedown",
+    "minus",
+    "plus",
+    "equals",
+    "comma",
+    "period",
+    "slash",
+    "backslash",
+    "semicolon",
+    "quote",
+    "backtick",
+    "openbracket",
+    "closebracket",
+    "colon",
+    "pipe",
+    "questionmark",
+    "exclamationmark",
+    "opencurlybracket",
+    "closecurlybracket",
+    "copy",
+    "cut",
+    "paste",
+    "browserback",
+    "shift",
+    "ctrl",
+    "alt",
+    "shiftleft",
+    "shiftright",
+    "controlleft",
+    "controlright",
+    "altleft",
+    "altright",
+    "superleft",
+    "superright",
+    "intlbackslash",
+    "f1",
+    "f2",
+    "f3",
+    "f4",
+    "f5",
+    "f6",
+    "f7",
+    "f8",
+    "f9",
+    "f10",
+    "f11",
+    "f12",
+    "f13",
+    "f14",
+    "f15",
+    "f16",
+    "f17",
+    "f18",
+    "f19",
+    "f20",
+    "f21",
+    "f22",
+    "f23",
+    "f24",
+    "f25",
+    "f26",
+    "f27",
+    "f28",
+    "f29",
+    "f30",
+    "f31",
+    "f32",
+    "f33",
+    "f34",
+    "f35",
+];
+
+/// Whether a key is named so: one of [`KEY_NAMES`] (any case) or a mouse button.
+pub fn is_key_name(name: &str) -> bool {
+    let n = name.to_lowercase();
+    if let Some(i) = n.strip_prefix("mouse") {
+        return i.parse::<usize>().is_ok();
+    }
+    KEY_NAMES.contains(&n.as_str())
+}
+
 /// Path key names (camel case) to egui's.
 fn key_alias(name: &str) -> String {
     let lower = name.to_lowercase();
@@ -128,6 +262,67 @@ fn pad_alias(name: &str) -> String {
         other => return other.replace('/', "_"),
     };
     mapped.to_owned()
+}
+
+/// The gamepad's buttons by the names [`pad_alias`] gives.
+const PAD_BUTTONS: &[&str] = &[
+    "south",
+    "east",
+    "west",
+    "north",
+    "left_shoulder",
+    "right_shoulder",
+    "left_trigger",
+    "right_trigger",
+    "left_stick",
+    "right_stick",
+    "start",
+    "select",
+    "dpad_up",
+    "dpad_down",
+    "dpad_left",
+    "dpad_right",
+];
+
+/// Whether a control path names a control there is: `<Keyboard>/spcae` or
+/// `<Gamepad>/buttonSoth` would never be pressed.
+pub fn control_exists(path: &str) -> bool {
+    let Some((device, control)) = path
+        .trim()
+        .strip_prefix('<')
+        .and_then(|p| p.split_once('>'))
+        .map(|(d, c)| (d.to_lowercase(), c.trim_start_matches('/')))
+    else {
+        return false;
+    };
+    match device.as_str() {
+        "keyboard" => control.eq_ignore_ascii_case("anyKey") || is_key_name(&key_alias(control)),
+        "mouse" => matches!(
+            control.to_lowercase().as_str(),
+            "leftbutton"
+                | "rightbutton"
+                | "middlebutton"
+                | "delta"
+                | "delta/x"
+                | "delta/y"
+                | "scroll"
+                | "scroll/y"
+        ),
+        "gamepad" => {
+            let lower = control.to_lowercase();
+            matches!(
+                lower.as_str(),
+                "leftstick"
+                    | "rightstick"
+                    | "leftstick/x"
+                    | "leftstick/y"
+                    | "rightstick/x"
+                    | "rightstick/y"
+                    | "dpad"
+            ) || PAD_BUTTONS.contains(&pad_alias(control).as_str())
+        }
+        _ => false,
+    }
 }
 
 fn path_pad(name: &str) -> String {
@@ -213,17 +408,22 @@ impl Input {
                 if control.eq_ignore_ascii_case("anyKey") {
                     return Some(on(!self.down.is_empty()));
                 }
-                Some(on(self.down.contains(&key_alias(&control))))
+                // Pressed counts too: a key let go in the frame it went down (a tap, or two
+                // events between frames, as on the web) still presses its actions.
+                let key = key_alias(&control);
+                Some(on(self.down.contains(&key) || self.pressed.contains(&key)))
             }
             "mouse" => {
                 if player != 0 {
                     return Some(Vec2::ZERO);
                 }
                 let [dx, dy] = self.mouse_delta;
+                let button =
+                    |i: usize| self.buttons[i] || self.pressed.contains(&format!("mouse{i}"));
                 Some(match control.to_lowercase().as_str() {
-                    "leftbutton" => on(self.buttons[0]),
-                    "rightbutton" => on(self.buttons[1]),
-                    "middlebutton" => on(self.buttons[2]),
+                    "leftbutton" => on(button(0)),
+                    "rightbutton" => on(button(1)),
+                    "middlebutton" => on(button(2)),
                     "delta" => Vec2::new(dx, dy),
                     "delta/x" => Vec2::new(dx, 0.0),
                     "delta/y" => Vec2::new(dy, 0.0),
@@ -237,7 +437,7 @@ impl Input {
                     return Some(Vec2::ZERO);
                 };
                 let axis = |n: &str| pad.axes.get(n).copied().unwrap_or(0.0);
-                let button = |n: &str| pad.down.contains(n);
+                let button = |n: &str| pad.down.contains(n) || pad.pressed.contains(n);
                 let lower = control.to_lowercase();
                 Some(match lower.as_str() {
                     "leftstick" => Vec2::new(axis("left_x"), axis("left_y")),
@@ -391,6 +591,31 @@ mod tests {
         p.down.insert("dpad_left".into());
         input.gamepads.push(p);
         let r = |path: &str| input.read(0, path);
+        for good in [
+            "<Keyboard>/upArrow",
+            "<Keyboard>/space",
+            "<Keyboard>/leftShift",
+            "<Keyboard>/digit1",
+            "<Keyboard>/anyKey",
+            "<Mouse>/leftButton",
+            "<Mouse>/delta/x",
+            "<Gamepad>/buttonSouth",
+            "<Gamepad>/leftStick/y",
+            "<Gamepad>/dpad/up",
+            "<Gamepad>/rightTrigger",
+            "<Gamepad>/start",
+        ] {
+            assert!(control_exists(good), "{good}");
+        }
+        for bad in [
+            "<Keyboard>/spcae",
+            "<Mouse>/left",
+            "<Gamepad>/buttonSoth",
+            "<Pad>/a",
+            "space",
+        ] {
+            assert!(!control_exists(bad), "{bad}");
+        }
         assert_eq!(r("<Keyboard>/upArrow"), Some(Vec2::X));
         assert_eq!(r("<Keyboard>/digit1"), Some(Vec2::X));
         assert_eq!(r("<Keyboard>/space"), Some(Vec2::ZERO));

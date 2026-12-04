@@ -565,6 +565,18 @@ pub fn apply(scene: &mut Scene, root: Entity, prefab: &Prefab) -> SceneData {
         .unwrap_or(0)
         + 1;
     let tree = scene.subtree(root);
+    let inside: HashSet<Entity> = tree.iter().copied().collect();
+    // Whole instances of other prefabs added in the instance: they join the prefab nested,
+    // still linked to theirs (as `make` keeps them), not as plain entities.
+    let added_nested: HashMap<Entity, PrefabLink> = tree
+        .iter()
+        .filter_map(|&e| {
+            link_of(scene, e)
+                .filter(|l| l.prefab.0 != guid)
+                .filter(|_| instance_root(scene, e).is_some_and(|r| inside.contains(&r)))
+                .map(|l| (e, l))
+        })
+        .collect();
     let mut to_prefab: HashMap<EntityId, EntityId> = HashMap::new();
     for &e in &tree {
         let source = match link_of(scene, e).filter(|l| l.prefab.0 == guid) {
@@ -614,7 +626,8 @@ pub fn apply(scene: &mut Scene, root: Entity, prefab: &Prefab) -> SceneData {
                         .iter()
                         .find(|c| matches!(c, ComponentData::PrefabLink(_)))
                 })
-                .cloned();
+                .cloned()
+                .or_else(|| added_nested.get(&e).cloned().map(ComponentData::PrefabLink));
             if let Some(l) = nested {
                 ed.components.push(l);
             }
@@ -667,7 +680,7 @@ mod tests {
         let mut s = Scene::new("t");
         let root = s.spawn("Tower", None);
         let top = s.spawn("Top", Some(root));
-        s.insert(top, MeshRenderer::default());
+        s.insert(top, MeshRenderer::with_mesh("builtin:cube"));
         s.set_transform(top, Transform::from_position(Vec3::Y));
         let (data, _) = make(&s, root);
         Prefab::new("tower-guid", data)
@@ -729,7 +742,7 @@ mod tests {
             let root = s.spawn("Model", None);
             for n in names {
                 let e = s.spawn(n, Some(root));
-                s.insert(e, MeshRenderer::default());
+                s.insert(e, MeshRenderer::with_mesh("builtin:cube"));
             }
             Prefab::new("model-guid", ids_by_path(make(&s, root).0))
         };
@@ -939,6 +952,60 @@ mod tests {
             t.get::<MeshRenderer>(top).map(|m| m.color),
             Some(Color::rgb(0.0, 1.0, 0.0))
         );
+    }
+
+    /// A tower placed inside a castle's instance and applied: the castle's file holds it as
+    /// a nested tower (linked to its prefab, following it), not as plain entities.
+    #[test]
+    fn apply_keeps_a_newly_added_nested_prefab_linked() {
+        let tower = tower();
+        let castle = castle(&tower);
+        let mut s = Scene::new("level");
+        let root = instance(&mut s, &castle, Vec3::ZERO);
+        let Some(added) = instantiate(&mut s, &tower, Some(root), None) else {
+            unreachable!()
+        };
+        s.set_name(added, "Second Tower");
+        let data = apply(&mut s, root, &castle);
+        let tops = data
+            .entities
+            .iter()
+            .filter(|ed| {
+                ed.components.iter().any(|c| {
+                    matches!(c, ComponentData::PrefabLink(l) if l.root && l.prefab.0 == "tower-guid")
+                })
+            })
+            .count();
+        assert_eq!(tops, 2, "both towers are nested instances");
+        let Some(second) = data.entities.iter().find(|ed| ed.name == "Second Tower") else {
+            unreachable!()
+        };
+        let Some(top) = data.entities.iter().find(|ed| ed.parent == Some(second.id)) else {
+            unreachable!()
+        };
+        assert!(
+            top.components.iter().any(|c| matches!(
+                c,
+                ComponentData::PrefabLink(l) if !l.root && l.prefab.0 == "tower-guid"
+            )),
+            "its child too"
+        );
+        // So the castle's file follows the tower.
+        let mut grown = tower.data.clone();
+        grown.entities[1]
+            .components
+            .push(ComponentData::Light(Light::default()));
+        let tower2 = Prefab::new("tower-guid", grown);
+        let Some(updated) = sync_nested(&data, &tower2) else {
+            unreachable!("the castle changes")
+        };
+        let t = Scene::from_data("c", &updated);
+        let lit = t
+            .walk()
+            .into_iter()
+            .filter(|&e| t.name(e) == "Top" && t.has::<Light>(e))
+            .count();
+        assert_eq!(lit, 2);
     }
 
     #[test]

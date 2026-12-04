@@ -58,6 +58,10 @@ type ReadProbe = (Same<Vec<u8>>, Arc<ProbeImage>, u64);
 pub struct FrameState {
     /// Seconds of frames drawn: shaders' time.
     time: f32,
+    /// Goes up at each scene change ([`FrameState::reset`]): the renderer's state kept by
+    /// entity (realtime probes' captures, particles) is keyed with it, as the next scene's
+    /// entities take the last one's numbers.
+    epoch: u64,
     prev: EntityMap<Mat4>,
     /// The realtime light probe groups' light, as the renderer last read it back (by the
     /// group's entity).
@@ -70,8 +74,9 @@ pub struct FrameState {
     ),
     materials: HashMap<u64, Arc<Material>>,
     /// Mesh renderers' materials as resolved, by (material, texture over it); good while the
-    /// asset cache's generation is `resolved_generation`.
-    resolved: HashMap<u64, Vec<(String, String, Arc<Material>)>>,
+    /// asset cache's file generation is `resolved_generation` and the generated assets they
+    /// read are as they were.
+    resolved: HashMap<u64, Vec<ResolvedMaterial>>,
     resolved_generation: u64,
     /// Baked probes read: the file's bytes they came from, the image and its number (which
     /// tells the renderer one version from another).
@@ -93,6 +98,9 @@ pub struct FrameState {
     /// Meshes with morph targets as each entity mixes them: the mesh and weights they were
     /// mixed from, and the result (mixed again only when either changes).
     morphed: HashMap<Entity, Morphed>,
+    /// Their joints' boxes, when skinned too: by entity, the mix they were found for (each
+    /// mix is a mesh of its own, so it isn't kept by mesh as `joint_bounds` is).
+    morph_joints: EntityMap<(Arc<MeshData>, JointBounds)>,
     /// Frames drawn, for realtime probes that capture every frame.
     probe_frame: u64,
     /// Lines' and trails' ribbons, by entity: what they were made from (hashed), and the
@@ -119,6 +127,9 @@ pub struct FrameState {
     occlusion_culled: usize,
     /// A free view (the editor's Scene view) culled as a camera there would be.
     occlusion_preview: bool,
+    /// Previewing a camera's culling (one selected): where it is and its view-projection, so
+    /// the free view leaves out what that camera wouldn't draw.
+    occlusion_camera: Option<(Vec3, Mat4)>,
     /// Seconds the particle systems are drawn as they were that long ago (a capture
     /// replaying their last moments, which its views never simulated).
     particles_back: f64,
@@ -158,8 +169,9 @@ struct StaticBatches {
     left_out: EntitySet,
     /// Each batch: its layer, what draws it and its entities.
     batches: Vec<(u8, DrawItem, Vec<Entity>)>,
-    /// The asset cache's generation they were made at.
+    /// The asset cache's file generation they were made at, and the generated assets read.
     generation: u64,
+    generated: GeneratedRead,
     /// The shaders' globals they were made with (their number, see `FrameState::globals`).
     globals: u64,
     /// Batches made so far: their meshes' keys.
@@ -173,12 +185,39 @@ const BATCH_CELL: f32 = 64.0;
 /// from, the draw item it made, and the frame it was last drawn in.
 struct Resolved {
     renderer: MeshRenderer,
+    /// The asset cache's file generation, and the generated assets read.
     generation: u64,
+    generated: GeneratedRead,
     /// The shaders' globals and the renderer's own values it was resolved with.
     globals: u64,
     overrides: Option<std::collections::BTreeMap<String, umbara_scene::ShaderValue>>,
     item: DrawItem,
     seen: u64,
+}
+
+/// A material as resolved: its renderer's material name, its asset key, what it became and
+/// the generated assets read making it.
+type ResolvedMaterial = (String, String, Arc<Material>, GeneratedRead);
+
+/// The generated assets something was made from, and their [`generated::stamp`] then: it holds
+/// while that stays the same (a 3D text changing doesn't touch what never read it).
+#[derive(Clone, Default)]
+struct GeneratedRead(Vec<String>, u64);
+
+impl GeneratedRead {
+    fn of(read: Vec<String>) -> Self {
+        let stamp = if read.is_empty() {
+            0
+        } else {
+            umbara_assets::generated::stamp(read.iter().map(String::as_str))
+        };
+        GeneratedRead(read, stamp)
+    }
+
+    fn holds(&self) -> bool {
+        self.0.is_empty()
+            || umbara_assets::generated::stamp(self.0.iter().map(String::as_str)) == self.1
+    }
 }
 
 /// A mesh mixed by morph weights: the mesh and weights, and the result.
@@ -208,6 +247,14 @@ impl FrameState {
     pub fn reset(&mut self) {
         self.prev.clear();
         self.batches.made = false;
+        self.epoch += 1;
+        // Kept by entity: the next scene's entities have the last one's numbers.
+        self.gi.clear();
+        self.last_bones.clear();
+        self.bone_paths.clear();
+        self.morphed.clear();
+        self.morph_joints.clear();
+        self.renderers.clear();
     }
 
     /// The particle systems drawn as they were `seconds` ago (their births spread evenly over
@@ -239,6 +286,13 @@ impl FrameState {
     /// A free view ([`free_view_items`]) culled as a camera where it is would be.
     pub fn set_occlusion_preview(&mut self, on: bool) {
         self.occlusion_preview = on;
+    }
+
+    /// While previewing, cull as a camera at `eye` with view-projection `view_proj` would
+    /// (its occlusion cell and its frustum) instead of as one where the free view is. None:
+    /// where the free view is.
+    pub fn set_occlusion_camera(&mut self, camera: Option<(Vec3, Mat4)>) {
+        self.occlusion_camera = camera;
     }
 
     /// The static batches drawn: how many, and how many entities they hold.
@@ -273,6 +327,8 @@ pub fn quality(g: &GraphicsSettings) -> Quality {
         sharpness: g.dittosr_sharpness.clamp(0.0, 1.0),
         // The camera's own (`cameras`).
         anti_aliasing: AntiAliasing::None,
+        taa_history: 0.9,
+        taa_clip: 1.25,
         msaa: 1,
         // These come from the post-processing a camera's volumes make (`camera_look`).
         ambient_occlusion: AmbientOcclusion::Off,
@@ -774,6 +830,25 @@ fn profile(
 
 /// A post-processing profile as the renderer takes it: effects that are off leave the image
 /// as it is.
+/// `table` as last made, if it's the same: the renderer uploads curves again only when what
+/// it's given is another (it's told them apart by address), not every frame.
+fn same_curves(table: Vec<[f32; 4]>) -> Arc<Vec<[f32; 4]>> {
+    static KEPT: std::sync::Mutex<Vec<Arc<Vec<[f32; 4]>>>> = std::sync::Mutex::new(Vec::new());
+    let Ok(mut kept) = KEPT.lock() else {
+        return Arc::new(table);
+    };
+    if let Some(same) = kept.iter().find(|t| ***t == table) {
+        return same.clone();
+    }
+    // A few profiles' (cameras with their own).
+    if kept.len() >= 8 {
+        kept.remove(0);
+    }
+    let t = Arc::new(table);
+    kept.push(t.clone());
+    t
+}
+
 pub fn post(p: &PostProfile) -> Post {
     let mut out = Post {
         tonemapper: Tonemapper::None,
@@ -801,6 +876,11 @@ pub fn post(p: &PostProfile) -> Post {
         out.auto_min = e.min_ev;
         out.auto_max = e.max_ev.max(e.min_ev);
         out.adaptation_speed = e.adaptation_speed.max(0.0);
+    }
+    let l = &p.local_exposure;
+    if l.enabled {
+        out.local_exposure = l.strength.clamp(0.0, 1.0);
+        out.local_exposure_limit = l.limit.clamp(0.5, 4.0);
     }
     let b = &p.bloom;
     if b.enabled {
@@ -839,7 +919,7 @@ pub fn post(p: &PostProfile) -> Post {
             gamma: g.gamma.max(Vec3::splat(0.01)),
             gain: g.gain.max(Vec3::ZERO),
             hue_shift: g.hue_shift,
-            curves: curved.then(|| std::sync::Arc::new(g.curve_table())),
+            curves: curved.then(|| same_curves(g.curve_table())),
             samples: ColorGradingEffect::CURVE_SAMPLES,
         });
     }
@@ -859,6 +939,7 @@ pub fn post(p: &PostProfile) -> Post {
         out.ao_intensity = ao.intensity.max(0.0);
         out.ao_radius = ao.radius.max(0.01);
         out.ao_denoise = ao.denoise;
+        out.ao_half = ao.resolution == umbara_scene::components::AoResolution::Half;
     }
     let steps = |q: QualityLevel| match q {
         QualityLevel::Low => 16,
@@ -880,6 +961,7 @@ pub fn post(p: &PostProfile) -> Post {
         out.ssgi = Some(umbara_render::Ssgi {
             intensity: g.intensity.clamp(0.0, 4.0) * g.diffuse_reflectance.clamp(0.0, 1.0),
             divisor: match g.resolution {
+                GiResolution::Full => 1,
                 GiResolution::Half => 2,
                 GiResolution::Third => 3,
                 GiResolution::Quarter => 4,
@@ -900,6 +982,7 @@ pub fn post(p: &PostProfile) -> Post {
                 g.ambient_removal.clamp(0.0, 1.0),
                 g.ambient_reflectance.clamp(0.0, 1.0),
             )),
+            keep_shadows: g.keep_shadows.clamp(0.0, 1.0),
             debug: g.debug,
         });
     }
@@ -996,7 +1079,11 @@ fn probes_in(
                         .get::<umbara_scene::components::ProbeRenders>(e)
                         .map_or(0, |r| r.0),
                 };
-                (None, Some(n), format!("realtime:{}", e.to_bits()))
+                (
+                    None,
+                    Some(n),
+                    format!("realtime:{}", entity_key(e, state.epoch)),
+                )
             }
             ProbeMode::Baked => {
                 let guid = &p.baked.0;
@@ -1103,7 +1190,7 @@ fn objects(
         )
     };
     // The same for every renderer this frame.
-    let generation = cache.generation();
+    let generation = cache.file_generation();
     // Splines with a mesh (most scenes have none: then no renderer asks).
     let splines = scene
         .world()
@@ -1152,8 +1239,9 @@ fn objects(
             if state.batches.members.contains_key(&e) {
                 continue;
             }
-            // Marked since the batches were made: made again next frame.
-            if !state.batches.left_out.contains(&e) && scene.statics(e).batching {
+            // Marked since the batches were made: made again next frame (if a mesh renderer
+            // of its own: 3D texts and terrains aren't batched).
+            if own.is_some() && !state.batches.left_out.contains(&e) && scene.statics(e).batching {
                 state.batches.made = false;
             }
         }
@@ -1163,6 +1251,7 @@ fn objects(
         // its material (the shaders' globals, its own).
         if let Some(r) = state.renderers.get_mut(&e)
             && r.generation == generation
+            && r.generated.holds()
             && r.globals == globals
             && r.renderer == *mr
             && match (
@@ -1186,7 +1275,9 @@ fn objects(
             });
             continue;
         }
+        let watch = cache.watch_generated();
         let Some(mut mesh) = cache.mesh(src, &mr.mesh.0) else {
+            cache.watched(watch);
             continue;
         };
         // Mixed by blend shapes, it changes without the renderer changing.
@@ -1203,10 +1294,14 @@ fn objects(
                 .get(&e)
                 .is_some_and(|(base, w, _)| Arc::ptr_eq(base, &mesh) && *w == b.weights);
             if !fresh {
+                // The last mix's mesh refilled (copied only if it's still drawn elsewhere).
+                state.morph_joints.remove(&e);
                 let mut out = state
                     .morphed
                     .remove(&e)
-                    .map_or_else(MeshData::default, |(_, _, m)| (*m).clone());
+                    .map_or_else(MeshData::default, |(_, _, m)| {
+                        Arc::try_unwrap(m).unwrap_or_else(|m| (*m).clone())
+                    });
                 mesh.morph_into(&b.weights, &mut out);
                 state
                     .morphed
@@ -1239,6 +1334,7 @@ fn objects(
         } else {
             resolved_material(src, cache, state, &mr.material.0, &mr.texture.0)
         };
+        let generated = GeneratedRead::of(cache.watched(watch));
         let item = DrawItem {
             mesh_key: mesh_key.map_or_else(|| mr.mesh.0.as_str().into(), Into::into),
             mesh,
@@ -1261,7 +1357,8 @@ fn objects(
                 e,
                 Resolved {
                     renderer: (*mr).clone(),
-                    generation: cache.generation(),
+                    generation: cache.file_generation(),
+                    generated,
                     globals,
                     overrides,
                     item: item.clone(),
@@ -1294,6 +1391,7 @@ fn objects(
         .bone_paths
         .retain(|e, _| state.last_bones.contains_key(e));
     state.morphed.retain(|e, _| morphed.contains(e));
+    state.morph_joints.retain(|e, _| morphed.contains(e));
     light_from_probes(scene, pass, &state.gi, &mut out);
     apply_lightmaps(scene, state, &mut out);
     out
@@ -1307,7 +1405,7 @@ pub fn gi_requests(scene: &Scene, pass: &WorldPass) -> Vec<umbara_render::GiProb
         .into_iter()
         .filter_map(|e| {
             let g = scene
-                .get::<LightProbeGroup>(e)
+                .get_ref::<LightProbeGroup>(e)
                 .filter(|g| g.enabled && g.mode == LightProbeMode::Realtime)?;
             let m = pass.matrix(e);
             let n = g.grid().iter().product::<u32>() as usize;
@@ -1366,11 +1464,12 @@ fn light_from_probes(
     objects: &mut [Object],
 ) {
     use umbara_scene::components::{LightProbeGroup, LightProbeMode};
-    let groups: Vec<(Mat4, LightProbeGroup, Option<&Vec<f32>>)> = scene
+    // Borrowed, not copied (a group's baked light can be a megabyte), and only enabled ones.
+    let groups: Vec<(Mat4, _, Option<&Vec<f32>>)> = scene
         .pass_with::<LightProbeGroup>(pass)
         .into_iter()
         .filter_map(|e| {
-            let g = scene.get::<LightProbeGroup>(e)?;
+            let g = scene.get_ref::<LightProbeGroup>(e).filter(|g| g.enabled)?;
             let data = match g.mode {
                 LightProbeMode::Baked => None,
                 LightProbeMode::Realtime => Some(traced.get(&e.to_bits().get())?),
@@ -1536,7 +1635,8 @@ fn batches_hold(
     hidden: &dyn Fn(Entity) -> bool,
 ) -> bool {
     let b = &state.batches;
-    b.generation == cache.generation()
+    b.generation == cache.file_generation()
+        && b.generated.holds()
         && b.globals == state.globals.1
         && b.members.iter().all(|(&e, (renderer, model))| {
             pass.active(e)
@@ -1565,6 +1665,7 @@ fn make_batches(
     type Key = (usize, u8, [bool; 3], [u32; 4], [i32; 2]);
     /// A batch's material and its entities' meshes.
     type Parts = (Arc<Material>, Vec<(Entity, Arc<MeshData>)>);
+    let watch = cache.watch_generated();
     // LOD groups choose what's drawn object by object: theirs are left alone.
     let in_lods: EntitySet = scene
         .world()
@@ -1669,11 +1770,13 @@ fn make_batches(
             parts.iter().map(|(e, _)| *e).collect(),
         ));
     }
+    let generated = GeneratedRead::of(cache.watched(watch));
     let b = &mut state.batches;
     b.members = members;
     b.left_out = left_out;
     b.batches = batches;
-    b.generation = cache.generation();
+    b.generation = cache.file_generation();
+    b.generated = generated;
     b.globals = state.globals.1;
     b.made = true;
 }
@@ -1976,20 +2079,37 @@ pub fn decal_draws(
 }
 
 /// `draws` as they were `back` seconds ago: run that much less, with as many fewer births as
-/// an even rate would have had, and none of the scripts' emissions (those are now).
+/// an even rate would have had, but the scripts' emissions born when they were made (all of
+/// those made by then, none made later). The emissions stay: their particles, born as the
+/// replay reaches them, take their colour, place and speed.
 pub fn rewind_particles(draws: &mut [umbara_render::ParticleDraw], back: f64) {
     if back <= 0.0 {
         return;
     }
     for d in draws {
         let then = (d.time - back).max(0.0);
-        d.born = if d.time > 0.0 {
+        let even = if d.time > 0.0 {
             (d.born as f64 * then / d.time).floor() as u64
         } else {
             0
         };
+        let made = |m: &&umbara_render::ParticleEmission| m.time <= then && then > 0.0;
+        let least = d
+            .emissions
+            .iter()
+            .filter(made)
+            .map(|m| m.first + u64::from(m.count))
+            .max()
+            .unwrap_or(0);
+        let most = d
+            .emissions
+            .iter()
+            .filter(|m| !made(m))
+            .map(|m| m.first)
+            .min()
+            .unwrap_or(d.born);
+        d.born = even.min(most).max(least).min(d.born);
         d.time = then;
-        d.emissions.clear();
     }
 }
 
@@ -2018,11 +2138,19 @@ pub fn particles_replay(scene: &Scene, limit: f64) -> f64 {
 /// The particle systems a view simulates and draws (on the GPU): each enabled system on an
 /// active entity `shown`, its emitter's count of births and run time, and how its particles
 /// move and look.
+/// What the renderer keeps entity `e`'s state by, in the scene of `epoch` (see
+/// [`FrameState::reset`]).
+fn entity_key(e: Entity, epoch: u64) -> u64 {
+    e.to_bits().get() ^ epoch.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+
+/// The particle systems' draws (`epoch`: the scene's, which their state is kept by).
 pub fn particle_draws(
     scene: &Scene,
     pass: &WorldPass,
     src: &dyn AssetSource,
     cache: &mut AssetCache,
+    epoch: u64,
     shown: &dyn Fn(Entity) -> bool,
 ) -> Vec<umbara_render::ParticleDraw> {
     use umbara_render::{ParticleDraw, ParticleLook, ParticleSheet, ParticleSubEmitter};
@@ -2077,7 +2205,7 @@ pub fn particle_draws(
             .then(|| umbara_scene::particles::sub_emitter_of(scene, e))
             .flatten()
             .map(|c| ParticleSubEmitter {
-                target: c.to_bits().get(),
+                target: entity_key(c, epoch),
                 count: s.sub_emitter.count,
                 on_collision: s.sub_emitter.on == SubEmitOn::Collision,
             });
@@ -2086,6 +2214,7 @@ pub fn particle_draws(
                 .emissions
                 .iter()
                 .map(|m| umbara_render::ParticleEmission {
+                    time: m.time,
                     first: m.first,
                     count: m.count,
                     position: m.params.position,
@@ -2095,7 +2224,7 @@ pub fn particle_draws(
                     lifetime: m.params.lifetime,
                 })
                 .collect(),
-            id: e.to_bits().get(),
+            id: entity_key(e, epoch),
             world,
             max: s.max_particles.max(1),
             born: st.born,
@@ -2229,20 +2358,24 @@ fn resolved_material(
     r: &str,
     texture: &str,
 ) -> Arc<Material> {
-    if state.resolved_generation != cache.generation() {
+    if state.resolved_generation != cache.file_generation() {
         state.resolved.clear();
-        state.resolved_generation = cache.generation();
+        state.resolved_generation = cache.file_generation();
     }
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (r, texture).hash(&mut h);
     let key = h.finish();
-    if let Some((_, _, m)) = state
-        .resolved
-        .get(&key)
-        .and_then(|l| l.iter().find(|(a, b, _)| a == r && b == texture))
-    {
-        return m.clone();
+    if let Some(list) = state.resolved.get_mut(&key) {
+        // Made from generated assets changed since: resolved again.
+        list.retain(|(a, b, _, read)| !(a == r && b == texture) || read.holds());
+        if let Some((_, _, m, read)) = list.iter().find(|(a, b, _, _)| a == r && b == texture) {
+            for name in &read.0 {
+                cache.read_generated(name);
+            }
+            return m.clone();
+        }
     }
+    let watch = cache.watch_generated();
     let mut data = cache
         .material(src, r)
         .map(|m| (*m).clone())
@@ -2259,16 +2392,18 @@ fn resolved_material(
     {
         m = error_material();
     }
+    let read = GeneratedRead::of(cache.watched(watch));
     // Resolving it read assets: what was resolved before may have changed.
-    if state.resolved_generation != cache.generation() {
+    if state.resolved_generation != cache.file_generation() {
         state.resolved.clear();
-        state.resolved_generation = cache.generation();
+        state.resolved_generation = cache.file_generation();
     }
-    state
-        .resolved
-        .entry(key)
-        .or_default()
-        .push((r.to_owned(), texture.to_owned(), m.clone()));
+    state.resolved.entry(key).or_default().push((
+        r.to_owned(),
+        texture.to_owned(),
+        m.clone(),
+        read,
+    ));
     m
 }
 
@@ -2339,15 +2474,30 @@ fn skinning(
         .filter(|p| p.len() == bones.len())
         .cloned()
         .unwrap_or_else(|| bones.clone());
-    if state.joint_bounds.len() > 1024 {
-        state.joint_bounds.clear();
-    }
-    let joints = state
-        .joint_bounds
-        .entry(Arc::as_ptr(mesh) as usize)
-        .or_insert_with(|| (mesh.clone(), Arc::new(mesh.joint_bounds())))
-        .1
-        .clone();
+    let mixed = state
+        .morphed
+        .get(&e)
+        .is_some_and(|(_, _, m)| Arc::ptr_eq(m, mesh));
+    let joints = if mixed {
+        match state.morph_joints.get(&e) {
+            Some((m, j)) if Arc::ptr_eq(m, mesh) => j.clone(),
+            _ => {
+                let j = Arc::new(mesh.joint_bounds());
+                state.morph_joints.insert(e, (mesh.clone(), j.clone()));
+                j
+            }
+        }
+    } else {
+        if state.joint_bounds.len() > 1024 {
+            state.joint_bounds.clear();
+        }
+        state
+            .joint_bounds
+            .entry(Arc::as_ptr(mesh) as usize)
+            .or_insert_with(|| (mesh.clone(), Arc::new(mesh.joint_bounds())))
+            .1
+            .clone()
+    };
     let (min, max) = mesh.posed_bounds(&joints, &bones);
     Some(Arc::new(Skinning {
         bones,
@@ -2735,6 +2885,8 @@ pub fn cameras(
             &mut q,
         );
         q.anti_aliasing = anti_aliasing(cam.anti_aliasing);
+        q.taa_history = cam.taa_history.clamp(0.5, 0.97);
+        q.taa_clip = cam.taa_clip.clamp(0.5, 2.0);
         q.msaa = cam.msaa.samples();
         view.quality = q;
         view.dt = input.dt;
@@ -2803,7 +2955,7 @@ pub fn cameras(
             cam.culling_mask & (1u32 << (scene.layer(p) & 31)) != 0
         });
         // Particles this camera sees (by their layer).
-        view.particles = particle_draws(scene, &pass, src, cache, &|p| {
+        view.particles = particle_draws(scene, &pass, src, cache, state.epoch, &|p| {
             cam.culling_mask & (1u32 << (scene.layer(p) & 31)) != 0
         });
         rewind_particles(&mut view.particles, state.particles_back);
@@ -2849,21 +3001,37 @@ pub fn free_view_items(
     let objects = objects(scene, pass, src, cache, state, hidden);
     let lods = lod_shapes(scene, pass, &objects, state);
     let mut lod = lod_hidden(&lods, &state.lod_levels, objects.len(), eye, fov, ortho);
-    // Previewing occlusion culling: what a camera here wouldn't see is left out (shadows too).
+    // Previewing occlusion culling: what a camera here (or the camera picked) wouldn't see is
+    // left out (shadows too); a camera picked also leaves out what's outside its frustum.
     if state.occlusion_preview {
         read_occlusion(scene, src, state);
-        if let Some(o) = &state.occlusion
-            && let Some(set) = o.data.as_ref().and_then(|d| d.seen_from(eye))
-        {
-            for (o2, hide) in objects.iter().zip(lod.iter_mut()) {
-                if o.bits
+        let (from, frustum) = match state.occlusion_camera {
+            Some((at, vp)) => (at, Some(view_planes(vp))),
+            None => (eye, None),
+        };
+        let mut culled = 0;
+        let set = state.occlusion.as_ref().and_then(|o| {
+            o.data
+                .as_ref()
+                .and_then(|d| d.seen_from(from))
+                .map(|s| (o, s))
+        });
+        for (o2, hide) in objects.iter().zip(lod.iter_mut()) {
+            if *hide {
+                continue;
+            }
+            let occluded = set.is_some_and(|(o, set)| {
+                o.bits
                     .get(&o2.entity)
                     .is_some_and(|&b| !umbara_assets::occlusion::seen(set, b as usize))
-                {
-                    *hide = true;
-                }
+            });
+            let outside = frustum.as_ref().is_some_and(|p| !item_in_view(p, &o2.item));
+            if occluded || outside {
+                *hide = true;
+                culled += 1;
             }
         }
+        state.occlusion_culled = culled;
     }
     // Kept, not made again: thousands of entries a frame, without growing a new map.
     state.prev.clear();
@@ -2877,6 +3045,63 @@ pub fn free_view_items(
         .map(|(o, _)| o.item)
         .collect();
     items
+}
+
+/// What a frame's cameras draw: the objects in their views (each camera's frustum: what's
+/// outside it the renderer leaves out) and their triangles, and the objects drawn only for
+/// their shadows (occlusion culling hid them, but their shadows may show).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ViewStats {
+    pub draws: usize,
+    pub triangles: usize,
+    pub shadow_draws: usize,
+}
+
+/// [`ViewStats`] of the cameras a frame gathered ([`cameras`]).
+pub fn view_stats<'a>(cams: impl IntoIterator<Item = &'a CameraDraw>) -> ViewStats {
+    let mut st = ViewStats::default();
+    for c in cams {
+        let planes = view_planes(c.view.proj * c.view.view);
+        for item in &c.items {
+            if item.shadow_only {
+                st.shadow_draws += 1;
+            } else if item_in_view(&planes, item) {
+                st.draws += 1;
+                st.triangles += item.mesh.indices.len() / 3;
+            }
+        }
+    }
+    st
+}
+
+/// The six planes of a view's frustum (inside: dot >= 0), its depth from 0 to 1.
+pub(crate) fn view_planes(vp: Mat4) -> [glam::Vec4; 6] {
+    let r = [vp.row(0), vp.row(1), vp.row(2), vp.row(3)];
+    [
+        r[3] + r[0],
+        r[3] - r[0],
+        r[3] + r[1],
+        r[3] - r[1],
+        r[2],
+        r[3] - r[2],
+    ]
+    .map(|p| p / p.truncate().length().max(1e-6))
+}
+
+/// Whether a draw item's bounding sphere is at least partly inside the planes.
+pub(crate) fn item_in_view(planes: &[glam::Vec4; 6], item: &DrawItem) -> bool {
+    let (lo, hi) = item.bounds();
+    let centre = item.model.transform_point3((lo + hi) * 0.5);
+    let (scale, _, _) = item.model.to_scale_rotation_translation();
+    let radius = (hi - lo).length() * 0.5 * scale.abs().max_element();
+    sphere_in_view(planes, centre, radius)
+}
+
+/// Whether a sphere is at least partly inside the planes.
+fn sphere_in_view(planes: &[glam::Vec4; 6], centre: Vec3, radius: f32) -> bool {
+    planes
+        .iter()
+        .all(|p| p.truncate().dot(centre) + p.w >= -radius)
 }
 
 /// What shows when no camera draws: black.
@@ -3010,6 +3235,33 @@ mod tests {
         fn load_text(&self, _: &str) -> Result<String, String> {
             Ok(self.0.borrow().clone())
         }
+    }
+
+    /// A camera's frustum (what the occlusion preview leaves out beyond, a camera picked):
+    /// what's in front of it in, what's behind, aside or past its far plane out.
+    #[test]
+    fn a_cameras_frustum_holds_what_it_draws() {
+        // A camera 2 m up looking along -Z (its default), 60° and 0.3 to 100 m.
+        let cam = umbara_scene::components::Camera {
+            field_of_view: 60.0,
+            near: 0.3,
+            far: 100.0,
+            ..Default::default()
+        };
+        let world = Mat4::from_translation(Vec3::new(0.0, 2.0, 0.0));
+        let Some(cv) =
+            umbara_scene::camera::CameraView::new(&cam, world, [16.0, 9.0], [0.0, 0.0, 1.0, 1.0])
+        else {
+            unreachable!("a camera view")
+        };
+        let planes = view_planes(cv.proj * cv.view);
+        // In front: seen; behind, far to the side, past its far plane: not.
+        assert!(sphere_in_view(&planes, Vec3::new(0.0, 2.0, -10.0), 1.0));
+        assert!(!sphere_in_view(&planes, Vec3::new(0.0, 2.0, 10.0), 1.0));
+        assert!(!sphere_in_view(&planes, Vec3::new(60.0, 2.0, -10.0), 1.0));
+        assert!(!sphere_in_view(&planes, Vec3::new(0.0, 2.0, -130.0), 1.0));
+        // Big enough to reach into it from the side: seen.
+        assert!(sphere_in_view(&planes, Vec3::new(20.0, 2.0, -10.0), 15.0));
     }
 
     /// The project's shadow settings as the renderer takes them: each light's filter (its own,
@@ -3316,6 +3568,45 @@ mod tests {
         assert_eq!((start.born, start.time), (0, 0.0), "not before it started");
     }
 
+    /// A capture's replay keeps what scripts emitted (a confetti burst's colours): their
+    /// particles are born when they were emitted, not by the even rate, with what was asked.
+    #[test]
+    fn captures_replay_scripts_emissions_when_they_were_made() {
+        use umbara_scene::particles::{self, EmitParams, ParticleSystem};
+        let mut scene = Scene::default_3d("t");
+        let e = scene.spawn("Confetti", None);
+        scene.insert(
+            e,
+            ParticleSystem {
+                rate: 0.0,
+                lifetime_min: 3.0,
+                lifetime_max: 3.0,
+                ..Default::default()
+            },
+        );
+        let red = EmitParams {
+            color: Some((umbara_scene::components::Color::rgb(1.0, 0.0, 0.0), 1.0)),
+            ..Default::default()
+        };
+        for i in 0..120 {
+            if i == 60 {
+                particles::emit_with(&mut scene, e, 40, red);
+            }
+            particles::step_all(&mut scene, 1.0 / 60.0, Vec3::ZERO);
+        }
+        let mut state = FrameState::default();
+        let now = frame(&scene, &mut state)[0].view.particles[0].clone();
+        assert_eq!(now.born, 40);
+        state.set_particles_back(1.5);
+        let before = frame(&scene, &mut state)[0].view.particles[0].clone();
+        assert_eq!(before.born, 0, "not yet emitted half a second in");
+        assert_eq!(before.emissions.len(), 1, "but kept for when it is");
+        state.set_particles_back(0.5);
+        let after = frame(&scene, &mut state)[0].view.particles[0].clone();
+        assert_eq!(after.born, 40, "all of it, though the even rate says 30");
+        assert_eq!(after.emissions[0].color, Some([1.0, 0.0, 0.0, 1.0]));
+    }
+
     #[test]
     fn particle_systems_go_to_the_gpu() {
         use umbara_scene::particles::{self, ParticleBlend, ParticleSystem};
@@ -3548,6 +3839,280 @@ mod tests {
         let (key, mesh) = drawn(&scene, &mut state);
         assert_eq!(&*key, "face#m0");
         assert_eq!(mesh.positions[2], [0.0, 1.0, 0.0]);
+    }
+
+    /// A 3D text is made once, again only when it changes (compared as it is).
+    #[test]
+    fn texts_3d_are_made_again_only_when_they_change() {
+        use umbara_scene::components::Text3D;
+        let mut scene = Scene::new("t");
+        let e = scene.spawn("Score", None);
+        scene.insert(
+            e,
+            Text3D {
+                text: "1".into(),
+                ..Text3D::default()
+            },
+        );
+        let Some(key) = crate::text3d::renderer(&scene, e).map(|r| r.mesh.0) else {
+            unreachable!("a text draws")
+        };
+        let mut cache = AssetCache::default();
+        let mut texts = crate::text3d::Texts3D::default();
+        texts.update(&scene, &NoAssets, &mut cache);
+        let first = umbara_assets::generated::mesh(&key);
+        texts.update(&scene, &NoAssets, &mut cache);
+        let again = umbara_assets::generated::mesh(&key);
+        assert!(
+            first
+                .as_ref()
+                .zip(again.as_ref())
+                .is_some_and(|(a, b)| Arc::ptr_eq(a, b)),
+            "unchanged: not made again"
+        );
+        scene.insert(
+            e,
+            Text3D {
+                text: "123".into(),
+                ..Text3D::default()
+            },
+        );
+        texts.update(&scene, &NoAssets, &mut cache);
+        let changed = umbara_assets::generated::mesh(&key);
+        assert!(
+            changed
+                .zip(first)
+                .is_some_and(|(c, f)| c.positions.len() > f.positions.len()),
+            "its new text"
+        );
+    }
+
+    /// A skinned mesh whose blend shapes change every frame keeps one mix (and its joints'
+    /// boxes) at a time, not one per frame, and its bounds follow the mix.
+    #[test]
+    fn skinned_blend_shapes_keep_one_mix() {
+        struct Face;
+        impl AssetSource for Face {
+            fn load_model(&self, _: &str) -> Result<umbara_assets::ModelData, String> {
+                let base = MeshData::new(
+                    vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+                    None,
+                    None,
+                    vec![0, 1, 2],
+                )
+                .with_skin(Some(vec![[0; 4]; 3]), Some(vec![[1.0, 0.0, 0.0, 0.0]; 3]))
+                .with_morphs(
+                    vec![umbara_assets::mesh::MorphTarget {
+                        name: "Up".into(),
+                        positions: vec![[0.0; 3], [0.0; 3], [0.0, 2.0, 0.0]],
+                        normals: Vec::new(),
+                    }],
+                    Vec::new(),
+                );
+                Ok(umbara_assets::ModelData {
+                    meshes: vec![umbara_assets::ModelMesh {
+                        name: "Face".into(),
+                        data: Arc::new(base),
+                        color: [1.0; 4],
+                        texture: None,
+                        material: Default::default(),
+                    }],
+                    skins: vec![umbara_assets::import::ModelSkin {
+                        name: "Skin".into(),
+                        joints: vec![0],
+                        inverse_bind: vec![Mat4::IDENTITY],
+                    }],
+                    ..Default::default()
+                })
+            }
+            fn load_image(&self, g: &str) -> Result<ImageData, String> {
+                Err(g.to_owned())
+            }
+            fn load_material(&self, g: &str) -> Result<MaterialData, String> {
+                Err(g.to_owned())
+            }
+            fn texture_import(&self, _: &str) -> umbara_assets::TextureImport {
+                Default::default()
+            }
+            fn load_render_texture(
+                &self,
+                g: &str,
+            ) -> Result<umbara_assets::RenderTextureData, String> {
+                Err(g.to_owned())
+            }
+            fn load_probe(&self, g: &str) -> Result<Vec<u8>, String> {
+                Err(g.to_owned())
+            }
+            fn load_text(&self, g: &str) -> Result<String, String> {
+                Err(g.to_owned())
+            }
+        }
+        let mut scene = Scene::default_3d("t");
+        let face = scene.spawn("Face", None);
+        scene.spawn("Bone", Some(face));
+        scene.insert(face, MeshRenderer::with_mesh("face#m0"));
+        scene.insert(
+            face,
+            umbara_scene::components::Skin {
+                skin: umbara_scene::components::SkinRef::new("face#s0"),
+                bones: vec!["Bone".into()],
+                ..Default::default()
+            },
+        );
+        let mut cache = AssetCache::default();
+        let mut state = FrameState::default();
+        for i in 1..=40 {
+            let w = i as f32 / 40.0;
+            scene.insert(
+                face,
+                umbara_scene::components::BlendShapes { weights: vec![w] },
+            );
+            let cams = cameras(
+                &scene,
+                &Face,
+                &mut cache,
+                &mut state,
+                &GraphicsSettings::default(),
+                FrameInput {
+                    size: [64, 64],
+                    dt: 0.1,
+                },
+                &|_| false,
+            );
+            let skin = cams
+                .iter()
+                .flat_map(|c| &c.items)
+                .find(|i| i.id == entity_id(face))
+                .and_then(|i| i.skin.clone());
+            let Some(skin) = skin else {
+                unreachable!("the face is drawn skinned")
+            };
+            assert!(
+                (skin.max.y - (1.0 + 2.0 * w)).abs() < 1e-4,
+                "its bounds follow the mix: {} at {w}",
+                skin.max.y
+            );
+        }
+        assert!(
+            state.joint_bounds.len() <= 1,
+            "{}",
+            state.joint_bounds.len()
+        );
+        assert_eq!(state.morph_joints.len(), 1);
+        assert_eq!(state.morphed.len(), 1);
+    }
+
+    /// Static batches and resolved renderers hold while generated assets they never read
+    /// change (a 3D text's, a script's), and a static 3D text doesn't make them again each
+    /// frame; what does read a generated mesh is made again when it changes.
+    #[test]
+    fn unrelated_generated_assets_leave_batches_and_renderers_be() {
+        use umbara_assets::generated;
+        use umbara_scene::components::{StaticFlags, Text3D};
+        let mut scene = Scene::default_3d("t");
+        let Some(cube) = scene.find("Cube") else {
+            unreachable!("the default scene has a cube")
+        };
+        let other = scene.spawn("Other", None);
+        scene.insert(other, MeshRenderer::with_mesh("builtin:cube"));
+        let mut t = scene.transform(other);
+        t.position.x = 2.0;
+        scene.set_transform(other, t);
+        let all = StaticFlags {
+            batching: true,
+            ..StaticFlags::default()
+        };
+        scene.set_statics(cube, all);
+        scene.set_statics(other, all);
+        // A static 3D text: not batched, drawn alone.
+        let text = scene.spawn("Text", None);
+        scene.insert(
+            text,
+            Text3D {
+                text: "12".into(),
+                ..Text3D::default()
+            },
+        );
+        scene.set_statics(text, all);
+        // Drawn with a generated mesh, not static.
+        let made = generated::new_name("mesh");
+        let tri = |y: f32| {
+            MeshData::new(
+                vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, y, 0.0]],
+                None,
+                None,
+                vec![0, 1, 2],
+            )
+        };
+        generated::set_mesh(&made, tri(1.0));
+        let custom = scene.spawn("Made", None);
+        scene.insert(custom, MeshRenderer::with_mesh(&made));
+        let src = NoAssets;
+        let mut cache = AssetCache::default();
+        let mut state = FrameState::default();
+        state.set_static_batching(true);
+        let mut draw = |scene: &Scene, state: &mut FrameState| {
+            let cams = cameras(
+                scene,
+                &src,
+                &mut cache,
+                state,
+                &GraphicsSettings::default(),
+                FrameInput {
+                    size: [64, 64],
+                    dt: 0.1,
+                },
+                &|_| false,
+            );
+            cams.into_iter().flat_map(|c| c.items).collect::<Vec<_>>()
+        };
+        let batch = |items: &[DrawItem]| {
+            items
+                .iter()
+                .find(|i| i.mesh_key.starts_with("static-batch:"))
+                .map(|i| i.mesh_key.clone())
+        };
+        let of =
+            |items: &[DrawItem], e: Entity| items.iter().find(|i| i.id == entity_id(e)).cloned();
+        draw(&scene, &mut state);
+        let items = draw(&scene, &mut state);
+        let first = batch(&items);
+        assert!(first.is_some(), "the two cubes batched");
+        let Some(made_item) = of(&items, custom) else {
+            unreachable!("the generated mesh is drawn")
+        };
+        assert_eq!(made_item.mesh.positions[2][1], 1.0);
+        let made_material = made_item.material.clone();
+        // Steady, with a static 3D text: the same batch.
+        let items = draw(&scene, &mut state);
+        assert_eq!(
+            batch(&items),
+            first,
+            "a static 3D text doesn't make them again"
+        );
+        // Generated assets they never read change (the text, a script's mesh).
+        let mut t = scene.get::<Text3D>(text).unwrap_or_default();
+        t.text = "13".into();
+        scene.insert(text, t);
+        generated::set_mesh(&generated::new_name("mesh"), tri(3.0));
+        let items = draw(&scene, &mut state);
+        assert_eq!(batch(&items), first, "the batch holds");
+        let Some(again) = of(&items, custom) else {
+            unreachable!("still drawn")
+        };
+        assert!(
+            Arc::ptr_eq(&again.material, &made_material),
+            "its renderer holds"
+        );
+        // Its own generated mesh changes: drawn as it is now.
+        generated::set_mesh(&made, tri(2.0));
+        let items = draw(&scene, &mut state);
+        assert_eq!(batch(&items), first);
+        let Some(changed) = of(&items, custom) else {
+            unreachable!("still drawn")
+        };
+        assert_eq!(changed.mesh.positions[2][1], 2.0);
+        generated::remove(&made);
     }
 
     /// Static batching: entities marked for it are drawn merged, one batch per material and
@@ -4312,6 +4877,49 @@ fn surface(in: SurfaceInput) -> Surface {
         );
     }
 
+    /// After a scene change the next scene's entities, which take the last one's numbers,
+    /// aren't taken for them: a realtime probe captures anew, its particles start anew.
+    #[test]
+    fn a_new_scene_keeps_nothing_of_the_last_ones_entities() {
+        use umbara_scene::components::{ProbeMode, ProbeRefresh, ReflectionProbe};
+        let mut scene = Scene::new("t");
+        let e = scene.spawn("Probe", None);
+        scene.insert(
+            e,
+            ReflectionProbe {
+                mode: ProbeMode::Realtime,
+                refresh: ProbeRefresh::OnStart,
+                ..Default::default()
+            },
+        );
+        scene.insert(e, umbara_scene::particles::ParticleSystem::default());
+        umbara_scene::particles::step_all(&mut scene, 0.1, Vec3::ZERO);
+        let src = NoAssets;
+        let mut cache = AssetCache::default();
+        let mut state = FrameState::default();
+        let mut keys = |state: &mut FrameState| {
+            let probe = probes(&scene, &src, &mut cache, state)
+                .first()
+                .map(|p| p.key.clone());
+            let pass = scene.world_pass();
+            let particles: Vec<u64> =
+                particle_draws(&scene, &pass, &src, &mut cache, state.epoch, &|_| true)
+                    .iter()
+                    .map(|d| d.id)
+                    .collect();
+            (probe, particles)
+        };
+        let before = keys(&mut state);
+        assert_eq!(keys(&mut state), before, "the same while the scene is");
+        state.gi.insert(1, vec![1.0]);
+        state.reset();
+        let after = keys(&mut state);
+        assert!(before.0.is_some() && !before.1.is_empty());
+        assert_ne!(after.0, before.0, "captured anew");
+        assert_ne!(after.1, before.1, "particles anew");
+        assert!(state.gi.is_empty());
+    }
+
     /// Realtime probes go to the renderer to capture: once, every frame, or when scripts ask;
     /// a baked one that isn't baked goes nowhere.
     #[test]
@@ -4604,10 +5212,23 @@ fn surface(in: SurfaceInput) -> Surface {
         );
         p.color_grading.master_curve = umbara_scene::curves::Curve::linear(0.2, 1.0);
         let g = post(&p).grading;
+        let curves = g.and_then(|g| g.curves);
         assert!(
-            g.and_then(|g| g.curves)
+            curves
+                .as_ref()
                 .is_some_and(|c| (c[0][0] - 0.2).abs() < 1e-6)
         );
+        // The same next frame (not uploaded again); bent otherwise, others.
+        let again = post(&p).grading.and_then(|g| g.curves);
+        assert!(
+            curves
+                .as_ref()
+                .zip(again.as_ref())
+                .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
+        );
+        p.color_grading.master_curve = umbara_scene::curves::Curve::linear(0.3, 1.0);
+        let other = post(&p).grading.and_then(|g| g.curves);
+        assert!(other.is_some_and(|c| (c[0][0] - 0.3).abs() < 1e-6));
         p.reflections.enabled = true;
         p.reflections.quality = QualityLevel::High;
         p.depth_of_field = DepthOfFieldEffect {
@@ -4620,6 +5241,29 @@ fn surface(in: SurfaceInput) -> Surface {
         let out = post(&p);
         assert_eq!((out.ssr_steps, out.dof_samples), (64, 16));
         assert!(out.dof_physical && out.dof_radius == 20.0);
+    }
+
+    /// Ambient occlusion and GI at the resolution the profile picks: AO full unless asked,
+    /// GI traced at half unless asked, every pixel at Full.
+    #[test]
+    fn ao_and_gi_take_their_resolution() {
+        use umbara_scene::components::{AoResolution, GiResolution};
+        let mut p = PostProfile::default();
+        p.ambient_occlusion.enabled = true;
+        p.global_illumination.enabled = true;
+        let out = post(&p);
+        assert!(!out.ao_half);
+        assert_eq!(out.ssgi.map(|g| g.divisor), Some(2));
+        p.ambient_occlusion.resolution = AoResolution::Half;
+        p.global_illumination.resolution = GiResolution::Full;
+        let out = post(&p);
+        assert!(out.ao_half);
+        assert_eq!(out.ssgi.map(|g| g.divisor), Some(1));
+        let Ok(read) = PostProfile::from_ron(&p.to_ron()) else {
+            unreachable!("reads")
+        };
+        assert_eq!(read.ambient_occlusion.resolution, AoResolution::Half);
+        assert_eq!(read.global_illumination.resolution, GiResolution::Full);
     }
 
     /// A profile without an effect's section doesn't have that effect (tonemapping, bloom
@@ -4713,6 +5357,16 @@ fn surface(in: SurfaceInput) -> Surface {
         // A camera's own anti-aliasing, and without post-processing none of the rest (but
         // still its anti-aliasing).
         let mut c = scene.get::<Camera>(cam).unwrap_or_default();
+        c.anti_aliasing = settings::AntiAliasing::Taa;
+        c.taa_history = 0.8;
+        c.taa_clip = 9.0;
+        scene.insert(cam, c);
+        let q = look(&scene).1;
+        assert_eq!(
+            (q.anti_aliasing, q.taa_history, q.taa_clip),
+            (AntiAliasing::Taa, 0.8, 2.0),
+            "its TAA's settings, within their range"
+        );
         c.anti_aliasing = settings::AntiAliasing::Fxaa;
         c.msaa = settings::Msaa::X4;
         scene.insert(cam, c);

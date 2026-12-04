@@ -4,15 +4,32 @@
 #
 #   ./scripts/check.ps1            all of it
 #   ./scripts/check.ps1 -Quick     without the release build
-param([switch]$Quick)
+#   ./scripts/check.ps1 -NoGames   without the games' smoke tests
+#
+# Games: every project with a smoke.txt (`umbara-cli smoke`) in the folder UMBARA_GAMES
+# names (Documents/Umbara Projects by default), up to two folders down, is played headless
+# with the engine as it is now.
+param([switch]$Quick, [switch]$NoGames)
 $ErrorActionPreference = "Stop"
 Set-Location (Join-Path $PSScriptRoot "..")
 
+# How long each step took, shown at the end (to see where the time goes).
+$script:times = [System.Collections.Generic.List[object]]::new()
+$script:clock = [System.Diagnostics.Stopwatch]::StartNew()
+function Show-Times {
+    Write-Host "`nTimes:" -ForegroundColor Cyan
+    foreach ($t in $script:times) { Write-Host ("  {0,7:N1} s  {1}" -f $t.Seconds, $t.Name) }
+    Write-Host ("  {0,7:N1} s  in all" -f $script:clock.Elapsed.TotalSeconds)
+}
+
 function Step($name, [scriptblock]$run) {
     Write-Host "`n== $name" -ForegroundColor Cyan
+    $watch = [System.Diagnostics.Stopwatch]::StartNew()
     & $run
+    $script:times.Add([pscustomobject]@{ Name = $name; Seconds = $watch.Elapsed.TotalSeconds })
     if ($LASTEXITCODE -ne 0) {
         Write-Host "`n$name failed" -ForegroundColor Red
+        Show-Times
         exit $LASTEXITCODE
     }
 }
@@ -60,7 +77,76 @@ if ((Test-Path "tools/wasi-sdk/bin/clang.exe") -and (Test-Path "tools/wasm-bindg
 }
 # The editor finds the player beside itself: build both, so Build And Run works after this.
 Step "Debug build" { cargo build --workspace }
-if (-not $Quick) {
-    Step "Release build" { cargo build --workspace --release }
+if (-not $Quick) { Step "Release build" { cargo build --workspace --release } }
+
+# What's left runs side by side, each its own program: the browser's player and the games.
+$together = @()
+# The browser's player (target/templates/web), so web builds get this engine (an older one
+# reads newer games only in part). It builds in a folder of its own (target/wasm).
+if (-not $Quick -and (Test-Path "tools/wasi-sdk/bin/clang.exe") -and (Test-Path "tools/wasm-bindgen")) {
+    $together += [pscustomobject]@{
+        Name = "Web player"; File = "powershell.exe"
+        Args = "-NoProfile -ExecutionPolicy Bypass -File scripts/build-web.ps1"
+    }
 }
+if (-not $NoGames) {
+    $games = if ($env:UMBARA_GAMES) { $env:UMBARA_GAMES } else { Join-Path ([Environment]::GetFolderPath("MyDocuments")) "Umbara Projects" }
+    $smokes = @()
+    if (Test-Path $games) {
+        $smokes = Get-ChildItem -Path $games -Filter smoke.txt -Recurse -Depth 2 -File -ErrorAction SilentlyContinue
+    }
+    if ($smokes.Count -gt 0) {
+        # The command line as it ships (debug runs the games far slower). The release build
+        # above made it; -Quick builds only it, with the whole workspace's features so the
+        # next full check doesn't build its libraries again.
+        if ($Quick) { Step "Command line (release)" { cargo build --workspace --release --bin umbara-cli } }
+        $dir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { "target" }
+        $cli = Join-Path $dir "release/umbara-cli.exe"
+        if (-not (Test-Path $cli)) { $cli = Join-Path $dir "release/umbara-cli" }
+        $cli = (Resolve-Path $cli).Path
+        foreach ($s in $smokes) {
+            $together += [pscustomobject]@{
+                Name = "Game: " + $s.Directory.Name; File = $cli
+                Args = 'smoke "' + $s.Directory.FullName + '"'
+            }
+        }
+    }
+}
+if ($together.Count -gt 0) {
+    Write-Host ("`n== Together: " + (($together | ForEach-Object { $_.Name }) -join ", ")) -ForegroundColor Cyan
+    $logs = Join-Path ([IO.Path]::GetTempPath()) ("umbara-check-" + $PID)
+    New-Item -ItemType Directory -Force $logs | Out-Null
+    $i = 0
+    foreach ($t in $together) {
+        $i++
+        $out = Join-Path $logs "$i.out"
+        $err = Join-Path $logs "$i.err"
+        $t | Add-Member Out $out
+        $t | Add-Member Err $err
+        $t | Add-Member Process (Start-Process -FilePath $t.File -ArgumentList $t.Args -NoNewWindow -PassThru -RedirectStandardOutput $out -RedirectStandardError $err)
+        # Windows PowerShell forgets the exit code of a process whose handle was never read.
+        $null = $t.Process.Handle
+    }
+    $failed = @()
+    foreach ($t in $together) {
+        $t.Process.WaitForExit()
+        $seconds = ($t.Process.ExitTime - $t.Process.StartTime).TotalSeconds
+        $script:times.Add([pscustomobject]@{ Name = $t.Name + " (together)"; Seconds = $seconds })
+        $code = $t.Process.ExitCode
+        $color = if ($code -eq 0) { "Cyan" } else { "Red" }
+        Write-Host ("`n== {0} ({1:N1} s)" -f $t.Name, $seconds) -ForegroundColor $color
+        # All of what failed; the end of what passed.
+        $lines = @(Get-Content $t.Out, $t.Err -ErrorAction SilentlyContinue)
+        if ($code -eq 0) { $lines = $lines | Select-Object -Last 12 }
+        $lines | ForEach-Object { Write-Host $_ }
+        if ($code -ne 0) { $failed += $t.Name }
+    }
+    Remove-Item -Recurse -Force $logs -ErrorAction SilentlyContinue
+    if ($failed.Count -gt 0) {
+        Write-Host ("`n" + ($failed -join ", ") + " failed") -ForegroundColor Red
+        Show-Times
+        exit 1
+    }
+}
+Show-Times
 Write-Host "`nAll checks passed" -ForegroundColor Green

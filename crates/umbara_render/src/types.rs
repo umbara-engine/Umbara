@@ -295,7 +295,7 @@ impl Environment {
     pub(crate) fn sky_key(&self) -> String {
         let v = |v: Vec3| format!("{:.4},{:.4},{:.4}", v.x, v.y, v.z);
         format!(
-            "{:?}|{}|{}|{:.3}|{:.3}|{}|{}|{}|{}|{:.3}|{:.3}|{}|{:?}|{:.3}|{}|{}",
+            "{:?}|{}|{}|{:.3}|{:.3}|{}|{}|{}|{}@{:x}|{:.3}|{:.3}|{}|{:?}|{:.3}|{}|{}",
             self.sky,
             v(self.sky_tint),
             v(self.ground),
@@ -305,6 +305,10 @@ impl Environment {
             v(self.gradient_horizon),
             v(self.gradient_bottom),
             self.hdri.as_ref().map_or("", |t| t.key.as_str()),
+            // Its picture, which a reimport replaces under the same key.
+            self.hdri
+                .as_ref()
+                .map_or(0, |t| std::sync::Arc::as_ptr(&t.image) as usize),
             self.hdri_rotation,
             self.hdri_exposure,
             v(self.sky_color),
@@ -339,11 +343,11 @@ pub enum Clear {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Upscaler {
+    /// Nearest pixel: square blocks (a pixelated look).
+    Point,
     #[default]
     Bilinear,
     DittoSr,
-    /// Nearest pixel: square blocks (a pixelated look).
-    Point,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -370,6 +374,10 @@ pub struct Quality {
     pub upscaler: Upscaler,
     pub sharpness: f32,
     pub anti_aliasing: AntiAliasing,
+    /// TAA: the earlier frames' share of each (0.5 to 0.97), and how far they may stray from
+    /// the pixel's neighbourhood now (in its spread, 0.5 to 2).
+    pub taa_history: f32,
+    pub taa_clip: f32,
     pub ambient_occlusion: AmbientOcclusion,
     /// 0 low, 1 medium, 2 high.
     pub ambient_occlusion_quality: u32,
@@ -403,6 +411,8 @@ impl Default for Quality {
             upscaler: Upscaler::Bilinear,
             sharpness: 0.6,
             anti_aliasing: AntiAliasing::Smaa,
+            taa_history: 0.9,
+            taa_clip: 1.25,
             ambient_occlusion: AmbientOcclusion::Cortao,
             ambient_occlusion_quality: 1,
             shadow_resolution: 2048,
@@ -514,6 +524,9 @@ pub struct Post {
     pub ao_radius: f32,
     /// CORTAO's result smoothed by an edge-keeping blur.
     pub ao_denoise: bool,
+    /// Worked out at half the resolution each way (a quarter of the pixels) and brought back
+    /// up by depth.
+    pub ao_half: bool,
     pub ssr_intensity: f32,
     pub ssr_distance: f32,
     /// Screen-space reflections: steps along each ray, how thick what's on screen is
@@ -545,6 +558,10 @@ pub struct Post {
     pub motion_blur: f32,
     /// Contrast adaptive sharpening of the final image (0: off, 1: the most).
     pub sharpening: f32,
+    /// Local exposure: how far each area goes towards a mid grey (0: off, 1: halfway in
+    /// stops), and the most it changes (stops).
+    pub local_exposure: f32,
+    pub local_exposure_limit: f32,
     /// Volumetric fog (0 density: none): per meter at `fog_height`, thinning by
     /// `fog_falloff` per meter above it; how it scatters the sun (-1 back to 1 forward), its
     /// tint, how much the sky lights it, how far it's marched and in how many steps.
@@ -573,7 +590,7 @@ pub struct Post {
 pub struct Ssgi {
     /// Its strength, the diffuse reflectance folded in.
     pub intensity: f32,
-    /// Traced at 1 / this of the size each way (2, 3 or 4).
+    /// Traced at 1 / this of the size each way (1 to 4).
     pub divisor: u32,
     /// Rays a pixel (1 to 8), depth checks a ray (4 to 32).
     pub rays: u32,
@@ -596,6 +613,9 @@ pub struct Ssgi {
     /// The scene's ambient light taken out first: how much of it, and the reflectance it's
     /// estimated with.
     pub ambient: Option<(f32, f32)>,
+    /// How much shadows stay over it (0 to 1): its light limited, by this much, to what the
+    /// pixel already had (a shadow tinted rather than lit up).
+    pub keep_shadows: f32,
     /// The GI alone in place of the image.
     pub debug: bool,
 }
@@ -616,6 +636,7 @@ impl Default for Ssgi {
             spatial_radius: 1.0,
             temporal: None,
             ambient: None,
+            keep_shadows: 0.75,
             debug: false,
         }
     }
@@ -649,6 +670,7 @@ impl Default for Post {
             ao_intensity: 1.0,
             ao_radius: 0.6,
             ao_denoise: true,
+            ao_half: false,
             ssr_intensity: 1.0,
             ssr_distance: 40.0,
             ssr_steps: 32,
@@ -668,6 +690,8 @@ impl Default for Post {
             dof_aperture: 2.8,
             motion_blur: 0.0,
             sharpening: 0.0,
+            local_exposure: 0.0,
+            local_exposure_limit: 2.0,
             fog_density: 0.0,
             fog_height: 0.0,
             fog_falloff: 0.15,
@@ -974,6 +998,8 @@ pub struct ParticleSubEmitter {
 /// world's), their colour (linear, multiplying the system's), size and life.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ParticleEmission {
+    /// When it was made: the system's seconds of running (as `ParticleDraw::time`).
+    pub time: f64,
     pub first: u64,
     pub count: u32,
     pub position: Option<Vec3>,
@@ -1040,4 +1066,30 @@ pub struct DecalDraw {
     /// Linear colour and opacity (the picture's multiplied by it).
     pub color: [f32; 4],
     pub texture: Option<Texture>,
+}
+
+#[cfg(test)]
+mod sky_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    /// An HDRI imported again (another picture, the same key) makes the sky's lighting again.
+    #[test]
+    fn a_reimported_hdri_is_another_sky() {
+        let hdri = || Texture {
+            key: "sky.hdr".into(),
+            image: Arc::new(umbara_assets::ImageData::default()),
+            import: Default::default(),
+        };
+        let mut env = Environment {
+            hdri: Some(hdri()),
+            ..Default::default()
+        };
+        let before = env.sky_key();
+        assert_eq!(env.sky_key(), before, "the same while it is");
+        let kept = env.hdri.clone();
+        env.hdri = Some(hdri());
+        assert_ne!(env.sky_key(), before);
+        drop(kept);
+    }
 }

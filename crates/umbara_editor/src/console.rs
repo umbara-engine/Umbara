@@ -48,7 +48,14 @@ pub struct Entry {
     pub text: String,
     /// Seconds since the editor started.
     pub at: f32,
+    /// The same message came this many times more before, in entries let go (the console
+    /// keeps the last [`MAX_ENTRIES`]): Collapse counts them.
+    earlier: usize,
 }
+
+/// The messages the console keeps: the oldest go first (a script logging every frame
+/// would fill the memory).
+pub const MAX_ENTRIES: usize = 5_000;
 
 pub struct Console {
     /// Empty the console when Play starts.
@@ -61,7 +68,16 @@ pub struct Console {
     shown: [bool; 3],
     started: Instant,
     selected: Option<usize>,
+    /// How many messages of each level there were, those let go too.
+    counts: [usize; 3],
+    /// Bumped as messages come and go: the rows shown are made again only then.
+    version: u64,
+    /// The rows last made: for which version, levels shown and collapse.
+    rows: Option<(RowsKey, Vec<(usize, usize)>)>,
 }
+
+/// What the rows shown were made for: the console's version, the levels shown and collapse.
+type RowsKey = (u64, [bool; 3], bool);
 
 impl Default for Console {
     fn default() -> Self {
@@ -73,6 +89,9 @@ impl Default for Console {
             shown: [true; 3],
             started: Instant::now(),
             selected: None,
+            counts: [0; 3],
+            version: 0,
+            rows: None,
         }
     }
 }
@@ -85,7 +104,36 @@ impl Console {
             level,
             text: text.into(),
             at: self.started.elapsed().as_secs_f32(),
+            earlier: 0,
         });
+        self.counts[level.index()] += 1;
+        self.version += 1;
+        // A tenth over the most: the oldest go, a tenth at a time.
+        if self.entries.len() > MAX_ENTRIES + MAX_ENTRIES / 10 {
+            self.let_go(self.entries.len() - MAX_ENTRIES);
+        }
+    }
+
+    /// Forgets the `n` oldest messages; those that came again later are counted in the
+    /// first of them kept.
+    fn let_go(&mut self, n: usize) {
+        let gone: Vec<Entry> = self.entries.drain(..n).collect();
+        let mut first: std::collections::HashMap<(usize, &str), usize> = Default::default();
+        for (i, e) in self.entries.iter().enumerate() {
+            first.entry((e.level.index(), e.text.as_str())).or_insert(i);
+        }
+        let mut add: Vec<(usize, usize)> = Vec::new();
+        for e in &gone {
+            if let Some(&i) = first.get(&(e.level.index(), e.text.as_str())) {
+                add.push((i, 1 + e.earlier));
+            }
+        }
+        for (i, k) in add {
+            if let Some(e) = self.entries.get_mut(i) {
+                e.earlier += k;
+            }
+        }
+        self.selected = self.selected.and_then(|s| s.checked_sub(n));
     }
 
     pub fn info(&mut self, text: impl Into<String>) {
@@ -108,6 +156,8 @@ impl Console {
     pub fn clear(&mut self) {
         self.entries.clear();
         self.selected = None;
+        self.counts = [0; 3];
+        self.version += 1;
     }
 
     pub fn last(&self) -> Option<&Entry> {
@@ -115,7 +165,7 @@ impl Console {
     }
 
     fn count(&self, level: Level) -> usize {
-        self.entries.iter().filter(|e| e.level == level).count()
+        self.counts[level.index()]
     }
 
     /// The buttons at the right of the panel's tab strip: clear and the level filters.
@@ -237,12 +287,12 @@ impl Console {
             match seen.get(&(e.level.index(), e.text.as_str())) {
                 Some(&row) => {
                     if let Some(r) = out.get_mut(row) {
-                        r.1 += 1;
+                        r.1 += 1 + e.earlier;
                     }
                 }
                 None => {
                     seen.insert((e.level.index(), e.text.as_str()), out.len());
-                    out.push((i, 1));
+                    out.push((i, 1 + e.earlier));
                 }
             }
         }
@@ -253,7 +303,12 @@ impl Console {
     /// double-clicked message names (its path in the project, and the line).
     pub fn ui(&mut self, ui: &mut Ui) -> Option<(String, u32)> {
         let t = Tokens::get(ui.ctx());
-        let rows = self.rows();
+        // Made again only when messages came or went, or the filters changed.
+        let key = (self.version, self.shown, self.collapse);
+        let rows = match self.rows.take() {
+            Some((k, rows)) if k == key => rows,
+            _ => self.rows(),
+        };
         let mut open = None;
         let details_h = if self.selected.is_some() { 90.0 } else { 0.0 };
         let list_h = (ui.available_height() - details_h).max(40.0);
@@ -343,6 +398,7 @@ impl Console {
                     }
                 });
         });
+        self.rows = Some((key, rows));
         if let Some(entry) = self.selected.and_then(|i| self.entries.get(i)) {
             let r = ui.available_rect_before_wrap();
             ui.painter()
@@ -419,5 +475,56 @@ mod tests {
         assert_eq!(c.rows().len(), 4);
         c.collapse = true;
         assert_eq!(c.rows(), vec![(0, 2), (1, 1), (3, 1)]);
+    }
+
+    /// A console fed for long keeps only the last messages; the counts by level, and how
+    /// many times a message came (collapsed), still count those let go.
+    #[test]
+    fn old_messages_go_and_counts_stay() {
+        let mut c = Console::default();
+        let n = MAX_ENTRIES * 3;
+        for i in 0..n {
+            c.info("again");
+            c.warn(format!("once {i}"));
+        }
+        assert!(c.entries().len() <= MAX_ENTRIES + MAX_ENTRIES / 10);
+        assert_eq!(c.count(Level::Info), n);
+        assert_eq!(c.count(Level::Warning), n);
+        assert_eq!(
+            c.entries().last().map(|e| e.text.as_str()),
+            Some(format!("once {}", n - 1).as_str())
+        );
+        c.collapse = true;
+        c.shown = [true, false, false];
+        assert_eq!(c.rows().iter().map(|r| r.1).sum::<usize>(), n);
+        // Shown as before: one row, counting every time.
+        assert_eq!(c.rows().len(), 1);
+        c.clear();
+        assert_eq!(c.count(Level::Info), 0);
+    }
+
+    /// The rows shown, kept from frame to frame, are as made afresh: when messages come and
+    /// when the filters change.
+    #[test]
+    fn kept_rows_are_as_made_afresh() {
+        let mut c = Console::default();
+        let ctx = egui::Context::default();
+        let frame = |c: &mut Console| {
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                c.ui(ui);
+            });
+            out.textures_delta.clear();
+            c.rows.as_ref().map(|(_, r)| r.clone())
+        };
+        c.info("a");
+        c.error("b");
+        assert_eq!(frame(&mut c), Some(c.rows()));
+        c.info("a");
+        assert_eq!(frame(&mut c), Some(c.rows()));
+        c.collapse = true;
+        assert_eq!(frame(&mut c), Some(c.rows()));
+        c.shown[2] = false;
+        assert_eq!(frame(&mut c), Some(c.rows()));
+        assert_eq!(c.rows(), vec![(0, 2)]);
     }
 }

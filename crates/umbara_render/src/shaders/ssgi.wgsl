@@ -16,7 +16,7 @@ struct GiParams {
     limits: vec4<f32>,
     // x: rays, y: steps, z: pattern phase, w: spatial tap spacing.
     budget: vec4<f32>,
-    // x: temporal weight, y: ambient removal, z: ambient reflectance, w: unused.
+    // x: temporal weight, y: ambient removal, z: ambient reflectance, w: shadows kept.
     misc: vec4<f32>,
     prev_view_proj: mat4x4<f32>,
     prev_view: mat4x4<f32>,
@@ -409,7 +409,15 @@ fn fs_composite(in: FsOut) -> @location(0) vec4<f32> {
     return vec4<f32>(gathered(in.uv), 0.0);
 }
 
-// The scene's ambient light taken out (its estimate) and the GI put in.
+// The bounce kept under what a pixel has, by `keep` (0 to 1), each channel: a shadow takes
+// its tint, at most doubling, rather than being lit up; a lit surface takes all of it (and a
+// surface gets little of a colour it doesn't show, as if its own colour filtered it).
+fn kept(gi: vec3<f32>, lit: vec3<f32>, keep: f32) -> vec3<f32> {
+    let room = clamp(max(lit, vec3<f32>(0.0)) / max(gi, vec3<f32>(0.0001)), vec3<f32>(0.0), vec3<f32>(1.0));
+    return gi * mix(vec3<f32>(1.0), room, keep);
+}
+
+// The scene's ambient light taken out (its estimate) and the GI put in, shadows kept.
 @fragment
 fn fs_ambient(in: FsOut) -> @location(0) vec4<f32> {
     let color = load_at(other_tex, in.uv);
@@ -418,5 +426,6 @@ fn fs_ambient(in: FsOut) -> @location(0) vec4<f32> {
         return color;
     }
     let ambient = ambient_estimate(normal_at(in.uv));
-    return vec4<f32>(max(color.rgb - ambient, vec3<f32>(0.0)) + gathered(in.uv), color.a);
+    let gi = kept(gathered(in.uv), color.rgb, gp.misc.w);
+    return vec4<f32>(max(color.rgb - ambient, vec3<f32>(0.0)) + gi, color.a);
 }

@@ -40,7 +40,13 @@ pub struct Game {
     rumbles: Vec<umbara_script::Rumble>,
     /// The first scene loading behind the splash ([`Game::new_loading`]).
     startup: Option<crate::loading::SceneLoad>,
+    /// Seconds left of the fade from black the first scene comes in with after the splash
+    /// (0: none).
+    fade_in: f32,
 }
+
+/// How long the first scene takes to come in from black after the splash (seconds).
+pub const SPLASH_FADE: f32 = 0.25;
 
 /// Scripts and prefabs from the pak.
 struct PakSource<'a>(&'a Pak);
@@ -222,6 +228,8 @@ impl Game {
             Ok(scene) => self.enter(scene, &load.name, false),
             Err(e) => self.error(format!("{}: {e}", load.name)),
         }
+        // Out of the splash's black: the scene fades in.
+        self.fade_in = SPLASH_FADE;
     }
 
     fn with(pak: Pak, scene: Scene, mut runtime: Runtime) -> Game {
@@ -259,6 +267,7 @@ impl Game {
             loads: Vec::new(),
             rumbles: Vec::new(),
             startup: None,
+            fade_in: 0.0,
         }
     }
 
@@ -272,6 +281,11 @@ impl Game {
     /// browser's).
     pub fn set_net_host(&mut self, host: Box<dyn umbara_script::net::NetHost>) {
         self.runtime.set_net_host(host);
+    }
+
+    /// The web page the game runs in, for scripts' `Page` (none unless given one).
+    pub fn set_page_host(&mut self, host: Box<dyn umbara_script::page::PageHost>) {
+        self.runtime.set_page_host(host);
     }
 
     pub fn set_save_store(&mut self, store: Box<dyn umbara_script::save::SaveStore>) {
@@ -303,6 +317,8 @@ impl Game {
     pub fn update(&mut self, dt: f32, input: &Input) {
         // The first scene, if it's still loading: the game can't go on without it.
         self.begin();
+        // The fade from the splash, in real time (whatever the game's time scale).
+        self.fade_in = (self.fade_in - dt.max(0.0)).max(0.0);
         // The terrains' data (their colliders and scripts read it).
         crate::terrain::ensure(&self.scene, &*self.pak);
         // The meshes colliders wait for.
@@ -450,6 +466,8 @@ impl Game {
         } else {
             self.runtime.change_scene(&mut self.scene, next, &source);
             self.frame.reset();
+            // The interface's focus, typing and open lists were the last scene's elements.
+            self.ui = crate::ui::UiState::default();
             // The last scene's sounds stop, and the new one's sources are new (its entities
             // may have the same numbers as the last one's: they'd be taken for them).
             self.audio.reset();
@@ -472,7 +490,33 @@ impl Game {
     /// The interface to draw over a `size` frame (pixels).
     pub fn ui_items(&mut self, size: [u32; 2]) -> Vec<crate::ui::UiItem> {
         self.screen = size;
-        crate::ui::layout(&self.scene, [size[0] as f32, size[1] as f32], &self.ui)
+        let mut items = crate::ui::layout(&self.scene, [size[0] as f32, size[1] as f32], &self.ui);
+        // The fade in from the splash: black over everything (the interface too), of no
+        // entity, so nothing in the scene shows or hears of it.
+        if self.fade_in > 0.0 {
+            let screen = egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(size[0] as f32, size[1] as f32),
+            );
+            let alpha = (self.fade_in / SPLASH_FADE).clamp(0.0, 1.0);
+            items.push(crate::ui::UiItem {
+                entity: umbara_scene::Entity::DANGLING,
+                rect: screen,
+                clip: screen,
+                kind: crate::ui::UiKind::Image {
+                    texture: String::new(),
+                    color: egui::Color32::from_black_alpha((alpha * 255.0).round() as u8),
+                    radius: 0.0,
+                    blocks: false,
+                    look: crate::ui::ImageLook::default(),
+                    fx: None,
+                },
+                scroll: None,
+                scale: 1.0,
+                mask: None,
+            });
+        }
+        items
     }
 
     /// The assets the game reads, for textures the interface shows.

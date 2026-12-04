@@ -261,6 +261,12 @@ impl Gpu {
         self.frames[SCENE_SLOT].set_occlusion_preview(on);
     }
 
+    /// The camera the preview culls as (one selected): where it is and its view-projection.
+    /// None: as a camera where the Scene view is.
+    pub fn set_occlusion_camera(&mut self, camera: Option<(glam::Vec3, glam::Mat4)>) {
+        self.frames[SCENE_SLOT].set_occlusion_camera(camera);
+    }
+
     /// How many objects the Scene view's last frame left out by occlusion culling (while it
     /// shows it).
     pub fn scene_occlusion_culled(&self) -> usize {
@@ -428,13 +434,20 @@ impl Gpu {
             return Some(t.texture);
         }
         let mut state = FrameState::default();
-        let mut target = match self.thumbs.remove(key) {
-            Some(t) if t.target.size == px => t.target,
+        // Drawn again into the same target (same size): it stays registered with egui as it
+        // was. Another size: a new target, the old one's registration freed.
+        let (mut target, registered) = match self.thumbs.remove(key) {
+            Some(t) if t.target.size == px => (t.target, Some(t.texture)),
             Some(t) => {
                 self.state.renderer.write().free_texture(&t.texture);
-                Target::new(&self.state.device, px)
+                (Target::new(&self.state.device, px), None)
             }
-            None => Target::new(&self.state.device, px),
+            None => (Target::new(&self.state.device, px), None),
+        };
+        let forget = |gpu: &mut Self| {
+            if let Some(id) = registered {
+                gpu.state.renderer.write().free_texture(&id);
+            }
         };
         // Cut out: drawn on black and on white; how much a pixel changes between them is how
         // much background shows through it (all of it around the model, none on it, some on
@@ -460,6 +473,7 @@ impl Gpu {
                     &|_| false,
                 );
                 if cams.is_empty() {
+                    forget(self);
                     return None;
                 }
                 for c in &mut cams {
@@ -504,11 +518,13 @@ impl Gpu {
                 },
             );
         }
-        let texture = self.state.renderer.write().register_native_texture(
-            &self.state.device,
-            target.view(),
-            umbara_render::wgpu::FilterMode::Linear,
-        );
+        let texture = registered.unwrap_or_else(|| {
+            self.state.renderer.write().register_native_texture(
+                &self.state.device,
+                target.view(),
+                umbara_render::wgpu::FilterMode::Linear,
+            )
+        });
         self.thumbs.insert(
             key.to_owned(),
             Thumb {
@@ -3050,8 +3066,13 @@ pub struct GameStats {
     pub cpu_ms: f32,
     pub gpu_ms: Option<f32>,
     pub entities: usize,
+    /// What's drawn: the objects in the cameras' views and their triangles (not what's
+    /// outside them, which the renderer leaves out), and those drawn only for their shadows.
     pub draw_calls: usize,
     pub triangles: usize,
+    pub shadow_draws: usize,
+    /// Objects baked occlusion culling left out of the cameras' views.
+    pub occlusion_culled: usize,
     pub resolution: [u32; 2],
     /// What it's drawn at before being brought up to `resolution` (a render scale below 1).
     pub rendered: [u32; 2],
@@ -3079,9 +3100,19 @@ impl GameStats {
                 )
             },
             format!("Entities: {}", self.entities),
-            format!("Draw calls: {}", self.draw_calls),
+            if self.shadow_draws > 0 {
+                format!(
+                    "Draw calls: {} (+{} shadows only)",
+                    self.draw_calls, self.shadow_draws
+                )
+            } else {
+                format!("Draw calls: {}", self.draw_calls)
+            },
             format!("Triangles: {}", group_thousands(self.triangles)),
         ];
+        if self.occlusion_culled > 0 {
+            lines.push(format!("Occlusion culled: {}", self.occlusion_culled));
+        }
         if let Some(p) = &self.physics {
             lines.push(format!("Bodies: {}  Colliders: {}", p.bodies, p.colliders));
             lines.push(format!("Contacts: {}  Joints: {}", p.contacts, p.joints));
@@ -3123,6 +3154,7 @@ fn debug_look(view: &mut umbara_render::View, debug: umbara_render::DebugView) {
         ao_intensity: view.post.ao_intensity,
         ao_radius: view.post.ao_radius,
         ao_denoise: view.post.ao_denoise,
+        ao_half: view.post.ao_half,
         ..Default::default()
     };
     view.effects.clear();
@@ -3198,7 +3230,7 @@ fn scene_camera_draw(
         ortho,
     );
     // Particles (made and moved on the GPU, this view's own).
-    view.particles = frame::particle_draws(scene, &pass, assets.db, assets.cache, &|e| {
+    view.particles = frame::particle_draws(scene, &pass, assets.db, assets.cache, 0, &|e| {
         !vis.is_hidden(scene, e)
     });
     // The scene's lightmap, a flat mirror in view, and realtime light probes.
@@ -3356,9 +3388,11 @@ No cameras rendering",
         return (rect, pressed, size);
     };
     let mut gpu_ms = None;
+    let mut occlusion_culled = 0;
     // The game's picture and where to draw the interface's own (text, effects) over it.
     let mut ui_gpu = None;
     let tex = gpu.and_then(|g| {
+        occlusion_culled = g.frames[GAME_SLOT].occlusion_culled();
         let tex = g.draw(GAME_SLOT, size, &cams);
         gpu_ms = g.targets[GAME_SLOT].as_ref().and_then(Target::gpu_ms);
         ui_gpu = g.targets[GAME_SLOT]
@@ -3418,10 +3452,12 @@ No cameras rendering",
         ctx.data_mut(|d| d.insert_temp(id, textures));
     }
     if let Some(st) = stats {
-        let items = cams.iter().flat_map(|c| &c.items);
+        let seen = frame::view_stats(&cams);
         st.entities = scene.world().len() as usize;
-        st.draw_calls = items.clone().count();
-        st.triangles = items.map(|i| i.mesh.indices.len() / 3).sum();
+        st.draw_calls = seen.draws;
+        st.triangles = seen.triangles;
+        st.shadow_draws = seen.shadow_draws;
+        st.occlusion_culled = occlusion_culled;
         st.resolution = size;
         // The screen's camera's (the first to the screen) internal size.
         st.rendered = cams
@@ -3455,8 +3491,60 @@ fn stats_overlay(ui: &Ui, rect: Rect, st: &GameStats) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// A GPU as the editor's window has, made without one (`None`: no GPU here).
+    pub(crate) fn test_gpu() -> Option<Gpu> {
+        let setup = egui_kittest::wgpu::default_wgpu_setup();
+        let instance = pollster::block_on(setup.new_instance());
+        let state = pollster::block_on(egui_wgpu::RenderState::create(
+            &egui_wgpu::WgpuConfiguration {
+                wgpu_setup: setup,
+                ..Default::default()
+            },
+            &instance,
+            None,
+            egui_wgpu::RendererOptions::default(),
+        ))
+        .ok()?;
+        Some(Gpu::new(&state))
+    }
+
+    /// A thumbnail drawn again at its size keeps its texture (it isn't registered with egui
+    /// once more); at another size the old one is let go.
+    #[test]
+    fn thumbnails_drawn_again_keep_their_texture() {
+        let Some(mut gpu) = test_gpu() else {
+            return; // No GPU here.
+        };
+        let scene = Scene::default_3d("t");
+        let db = AssetDb::default();
+        let mut cache = AssetCache::default();
+        let graphics = GraphicsSettings::default();
+        let mut assets = Assets {
+            db: &db,
+            cache: &mut cache,
+            graphics: &graphics,
+        };
+        let registered = |gpu: &Gpu, id: Option<egui::TextureId>| {
+            id.is_some_and(|id| gpu.state.renderer.read().texture(&id).is_some())
+        };
+        let a = gpu.thumbnail("k", 1, &scene, &mut assets, [16, 16], false);
+        assert!(registered(&gpu, a));
+        let b = gpu.thumbnail("k", 2, &scene, &mut assets, [16, 16], false);
+        assert_eq!(a, b, "the same texture, drawn again");
+        let c = gpu.thumbnail("k", 3, &scene, &mut assets, [32, 32], false);
+        assert!(registered(&gpu, c));
+        assert!(!registered(&gpu, a), "the old size's texture is let go");
+        // Nothing to draw it with (no camera): nothing kept.
+        let empty = Scene::new("empty");
+        assert_eq!(
+            gpu.thumbnail("k", 4, &empty, &mut assets, [32, 32], false),
+            None
+        );
+        assert!(!registered(&gpu, c), "let go");
+    }
 
     /// Thumbnails cut out: what stays as it was on black and on white is solid, what changed
     /// as much as the background is gone, an edge between is partly see-through.
@@ -3598,6 +3686,8 @@ mod tests {
             entities: 5,
             draw_calls: 3,
             triangles: 1234567,
+            shadow_draws: 0,
+            occlusion_culled: 0,
             resolution: [1920, 1080],
             rendered: [1920, 1080],
             physics: None,
@@ -3613,6 +3703,18 @@ mod tests {
         assert_eq!(lines[1], "CPU: 1.23 ms  GPU: 2.50 ms");
         assert_eq!(lines[5], "Triangles: 1,234,567");
         assert_eq!(lines.len(), 6, "no physics lines when not playing");
+        // Culling: the shadow-only draws beside the draw calls, and what occlusion left out.
+        let culled = GameStats {
+            shadow_draws: 12,
+            occlusion_culled: 40,
+            ..st
+        };
+        let lines = culled.lines();
+        assert_eq!(lines[4], "Draw calls: 3 (+12 shadows only)");
+        assert_eq!(
+            lines.last().map(String::as_str),
+            Some("Occlusion culled: 40")
+        );
         let idle = GameStats {
             fps: None,
             gpu_ms: None,

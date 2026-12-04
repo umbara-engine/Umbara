@@ -155,6 +155,59 @@ pub struct ActionMap {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct InputActions {
     pub maps: Vec<ActionMap>,
+    /// How far gamepads' sticks and triggers move before they count, for the whole game.
+    #[serde(default)]
+    pub dead_zones: DeadZones,
+}
+
+/// How far a gamepad's sticks and triggers move before they count (0 to 0.9), applied to
+/// every gamepad before anything reads it (actions and `Input.gamepad_axis` alike): a stick
+/// never rests exactly centred, nor a trigger at 0 (some rest well above it), and a game
+/// reading that rest as a push drifts, or brakes and goes into reverse. Past it, the value is
+/// stretched to reach 1 still.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeadZones {
+    /// Each stick's, by how far it's pushed in any direction.
+    pub stick: f32,
+    pub trigger: f32,
+}
+
+impl Default for DeadZones {
+    fn default() -> Self {
+        DeadZones {
+            stick: 0.15,
+            trigger: 0.1,
+        }
+    }
+}
+
+impl DeadZones {
+    /// `input`'s gamepads with their sticks and triggers inside these dead zones at rest,
+    /// stretched past them.
+    pub fn apply(&self, input: &mut Input) {
+        let stick = self.stick.clamp(0.0, 0.9);
+        let trigger = self.trigger.clamp(0.0, 0.9);
+        for pad in &mut input.gamepads {
+            for (x, y) in [("left_x", "left_y"), ("right_x", "right_y")] {
+                let v = Vec2::new(
+                    pad.axes.get(x).copied().unwrap_or(0.0),
+                    pad.axes.get(y).copied().unwrap_or(0.0),
+                );
+                let v = process(v, &[Processor::DeadZone(stick)]);
+                for (name, value) in [(x, v.x), (y, v.y)] {
+                    if let Some(a) = pad.axes.get_mut(name) {
+                        *a = value;
+                    }
+                }
+            }
+            for name in ["left_trigger", "right_trigger"] {
+                if let Some(a) = pad.axes.get_mut(name) {
+                    *a = ((*a - trigger) / (1.0 - trigger)).clamp(0.0, 1.0);
+                }
+            }
+        }
+    }
 }
 
 impl Default for InputActions {
@@ -180,10 +233,8 @@ impl Default for InputActions {
             processors: vec![Processor::Normalize],
             scheme: KEYBOARD_MOUSE.to_owned(),
         };
-        let stick = |path: &str| Binding {
-            processors: vec![Processor::DeadZone(0.15)],
-            ..pad(path)
-        };
+        // (The asset's dead zones keep the sticks still at rest.)
+        let stick = pad;
         let action = |name: &str, kind: ActionKind, bindings: Vec<Binding>| InputAction {
             name: name.to_owned(),
             kind,
@@ -260,6 +311,7 @@ impl Default for InputActions {
                     ],
                 },
             ],
+            dead_zones: DeadZones::default(),
         }
     }
 }
@@ -313,6 +365,8 @@ pub enum InputEvent {
         /// 0 for player 1.
         player: usize,
         value: Vec2,
+        /// What the action gives: a 2D action's value is a vector even when it lies along x.
+        kind: ActionKind,
     },
     /// An interactive rebind ended: the path chosen, or none (canceled with Escape).
     Rebound {
@@ -556,7 +610,6 @@ impl ActionsState {
                         ActionKind::Axis => Vec2::new(value.x.clamp(-1.0, 1.0), 0.0),
                         ActionKind::Vector2 => value,
                     };
-                    let name = format!("{}/{}", map.name, action.name);
                     let Some(st) = self.players[p]
                         .actions
                         .get_mut(mi)
@@ -565,12 +618,18 @@ impl ActionsState {
                         continue;
                     };
                     let events = step(st, action, value, dt);
+                    // Named only when something happened (most actions, most frames, nothing).
+                    if events.is_empty() {
+                        continue;
+                    }
+                    let name = format!("{}/{}", map.name, action.name);
                     for (phase, v) in events {
                         self.events.push(InputEvent::Action {
                             action: name.clone(),
                             phase,
                             player: p,
                             value: v,
+                            kind: action.kind,
                         });
                     }
                 }
@@ -939,6 +998,7 @@ mod tests {
         };
         pad.axes.insert("left_x".into(), 0.1);
         input.gamepads.push(pad.clone());
+        s.asset().dead_zones.apply(&mut input);
         s.update(&input, 0.016);
         assert_eq!(s.value(0, "Move").0, Vec2::ZERO);
         assert!(s.released(0, "Move"));
@@ -947,6 +1007,43 @@ mod tests {
         s.update(&input, 0.016);
         assert_eq!(s.value(0, "Gameplay/Move").0, Vec2::X);
         assert_eq!(s.scheme(0), GAMEPAD);
+    }
+
+    /// The events of a run of frames, each with its action's full name, phase, value and
+    /// kind (names made only for the actions something happened to).
+    #[test]
+    fn events_name_their_actions_and_kinds() {
+        let mut s = ActionsState::default();
+        let mut seen = Vec::new();
+        for frame in [&["d"][..], &["d", "space"], &["space"], &[]] {
+            s.update(&keys(frame), 0.016);
+            for e in s.events() {
+                if let InputEvent::Action {
+                    action,
+                    phase,
+                    player,
+                    value,
+                    kind,
+                } = e
+                {
+                    seen.push((action.clone(), *phase, *player, *value, *kind));
+                }
+            }
+        }
+        use EventPhase::{Canceled, Performed, Started};
+        let (move_, jump) = ("Gameplay/Move".to_owned(), "Gameplay/Jump".to_owned());
+        let (v, b) = (ActionKind::Vector2, ActionKind::Button);
+        assert_eq!(
+            seen,
+            [
+                (move_.clone(), Started, 0, Vec2::X, v),
+                (move_.clone(), Performed, 0, Vec2::X, v),
+                (jump.clone(), Started, 0, Vec2::X, b),
+                (jump.clone(), Performed, 0, Vec2::X, b),
+                (move_, Canceled, 0, Vec2::ZERO, v),
+                (jump, Canceled, 0, Vec2::ZERO, b),
+            ]
+        );
     }
 
     #[test]
@@ -959,6 +1056,105 @@ mod tests {
         assert!(!s.pressed(0, "Jump") && s.held(0, "Jump"));
         s.update(&keys(&[]), 0.016);
         assert!(s.released(0, "Jump") && !s.held(0, "Jump"));
+    }
+
+    /// The asset's dead zones: a stick or trigger at rest (a little off) reads 0; past the
+    /// dead zone it's stretched to still reach 1; none of it without dead zones.
+    #[test]
+    fn dead_zones_keep_sticks_and_triggers_still_at_rest() {
+        let pad = |axes: &[(&str, f32)]| {
+            let mut i = Input::default();
+            let mut p = GamepadState {
+                connected: true,
+                ..Default::default()
+            };
+            for (n, v) in axes {
+                p.axes.insert((*n).to_owned(), *v);
+            }
+            i.gamepads.push(p);
+            i
+        };
+        let axis = |i: &Input, n: &str| i.gamepads[0].axes[n];
+        let zones = InputActions::default().dead_zones;
+        assert_eq!(
+            zones,
+            DeadZones {
+                stick: 0.15,
+                trigger: 0.1
+            }
+        );
+        // A ROG Ally's brake at rest, a stick drifting a little.
+        let mut i = pad(&[
+            ("left_trigger", 0.08),
+            ("right_trigger", 1.0),
+            ("left_x", 0.1),
+            ("left_y", -0.08),
+        ]);
+        zones.apply(&mut i);
+        assert_eq!(axis(&i, "left_trigger"), 0.0);
+        assert_eq!(axis(&i, "right_trigger"), 1.0);
+        assert_eq!((axis(&i, "left_x"), axis(&i, "left_y")), (0.0, 0.0));
+        // Half way past the trigger's: a half. The stick by its length, its direction kept.
+        let mut i = pad(&[("right_trigger", 0.55), ("right_x", 0.6), ("right_y", 0.8)]);
+        zones.apply(&mut i);
+        assert!((axis(&i, "right_trigger") - 0.5).abs() < 1e-5);
+        assert!(
+            (axis(&i, "right_x") - 0.6).abs() < 1e-5 && (axis(&i, "right_y") - 0.8).abs() < 1e-5
+        );
+        // Off: as they come.
+        let mut i = pad(&[("left_trigger", 0.08)]);
+        DeadZones {
+            stick: 0.0,
+            trigger: 0.0,
+        }
+        .apply(&mut i);
+        assert_eq!(axis(&i, "left_trigger"), 0.08);
+        // Kept in the asset.
+        let a = InputActions {
+            dead_zones: DeadZones {
+                stick: 0.2,
+                trigger: 0.05,
+            },
+            ..Default::default()
+        };
+        assert_eq!(
+            InputActions::from_ron(&a.to_ron().unwrap_or_default()).ok(),
+            Some(a)
+        );
+        // An asset from before dead zones: the defaults.
+        let old = "(maps: [])";
+        assert_eq!(
+            InputActions::from_ron(old).map(|a| a.dead_zones),
+            Ok(DeadZones::default())
+        );
+    }
+
+    #[test]
+    fn a_tap_inside_one_frame_still_presses() {
+        // Down and up between two frames (a quick tap; on the web, events come between
+        // frames): only "pressed" says so, and the action still fires, then lets go.
+        let mut s = ActionsState::default();
+        let tap = |k: &str| {
+            let mut i = Input::default();
+            i.pressed.insert(k.to_owned());
+            i.released.insert(k.to_owned());
+            i
+        };
+        s.update(&tap("space"), 0.016);
+        assert!(s.pressed(0, "Jump"));
+        s.update(&tap("mouse0"), 0.016);
+        assert!(s.released(0, "Jump") && s.pressed(0, "Fire"));
+        let mut input = Input::default();
+        let mut pad = GamepadState {
+            connected: true,
+            ..Default::default()
+        };
+        pad.pressed.insert("south".into());
+        input.gamepads.push(pad);
+        s.update(&input, 0.016);
+        assert!(s.pressed(0, "Jump"));
+        s.update(&Input::default(), 0.016);
+        assert!(!s.held(0, "Jump") && !s.held(0, "Fire"));
     }
 
     fn with_interaction(i: Interaction) -> ActionsState {

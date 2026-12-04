@@ -12,7 +12,7 @@ pub(crate) const MAX_PER_CLUSTER: u64 = 128;
 pub(crate) const MAX_LIGHTS: usize = 1024;
 pub(crate) const MAX_CASCADES: u32 = 4;
 /// A shadow pass's uniform: the tile's view-projection and a vec4 (x: game time).
-const PASS_SIZE: u64 = 80;
+const PASS_SIZE: u64 = 96;
 /// The atlas is cut into 4×4 tiles: a spot light takes one, a point light six.
 pub(crate) const ATLAS_TILES: u32 = 16;
 pub(crate) const MAX_TILES: usize = (MAX_CASCADES + ATLAS_TILES) as usize;
@@ -28,6 +28,9 @@ pub(crate) struct TilePlan {
     /// Items that cast into it.
     pub casters: Vec<usize>,
     pub gpu: [f32; TILE_SIZE],
+    /// Where the light is, for what turns to face it (`ShadowPass.eye`): xyz towards a
+    /// directional light (w 1), or a spot or point light's position (w 0).
+    pub eye: Vec4,
 }
 
 pub(crate) struct LightPlan {
@@ -188,6 +191,7 @@ pub(crate) fn plan(view: &View, bounds: &[Bounds], casts: &[bool]) -> LightPlan 
                 atlas_rect: [0; 4],
                 casters,
                 gpu,
+                eye: (-dir).extend(1.0),
             });
             d0 = d1;
         }
@@ -200,6 +204,7 @@ pub(crate) fn plan(view: &View, bounds: &[Bounds], casts: &[bool]) -> LightPlan 
             atlas_rect: [0; 4],
             casters: Vec::new(),
             gpu: [0.0; TILE_SIZE],
+            eye: Vec4::new(0.0, 1.0, 0.0, 1.0),
         });
     }
 
@@ -273,6 +278,7 @@ pub(crate) fn plan(view: &View, bounds: &[Bounds], casts: &[bool]) -> LightPlan 
                 atlas_rect: [(k % 4) * tile_px, (k / 4) * tile_px, tile_px, tile_px],
                 casters,
                 gpu,
+                eye: l.position.extend(0.0),
             });
         }
     }
@@ -328,6 +334,10 @@ pub(crate) fn plan(view: &View, bounds: &[Bounds], casts: &[bool]) -> LightPlan 
         let area = l.kind == LightKind::Area;
         let (cone_in, cone_out) = if area {
             (l.size.x.max(0.0) * 0.5, l.size.y.max(0.0) * 0.5)
+        } else if l.kind == LightKind::Spot {
+            // A hard edge (inner as wide as outer) a hair softer: the shaders' smoothstep
+            // between two equal edges is undefined (black or not a number on some GPUs).
+            (l.inner_cos.max(l.outer_cos + 1e-4), l.outer_cos)
         } else {
             (l.inner_cos, l.outer_cos)
         };
@@ -446,7 +456,7 @@ impl Shadows {
         let tiles =
             util::storage_buffer(device, "shadow tiles", (MAX_TILES * TILE_SIZE * 4) as u64);
         let align = u64::from(device.limits().min_uniform_buffer_offset_alignment).max(64);
-        // A tile's view-projection and the game time (`ShadowPass`).
+        // A tile's view-projection, the game time and where its light is (`ShadowPass`).
         let stride = PASS_SIZE.next_multiple_of(align);
         let pass_buffer = util::uniform(device, "shadow passes", stride * MAX_TILES as u64);
         let pass_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -546,6 +556,7 @@ impl Shadows {
         for (i, t) in plan.tiles.iter().enumerate().take(MAX_TILES) {
             let mut pass = t.view_proj.to_cols_array().to_vec();
             pass.extend_from_slice(&[time, 0.0, 0.0, 0.0]);
+            pass.extend_from_slice(&t.eye.to_array());
             queue.write_buffer(&self.pass_buffer, i as u64 * self.stride, util::f32s(&pass));
         }
         fn clear(view: &wgpu::TextureView) -> wgpu::RenderPassDescriptor<'_> {
@@ -745,6 +756,31 @@ mod tests {
             one.iter().all(|&s| (s - 60.0).abs() < 1e-3),
             "one covers it all"
         );
+    }
+
+    /// A spot whose inner cone is as wide as its outer one goes to the shaders with an inner
+    /// edge a hair inside the outer (their smoothstep needs two edges apart).
+    #[test]
+    fn hard_edged_spots_keep_their_edges_apart() {
+        let proj = directx::perspective(1.0, 1.0, 0.1, 100.0);
+        let mut view = View::new(Mat4::IDENTITY, proj, false, 0.1, 100.0);
+        view.lights = vec![Light {
+            kind: LightKind::Spot,
+            position: Vec3::ZERO,
+            direction: Vec3::NEG_Z,
+            color: Vec3::ONE,
+            range: 10.0,
+            inner_cos: 0.9,
+            outer_cos: 0.9,
+            right: Vec3::X,
+            size: glam::Vec2::ZERO,
+            shadow: None,
+        }];
+        let plan = plan(&view, &[], &[]);
+        // Its third row's w is the inner edge, the fourth's x the outer.
+        let (inner, outer) = (plan.data[11], plan.data[12]);
+        assert_eq!(outer, 0.9);
+        assert!(inner > outer && inner - outer < 1e-3, "{inner} {outer}");
     }
 
     /// A low sun behind the camera: what's behind the camera, between the sun and what it

@@ -44,7 +44,8 @@ each asset reference followed by the file it is (`"3fa9…" ‹Assets/Materials/
 
 ```text
 umbara-cli run <project> [scene] [--seconds S] [--fps N] [--input SPEC]
-               [--watch NAME]... [--shot PNG] [--size WxH] [--edit FILE]... [--dump] [--quiet]
+               [--watch NAME]... [--shot PNG] [--size WxH] [--stats] [--edit FILE]... [--dump]
+               [--quiet]
 ```
 
 Plays the scene as Play does in the editor (scripts, physics, animation, the interface;
@@ -74,10 +75,50 @@ their last seconds replayed for the capture), and `--quiet` leaves out the scrip
 lines. A scene a script loads (`Scene.load`) takes over, as in the game. `run` exits with 1
 when a script failed. `--edit` changes a copy of the scene first, as for `shot`.
 
+`--stats` with `--shot` prints what the captured frame drew, as the game draws it (static
+batches made): the objects in its cameras' views and their triangles, how many objects baked
+occlusion culling left out, the static batches, and the ten heaviest meshes in view:
+
+```text
+drawn: 730 objects, 831332 triangles in view; occlusion culling left out 10; 337 static batches of 670 entities
+      32414 triangles     2×  e4af8d729edc17940a9d92649f1d65b7#m0
+      28390 triangles     1×  static-batch:394
+```
+
+## smoke
+
+```text
+umbara-cli smoke <project>
+```
+
+The project's own tests: the commands in its `smoke.txt` (at the project's root), run in
+turn on it, a line each. `check`, `run`, `shot`, `dump`, `refs` and `build` work, with their
+arguments as on the command line, without the project, quoted as a shell would (`'…'` as it
+is, `"…"` with `\"` inside). Each passes when it exits with 0
+and its output has what's asked of it:
+
+- `expect TEXT` (under a command): a line it printed has `TEXT`; several are looked for in
+  their order;
+- `never TEXT`: no line it printed has `TEXT`.
+
+```text
+# smoke.txt: the game starts, takes a shot and scores without a warning.
+check
+run Main --seconds 4 --input "space@1-1.2"
+expect Ball launched
+expect Scored
+never warning:
+```
+
+It prints `ok` or `FAIL` for each with the time it took (and, for a failure, why and the
+end of what it printed), and exits with 1 when one failed. A build server can run every
+game's `smoke.txt` after each change to the engine.
+
 ## shot
 
 ```text
 umbara-cli shot <project> [scene] -o PNG [--size WxH[,WxH…]] [--edit FILE]... [--ui-only]
+                [--stats]
 ```
 
 The scene as the game shows it when it starts: its first two frames played (the scripts
@@ -89,9 +130,11 @@ To look at an interface's layout:
 - **Several sizes** (`--size 1920x1080,1280x720,2560x1080`, or `--size` again): a PNG each,
   named with its size (`hud-1920x1080.png`), to see the anchors at work on other screens.
 - **`--edit FILE`**: [batch](#changing-scenes) lines (`set`, `spawn`, `place`, `scene`) applied to the
-  scene as it's loaded, in memory: its file stays as it is. A state to look at (a gauge's
+  scene as it's loaded, in memory: its file stays as it is (so `prefab` and `terrain`, which
+  write files of their own, aren't taken). A state to look at (a gauge's
   fill at 0.8, a panel moved, a text that's long), or a layout tried before it's made.
 - **`--ui-only`**: the interface alone over grey, without drawing the world (quicker).
+- **`--stats`**: what the frame drew, as for [`run`](#run).
 
 ```text
 # hud-redline.txt
@@ -109,7 +152,7 @@ the ones the look needs.
 ## Changing scenes
 
 ```text
-umbara-cli new-scene <project> <path.uscene> [--force]
+umbara-cli new-scene <project> <path.uscene> [--empty] [--force]
 umbara-cli place <project> <scene> <model|prefab> [--name N] [--parent P] [--at X,Y,Z]
                  [--rotation X,Y,Z] [--scale X,Y,Z] [--component RON]...
 umbara-cli spawn <project> <scene> <name> [--parent P] [--at X,Y,Z] [--rotation X,Y,Z]
@@ -118,19 +161,35 @@ umbara-cli set <project> <scene> <entity> [--at X,Y,Z] [--rotation X,Y,Z] [--sca
                [--component RON]... [--remove COMPONENT]... [--name N] [--parent P]
                [--tag T] [--layer L] [--static FLAGS] [--active true|false] [--delete]
 umbara-cli scene <project> <scene> [--lighting RON]
+umbara-cli terrain <project> <scene> <entity> [--at X,Y,Z] [--size W,H,L] [--resolution N]
+                   [--heightmap FILE] [--splat FILE] [--layers RON] [--height-blend B]
+                   [--cliffs C]
 umbara-cli prefab <project> <scene> <entity> [--path Folder/Name.uprefab]
 umbara-cli batch <project> <scene> [FILE]
 ```
 
 Each saves the scene when it's done, as the editor would have saved it.
 
-- `new-scene` makes a scene as *File > New Scene* does (a camera, a light), under `Assets/`;
-  `--force` writes over one that's there, keeping its GUID.
+- `new-scene` makes a scene as *File > New Scene* does, under `Assets/`: *Main Camera*,
+  *Directional Light*, *Post Process Volume* (with the project's first profile), a *Ground*
+  plane and a *Cube*, and prints them. `--empty` leaves out the ground and the cube (for a
+  scene that brings its own ground); `--force` writes over one that's there, keeping its GUID.
+  A path that leads out of `Assets/` is refused.
+- `terrain` gives an entity ground (made, its corner at `--at`, if the scene has none of
+  that name): its Terrain's data, made as `Assets/Terrains/<entity>.uterrain` or changed
+  where it is (its GUID kept). `--size` is meters across x, high (a heightmap's white) and
+  along z; `--resolution` the heights a side (a power of two plus one: 129, 257, 513…);
+  `--heightmap` a picture (a 16-bit PNG keeps its precision) or RAW 16-bit heights;
+  `--splat` a square picture of the layers' shares (red the first layer, green the second,
+  blue the third, alpha the fourth); `--layers` the layers, as RON:
+  `'[(name: "Grass", texture: "path:Textures/Grass.png", tile_size: 8), (name: "Rock")]'`.
 - `place` puts a model in (an entity for each of its nodes, its skeleton and its first
   animation, as dragging it into the Scene view does) or a prefab's instance. Either is an
   instance: it follows its file when that changes, keeping what `set` changed in it.
 - `spawn` adds an entity; `set` changes one. An entity is named by its name, by its path
-  from the top (`Player/Soldier/Hips`) or by its id, as `dump` prints them.
+  from the top (`Player/Soldier/Hips`) or by its id, as `dump` prints them. `--remove` takes
+  a component's name as `--component` and `dump` write it (`Scripts`, `MeshRenderer`) or as
+  the Inspector shows it (`Script`, `"Mesh Renderer"`).
 - `scene` changes the scene's own settings: `--lighting` names the lighting fields to change
   (sky, its HDRI, ambient light, reflections, fog), as the scene file writes them; the others
   keep their values: `--lighting '(sky: Hdri, hdri: "path:Skies/Day.hdr", fog: true)'`.
@@ -138,9 +197,10 @@ Each saves the scene when it's done, as the editor would have saved it.
   file under `Assets/` (named after the entity, or `--path`), the entity its instance.
 - `batch` makes many changes to one scene, reading and saving it once (a scene of thousands
   of entities takes a second or more to read): each line of FILE, or of the input without one,
-  is a `place`, `spawn`, `set`, `scene` or `prefab` without its project and scene, quoted as
-  a shell would (`'…'` as it is, `"…"` with `\"` inside). Lines starting with `#` are
-  comments. If a line fails, it says which and nothing is saved.
+  is a `place`, `spawn`, `set`, `scene`, `terrain` or `prefab` without its project and scene,
+  quoted as a shell would (`'…'` as it is, `"…"` with `\"` inside). Lines starting with `#`
+  are comments. If a line fails, it says which and nothing is saved: the prefabs and
+  terrains lines before it wrote are put back as they were.
 
 ```text
 # trees.txt: umbara-cli batch . Level trees.txt
@@ -178,7 +238,8 @@ Brings placed models and prefab instances up to date with their files (what's ne
 in, what's gone goes, what the scene changed in them stays) and saves the scenes that
 changed: that scene, or all of them. Every command that reads a scene does this as it reads
 it, as the editor does when it opens one; `sync` is for writing it down, and `build` does it
-first.
+first. A scene that can't be read is said (and `sync` exits with 1), the others still
+brought up to date; `build` only stops for it if the build has it.
 
 ## build
 
@@ -197,14 +258,27 @@ looked for beside `umbara-cli`, as the editor looks beside itself.
 ```text
 umbara-cli impostor <project> <model|prefab> [--output DIR] [--resolution N] [--latitudes N]
                     [--longitudes N] [--lod H] [--cull H] [--normals S] [--cutoff A] [--smoothing S]
+                    [--replace]
+umbara-cli impostor <project> <entity> --scene SCENE [the same options]
 ```
 
 Makes a model or prefab's impostor as *Window > Impostor Generator* does: its atlases
 (`--resolution` pixels across, 2048; `--latitudes` by `--longitudes` views, 5 by 8), its
 material and `<Name> Impostor.uprefab`, a LOD Group with the original as LOD 0 and the card as
 LOD 1 below `--lod` of the screen's height (0.2), culled below `--cull` (0.01). They go beside
-the source, or in `--output` (under the project). It needs a GPU. See
+the source, or in `--output` (under the project). Made again, it goes beside the last one
+(`<Name> Impostor 1.uprefab` and its folder); `--replace` makes it over the last one instead,
+keeping its GUIDs, so the scenes and prefabs using it show the new one. It needs a GPU. See
 [Impostors](concepts/rendering.md#impostors).
+
+With `--scene`, it captures an entity of that scene (by name, `Parent/Child` path or id) and
+what's under it, posed and dressed as it is there, and makes its files beside the scene. With
+`--latitudes 1` the views go round the horizon only, and the card only turns about the
+vertical: for people and trees seen from the ground.
+
+```sh
+umbara-cli impostor . "Crowd/Marshal 1" --scene Track --latitudes 1 --longitudes 16 --resolution 1024
+```
 
 ## occlusion
 
@@ -223,7 +297,8 @@ Occlusion.uocc` beside the scene, and points the scene at it. `--cell` (meters) 
 ```text
 umbara-cli import <project> <model> [--scale S] [--forward -Z|+Z|+X|-X]
                  [--normals import|smooth|flat] [--materials true|false]
-                 [--bake-scale true|false] [--hide PATH]... [--show PATH]... [--no-clips] [--clip NAME=SOURCE:START-END]...
+                 [--bake-scale true|false] [--root-at-origin true|false]
+                 [--hide PATH]... [--show PATH]... [--no-clips] [--clip NAME=SOURCE:START-END]...
                  [--material NAME=MATERIAL]...
 ```
 
@@ -233,6 +308,9 @@ prints them. Parts are named by their path from the model's top, as `info` lists
 `--material Paint=Materials/Car.umat` uses the project's material in place of the file's
 *Paint* (the names `info` shows after each material); `--material Paint=` gives it back.
 `--bake-scale true` puts its parts' scales into their meshes (*Bake Scale*).
+`--root-at-origin true` moves its top nodes (and their animation) to the model's origin (*Root
+At Origin*): a kit's piece saved away from it then sits where it's placed. `place` says when a
+model's top node stands further from its origin than half its size.
 Placed instances follow at the next `sync` (or any command that reads their scene).
 
 ## info
@@ -241,7 +319,8 @@ Placed instances follow at the next `sync` (or any command that reads their scen
 umbara-cli info <project> <asset>
 ```
 
-What an asset holds, with the references to its parts: a model's meshes (`#m0`), images
+What an asset holds, with the references to its parts: a model's meshes (`#m0`, with where
+their vertices are in their own space: centre and size), images
 (`#t0`), materials (`#mat0`), skeletons (`#s0`) and animations (`#a0`, with their length),
 and its parts (the nodes with meshes, by path, those its import settings hide marked); a
 sprite sheet's frames (`#f0`).
@@ -259,20 +338,27 @@ umbara-cli refs <project> <guid|path>   the assets that refer to it, and on whic
 ```text
 umbara-cli package export <project> <path>... -o FILE --name N [--author A]
                    [--description D] [--version V] [--icon PICTURE] [--no-dependencies]
-umbara-cli package import <project> <file> [--plan]
+                   [--project-settings]
+umbara-cli package import <project> <file> [--plan] [--replace-conflicts] [--project-settings]
 umbara-cli package list <project>
 ```
 
 [Packages](concepts/packages.md) from the command line. `export` writes a `.umbarapkg` of the
 files and folders named (under `Assets/`) with what they use, unless `--no-dependencies`
 (the version is `1.0.0` without `--version`; the icon, a PNG, JPEG, WebP… picture, is made
-256 pixels at most a side, as the editor makes it). `import` says what each file
-does (new, same, replaces, conflict) and imports it (`--plan`: only says); `list` prints the
-packages imported into the project.
+256 pixels at most a side, as the editor makes it; `--project-settings`: the project's
+tags, layers, input actions, graphics and physics settings and Build Settings go with it, for
+a whole game). `import` says what each file does (new, same, replaces, conflict) and imports
+it (`--plan`: only says). A conflict (another asset at a file's path) is left alone and the
+package's project settings aren't taken, unless `--replace-conflicts` and `--project-settings`;
+a project as `new` made it takes both, so a game's package makes it that game. `list` prints
+the packages imported into the project.
 
 ```text
 umbara-cli package export MyGame Characters/Knight.uprefab -o Knight.umbarapkg --name Knight --version 1.2.0
 umbara-cli package import OtherGame Knight.umbarapkg
+umbara-cli package export MyGame Scenes Scripts Settings -o MyGame.umbarapkg --name MyGame --project-settings
+umbara-cli new . Copy && umbara-cli package import Copy MyGame.umbarapkg
 ```
 
 ## new
@@ -281,4 +367,5 @@ umbara-cli package import OtherGame Knight.umbarapkg
 umbara-cli new <folder> <name>
 ```
 
-Makes a new project in `<folder>/<name>`, as the editor's *New Project* does.
+Makes a new project in `<folder>/<name>`, as the editor's *New Project* does: its starter
+scene and script, `.gitignore`, `.gitattributes` and an `AGENTS.md` for coding agents.

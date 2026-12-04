@@ -588,7 +588,11 @@ fn apply_fog(c: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
     if (mode == 0u) {
         return c;
     }
-    let d = length(world - frame.eye.xyz);
+    // How far: from the eye, or (an orthographic camera's rays all alike) along the view.
+    var d = length(world - frame.eye.xyz);
+    if (frame.eye.w > 0.5) {
+        d = max(dot(world - frame.eye.xyz, frame.forward.xyz), 0.0);
+    }
     var f: f32;
     if (mode == 1u) {
         f = saturate((d - frame.fog.z) / max(frame.fog.w - frame.fog.z, 1e-3));
@@ -673,7 +677,9 @@ fn shade(in: VsOut, front: bool) -> Shaded {
     let receive = o.probes.w > 0.5;
     let highlights = has_flag(1u);
     var ao = 1.0;
-    if (frame.grid.w > 0.5) {
+    // The screen's ambient occlusion is the opaque world's: a blended surface (transparent,
+    // fade, additive) writes no depth, so what it holds is the AO of what's behind it.
+    if (frame.grid.w > 0.5 && !has_flag(16u | 32u | 128u)) {
         ao = textureSampleLevel(ao_map, linear_clamp, frag * frame.viewport.zw, 0.0).r;
     }
     let occlusion = sp.y * ao;
@@ -784,7 +790,10 @@ fn fs_transparent_oit(in: VsOut, @builtin(front_facing) front: bool) -> OitOut {
     let c = transparent_color(in, front);
     let d = distance(in.world, frame.eye.xyz);
     let near = clamp(10.0 / (1e-5 + pow(d / 5.0, 2.0) + pow(d / 200.0, 6.0)), 1e-2, 3e3);
-    let w = max(c.a, 1e-3) * near;
+    // Weighted, a bright highlight or a glow near the eye would pass a half float's
+    // 65504 (not a number once composited): its weight kept to what fits several layers.
+    let bright = max(max(c.r, c.g), max(c.b, 1.0));
+    let w = min(max(c.a, 1e-3) * near, 8192.0 / bright);
     var out: OitOut;
     out.accum = vec4<f32>(c.rgb * w, c.a * w);
     out.reveal = vec4<f32>(c.a);

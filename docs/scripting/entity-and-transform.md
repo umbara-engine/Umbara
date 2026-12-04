@@ -25,7 +25,7 @@
 | `destroy(delay?)` | Destroys it and its children, now or after `delay` seconds. |
 | `get_component(name)` | A built-in [component](components.md) (`"Light"`) or a script instance (`"Health"`), or `nil`. |
 | `add_component(name)` | Adds one and returns it. |
-| `remove_component(name)` | Removes one. |
+| `remove_component(name)` | Removes one: a built-in component, or a script by its name (it hears `on_disable` and `on_destroy` at the end of the frame; its slot stays, empty). |
 | `compare_tag(tag)` | Whether it has that tag. |
 | `find(path)` | A child by name, or one further down by a path of names (`"Soldier/Armature/Hips"`), or `nil`. |
 | `find_descendant(name)` | The first entity with that name anywhere under it (depth first), or `nil`. |
@@ -75,6 +75,9 @@ Two entity values compare equal (`==`) when they are the same entity.
 | `transform_direction(d)` | A direction in its space, in the world (turned only). |
 | `inverse_transform_direction(d)` | A world direction, in its space. |
 | `transform_vector(v)`, `inverse_transform_vector(v)` | As directions, scaled too. |
+
+What's set or moved by takes finite numbers: a NaN or infinite one is refused (with a
+warning, once) and the transform stays as it was.
 
 ```lua
 local Mover = GameScript()

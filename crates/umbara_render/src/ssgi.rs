@@ -17,7 +17,8 @@ pub(crate) struct SsgiPipelines {
     add: wgpu::RenderPipeline,
     /// In its place (debugging).
     replace: wgpu::RenderPipeline,
-    /// The ambient light's estimate taken out, the GI put in (into a copy).
+    /// The ambient light's estimate taken out and the GI put in, kept under what's there in
+    /// shadows (into a copy).
     ambient: wgpu::RenderPipeline,
     /// What's bound where a pass reads nothing.
     blank: wgpu::TextureView,
@@ -286,7 +287,7 @@ impl SsgiPipelines {
             weight.clamp(0.0, 0.95),
             removal.clamp(0.0, 1.0),
             reflectance.clamp(0.0, 1.0),
-            0.0,
+            g.keep_shadows.clamp(0.0, 1.0),
         ];
         p.extend_from_slice(&prev_view_proj.to_cols_array());
         p.extend_from_slice(&prev_view.to_cols_array());
@@ -360,8 +361,9 @@ impl SsgiPipelines {
                 color,
                 wgpu::LoadOp::Load,
             );
-        } else if removal > 0.0 {
-            // Read the image and write a new one (never sampled while drawn into), then back.
+        } else if removal > 0.0 || g.keep_shadows > 0.0 {
+            // What's there matters (taken out, or limiting the bounce): read the image and
+            // write a new one (never sampled while drawn into), then back.
             let fits = t
                 .replaced
                 .as_ref()

@@ -322,7 +322,77 @@ pub fn generate(
         out[i * 4 + 2] = to_byte(d[2] * scale);
         out[i * 4 + 3] = to_byte(true_d * scale);
     }
+    correct(&mut out, w, h, range);
     out
+}
+
+/// Error correction, as msdfgen does it: where the GPU, mixing four texels, would find the
+/// median near or across the outline although the true distance says it's well away (a
+/// channel's edge, or its extension past a corner, nearer than the outline: a line inside a
+/// stroke, a notch, a speck beside it), those texels' channels are made the true distance.
+/// There the field is a plain distance field, which can't draw an edge that isn't there;
+/// elsewhere the channels keep the corners sharp.
+/// On the bytes, as the GPU reads them (`range` texels each way from 0.5).
+fn correct(out: &mut [u8], w: usize, h: usize, range: f32) {
+    if w < 2 || h < 2 {
+        return;
+    }
+    // A texel of distance, in bytes.
+    let texel = 255.0 / (2.0 * range);
+    for _ in 0..4 {
+        let mut marked = vec![false; w * h];
+        let mut any = false;
+        for y in 0..h - 1 {
+            for x in 0..w - 1 {
+                let quad = [
+                    y * w + x,
+                    y * w + x + 1,
+                    (y + 1) * w + x,
+                    (y + 1) * w + x + 1,
+                ];
+                if clashes(out, quad, texel) {
+                    for i in quad {
+                        marked[i] = true;
+                    }
+                    any = true;
+                }
+            }
+        }
+        if !any {
+            return;
+        }
+        for (i, m) in marked.into_iter().enumerate() {
+            if m {
+                let truth = out[i * 4 + 3];
+                out[i * 4..i * 4 + 3].fill(truth);
+            }
+        }
+    }
+}
+
+/// Whether, mixed between the four texels of `quad` as the GPU mixes them, the median comes
+/// within 0.4 texels of the outline (or crosses it) where the true distance is over 0.9
+/// texels away. (Outside a convex corner the median is nearer than the true distance, which
+/// keeps the corner sharp, but not that near.)
+fn clashes(out: &[u8], quad: [usize; 4], texel: f32) -> bool {
+    let at = |i: usize, k: usize| f32::from(out[i * 4 + k]) - 127.5;
+    for fy in [0.0, 0.25, 0.5, 0.75] {
+        for fx in [0.0, 0.25, 0.5, 0.75] {
+            let wt = [
+                (1.0 - fx) * (1.0 - fy),
+                fx * (1.0 - fy),
+                (1.0 - fx) * fy,
+                fx * fy,
+            ];
+            let mix = |k: usize| (0..4).map(|j| at(quad[j], k) * wt[j]).sum::<f32>();
+            let truth = mix(3);
+            let m = median3([mix(0), mix(1), mix(2)]);
+            if truth.abs() > 0.9 * texel && m * truth.signum() < 0.4 * texel {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn median3(d: [f32; 3]) -> f32 {
@@ -447,6 +517,78 @@ mod tests {
                 }
             }
             assert_eq!(wrong, 0, "{ch}: {wrong} false edges");
+        }
+    }
+
+    /// Samples between texels (as the GPU mixes them) where the median is at the outline or
+    /// across it although the true distance is over a texel away.
+    fn edges_where_none(field: &[u8], w: u32, h: u32, range: f32) -> usize {
+        let texel = 1.0 / (2.0 * range);
+        let at = |x: u32, y: u32| {
+            let i = ((y * w + x) * 4) as usize;
+            let c = |k: usize| f32::from(field[i + k]) / 255.0 - 0.5;
+            ([c(0), c(1), c(2)], c(3))
+        };
+        let mut found = 0;
+        for y in 0..h - 1 {
+            for x in 0..w - 1 {
+                let cell = [at(x, y), at(x + 1, y), at(x, y + 1), at(x + 1, y + 1)];
+                for fy in [0.1, 0.3, 0.5, 0.7, 0.9] {
+                    for fx in [0.1, 0.3, 0.5, 0.7, 0.9] {
+                        let (m, truth) = mixed([&cell[0], &cell[1], &cell[2], &cell[3]], fx, fy);
+                        if truth.abs() > texel && m * truth.signum() < 0.3 * texel {
+                            found += 1;
+                        }
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    /// Error correction: no edge is drawn where there's none (a line inside a stroke, a notch,
+    /// a speck beside it): in Inter's printable characters, nor in a bar with a step under it
+    /// whose short edges point into it (as Manrope ExtraBold's "3" has where its diagonal
+    /// leaves its top bar, which drew a line along the bar).
+    #[test]
+    fn glyphs_show_no_edge_where_there_is_none() {
+        use ttf_parser::OutlineBuilder;
+        let range = 12.0;
+        let field_of = |shape: &Shape, scale: f32| {
+            let [l, b, r, t] = shape.bounds();
+            let w = ((r - l) * scale + 2.0 * range).ceil() as u32 + 1;
+            let h = ((t - b) * scale + 2.0 * range).ceil() as u32 + 1;
+            let f = generate(
+                shape,
+                w,
+                h,
+                range,
+                scale,
+                [l - range / scale, b - range / scale],
+            );
+            (f, w, h)
+        };
+        let mut step = Shape::default();
+        step.move_to(0.0, 0.0);
+        step.line_to(0.0, 5.0);
+        step.line_to(30.0, 5.0);
+        step.line_to(30.0, 0.0);
+        step.line_to(17.0, 0.0);
+        step.line_to(16.4, -0.6);
+        step.line_to(15.6, 0.3);
+        step.close();
+        let (f, w, h) = field_of(&step, 1.6);
+        assert_eq!(edges_where_none(&f, w, h, range), 0, "the step");
+        let Ok(face) = ttf_parser::Face::parse(crate::ui::INTER, 0) else {
+            unreachable!()
+        };
+        let scale = 48.0 / f32::from(face.units_per_em());
+        for ch in (33u8..127).map(char::from) {
+            let Some(shape) = face.glyph_index(ch).and_then(|g| outline(&face, g.0)) else {
+                continue;
+            };
+            let (f, w, h) = field_of(&shape, scale);
+            assert_eq!(edges_where_none(&f, w, h, range), 0, "{ch}");
         }
     }
 }

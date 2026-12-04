@@ -11,6 +11,9 @@ struct BvhNode {
 struct BvhTri {
     // xyz: a corner, w: its material (bits).
     v0: vec4<f32>,
+    // xyz: an edge from it, w: a cut-out triangle's texture record (bits; 0: none). A record
+    // (after the triangles): the corners' texture coordinates in v0.xy, v0.zw, e1.xy, and
+    // where its picture's coverage starts among the materials in e1.z (bits).
     e1: vec4<f32>,
     e2: vec4<f32>,
 };
@@ -30,25 +33,46 @@ struct RtHit {
     found: bool,
 };
 
-fn rt_triangle(t: BvhTri, o: vec3<f32>, d: vec3<f32>) -> f32 {
+// How far along the ray meets the triangle (x; -1: it doesn't), and where (yz: the weights of
+// its second and third corners).
+fn rt_triangle(t: BvhTri, o: vec3<f32>, d: vec3<f32>) -> vec3<f32> {
     let p = cross(d, t.e2.xyz);
     let det = dot(t.e1.xyz, p);
     if (abs(det) < 1e-12) {
-        return -1.0;
+        return vec3<f32>(-1.0);
     }
     let inv = 1.0 / det;
     let s = o - t.v0.xyz;
     let u = dot(s, p) * inv;
     if (u < 0.0 || u > 1.0) {
-        return -1.0;
+        return vec3<f32>(-1.0);
     }
     let q = cross(s, t.e1.xyz);
     let v = dot(d, q) * inv;
     if (v < 0.0 || u + v > 1.0) {
-        return -1.0;
+        return vec3<f32>(-1.0);
     }
     let dist = dot(t.e2.xyz, q) * inv;
-    return select(-1.0, dist, dist > 1e-4);
+    return vec3<f32>(select(-1.0, dist, dist > 1e-4), u, v);
+}
+
+// Whether the triangle shows where the ray meets it (`w`: the weights of its second and third
+// corners): a cut-out one where its picture's coverage (512 cells a side, 16 a float, as
+// bvh.rs packs it) says so.
+fn rt_shows(t: BvhTri, w: vec2<f32>) -> bool {
+    let record = bitcast<u32>(t.e1.w);
+    if (record == 0u) {
+        return true;
+    }
+    let r = bvh_tris[record];
+    let uv = r.v0.xy * (1.0 - w.x - w.y) + r.v0.zw * w.x + r.e1.xy * w.y;
+    let cell = min(vec2<u32>(fract(uv) * 512.0), vec2<u32>(511u));
+    let bit = cell.y * 512u + cell.x;
+    let word = bit / 16u;
+    let m = bvh_materials[bitcast<u32>(r.e1.z) + word / 8u];
+    let i = word % 8u;
+    let bits = u32(select(m.glow, m.color, i < 4u)[i % 4u]);
+    return ((bits >> (bit % 16u)) & 1u) == 1u;
 }
 
 // Where a ray enters a node's box (-1: it misses it before `tmax`).
@@ -105,8 +129,10 @@ fn rt_trace(o: vec3<f32>, d: vec3<f32>, tmax: f32, any: bool, nodes: u32) -> RtH
             continue;
         }
         for (var k = a; k < a + count; k++) {
-            let t = rt_triangle(bvh_tris[k], o, d);
-            if (t > 0.0 && t < hit.t) {
+            let tri = bvh_tris[k];
+            let m = rt_triangle(tri, o, d);
+            let t = m.x;
+            if (t > 0.0 && t < hit.t && rt_shows(tri, m.yz)) {
                 hit.t = t;
                 hit.tri = k;
                 hit.found = true;
@@ -132,6 +158,13 @@ fn rt_material(k: u32) -> RtMaterial {
 
 // Random numbers (PCG), each invocation its own.
 var<private> rt_seed: u32;
+
+// A number's bits mixed (PCG's output step): seeds for rt_random apart from each other.
+fn rt_hash(x: u32) -> u32 {
+    let s = x * 747796405u + 2891336453u;
+    let w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
+    return (w >> 22u) ^ w;
+}
 
 fn rt_random() -> f32 {
     rt_seed = rt_seed * 747796405u + 2891336453u;

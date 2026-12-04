@@ -53,7 +53,7 @@ GUID, not by path, so you can rename and move files freely: keep the `.meta` wit
 | Animation clip | `.uanim` | Keyframed values over time, played by [Animation](animation.md) components. |
 | Audio clip | `.wav`, `.ogg`, `.mp3`, `.flac`, `.aif`, `.aiff`, `.m4a` | A sound, played by [Audio Sources](audio.md); it can be converted to Ogg Vorbis and to mono on import. |
 | Synth | `.usynth` | A sound made as it plays, played as an audio clip; scripts move its parameters. See [Synths](synths.md). |
-| Texture | `.png`, `.jpg`, `.jpeg`, `.tga`, `.bmp`, `.gif`, `.webp`, `.tif`, `.tiff`, `.qoi`, `.dds`, `.hdr`, `.exr`, `.psd`, `.psb`, `.svg` | An image. `.hdr` (Radiance) and `.exr` (OpenEXR) are high dynamic range, for HDRI skies: their values are kept as half floats. A `.dds` file is read as an image (any of its formats, compressed or not; of a cube map or array, the first face), floating-point ones as HDR, and compressed again for builds as its settings say. A Photoshop file (`.psd`, `.psb`) is read as its merged image, all its layers as they show, with its transparency: saved again, it's imported again. Photoshop writes that image when *Maximize Compatibility* is on (Preferences > File Handling; on unless changed); a file saved without it can't be read until it's saved again with it. RGB, grayscale, bitmap, indexed and CMYK documents work, at 8, 16 or 32 bits (32-bit ones are high dynamic range). An `.svg` is drawn at 1024 pixels on its longer side as a texture (then as *Max Size* allows); [UI images](ui.md#ui-image) draw it again at the size they take on screen, so it's sharp at any. Text in an SVG isn't drawn: turn it into paths in the drawing tool. |
+| Texture | `.png`, `.jpg`, `.jpeg`, `.tga`, `.bmp`, `.gif`, `.webp`, `.tif`, `.tiff`, `.qoi`, `.dds`, `.hdr`, `.exr`, `.psd`, `.psb`, `.svg` | An image. `.hdr` (Radiance) and `.exr` (OpenEXR) are high dynamic range, for HDRI skies: their values are kept as half floats. A `.dds` file is read as an image (any of its formats, compressed or not; of a cube map or array, the first face), floating-point ones as HDR, and compressed again for builds as its settings say. A Photoshop file (`.psd`, `.psb`) is read as its merged image, all its layers as they show, with its transparency: saved again, it's imported again. Photoshop writes that image when *Maximize Compatibility* is on (Preferences > File Handling; on unless changed); a file saved without it can't be read until it's saved again with it. RGB, grayscale, bitmap, indexed and CMYK documents work, at 8, 16 or 32 bits (32-bit ones are high dynamic range). An `.svg` is drawn at 1024 pixels on its longer side as a texture (then as *Max Size* allows); [UI images](ui.md#ui-image) draw it again at the size they take on screen, so it's sharp at any. Text in an SVG isn't drawn: turn it into paths in the drawing tool. A `.tga` may be colour-mapped (a palette and each pixel's index into it, raw or run-length encoded), as character and vehicle packs often save their albedos. |
 | Data file | `.json`, `.csv`, `.txt` | Data scripts read: levels, dialogue, tables of stats. See [Data files](../scripting/data.md). |
 | Font | `.ttf`, `.otf`, `.ufont` | Letters for the game's interface and 3D text; a `.ufont` is a [font family](ui.md#font-families) (faces and fallbacks). See [Game UI](ui.md#ui-text). |
 | Text style sheet | `.utextstyle` | Named styles, fonts and sprites for rich text. See [Game UI](ui.md#text-style-sheets). |
@@ -133,6 +133,7 @@ in its `.meta`, with what it holds (meshes, nodes, textures, vertices, triangles
 | **Scale Factor** | Multiplies the model's size once it's in meters: its meshes and its nodes' positions. For files made at another scale. |
 | **Normals** | *Import*: as the file has them (calculated smooth where it has none). *Calculate Smooth*: smooth across shared vertices. *Calculate Flat*: one normal per triangle, faceted. |
 | **Forward** | Which way the model looks in its file: *+Z* (as many characters are exported), *+X* or *-X* turn it to look along -Z, the engine's forward, so it's placed facing the way its entity looks. Its animation turns with it. |
+| **Root At Origin** | Its top parts (and their animation) moved to the model's origin: a kit's piece saved away from it sits where it's placed, not that far off. |
 | **Bake Scale** | The scales of its parts go into their meshes (and their children's positions), the parts left at 1: each mesh is its real size on its own, for a part used apart from the model (an FBX from Blender scales its parts by 100). Not for skinned or animated models. |
 | **Import Materials** | The model's own materials and textures; off, its meshes use the default material (assign your own in their Mesh Renderers). |
 | **Materials** | Each of the file's materials, by name, and what's used for it: *From the file*, or a material of the project in its place (pick it, or drop one from the Project panel). For files whose materials lack their textures (an FBX whose image wasn't linked when it was exported), or to share one material across models. Every mesh with that material, wherever the model is placed, and in builds, takes the project's. |
@@ -189,12 +190,17 @@ meshes and pixels. Two things keep that from slowing the editor down in a large 
 
 **File > Build Settings** names the game, its first scene, its window and its icon, and
 exports it for a platform. A build is the player program plus one **pak** file holding only
-the assets the game uses:
+the assets the game uses: its scenes and what they refer to, through and through. Its scenes
+are the ones in **Scenes In Build** (and the one it starts in); with none listed, every scene
+of the project. A scene left out, and what only it uses, isn't in the game, so `Scene.load`
+can't go to it.
 
 - scenes and prefabs as they are;
 - scripts compiled to Luau bytecode;
-- models converted to a form that loads without parsing, their images block-compressed for
-  the GPU too (BC1 or BC3 for colour, BC5 for normal maps, at most 4096 on a side);
+- models converted to a form that loads without parsing: each vertex stream and the
+  triangles packed by meshoptimizer's codecs (lossless, about a fifth smaller once
+  compressed), their images block-compressed for the GPU too (BC1 or BC3 for colour, BC5 for
+  normal maps, at most 4096 on a side);
 - textures block-compressed for the GPU (BC1, BC3, BC5, BC7, BC6H for HDR) with their mipmaps;
 - the project's graphics and physics settings (the assets Project Settings names), input
   actions and layer names, and the post-processing profiles in use.
@@ -205,7 +211,8 @@ icon comes slowly closer out of the dark, stops a moment, then rushes in past th
 edges; then "MADE WITH UMBARA" fades in and out (about six seconds in all). The scene is read
 and what it draws with loaded meanwhile, on other threads, several files at once (the splash
 doesn't stutter while a big model or texture loads); if it takes longer, the text stays until it's ready. Then the
-game begins. The window shows once its first frame is drawn, never blank.
+game begins, its first scene (interface included) coming in from black over a quarter of a
+second. The window shows once its first frame is drawn, never blank.
 
 A build runs beside the editor, which stays usable: the Build Settings window shows how many
 assets are cooked so far and can cancel it. Assets are cooked on every core, and what a build
@@ -241,5 +248,32 @@ graphics settings. What changes in the browser:
 - occlusion culling is off (wgpu 30 doesn't hand WebGPU its query set);
 - textures stay block-compressed (BC), which desktop GPUs read; phones' GPUs don't;
 - the player downloads about 7 MB (compressed by the server) before the game's own pak.
+
+#### The game's own page
+
+The build's `index.html` is a plain page with the game's canvas filling it. A project can
+bring its own: whatever is in the project's **`Web/`** folder (beside `Assets/`) is copied
+over the player's files, folders and all, and its `.html` files have `{{NAME}}` replaced with
+the game's name. A page of its own keeps what starts the game:
+
+```html
+<canvas id="umbara" tabindex="0"></canvas>
+<script type="importmap">{ "imports": { "wasi_snapshot_preview1": "./wasi.js" } }</script>
+<script type="module" src="./umbara.js"></script>
+```
+
+and may have `<p id="umbara-loading">` (taken away once the game starts) and
+`<pre id="umbara-error">` (shown if it can't). Its own scripts talk to the game through
+`umbara`: see [The web page](../scripting/page.md).
+
+```html
+<button id="pause">Pause</button>
+<script type="module">
+  import { umbara } from "./umbara.js";
+  document.getElementById("pause").onclick = () => umbara.send("pause", { why: "button" });
+  umbara.on("finished", (data) => alert(`Your time: ${data.time}`));
+  umbara.handle("player", () => ({ name: "Ana" }));
+</script>
+```
 
 The web player is built with `scripts/build-web.ps1` (see the README).

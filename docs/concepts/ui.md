@@ -369,7 +369,8 @@ canvas or another element.
   `"stretch_horizontal"`, `"stretch_vertical"`), a point, or `{ min = , max = }`; `pivot`
   (the preset's point unless given), `position`, `size` (a stretched element's is added to
   its span, 0 unless given).
-- `effects`: a table of [UI Effects](#ui-effects)' fields (`{ shadow = true, blur_radius = 12 }`).
+- `effects`: a table of [UI Effects](#ui-effects)' fields (`{ shadow = true, blur_radius = 12 }`),
+  for any of them (a button's, a toggle's… too).
 - Any other key is the component's field: an image's `color`, `alpha`, `texture`,
   `corner_radius`…; a text's `text`, `font_size`, `align`…; a line's `points`, `space`,
   `width`, `fill`…, as the Inspector names them. One it doesn't have is an error.

@@ -27,7 +27,9 @@ fn cs_trace(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let nodes = u32(pt.size.w);
     let lights = u32(pt.size.z);
-    rt_seed = (id.x * 1973u + id.y * 9277u + u32(pt.sky.y) * 26699u) | 1u;
+    // Each pixel's and each frame's numbers apart from its neighbours' (hashed, not summed:
+    // a sum's seeds repeat across pixels and frames, and their noise with them).
+    rt_seed = rt_hash(id.x ^ rt_hash(id.y ^ rt_hash(u32(pt.sky.y))));
     let uv = (vec2<f32>(id.xy) + vec2<f32>(rt_random(), rt_random())) / vec2<f32>(size);
     let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
     let near = pt.inv_view_proj * vec4<f32>(ndc, 0.0, 1.0);

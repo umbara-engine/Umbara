@@ -4,8 +4,16 @@
 //! into nodes the shaders walk with a small stack.
 //!
 //! Each triangle keeps a material: its surface's colour (the material's, its tint and the
-//! average of its base map) and glow. What's traced is opaque and not skinned (characters
-//! are left out); transparent surfaces let rays through.
+//! average of its base map; a project shader's, its main colour and texture) and glow. What's
+//! traced is opaque and not skinned (characters are left out); transparent surfaces let rays
+//! through. A cut-out surface (leaves, grass cards) is met only where its picture is: its
+//! triangles keep their texture coordinates and its picture's coverage ([`MASK_SIDE`] square),
+//! as the shaders read them ([`SceneBvh`]). Impostors are left out: their cards turn to face
+//! the camera as they're drawn, so where they'd be met depends on who looks. A project
+//! shader's outline is its alpha map's red ([`ShaderDecl::alpha_texture`]), else its main
+//! texture's alpha.
+//!
+//! [`ShaderDecl::alpha_texture`]: umbara_assets::shader::ShaderDecl::alpha_texture
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -14,11 +22,19 @@ use std::sync::Arc;
 use glam::{Vec3, Vec4};
 
 use crate::types::DrawItem;
+use umbara_assets::ImageData;
 
 /// Triangles a leaf holds at most.
 const LEAF: usize = 4;
 /// Bins the split is chosen among, along the widest axis.
 const BINS: usize = 12;
+/// A cut-out picture's coverage: this many cells a side, each met or not.
+pub const MASK_SIDE: usize = 512;
+/// Coverage bits a float holds (as a whole number: exact, whatever the GPU does with
+/// unusual bit patterns).
+const MASK_BITS: usize = 16;
+/// Material records ([f32; 8]) one coverage takes.
+const MASK_RECORDS: usize = MASK_SIDE * MASK_SIDE / MASK_BITS / 8;
 
 /// A built hierarchy, as the shaders read it.
 #[derive(Clone, Debug, Default)]
@@ -26,9 +42,15 @@ pub struct SceneBvh {
     /// Each node: its box's corners and, as bits, its first child (or first triangle) and
     /// how many triangles it holds (0: an inner node, its children side by side).
     pub nodes: Vec<[f32; 8]>,
-    /// Each triangle: a corner (w: its material, as bits) and its two edges from it.
+    /// Each triangle: a corner (w: its material, as bits) and its two edges from it (the
+    /// first's w: a cut-out triangle's texture record, as bits; 0: none). After the triangles
+    /// the leaves point at, the cut-out ones' texture records: the corners' texture
+    /// coordinates (xy, zw of the first four, xy of the next) and, as bits, where its
+    /// coverage starts among the materials (the sixth).
     pub triangles: Vec<[f32; 12]>,
-    /// Each material: linear colour (w unused) and glow (w unused).
+    /// Each material: linear colour (w unused) and glow (w unused). After them, the cut-out
+    /// pictures' coverages: [`MASK_SIDE`] rows of as many cells, [`MASK_BITS`] cells a float
+    /// (its whole number's bits, the first cell the lowest), row after row.
     pub materials: Vec<[f32; 8]>,
     /// What it was built from (its items' meshes, places and materials): built again when
     /// that changes.
@@ -39,9 +61,16 @@ pub struct SceneBvh {
 pub fn signature(items: &[DrawItem]) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     for it in items.iter().filter(|i| traced(i)) {
+        // By address, and by what tells one apart from another made where a freed one was
+        // (an edited material, a mesh imported again).
         (Arc::as_ptr(&it.mesh) as usize).hash(&mut h);
         it.mesh.revision.hash(&mut h);
+        (it.mesh.positions.len(), it.mesh.indices.len()).hash(&mut h);
+        [it.mesh.min.to_array(), it.mesh.max.to_array()]
+            .map(|v| v.map(f32::to_bits))
+            .hash(&mut h);
         (Arc::as_ptr(&it.material) as usize).hash(&mut h);
+        it.material.key.hash(&mut h);
         for v in it.model.to_cols_array() {
             v.to_bits().hash(&mut h);
         }
@@ -52,34 +81,182 @@ pub fn signature(items: &[DrawItem]) -> u64 {
     h.finish()
 }
 
-/// Whether rays meet the item: opaque, not skinned, not only a shadow.
+/// Whether rays meet the item: opaque, not skinned, not only a shadow, not an impostor's card.
 fn traced(it: &DrawItem) -> bool {
-    !it.material.blended() && it.skin.is_none() && !it.shadow_only
+    !it.material.blended()
+        && it.skin.is_none()
+        && !it.shadow_only
+        && *it.mesh_key != *"builtin:impostor"
 }
 
-/// The average colour of an sRGB image's pixels, linear. A block-compressed one (as built
-/// games have them) from a small mip, decoded: they keep no pixels of their own.
-fn average(image: &umbara_assets::ImageData) -> Vec3 {
-    let small;
-    let image = match &image.bc {
-        Some(bc) if image.rgba.is_empty() => {
-            // The level about 64 pixels across (at least a block's 4).
-            let top = image.width.max(image.height).max(1);
-            let level = (top / 64).max(1).ilog2() as usize;
-            let level = level.min(bc.levels.len().saturating_sub(1));
-            small = image.decoded_level(level);
-            &small
-        }
-        _ => image,
+/// What an item's surface traces as: its colour (its picture's left to [`average`]), its glow,
+/// its picture, and where it's cut out (`None`: it all shows).
+struct Look {
+    color: Vec3,
+    glow: Vec3,
+    map: Option<Arc<ImageData>>,
+    cut: Option<Cut>,
+}
+
+/// A [`Cut`]'s picture, channel and alpha, as a key.
+type CutKey = (usize, usize, u32);
+
+/// Where a cut-out surface shows: where a picture's channel (alpha, or an outline's red)
+/// reaches `at` (from 0 to 1).
+#[derive(Clone)]
+struct Cut {
+    image: Arc<ImageData>,
+    channel: usize,
+    at: f32,
+}
+
+impl Cut {
+    /// What its coverage is kept by.
+    fn key(&self) -> CutKey {
+        (
+            Arc::as_ptr(&self.image) as usize,
+            self.channel,
+            self.at.to_bits(),
+        )
+    }
+}
+
+fn look(it: &DrawItem) -> Look {
+    let m = &it.material;
+    let tint = Vec4::from(it.tint);
+    let texture = |c: &crate::custom::CustomMaterial, name: &str| {
+        let i = c.shader.textures().position(|p| p.name == name)?;
+        c.textures.get(i)?.as_ref().map(|t| t.image.clone())
     };
+    // A project shader's: its main colour and texture (as an impostor's capture takes them),
+    // its outline its alpha map's red (a texture of that role), else its main texture's alpha.
+    let (color, map, outline) = match &m.custom {
+        Some(c) => {
+            let decl = &c.shader;
+            let color = decl
+                .main_color()
+                .and_then(|name| decl.packed_vec4(&c.props, name))
+                .map_or(Vec4::ONE, Vec4::from);
+            let map = decl.main_texture().and_then(|name| texture(c, name));
+            let outline = match decl.alpha_texture() {
+                Some(name) => texture(c, name).map(|img| (img, 0)),
+                None => map.clone().map(|img| (img, 3)),
+            };
+            (color, map, outline)
+        }
+        None => {
+            let map = m.base_map.as_ref().map(|t| t.image.clone());
+            (
+                Vec4::from(m.base_color),
+                map.clone(),
+                map.map(|img| (img, 3)),
+            )
+        }
+    };
+    let color = color * tint;
+    // Shown where the outline times the colour's alpha reaches the cutoff.
+    let cut = outline
+        .filter(|_| m.surface == crate::types::Surface::Cutout)
+        .map(|(image, channel)| Cut {
+            image,
+            channel,
+            at: m.cutoff / color.w.max(1e-4),
+        })
+        .filter(|c| c.at > 0.0);
+    Look {
+        color: color.truncate(),
+        glow: Vec3::from(m.emission),
+        map,
+        cut,
+    }
+}
+
+/// The image's pixels, or (block-compressed, as built games have them: no pixels of their
+/// own) those of its level about `side` pixels across, decoded.
+fn pixels(image: &ImageData, side: u32) -> std::borrow::Cow<'_, ImageData> {
+    match &image.bc {
+        Some(bc) if image.rgba.is_empty() => {
+            // The level about `side` pixels across (at least a block's 4).
+            let top = image.width.max(image.height).max(1);
+            let level = (top / side).max(1).ilog2() as usize;
+            let level = level.min(bc.levels.len().saturating_sub(1));
+            std::borrow::Cow::Owned(image.decoded_level(level))
+        }
+        _ => std::borrow::Cow::Borrowed(image),
+    }
+}
+
+/// A cut-out surface's coverage: [`MASK_SIDE`] square, a cell met where its picture's
+/// channel, over the pixels in it, averages to `cut.at` or more; packed as
+/// [`SceneBvh::materials`] keeps it.
+fn coverage(cut: &Cut) -> Vec<[f32; 8]> {
+    let image = pixels(&cut.image, MASK_SIDE as u32 * 2);
+    let (w, h) = (image.width as usize, image.height as usize);
+    let px = image.rgba.as_chunks::<4>().0;
+    let mut words = vec![0u32; MASK_SIDE * MASK_SIDE / MASK_BITS];
+    if w == 0 || h == 0 || px.len() < w * h {
+        words.fill((1 << MASK_BITS) - 1);
+    } else {
+        let span = |c: usize, n: usize| {
+            let lo = c * n / MASK_SIDE;
+            (lo, ((c + 1) * n / MASK_SIDE).max(lo + 1))
+        };
+        for cy in 0..MASK_SIDE {
+            let (y0, y1) = span(cy, h);
+            for cx in 0..MASK_SIDE {
+                let (x0, x1) = span(cx, w);
+                // At most 4 x 4 of the pixels in the cell.
+                let (sx, sy) = ((x1 - x0).div_ceil(4), (y1 - y0).div_ceil(4));
+                let (mut sum, mut n) = (0.0, 0.0);
+                for y in (y0..y1.min(h)).step_by(sy.max(1)) {
+                    for x in (x0..x1.min(w)).step_by(sx.max(1)) {
+                        sum += f32::from(px[y * w + x][cut.channel]) / 255.0;
+                        n += 1.0;
+                    }
+                }
+                if n > 0.0 && sum / n >= cut.at {
+                    let bit = cy * MASK_SIDE + cx;
+                    words[bit / MASK_BITS] |= 1 << (bit % MASK_BITS);
+                }
+            }
+        }
+    }
+    words
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| c.map(|w| w as f32))
+        .collect()
+}
+
+/// Cut out, of the pixels that show (where `cut`'s picture, laid over this one, says so).
+fn average(image: &ImageData, cut: Option<&Cut>) -> Vec3 {
+    let image = pixels(image, 64);
     let px = image.rgba.as_chunks::<4>().0;
     if px.is_empty() {
         return Vec3::ONE;
     }
+    let outline = cut.map(|c| (pixels(&c.image, 64), c.channel, c.at));
+    let shows = |i: usize| {
+        let Some((o, channel, at)) = &outline else {
+            return true;
+        };
+        let (w, h) = (image.width.max(1) as usize, image.height.max(1) as usize);
+        let (ow, oh) = (o.width as usize, o.height as usize);
+        let (x, y) = ((i % w) * ow / w, (i / w) * oh / h);
+        o.rgba
+            .as_chunks::<4>()
+            .0
+            .get(y * ow + x)
+            .is_none_or(|p| f32::from(p[*channel]) / 255.0 >= *at)
+    };
     let step = (px.len() / 4096).max(1);
     let mut sum = Vec3::ZERO;
     let mut n = 0.0;
-    for p in px.iter().step_by(step) {
+    for (i, p) in px.iter().enumerate().step_by(step) {
+        if !shows(i) {
+            continue;
+        }
         let lin = |c: u8| {
             let c = f32::from(c) / 255.0;
             if c <= 0.04045 {
@@ -91,6 +268,10 @@ fn average(image: &umbara_assets::ImageData) -> Vec3 {
         sum += Vec3::new(lin(p[0]), lin(p[1]), lin(p[2]));
         n += 1.0;
     }
+    if n == 0.0 {
+        // Nothing shows: what's there, all the same.
+        return average(&image, None);
+    }
     sum / n
 }
 
@@ -98,6 +279,8 @@ struct Tri {
     v: [Vec3; 3],
     center: Vec3,
     material: u32,
+    /// Cut out: its corners' texture coordinates and its picture's coverage (which).
+    cut: Option<([glam::Vec2; 3], u32)>,
 }
 
 #[derive(Clone, Copy)]
@@ -131,31 +314,47 @@ impl Aabb {
 /// The hierarchy over `items`' triangles in the world.
 pub fn build(items: &[DrawItem]) -> SceneBvh {
     let mut materials: Vec<[f32; 8]> = Vec::new();
-    let mut by_material: HashMap<(usize, [u32; 4]), u32> = HashMap::new();
-    let mut averages: HashMap<usize, Vec3> = HashMap::new();
+    // Each material (by its item's material and tint): its record and its coverage.
+    let mut by_material: HashMap<(usize, [u32; 4]), (u32, Option<u32>)> = HashMap::new();
+    // By picture and where it's cut out.
+    let mut averages: HashMap<(usize, Option<CutKey>), Vec3> = HashMap::new();
+    let mut coverages: HashMap<CutKey, u32> = HashMap::new();
+    let mut masks: Vec<[f32; 8]> = Vec::new();
     let mut tris: Vec<Tri> = Vec::new();
     for it in items.iter().filter(|i| traced(i)) {
         let m = &it.material;
         let key = (Arc::as_ptr(m) as usize, it.tint.map(f32::to_bits));
-        let material = *by_material.entry(key).or_insert_with(|| {
-            let map = m.base_map.as_ref().map_or(Vec3::ONE, |t| {
+        let (material, mask) = *by_material.entry(key).or_insert_with(|| {
+            let look = look(it);
+            let map = look.map.as_ref().map_or(Vec3::ONE, |img| {
                 *averages
-                    .entry(Arc::as_ptr(&t.image) as usize)
-                    .or_insert_with(|| average(&t.image))
+                    .entry((Arc::as_ptr(img) as usize, look.cut.as_ref().map(Cut::key)))
+                    .or_insert_with(|| average(img, look.cut.as_ref()))
             });
-            let c = Vec3::from_slice(&m.base_color[..3]) * Vec3::from_slice(&it.tint[..3]) * map;
+            let mask = look.cut.as_ref().map(|cut| {
+                *coverages.entry(cut.key()).or_insert_with(|| {
+                    masks.extend(coverage(cut));
+                    (masks.len() / MASK_RECORDS - 1) as u32
+                })
+            });
+            let c = look.color * map;
             materials.push([
                 c.x,
                 c.y,
                 c.z,
                 0.0,
-                m.emission[0],
-                m.emission[1],
-                m.emission[2],
+                look.glow.x,
+                look.glow.y,
+                look.glow.z,
                 0.0,
             ]);
-            (materials.len() - 1) as u32
+            ((materials.len() - 1) as u32, mask)
         });
+        // Cut out: its texture coordinates, as the material lays its picture.
+        let uvs = &it.mesh.uvs;
+        let mask = mask.filter(|_| uvs.len() >= it.mesh.positions.len());
+        let (tiling, offset) = (glam::Vec2::from(m.tiling), glam::Vec2::from(m.offset));
+        let uv = |i: u32| glam::Vec2::from(uvs[i as usize]) * tiling + offset;
         let world: Vec<Vec3> = it
             .mesh
             .positions
@@ -174,6 +373,7 @@ pub fn build(items: &[DrawItem]) -> SceneBvh {
                 v: [a, b, c],
                 center: (a + b + c) / 3.0,
                 material,
+                cut: mask.map(|k| ([uv(t[0]), uv(t[1]), uv(t[2])], k)),
             });
         }
     }
@@ -286,34 +486,63 @@ pub fn build(items: &[DrawItem]) -> SceneBvh {
                 ]
             })
             .collect(),
-        triangles: order
-            .iter()
-            .map(|&i| {
-                let t = &tris[i];
-                let (e1, e2) = (t.v[1] - t.v[0], t.v[2] - t.v[0]);
-                [
-                    t.v[0].x,
-                    t.v[0].y,
-                    t.v[0].z,
-                    f32::from_bits(t.material),
-                    e1.x,
-                    e1.y,
-                    e1.z,
-                    0.0,
-                    e2.x,
-                    e2.y,
-                    e2.z,
-                    0.0,
-                ]
-            })
-            .collect(),
-        materials,
+        triangles: {
+            // The cut-out triangles' texture records after the triangles, in their order.
+            let masks_at = materials.len();
+            let mut records = Vec::new();
+            let mut out: Vec<[f32; 12]> = order
+                .iter()
+                .map(|&i| {
+                    let t = &tris[i];
+                    let (e1, e2) = (t.v[1] - t.v[0], t.v[2] - t.v[0]);
+                    let record = t.cut.map_or(0, |(uv, k)| {
+                        records.push([
+                            uv[0].x,
+                            uv[0].y,
+                            uv[1].x,
+                            uv[1].y,
+                            uv[2].x,
+                            uv[2].y,
+                            f32::from_bits((masks_at + k as usize * MASK_RECORDS) as u32),
+                            0.0,
+                            0.0,
+                            0.0,
+                            0.0,
+                            0.0,
+                        ]);
+                        (tris.len() + records.len() - 1) as u32
+                    });
+                    [
+                        t.v[0].x,
+                        t.v[0].y,
+                        t.v[0].z,
+                        f32::from_bits(t.material),
+                        e1.x,
+                        e1.y,
+                        e1.z,
+                        f32::from_bits(record),
+                        e2.x,
+                        e2.y,
+                        e2.z,
+                        0.0,
+                    ]
+                })
+                .collect();
+            out.extend(records);
+            out
+        },
+        materials: {
+            let mut all = materials;
+            all.extend(masks);
+            all
+        },
         signature: signature(items),
     }
 }
 
-/// A ray against one triangle (Möller and Trumbore): how far along it meets it.
-fn hit_triangle(t: &[f32; 12], o: Vec3, d: Vec3) -> Option<f32> {
+/// A ray against one triangle (Möller and Trumbore): how far along it meets it, and where
+/// (its weights of the second and third corners).
+fn hit_triangle(t: &[f32; 12], o: Vec3, d: Vec3) -> Option<(f32, f32, f32)> {
     let v0 = Vec3::new(t[0], t[1], t[2]);
     let e1 = Vec3::new(t[4], t[5], t[6]);
     let e2 = Vec3::new(t[8], t[9], t[10]);
@@ -334,7 +563,7 @@ fn hit_triangle(t: &[f32; 12], o: Vec3, d: Vec3) -> Option<f32> {
         return None;
     }
     let dist = e2.dot(q) * inv;
-    (dist > 1e-5).then_some(dist)
+    (dist > 1e-5).then_some((dist, u, v))
 }
 
 fn hit_box(n: &[f32; 8], o: Vec3, inv: Vec3, tmax: f32) -> Option<f32> {
@@ -346,6 +575,29 @@ fn hit_box(n: &[f32; 8], o: Vec3, inv: Vec3, tmax: f32) -> Option<f32> {
 }
 
 impl SceneBvh {
+    /// Whether triangle `k` shows where a ray meets it (`u`, `v`: the weights of its second
+    /// and third corners): its picture's coverage there, if it's cut out (as `rt_shows`).
+    pub fn shows(&self, k: usize, u: f32, v: f32) -> bool {
+        let record = self.triangles[k][7].to_bits() as usize;
+        let Some(r) = self.triangles.get(record).filter(|_| record > 0) else {
+            return true;
+        };
+        let uv = glam::Vec2::new(r[0], r[1]) * (1.0 - u - v)
+            + glam::Vec2::new(r[2], r[3]) * u
+            + glam::Vec2::new(r[4], r[5]) * v;
+        let cell = (uv - uv.floor()) * MASK_SIDE as f32;
+        let (x, y) = (
+            (cell.x as usize).min(MASK_SIDE - 1),
+            (cell.y as usize).min(MASK_SIDE - 1),
+        );
+        let bit = y * MASK_SIDE + x;
+        let word = bit / MASK_BITS;
+        let start = r[6].to_bits() as usize;
+        self.materials
+            .get(start + word / 8)
+            .is_some_and(|m| (m[word % 8] as u32 >> (bit % MASK_BITS)) & 1 == 1)
+    }
+
     /// The nearest triangle a ray meets (as the shaders find it): how far, and which.
     pub fn trace(&self, o: Vec3, d: Vec3, tmax: f32) -> Option<(f32, usize)> {
         if self.nodes.is_empty() {
@@ -367,8 +619,9 @@ impl SceneBvh {
                 continue;
             }
             for k in a..a + count {
-                if let Some(t) = hit_triangle(&self.triangles[k], o, d)
+                if let Some((t, u, v)) = hit_triangle(&self.triangles[k], o, d)
                     && t < best.map_or(tmax, |b| b.0)
+                    && self.shows(k, u, v)
                 {
                     best = Some((t, k));
                 }
@@ -379,7 +632,7 @@ impl SceneBvh {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::types::Material;
     use glam::Mat4;
@@ -406,12 +659,12 @@ mod tests {
             bc: Some(Arc::new(bc)),
             ..green.clone()
         };
-        let (a, b) = (average(&green), average(&packed));
+        let (a, b) = (average(&green, None), average(&packed, None));
         assert!(a.distance(b) < 0.02, "{a} from its pixels, {b} compressed");
         assert!(b.x < 0.1 && b.y > 0.3, "green, not white: {b}");
     }
 
-    fn cubes(n: usize) -> Vec<DrawItem> {
+    pub(crate) fn cubes(n: usize) -> Vec<DrawItem> {
         let Some(cube) = umbara_assets::mesh::builtin("cube") else {
             unreachable!()
         };
@@ -444,6 +697,174 @@ mod tests {
             .collect()
     }
 
+    /// A plane of `material` at height `y` (10 m square, its texture across it once).
+    fn plane_of(material: Material, y: f32, id: u32) -> DrawItem {
+        let Some(plane) = umbara_assets::mesh::builtin("plane") else {
+            unreachable!()
+        };
+        let mut it = cubes(1).remove(0);
+        it.mesh_key = "builtin:plane".into();
+        it.mesh = plane;
+        it.material = Arc::new(material);
+        it.model = Mat4::from_translation(Vec3::Y * y);
+        it.id = id;
+        it
+    }
+
+    /// A project shader's material, its properties as they start.
+    fn custom(shader: &str) -> crate::custom::CustomMaterial {
+        let Some(decl) = umbara_assets::shader::ShaderDecl::builtin(shader) else {
+            unreachable!("{shader}")
+        };
+        let props = decl.pack(&umbara_assets::shader::defaults(&decl));
+        let n = decl.textures().count();
+        crate::custom::CustomMaterial::new(Arc::new(decl), props, vec![None; n], Vec::new())
+    }
+
+    /// A cut-out surface (a leaf, a grass card) is met only where its picture shows: rays
+    /// pass its transparent half and meet its opaque one, and it's the colour of what shows.
+    /// An impostor's card isn't met at all; a project shader's surface is its main colour, and
+    /// its outline its alpha map's red when it has one.
+    #[test]
+    fn cut_out_surfaces_are_met_where_they_show() {
+        // Left half see-through red, right half green.
+        let image = umbara_assets::ImageData {
+            width: 4,
+            height: 2,
+            rgba: [
+                [255, 0, 0, 0],
+                [255, 0, 0, 0],
+                [0, 255, 0, 255],
+                [0, 255, 0, 255],
+            ]
+            .repeat(2)
+            .concat(),
+            bc: None,
+            hdr: Vec::new(),
+        };
+        let leaf = Material {
+            key: "leaf".into(),
+            surface: crate::types::Surface::Cutout,
+            cutoff: 0.5,
+            base_map: Some(crate::types::Texture {
+                key: "leaf".into(),
+                image: Arc::new(image),
+                import: Default::default(),
+            }),
+            ..Default::default()
+        };
+        let card = Material {
+            key: "card".into(),
+            custom: Some(custom(umbara_assets::shader::IMPOSTOR)),
+            surface: crate::types::Surface::Cutout,
+            ..Default::default()
+        };
+        let ground = Material {
+            key: "ground".into(),
+            custom: Some(custom("builtin:terrain")),
+            ..Default::default()
+        };
+        let mut card = plane_of(card, -1.0, 2);
+        card.mesh_key = "builtin:impostor".into();
+        let items = [plane_of(leaf, 0.0, 1), card, plane_of(ground, -2.0, 3)];
+        let bvh = build(&items);
+        let down = |x: f32| {
+            bvh.trace(Vec3::new(x, 1.0, 0.3), Vec3::NEG_Y, 1e9)
+                .map(|(t, k)| (t, bvh.triangles[k][3].to_bits() as usize))
+        };
+        // The opaque half (u above a half: x above 0) is met; the other lets the ray down past
+        // the card to the ground.
+        for x in [0.5, 2.0, 4.5] {
+            assert_eq!(down(x).map(|h| h.1), Some(0), "x {x}");
+            assert_eq!(
+                down(-x).map(|h| (h.0.round(), h.1)),
+                Some((3.0, 1)),
+                "x {}",
+                -x
+            );
+        }
+        // The leaf the colour of what shows (green, not half red); the ground its first
+        // layer's colour, linear.
+        let leaf = Vec3::from_slice(&bvh.materials[0][..3]);
+        assert!(leaf.distance(Vec3::Y) < 1e-3, "{leaf}");
+        let ground = Vec3::from_slice(&bvh.materials[1][..3]);
+        let layer = Vec3::new(0.45, 0.62, 0.3).map(umbara_assets::shader::srgb_to_linear);
+        assert!(ground.distance(layer) < 1e-3, "{ground} {layer}");
+        // Opaque, nothing to look up: no texture records.
+        assert_eq!(build(&items[2..]).triangles.len(), 200);
+
+        // A project shader with its outline in an alpha map of its own (its base map opaque,
+        // as a JPEG's is): cut out where the map's red is dark, the colour of what shows.
+        let decl = umbara_assets::shader::ShaderDecl::parse(
+            r#"shader "Outlined" {
+    lighting: lit,
+    surface: cutout,
+}
+
+properties {
+    base_map: Texture2D = white,
+    alpha_map: Texture2D = white,
+    base_color: Color = (1, 1, 1, 1),
+}
+
+fn surface(in: SurfaceInput) -> Surface {
+    var s = surface_of(in);
+    s.color = sample(base_map, in.uv).rgb;
+    s.alpha = sample(alpha_map, in.uv).r;
+    return s;
+}
+"#,
+        );
+        let Ok(decl) = decl else {
+            unreachable!("{decl:?}")
+        };
+        let picture = |rgba: [[u8; 4]; 4]| crate::types::Texture {
+            key: "p".into(),
+            image: Arc::new(umbara_assets::ImageData {
+                width: 4,
+                height: 1,
+                rgba: rgba.concat(),
+                bc: None,
+                hdr: Vec::new(),
+            }),
+            import: Default::default(),
+        };
+        let red_green = picture([
+            [255, 0, 0, 255],
+            [255, 0, 0, 255],
+            [0, 255, 0, 255],
+            [0, 255, 0, 255],
+        ]);
+        let outline = picture([
+            [0, 0, 0, 255],
+            [0, 0, 0, 255],
+            [255, 255, 255, 255],
+            [255, 255, 255, 255],
+        ]);
+        let props = decl.pack(&umbara_assets::shader::defaults(&decl));
+        let outlined = Material {
+            key: "outlined".into(),
+            surface: crate::types::Surface::Cutout,
+            cutoff: 0.5,
+            custom: Some(crate::custom::CustomMaterial::new(
+                Arc::new(decl),
+                props,
+                vec![Some(red_green), Some(outline)],
+                Vec::new(),
+            )),
+            ..Default::default()
+        };
+        let items = [plane_of(outlined, 0.0, 1), items[2].clone()];
+        let bvh = build(&items);
+        let down = |x: f32| {
+            bvh.trace(Vec3::new(x, 1.0, 0.3), Vec3::NEG_Y, 1e9)
+                .map(|(_, k)| bvh.triangles[k][3].to_bits())
+        };
+        assert_eq!((down(2.0), down(-2.0)), (Some(0), Some(1)));
+        let shown = Vec3::from_slice(&bvh.materials[0][..3]);
+        assert!(shown.distance(Vec3::Y) < 1e-3, "{shown}");
+    }
+
     /// Rays through the hierarchy meet what testing every triangle meets.
     #[test]
     fn the_hierarchy_finds_what_every_triangle_would() {
@@ -464,7 +885,7 @@ mod tests {
                 .triangles
                 .iter()
                 .enumerate()
-                .filter_map(|(k, t)| hit_triangle(t, o, d).map(|t| (t, k)))
+                .filter_map(|(k, t)| hit_triangle(t, o, d).map(|t| (t.0, k)))
                 .min_by(|a, b| a.0.total_cmp(&b.0));
             let found = bvh.trace(o, d, 1e9);
             assert_eq!(found.map(|f| f.0.to_bits()), brute.map(|b| b.0.to_bits()));
@@ -476,5 +897,29 @@ mod tests {
         assert_eq!(signature(&moved), bvh.signature);
         moved[3].model = Mat4::from_translation(Vec3::Y * 9.0);
         assert_ne!(signature(&moved), bvh.signature);
+    }
+
+    /// A mesh or material made where a freed one was (the same address, the same revision)
+    /// still builds again when it isn't the same.
+    #[test]
+    fn signatures_tell_a_mesh_made_in_a_freed_ones_place() {
+        let mut items = cubes(1);
+        items[0].mesh = Arc::new((*items[0].mesh).clone());
+        let before = signature(&items);
+        let Some(mesh) = Arc::get_mut(&mut items[0].mesh) else {
+            unreachable!("its own")
+        };
+        mesh.indices.truncate(mesh.indices.len() - 3);
+        assert_ne!(signature(&items), before, "fewer triangles");
+        let Some(mesh) = Arc::get_mut(&mut items[0].mesh) else {
+            unreachable!("its own")
+        };
+        mesh.max += Vec3::X;
+        let grown = signature(&items);
+        assert_ne!(grown, before, "bigger");
+        let mut material = (*items[0].material).clone();
+        material.key = "another".into();
+        items[0].material = Arc::new(material);
+        assert_ne!(signature(&items), grown, "another material");
     }
 }

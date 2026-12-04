@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <!-- An Umbara package (.umbarapkg): a box in the app icon's colours, its eclipse on the front. -->
+  <defs>
+    <linearGradient id="body" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#8274b4"/>
+      <stop offset="1" stop-color="#443b66"/>
+    </linearGradient>
+  </defs>
+  <rect x="76" y="176" width="360" height="296" rx="40" fill="url(#body)"/>
+  <!-- The lid's shadow on the box, then the lid. -->
+  <rect x="76" y="190" width="360" height="22" fill="#2a2342" opacity="0.4"/>
+  <rect x="44" y="72" width="424" height="124" rx="36" fill="#a296d2"/>
+  <path d="M107.62 218A150 150 0 1 0 404.38 218A150 150 0 0 1 107.62 218Z" fill="#ffffff"
+        transform="translate(256 318) scale(0.72) translate(-256 -304)"/>
+</svg>

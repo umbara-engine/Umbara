@@ -80,6 +80,12 @@ Entities form a tree: an entity can have **children**, which move, turn and scal
 A child's Transform is relative to its parent; its *world* position is where it ends up. Drag
 entities in the Hierarchy to reparent them.
 
+**Copy** (Ctrl+C) takes the selected entities and everything under them; **Paste** (Ctrl+V)
+puts copies after the selection, **Paste As Child** (Ctrl+Shift+V) under it, and **Duplicate**
+(Ctrl+D) does both at once. What's copied stays to paste after another scene is opened, and
+it's also on the system's clipboard as text, so another editor window (another project too)
+pastes it. Script fields that pointed at copied entities point at their copies.
+
 An entity's **forward** is its -Z axis, its **up** +Y and its **right** +X. Lights, cameras
 and character motion all follow that convention.
 

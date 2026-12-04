@@ -51,7 +51,9 @@ const VERSION: u32 = 3;
 const ZSTD_LEVEL: i32 = 12;
 const CODEC_NONE: u8 = 0;
 const CODEC_ZSTD: u8 = 1;
-pub const MODEL_VERSION: u32 = 9;
+pub const MODEL_VERSION: u32 = 10;
+/// The most vertices (or indices) a packed mesh may say it has: far past any real one.
+const MAX_PACKED_ELEMENTS: usize = 1 << 28;
 
 /// What the player needs to know before anything else.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -61,6 +63,10 @@ pub struct GameManifest {
     pub name: String,
     /// The GUID of the scene the game starts in.
     pub main_scene: String,
+    /// Scenes In Build: the scenes that go in the pak (with the main scene). Empty: every
+    /// scene of the project.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scenes: Vec<String>,
     pub window: WindowSettings,
     /// The editor version that built it.
     pub engine: String,
@@ -348,9 +354,16 @@ impl Pak {
         let size = usize::try_from(e.size).ok()?;
         match e.codec {
             CODEC_NONE => Some(stored.into_owned()),
-            CODEC_ZSTD => zstd::bulk::decompress(&stored, size)
-                .ok()
-                .filter(|o| o.len() == size),
+            // Room is made for the size the index gives only when the compressed data says
+            // the same (a damaged index could ask for any amount).
+            CODEC_ZSTD
+                if matches!(zstd::zstd_safe::get_frame_content_size(&stored),
+                    Ok(Some(n)) if n == e.size) =>
+            {
+                zstd::bulk::decompress(&stored, size)
+                    .ok()
+                    .filter(|o| o.len() == size)
+            }
             _ => None,
         }
     }
@@ -588,6 +601,11 @@ pub fn decode_image_as(bytes: &[u8], extension: Option<&str>) -> Result<ImageDat
     if crate::psd::is_psd(bytes) {
         return crate::psd::decode(bytes).map(crate::import::from_dynamic);
     }
+    // A TGA has no signature: told by its extension, or its header when there's none.
+    let tga_like = extension.is_none_or(|e| e.eq_ignore_ascii_case("tga"));
+    if tga_like && crate::tga::is_color_mapped(bytes) {
+        return crate::tga::decode(bytes).map(crate::import::from_dynamic);
+    }
     let by_extension = extension
         .and_then(image::ImageFormat::from_extension)
         .and_then(|f| image::load_from_memory_with_format(bytes, f).ok());
@@ -637,6 +655,10 @@ pub fn encode_model_for_build(model: &ModelData) -> Result<Vec<u8>, String> {
 fn encode_model_as(model: &ModelData, images: ModelImages) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     put_u32(&mut out, MODEL_VERSION);
+    // Builds pack each vertex stream and the triangles with meshoptimizer's codecs (lossless:
+    // what zstd packs next is much smaller); the import cache keeps plain arrays, quicker.
+    let packed = images == ModelImages::Build;
+    out.push(u8::from(packed));
     put_u32(&mut out, model.meshes.len() as u32);
     for m in &model.meshes {
         put_str(&mut out, &m.name);
@@ -650,19 +672,14 @@ fn encode_model_as(model: &ModelData, images: ModelImages) -> Result<Vec<u8>, St
         );
         let d = &m.data;
         put_u32(&mut out, d.positions.len() as u32);
-        for v in d.positions.iter().chain(&d.normals) {
-            v.iter().for_each(|&x| put_f32(&mut out, x));
-        }
-        for uv in &d.uvs {
-            uv.iter().for_each(|&x| put_f32(&mut out, x));
-        }
+        put_floats(&mut out, packed, &d.positions)?;
+        put_floats(&mut out, packed, &d.normals)?;
+        put_floats(&mut out, packed, &d.uvs)?;
         // Its tangents, as worked out (not again when it's read), if it has them.
         let tangents = d.tangents.len() == d.positions.len();
         out.push(u8::from(tangents));
         if tangents {
-            for t in &d.tangents {
-                t.iter().for_each(|&x| put_f32(&mut out, x));
-            }
+            put_floats(&mut out, packed, &d.tangents)?;
         }
         // What else its vertices have: 1 colours, 2 a second UV set, 4 bones, 8 morphs.
         out.push(
@@ -671,16 +688,14 @@ fn encode_model_as(model: &ModelData, images: ModelImages) -> Result<Vec<u8>, St
                 | (u8::from(d.is_skinned()) << 2)
                 | (u8::from(d.has_morphs()) << 3),
         );
-        for c in &d.colors {
-            c.iter().for_each(|&x| put_f32(&mut out, x));
-        }
-        for uv in &d.uvs1 {
-            uv.iter().for_each(|&x| put_f32(&mut out, x));
-        }
-        for (j, w) in d.joints.iter().zip(&d.weights) {
-            j.iter()
-                .for_each(|&x| out.extend_from_slice(&x.to_le_bytes()));
-            w.iter().for_each(|&x| put_f32(&mut out, x));
+        put_floats(&mut out, packed, &d.colors)?;
+        put_floats(&mut out, packed, &d.uvs1)?;
+        if d.is_skinned() {
+            put_stream(&mut out, packed, &d.joints, |out, j| {
+                j.iter()
+                    .for_each(|&x| out.extend_from_slice(&x.to_le_bytes()));
+            })?;
+            put_floats(&mut out, packed, &d.weights)?;
         }
         if d.has_morphs() {
             put_u32(&mut out, d.morphs.len() as u32);
@@ -688,13 +703,21 @@ fn encode_model_as(model: &ModelData, images: ModelImages) -> Result<Vec<u8>, St
                 put_str(&mut out, &m.name);
                 put_f32(&mut out, *w);
                 out.push(u8::from(!m.normals.is_empty()));
-                for v in m.positions.iter().chain(&m.normals) {
-                    v.iter().for_each(|&x| put_f32(&mut out, x));
-                }
+                put_floats(&mut out, packed, &m.positions)?;
+                put_floats(&mut out, packed, &m.normals)?;
             }
         }
         put_u32(&mut out, d.indices.len() as u32);
-        d.indices.iter().for_each(|&i| put_u32(&mut out, i));
+        // Triangles packed (whole triangles only: anything else as it is).
+        let pack_indices = packed && !d.indices.is_empty() && d.indices.len() % 3 == 0;
+        out.push(u8::from(pack_indices));
+        if pack_indices {
+            let bytes = meshopt::encode_index_buffer(&d.indices, d.positions.len())
+                .map_err(|e| format!("packing {}'s triangles: {e}", m.name))?;
+            put_bytes(&mut out, &bytes);
+        } else {
+            d.indices.iter().for_each(|&i| put_u32(&mut out, i));
+        }
     }
     put_u32(&mut out, model.images.len() as u32);
     for (i, img) in model.images.iter().enumerate() {
@@ -800,56 +823,40 @@ pub fn decode_model(bytes: &[u8]) -> Result<ModelData, String> {
     if r.u32()? != MODEL_VERSION {
         return Err("the model was cooked by another version".to_owned());
     }
+    let packed = r.array::<1>()?[0] != 0;
     let mut model = ModelData::default();
     for _ in 0..r.count()? {
         let name = r.string()?;
         let color = [r.f32()?, r.f32()?, r.f32()?, r.f32()?];
         let texture = r.u32()?;
         let material: ModelMaterial = ron::from_str(&r.string()?).map_err(|_| damaged())?;
-        let n = r.count()?;
-        let positions = r.vec3s(n)?;
-        let normals = r.vec3s(n)?;
-        let mut uvs = Vec::with_capacity(n);
-        for _ in 0..n {
-            uvs.push([r.f32()?, r.f32()?]);
-        }
+        let n = r.elements(packed)?;
+        let positions = r.floats::<3>(packed, n)?;
+        let normals = r.floats::<3>(packed, n)?;
+        let uvs = r.floats::<2>(packed, n)?;
         let tangents = if r.array::<1>()?[0] != 0 {
-            let mut t = Vec::with_capacity(n);
-            for _ in 0..n {
-                t.push([r.f32()?, r.f32()?, r.f32()?, r.f32()?]);
-            }
-            Some(t)
+            Some(r.floats::<4>(packed, n)?)
         } else {
             None
         };
         let has = r.array::<1>()?[0];
-        let mut colors = None;
-        if has & 1 != 0 {
-            let mut c = Vec::with_capacity(n);
-            for _ in 0..n {
-                c.push([r.f32()?, r.f32()?, r.f32()?, r.f32()?]);
-            }
-            colors = Some(c);
-        }
-        let mut uvs1 = None;
-        if has & 2 != 0 {
-            let mut u = Vec::with_capacity(n);
-            for _ in 0..n {
-                u.push([r.f32()?, r.f32()?]);
-            }
-            uvs1 = Some(u);
-        }
+        let colors = if has & 1 != 0 {
+            Some(r.floats::<4>(packed, n)?)
+        } else {
+            None
+        };
+        let uvs1 = if has & 2 != 0 {
+            Some(r.floats::<2>(packed, n)?)
+        } else {
+            None
+        };
         let (mut joints, mut weights) = (None, None);
         if has & 4 != 0 {
-            let mut j = Vec::with_capacity(n);
-            let mut w = Vec::with_capacity(n);
-            for _ in 0..n {
+            joints = Some(r.stream(packed, n, |r| {
                 let b = r.take(8)?;
-                j.push([0, 2, 4, 6].map(|k| u16::from_le_bytes([b[k], b[k + 1]])));
-                w.push([r.f32()?, r.f32()?, r.f32()?, r.f32()?]);
-            }
-            joints = Some(j);
-            weights = Some(w);
+                Ok([0, 2, 4, 6].map(|k| u16::from_le_bytes([b[k], b[k + 1]])))
+            })?);
+            weights = Some(r.floats::<4>(packed, n)?);
         }
         let (mut morphs, mut morph_weights) = (Vec::new(), Vec::new());
         if has & 8 != 0 {
@@ -857,13 +864,8 @@ pub fn decode_model(bytes: &[u8]) -> Result<ModelData, String> {
                 let name = r.string()?;
                 morph_weights.push(r.f32()?);
                 let with_normals = r.array::<1>()?[0] != 0;
-                let mut read = |count: usize| -> Result<Vec<[f32; 3]>, String> {
-                    (0..count)
-                        .map(|_| Ok([r.f32()?, r.f32()?, r.f32()?]))
-                        .collect()
-                };
-                let positions = read(n)?;
-                let normals = if with_normals { read(n)? } else { Vec::new() };
+                let positions = r.floats::<3>(packed, n)?;
+                let normals = r.floats::<3>(packed, if with_normals { n } else { 0 })?;
                 morphs.push(crate::mesh::MorphTarget {
                     name,
                     positions,
@@ -871,10 +873,15 @@ pub fn decode_model(bytes: &[u8]) -> Result<ModelData, String> {
                 });
             }
         }
-        let ni = r.count()?;
-        let mut indices = Vec::with_capacity(ni);
-        for _ in 0..ni {
-            indices.push(r.u32()?);
+        let ni = r.elements(packed)?;
+        let indices = if r.array::<1>()?[0] != 0 {
+            let len = r.count()?;
+            meshopt::decode_index_buffer::<u32>(r.take(len)?, ni).map_err(|_| damaged())?
+        } else {
+            (0..ni).map(|_| r.u32()).collect::<Result<_, _>>()?
+        };
+        if indices.iter().any(|&i| i as usize >= n) {
+            return Err(damaged());
         }
         model.meshes.push(ModelMesh {
             name,
@@ -1078,6 +1085,34 @@ fn put_bytes(out: &mut Vec<u8>, b: &[u8]) {
     out.extend_from_slice(b);
 }
 
+/// A vertex stream: packed by meshoptimizer's vertex codec (its bytes, as the machine has them:
+/// little-endian everywhere the engine runs), or each vertex as `raw` writes it.
+fn put_stream<T: Copy>(
+    out: &mut Vec<u8>,
+    packed: bool,
+    v: &[T],
+    raw: impl Fn(&mut Vec<u8>, &T),
+) -> Result<(), String> {
+    if packed && !v.is_empty() {
+        let bytes = meshopt::encode_vertex_buffer(v).map_err(|e| e.to_string())?;
+        put_bytes(out, &bytes);
+    } else {
+        v.iter().for_each(|x| raw(out, x));
+    }
+    Ok(())
+}
+
+/// [`put_stream`] of floats (positions, normals, UVs…).
+fn put_floats<const N: usize>(
+    out: &mut Vec<u8>,
+    packed: bool,
+    v: &[[f32; N]],
+) -> Result<(), String> {
+    put_stream(out, packed, v, |out, x| {
+        x.iter().for_each(|&f| put_f32(out, f));
+    })
+}
+
 fn put_str(out: &mut Vec<u8>, s: &str) {
     put_bytes(out, s.as_bytes());
 }
@@ -1129,17 +1164,53 @@ impl<'a> Reader<'a> {
         Ok(n)
     }
 
+    /// How many vertices or indices follow: plain, no more than the bytes left ([`count`]);
+    /// packed by meshoptimizer they take less than a byte each, so only kept sane.
+    ///
+    /// [`count`]: Reader::count
+    fn elements(&mut self, packed: bool) -> Result<usize, String> {
+        if !packed {
+            return self.count();
+        }
+        let n = self.u32()? as usize;
+        if n > MAX_PACKED_ELEMENTS {
+            return Err(damaged());
+        }
+        Ok(n)
+    }
+
     fn string(&mut self) -> Result<String, String> {
         let n = self.count()?;
         String::from_utf8(self.take(n)?.to_vec()).map_err(|_| damaged())
     }
 
-    fn vec3s(&mut self, n: usize) -> Result<Vec<[f32; 3]>, String> {
-        let mut v = Vec::with_capacity(n);
-        for _ in 0..n {
-            v.push([self.f32()?, self.f32()?, self.f32()?]);
+    /// `n` vertices of a stream [`put_stream`] wrote.
+    fn stream<T: Clone + Default>(
+        &mut self,
+        packed: bool,
+        n: usize,
+        mut raw: impl FnMut(&mut Self) -> Result<T, String>,
+    ) -> Result<Vec<T>, String> {
+        if packed && n > 0 {
+            let len = self.count()?;
+            meshopt::decode_vertex_buffer::<T>(self.take(len)?, n).map_err(|_| damaged())
+        } else {
+            (0..n).map(|_| raw(self)).collect()
         }
-        Ok(v)
+    }
+
+    /// `n` vertices of floats, as [`put_floats`] wrote them.
+    fn floats<const N: usize>(&mut self, packed: bool, n: usize) -> Result<Vec<[f32; N]>, String>
+    where
+        [f32; N]: Default,
+    {
+        self.stream(packed, n, |r| {
+            let mut v = [0.0; N];
+            for x in &mut v {
+                *x = r.f32()?;
+            }
+            Ok(v)
+        })
     }
 
     fn indices(&mut self) -> Result<Vec<usize>, String> {
@@ -1312,6 +1383,37 @@ mod tests {
         assert!(Pak::from_bytes(PakWriter::default().to_bytes()).is_err());
     }
 
+    /// A compressed blob whose index gives an absurd size is refused, not made room for.
+    #[test]
+    fn damaged_sizes_ask_for_no_room() {
+        let mut w = PakWriter::default();
+        w.add("manifest", b"name = 'x'".to_vec());
+        let text = "entity ".repeat(10_000).into_bytes();
+        w.add("scene/a", text.clone());
+        let mut bytes = w.to_bytes();
+        let Ok(pak) = Pak::from_bytes(bytes.clone()) else {
+            unreachable!()
+        };
+        assert_eq!(pak.get("scene/a"), Some(text.clone()));
+        // The index: after the name, its offset, its stored size, then its size.
+        let tail: [u8; 8] = bytes[bytes.len() - 8..].try_into().unwrap_or_default();
+        let start = u64::from_le_bytes(tail) as usize;
+        let name = bytes[start..]
+            .windows(7)
+            .position(|w| w == b"scene/a")
+            .map(|i| start + i + 7);
+        let Some(at) = name else {
+            unreachable!("the index names it")
+        };
+        let size = u64::from_le_bytes(bytes[at + 16..at + 24].try_into().unwrap_or_default());
+        assert_eq!(size, text.len() as u64);
+        bytes[at + 16..at + 24].copy_from_slice(&(1u64 << 44).to_le_bytes());
+        let Ok(pak) = Pak::from_bytes(bytes) else {
+            unreachable!()
+        };
+        assert_eq!(pak.get("scene/a"), None);
+    }
+
     #[test]
     fn a_cooked_model_is_the_model() {
         let dir = std::env::temp_dir().join(format!("umbara-cook-{}", std::process::id()));
@@ -1355,6 +1457,82 @@ mod tests {
         assert_eq!(cooked.meshes[0].material, rich.meshes[0].material);
         assert_eq!(cooked.nodes[1].light, rich.nodes[1].light);
         assert_eq!(cooked.nodes[2].camera, rich.nodes[2].camera);
+    }
+
+    /// A built model's meshes are packed by meshoptimizer: every stream (skin, morphs,
+    /// colours, second UVs, tangents) and the triangles read back exactly, and the pak keeps
+    /// it smaller than the plain arrays.
+    #[test]
+    fn built_meshes_are_packed_losslessly() {
+        // A wavy 64 x 64 grid: what a terrain or a track's surface is like.
+        let side = 64u32;
+        let mut positions = Vec::new();
+        let mut uvs = Vec::new();
+        for z in 0..side {
+            for x in 0..side {
+                let (fx, fz) = (x as f32 * 0.37, z as f32 * 0.37);
+                positions.push([fx, (fx * 0.7).sin() * (fz * 0.4).cos(), fz]);
+                uvs.push([x as f32 / 63.0, z as f32 / 63.0]);
+            }
+        }
+        let mut indices = Vec::new();
+        for z in 0..side - 1 {
+            for x in 0..side - 1 {
+                let i = z * side + x;
+                indices.extend([i, i + side, i + 1, i + 1, i + side, i + side + 1]);
+            }
+        }
+        let n = positions.len();
+        let colors = (0..n)
+            .map(|i| [i as f32 / n as f32, 0.5, 0.25, 1.0])
+            .collect();
+        let uv1 = uvs.iter().map(|[u, v]| [u * 0.5, v * 0.5]).collect();
+        let joints = (0..n).map(|i| [(i % 3) as u16, 3, 0, 0]).collect();
+        let weights = (0..n).map(|i| [0.75, 0.25 - (i % 2) as f32 * 0.25, 0.0, 0.0]);
+        let smile = crate::mesh::MorphTarget {
+            name: "Smile".into(),
+            positions: (0..n).map(|i| [0.0, (i % 5) as f32 * 0.01, 0.0]).collect(),
+            normals: Vec::new(),
+        };
+        let mesh = crate::mesh::MeshData::new(positions, None, Some(uvs), indices)
+            .with_colors(Some(colors))
+            .with_uv1(Some(uv1))
+            .with_skin(Some(joints), Some(weights.collect()))
+            .with_morphs(vec![smile], vec![0.5]);
+        assert!(mesh.is_skinned() && mesh.has_morphs() && !mesh.tangents.is_empty());
+        let model = ModelData {
+            meshes: vec![ModelMesh {
+                name: "Grid".into(),
+                data: Arc::new(mesh),
+                color: [1.0; 4],
+                texture: None,
+                material: ModelMaterial::default(),
+            }],
+            ..Default::default()
+        };
+        let (Ok(plain), Ok(built)) = (encode_model(&model), encode_model_for_build(&model)) else {
+            unreachable!("encodes");
+        };
+        let back = decode_model(&built);
+        let Ok(back) = back else {
+            unreachable!("{:?}", back.err());
+        };
+        assert_eq!(
+            back.meshes[0].data, model.meshes[0].data,
+            "exactly as it was"
+        );
+        let zipped = |b: &[u8]| zstd::bulk::compress(b, ZSTD_LEVEL).map_or(0, |z| z.len());
+        assert!(
+            zipped(&built) * 10 < zipped(&plain) * 9,
+            "packed {} vs plain {}",
+            zipped(&built),
+            zipped(&plain)
+        );
+        // A damaged one is refused, not read as something else.
+        let mut bad = built.clone();
+        let at = bad.len() / 2;
+        bad.truncate(at);
+        assert!(decode_model(&bad).is_err());
     }
 
     /// A model's tangents are kept as they were worked out (reading it doesn't work them out

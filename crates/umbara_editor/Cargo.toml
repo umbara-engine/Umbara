@@ -35,6 +35,8 @@ ron.workspace = true
 serde.workspace = true
 toml.workspace = true
 trash.workspace = true
+# Asking GitHub for the latest release (Preferences > General > Updates).
+ureq = { version = "2.12", default-features = false, features = ["tls"] }
 
 [build-dependencies]
 # Icon and version info for umbara.exe; build.rs only uses it when targeting Windows.

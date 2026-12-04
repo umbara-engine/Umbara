@@ -51,6 +51,12 @@ pub enum Action {
     },
     /// Files were created, moved or deleted: the asset database should look again.
     Changed,
+    /// A file or folder was renamed or moved (`from` is now `to`): the asset database should
+    /// look again, and what the editor has open there follows it.
+    Moved {
+        from: PathBuf,
+        to: PathBuf,
+    },
     /// Find References: what uses the asset (or a folder's assets).
     FindReferences(PathBuf),
     /// Delete was asked for: the editor checks nothing uses it (or asks), then calls
@@ -60,6 +66,8 @@ pub enum Action {
     ExportPackage(Vec<PathBuf>),
     /// Import Package: one picked from the disk.
     ImportPackage,
+    /// A package (`.umbarapkg`) was double-clicked: shown to be imported.
+    OpenPackage(PathBuf),
 }
 
 /// An asset being dragged from the Project panel (to the Scene view, the Hierarchy, a folder
@@ -331,11 +339,22 @@ pub fn rename_asset(src: &Path, name: &str) -> Result<PathBuf, String> {
     if target == src {
         return Ok(target);
     }
-    if target.exists() {
+    // Only the case changed ("rock" to "Rock"): where names don't tell case apart, the target
+    // "exists" as the file itself.
+    if target.exists() && !same_file(src, &target) {
         return Err(format!("{} already exists", target.display()));
     }
     rename_with_meta(src, &target)?;
     Ok(target)
+}
+
+/// Whether two paths name the same file (one spelled with other letter case, where the file
+/// system doesn't tell case apart).
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
 }
 
 fn rename_with_meta(src: &Path, target: &Path) -> Result<(), String> {
@@ -392,6 +411,8 @@ enum Menu {
     Rename(PathBuf),
     Duplicate(PathBuf),
     Move(PathBuf, PathBuf),
+    /// Renamed: from, to.
+    Renamed(PathBuf, PathBuf),
     Prefabs(PathBuf, Vec<EntityId>),
     Variant(PathBuf),
     Impostor(PathBuf),
@@ -930,6 +951,11 @@ impl ProjectBrowser {
                     self.search.clear();
                     self.current = Some(path);
                     None
+                } else if path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case(umbara_assets::package::EXT))
+                {
+                    Some(Action::OpenPackage(path))
                 } else {
                     match AssetKind::of(&path) {
                         AssetKind::Scene => Some(Action::OpenScene(path)),
@@ -970,11 +996,12 @@ impl ProjectBrowser {
             },
             Menu::Move(src, dir) => match move_asset(&src, &dir) {
                 Ok(to) => {
-                    self.selected = Some(to);
-                    Some(Action::Changed)
+                    self.selected = Some(to.clone());
+                    Some(Action::Moved { from: src, to })
                 }
                 Err(e) => error(e),
             },
+            Menu::Renamed(from, to) => Some(Action::Moved { from, to }),
             Menu::Prefabs(dir, ids) => Some(Action::CreatePrefabs { dir, ids }),
             Menu::Variant(path) => Some(Action::CreateVariant(path)),
             Menu::Impostor(path) => Some(Action::CreateImpostor(path)),
@@ -1271,9 +1298,10 @@ impl ProjectBrowser {
                 if let Some(name) = result {
                     match rename_asset(&item.path, &name) {
                         Ok(to) => {
-                            self.selected = Some(to);
-                            *menu = Some(Menu::Refresh);
+                            self.selected = Some(to.clone());
+                            *menu = Some(Menu::Renamed(item.path.clone(), to));
                         }
+
                         Err(e) => *menu = Some(Menu::Fail(e)),
                     }
                 }
@@ -1619,17 +1647,18 @@ fn folder_menu(ui: &mut Ui, dir: &Path, menu: &mut Option<Menu>) {
 pub fn reveal(path: &Path) -> Result<(), String> {
     let failed = |e: std::io::Error| format!("{}: {e}", path.display());
     if path.is_file() {
-        if cfg!(windows) {
-            // `/select,` takes the path as one argument, quotes and all.
-            let mut arg = std::ffi::OsString::from("/select,");
-            arg.push(path.as_os_str());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let full = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
             return std::process::Command::new("explorer")
-                .arg(arg)
+                .raw_arg(explorer_select(&full))
                 .spawn()
                 .map(|_| ())
                 .map_err(failed);
         }
-        if cfg!(target_os = "macos") {
+        #[cfg(target_os = "macos")]
+        {
             return std::process::Command::new("open")
                 .arg("-R")
                 .arg(path)
@@ -1645,6 +1674,14 @@ pub fn reveal(path: &Path) -> Result<(), String> {
             .map_or_else(|| path.to_owned(), Path::to_owned)
     };
     open::that_detached(&target).map_err(failed)
+}
+
+/// Explorer's argument selecting `path`: `/select,"C:\dir\file"`, quoted by hand (the
+/// standard quoting wraps the switch too when the path has a space, and Explorer, not
+/// reading it, opens Documents) and with backslashes (a forward slash it can't find).
+#[cfg(any(windows, test))]
+fn explorer_select(path: &Path) -> String {
+    format!("/select,\"{}\"", path.to_string_lossy().replace('/', "\\"))
 }
 
 /// What the menu entry that shows a file in the system's file manager says.
@@ -1670,6 +1707,22 @@ mod tests {
         assert_eq!(file_icon("hero.png", &t).0, "image");
         assert_eq!(file_icon("Tower.uprefab", &t).0, "package");
         assert_eq!(file_icon("LICENSE", &t).0, "file");
+    }
+
+    /// Show in Explorer selects files in folders with spaces and paths joined with `/`:
+    /// the path quoted after the switch, not the switch with it, and backslashes.
+    #[test]
+    fn explorer_selects_paths_with_spaces_and_forward_slashes() {
+        assert_eq!(
+            explorer_select(Path::new(
+                "C:\\Umbara Projects\\Racing/Assets/Scenes/Demo.uscene"
+            )),
+            "/select,\"C:\\Umbara Projects\\Racing\\Assets\\Scenes\\Demo.uscene\""
+        );
+        assert_eq!(
+            explorer_select(Path::new("D:\\a\\b.png")),
+            "/select,\"D:\\a\\b.png\""
+        );
     }
 
     fn temp(tag: &str) -> PathBuf {
@@ -1842,6 +1895,33 @@ mod tests {
         let _ = std::fs::write(&outside, "y");
         let imported = import_files(&[outside], &dir);
         assert!(imported.is_ok_and(|v| v == vec![dir.join("Tree.png")]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Only a name's case changed: renamed (where file names don't tell case apart, the new
+    /// name "exists" as the file itself), its .meta with it; another file's name is refused.
+    #[test]
+    fn names_change_case() {
+        let dir = temp("case");
+        let file = dir.join("rock.png");
+        let _ = std::fs::write(&file, "x");
+        let _ = std::fs::write(meta_path(&file), "guid = \"abc\"");
+        let _ = std::fs::write(dir.join("Stone.png"), "y");
+        let renamed = rename_asset(&file, "Rock");
+        assert_eq!(
+            renamed.as_deref().ok(),
+            Some(dir.join("Rock.png").as_path())
+        );
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(names.contains(&"Rock.png".to_owned()), "{names:?}");
+        assert!(names.contains(&"Rock.png.meta".to_owned()), "{names:?}");
+        assert!(!names.contains(&"rock.png".to_owned()), "{names:?}");
+        assert!(rename_asset(&dir.join("Rock.png"), "Stone").is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,7 +1,8 @@
 //! Ambient occlusion from the prepass's depth and normals: CORTAO (prepass, main pass,
 //! filter, and optionally a denoise: a separable blur that keeps edges, weighted by depth and
 //! normals) or GTAO (main pass, denoise). The result multiplies ambient light in the forward
-//! pass.
+//! pass. At half resolution it's worked out on a quarter of the pixels and brought back up
+//! to full by depth.
 
 use crate::types::{AmbientOcclusion, Post, Quality, View};
 use crate::util;
@@ -18,10 +19,14 @@ pub(crate) struct AoPipelines {
     /// CORTAO's denoise, across then down.
     blur_x: wgpu::ComputePipeline,
     blur_y: wgpu::ComputePipeline,
+    /// Half resolution brought up to full.
+    upsample: wgpu::ComputePipeline,
     lut: wgpu::TextureView,
 }
 
 pub(crate) struct AoTextures {
+    /// The view's size, and the size it's worked out at (half of it, or the same).
+    full: [u32; 2],
     size: [u32; 2],
     packed: wgpu::Texture,
     mips: u32,
@@ -29,10 +34,17 @@ pub(crate) struct AoTextures {
     out: wgpu::TextureView,
     params: Vec<wgpu::Buffer>,
     frame: u32,
+    /// At half resolution: the result brought up to full.
+    up: Option<wgpu::TextureView>,
 }
 
 impl AoTextures {
-    pub fn new(device: &wgpu::Device, size: [u32; 2]) -> AoTextures {
+    pub fn new(device: &wgpu::Device, full: [u32; 2], half: bool) -> AoTextures {
+        let size = if half {
+            [full[0].div_ceil(2).max(1), full[1].div_ceil(2).max(1)]
+        } else {
+            full
+        };
         let mips =
             ((size[0].min(size[1]).max(1) as f32).log2().floor() as i32 - 5).clamp(1, 8) as u32;
         let usage = wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING;
@@ -46,6 +58,7 @@ impl AoTextures {
             usage,
         );
         AoTextures {
+            full,
             size,
             packed,
             mips,
@@ -55,11 +68,17 @@ impl AoTextures {
                 .map(|_| util::uniform(device, "ao params", 256))
                 .collect(),
             frame: 0,
+            up: half.then(|| util::view(&util::storage(device, "ao full", full, util::HDR_FORMAT))),
         }
     }
 
+    /// Made for a view of `full` size, at half of it or not.
+    pub fn fits(&self, full: [u32; 2], half: bool) -> bool {
+        self.full == full && self.up.is_some() == half
+    }
+
     pub fn output(&self) -> &wgpu::TextureView {
-        &self.out
+        self.up.as_ref().unwrap_or(&self.out)
     }
 
     fn mip_view(&self, mip: u32) -> wgpu::TextureView {
@@ -115,6 +134,7 @@ impl AoPipelines {
             denoise: util::compute(device, &module, "cs_gtao_denoise"),
             blur_x: util::compute(device, &module, "cs_cortao_blur_x"),
             blur_y: util::compute(device, &module, "cs_cortao_blur_y"),
+            upsample: util::compute(device, &module, "cs_upsample"),
             lut: util::view(&lut),
         }
     }
@@ -135,6 +155,7 @@ impl AoPipelines {
     ) {
         t.frame = t.frame.wrapping_add(1);
         let [w, h] = t.size;
+        let scale = if t.up.is_some() { 2.0 } else { 1.0 };
         let proj = view.proj;
         let inv = proj.inverse();
         let p = proj.to_cols_array_2d();
@@ -166,7 +187,7 @@ impl AoPipelines {
             data.extend_from_slice(&[
                 post.ao_radius.max(0.01),
                 post.ao_intensity.max(0.0),
-                seed as f32,
+                seed_param(seed),
                 t.mips as f32,
             ]);
             data.extend_from_slice(&[
@@ -189,7 +210,7 @@ impl AoPipelines {
             ]);
             data.extend_from_slice(&[0.5, 0.0, depth_scale, depth_offset]);
             data.extend_from_slice(&[512.0, 128.0, samples, steps]);
-            data.extend_from_slice(&[if ortho { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0]);
+            data.extend_from_slice(&[if ortho { 1.0 } else { 0.0 }, scale, 0.0, 0.0]);
         };
         // A uniform per pass, so each mip pass can carry its level.
         for (i, buf) in t.params.iter().enumerate() {
@@ -316,5 +337,49 @@ impl AoPipelines {
                 }
             }
         }
+        if let Some(up) = &t.up {
+            let g = util::bind_at(
+                device,
+                &self.upsample.get_bind_group_layout(0),
+                &[
+                    (0, t.params[0].as_entire_binding()),
+                    (1, res(depth)),
+                    (8, res(&t.out)),
+                    (10, res(up)),
+                ],
+            );
+            let [fw, fh] = t.full;
+            util::dispatch(
+                encoder,
+                &self.upsample,
+                &[&g],
+                [util::groups(fw, 8), util::groups(fh, 8), 1],
+            );
+        }
+    }
+}
+
+/// The random seed as the shaders take it (a float): its low 24 bits, which a float holds
+/// exactly (above 2^24 its lowest bits, which pick each mip's texel, would be lost).
+fn seed_param(seed: u32) -> f32 {
+    (seed & 0xFF_FFFF) as f32
+}
+
+#[cfg(test)]
+mod seed_tests {
+    use super::seed_param;
+
+    /// Each frame's seed reaches the shaders with its low bits (each mip's texel) as they
+    /// are, so the texels picked change from frame to frame.
+    #[test]
+    fn seeds_keep_their_low_bits() {
+        let mut picks = std::collections::HashSet::new();
+        for frame in 0..64u32 {
+            let seed = frame.wrapping_mul(2_654_435_761);
+            let back = seed_param(seed) as u32;
+            assert_eq!(back & 0xFF_FFFF, seed & 0xFF_FFFF);
+            picks.insert((back >> 2) & 0x3f);
+        }
+        assert!(picks.len() > 16, "{}", picks.len());
     }
 }

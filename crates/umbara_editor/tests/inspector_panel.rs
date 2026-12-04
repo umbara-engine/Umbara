@@ -337,3 +337,40 @@ fn numbers_apply_when_the_field_is_left() {
     let _ = start;
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// One angle of a rotation typed with several entities selected turns each by that angle
+/// only: their other angles stay their own.
+#[test]
+fn one_angle_is_set_on_every_selected_rotation() {
+    use glam::{EulerRot, Quat};
+    let (mut h, dir) = editor("multi-rotation");
+    let euler = |h: &H, name: &str| {
+        let s = h.state().scene();
+        let e = s.find(name).unwrap_or_else(|| unreachable!("{name}"));
+        let (y, x, z) = s.transform(e).rotation.to_euler(EulerRot::YXZ);
+        glam::Vec3::new(x, y, z) * (180.0 / std::f32::consts::PI)
+    };
+    {
+        let s = h.state_mut().scene_mut();
+        for (name, y, z) in [("Cube", 45.0f32, 0.0f32), ("Ground", 0.0, 30.0)] {
+            let e = s.find(name).unwrap_or_else(|| unreachable!("{name}"));
+            let mut t = s.transform(e);
+            t.rotation = Quat::from_euler(EulerRot::YXZ, y.to_radians(), 0.0, z.to_radians());
+            s.set_transform(e, t);
+        }
+    }
+    frames(&mut h, 2);
+    assert!(h.state_mut().select("Cube"));
+    assert!(h.state_mut().select_also("Ground"));
+    frames(&mut h, 2);
+    let p = field_of(&h, "Rotation");
+    type_into(&mut h, p, "10");
+    for (name, want) in [
+        ("Cube", glam::Vec3::new(10.0, 45.0, 0.0)),
+        ("Ground", glam::Vec3::new(10.0, 0.0, 30.0)),
+    ] {
+        let got = euler(&h, name);
+        assert!(got.abs_diff_eq(want, 0.01), "{name}: {got} (wanted {want})");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}

@@ -2,7 +2,8 @@
 
 `entity:get_component(name)` gives a built-in component, whose fields read and set by name,
 as the Inspector shows them in `snake_case`. Names are matched without spaces or case:
-`"MeshRenderer"`, `"Mesh Renderer"` and `"meshrenderer"` are the same.
+`"MeshRenderer"`, `"Mesh Renderer"` and `"meshrenderer"` are the same. A name that's no
+component and no script (a typo) is always `nil`: the log warns about it, once.
 
 ```lua
 local light = self.entity:get_component("Light")
@@ -20,7 +21,7 @@ Field values in Luau:
 | Number | `number` |
 | Checkbox | `boolean` |
 | Vector, colour, rotation | `vector` (colours 0 to 1; rotations in degrees) |
-| Colour with opacity (the interface's) | `vector` for the colour (setting it keeps the opacity); the opacity is `alpha` for `color`, `<name>_alpha` for `<name>_color` (`image.alpha = 0.5`, `fx.shadow_alpha = 0.3`) |
+| Colour with opacity (the interface's) | `vector` for the colour (setting it keeps the opacity); the opacity is `alpha` for `color`, `<name>_alpha` (or `<name>_color_alpha`) for `<name>_color` (`image.alpha = 0.5`, `fx.shadow_alpha = 0.3`, `line.fill_alpha = 1`) |
 | Choice | `string`: the choice's name, as in the Inspector without spaces (`"SolidColor"`, `"Pcss"`) |
 | Mesh, texture, material | `string`: `"cube"`, `"sphere"`, `"capsule"`, `"cylinder"`, `"plane"`, or an asset's reference |
 | Layer mask | `number` (see [`Layers.mask`](layers-and-log.md#layers)) |
@@ -32,7 +33,7 @@ order), `entity:get_components_in_children(name)` gives them all, and
 scripts alike.
 
 `entity:add_component(name)` adds one (with its defaults) and returns it;
-`entity:remove_component(name)` removes it.
+`entity:remove_component(name)` removes it (a script too, by its name).
 
 ## Reference
 
@@ -46,8 +47,8 @@ mr.mesh = "sphere"
 mr.color = Color(0.2, 0.8, 0.3)
 ```
 
-`self.renderer` (and `entity.renderer`) is the same component, with its material's
-properties for this renderer alone: the material asset is untouched, and other renderers
+`self.renderer` (and `entity.renderer`, and `get_component("MeshRenderer")`) is the same
+component, with its material's properties for this renderer alone: the material asset is untouched, and other renderers
 using it don't change (a hit flash, an enemy dissolving, a damaged tint). Properties go by
 the names the material's shader declares: the Standard shader's `base_color`, `base_map`,
 `metallic`, `smoothness`, `emission`, `emission_intensity`…, or a custom shader's own.
@@ -98,7 +99,7 @@ Shader.set_global_float("wind_strength", 0.5 + math.sin(Time.time) * 0.3)
 `projection` (`"Perspective"`, `"Orthographic"`), `field_of_view`, `orthographic_size`,
 `near`, `far`, `clear_flags` (`"Skybox"`, `"SolidColor"`, `"DepthOnly"`, `"Nothing"`),
 `background`, `culling_mask`, `depth`, `anti_aliasing` (`"None"`, `"Fxaa"`, `"Smaa"`,
-`"Taa"`), `msaa` (`"Off"`, `"X2"`, `"X4"`, `"X8"`), `viewport_x`, `viewport_y`, `viewport_width`, `viewport_height`, `enabled`.
+`"Taa"`), `taa_history`, `taa_clip`, `msaa` (`"Off"`, `"X2"`, `"X4"`, `"X8"`), `viewport_x`, `viewport_y`, `viewport_width`, `viewport_height`, `enabled`.
 
 ```lua
 -- Zoom in while aiming.
@@ -177,13 +178,14 @@ return Options
 |---|---|
 | `tonemapping` | `enabled`, `mode` (None, Neutral, Agx, Aces) |
 | `exposure` | `enabled`, `mode` (Fixed, Automatic), `compensation`, `min_ev`, `max_ev`, `adaptation_speed` |
+| `local_exposure` | `enabled`, `strength`, `limit` |
 | `bloom` | `enabled`, `intensity`, `threshold`, `scatter`, `tint` (colour) |
 | `color_adjustments` | `enabled`, `temperature`, `tint`, `contrast`, `saturation`, `shadows_tint` (colour), `highlights_tint` (colour) |
 | `color_grading` | `enabled`, `red_out` (vector), `green_out` (vector), `blue_out` (vector), `lift` (vector), `gamma` (vector), `gain` (vector), `hue_shift` |
 | `vignette` | `enabled`, `intensity`, `smoothness`, `color` (colour), `rounded` |
 | `chromatic_aberration` | `enabled`, `intensity` |
-| `ambient_occlusion` | `enabled`, `mode` (Off, Gtao, Cortao), `quality` (Low, Medium, High), `intensity`, `radius`, `denoise` |
-| `global_illumination` | `enabled`, `intensity`, `resolution` (Half, Third, Quarter), `rays`, `steps`, `radius`, `thickness`, `radiance_clamp`, `max_distance`, `diffuse_reflectance`, `refine_hits`, `hit_rejection`, `spatial_radius`, `temporal_smoothing`, `temporal_weight`, `ambient_override`, `ambient_removal`, `ambient_reflectance`, `debug` |
+| `ambient_occlusion` | `enabled`, `mode` (Off, Gtao, Cortao), `quality` (Low, Medium, High), `intensity`, `radius`, `denoise`, `resolution` (Full, Half) |
+| `global_illumination` | `enabled`, `intensity`, `resolution` (Full, Half, Third, Quarter), `rays`, `steps`, `radius`, `thickness`, `radiance_clamp`, `max_distance`, `diffuse_reflectance`, `refine_hits`, `hit_rejection`, `spatial_radius`, `temporal_smoothing`, `temporal_weight`, `ambient_override`, `ambient_removal`, `ambient_reflectance`, `keep_shadows`, `debug` |
 | `reflections` | `enabled`, `intensity`, `distance`, `quality` (Low, Medium, High), `thickness`, `max_roughness`, `blur` |
 | `depth_of_field` | `enabled`, `mode` (Manual, Physical), `focus_distance`, `quality` (Low, Medium, High), `focus_range`, `near_transition`, `far_transition`, `near_blur`, `far_blur`, `focal_length`, `aperture`, `max_blur` |
 | `motion_blur` | `enabled`, `intensity` |

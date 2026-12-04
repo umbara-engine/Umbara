@@ -100,7 +100,7 @@ The engine calls these functions when they exist. All take `self`; `dt` is in se
 | `update(dt)` | Every frame. |
 | `post_update(dt)` | Every frame, after every `update` (cameras following things). |
 | `on_disable()` | When the script stops running (disabled, entity deactivated or destroyed). |
-| `on_destroy()` | When the entity is destroyed. |
+| `on_destroy()` | When the entity is destroyed, or the script removed (`remove_component`). |
 | `on_collision_enter(c)`, `on_collision_stay(c)`, `on_collision_exit(c)` | Its colliders start, keep and stop touching another's. See [Physics](physics.md#collisions-and-triggers). |
 | `on_trigger_enter(other)`, `on_trigger_stay(other)`, `on_trigger_exit(other)` | A trigger and another collider start, keep and stop overlapping. |
 | `on_application_focus(focused)`, `on_application_pause(paused)`, `on_application_quit()` | The game's window got or lost focus, was minimized or brought back; the game is stopping ([Application](application.md#events)). |
@@ -111,6 +111,10 @@ The engine calls these functions when they exist. All take `self`; `dt` is in se
 | `on_value_changed(value)` | Its [UI Toggle, Slider or Input Field](../concepts/ui.md#ui-toggle-ui-slider-ui-input-field) changed: a boolean, a number or the text. |
 | `on_submit(text)` | Enter in its UI Input Field. |
 | `on_link(id)` | A `<link=id>` in its [UI Text](../concepts/ui.md#rich-text) was clicked. |
+
+A script switched on or off (`self.enabled`, its entity's `active`) during a frame hears
+`on_enable` or `on_disable` at the start of the next one, and runs, or stops running, from
+there: this frame's calls go on as they were.
 
 ```lua
 local Door = GameScript()
@@ -161,6 +165,10 @@ end
 | `wait(seconds)` | Inside a coroutine: pauses it for that long (scaled by `Time.time_scale`). |
 | `wait_realtime(seconds)` | Inside a coroutine: pauses it for that many real seconds, whatever `Time.time_scale` (a pause menu, the end of a slow-motion effect). |
 | `wait_frames(n)` | Inside a coroutine: pauses it for `n` frames (1 by default). |
+
+A wait for a negative time (or NaN) is no wait: the coroutine goes on the next frame.
+`stop_all_coroutines` called from inside one stops it and the rest at once, those the frame
+hasn't stepped yet too.
 
 ```lua
 function Light:start()
@@ -227,5 +235,6 @@ changed while the game plays is read again the next time it starts.
 ## Input callbacks
 
 `self:on_input(action, fn, phase)` calls `fn(self, value, context)` when an action is
-performed (or `"started"`, `"canceled"`), for as long as the entity exists. See
+performed (or `"started"`, `"canceled"`), for as long as the script is there (not after its
+entity is destroyed or left behind by a scene change, or the script is removed). See
 [Input](input.md#callbacks).

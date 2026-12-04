@@ -141,6 +141,15 @@ fn packages_are_forgotten_in_the_pkg_manager() {
 #[test]
 fn occlusion_settings_are_edited_and_baking_needs_a_gpu() {
     let (mut h, dir) = editor("occlusion");
+    assert_eq!(h.state().occlusion_preview_state(), (false, None));
+    menu(&mut h, &["Window", "Occlusion Culling"]);
+    // Open, it previews at once: as the Scene view's camera, or as the camera selected.
+    assert_eq!(h.state().occlusion_preview_state(), (true, None));
+    click_label(&mut h, "Main Camera");
+    assert_eq!(
+        h.state().occlusion_preview_state(),
+        (true, Some("Main Camera".to_owned()))
+    );
     menu(&mut h, &["Window", "Occlusion Culling"]);
     let row = at(&h, "Cell Size");
     let r = h.state().inspector_rect().unwrap_or_else(|| unreachable!());

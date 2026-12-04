@@ -28,9 +28,14 @@ pub fn main(all: &[String]) -> i32 {
 }
 
 fn build(s: &mut Session, args: &Args) -> Result<(), String> {
-    // The scenes as their models and prefabs are now.
-    for line in crate::edit::sync_scenes(s, None)? {
+    // The scenes as their models and prefabs are now. One that can't be read is said, and
+    // only stops the build if the build has it.
+    let (said, failed) = crate::edit::sync_scenes(s, None)?;
+    for line in said {
         println!("{line}");
+    }
+    for e in failed {
+        println!("warning: {e}");
     }
     let settings = umbara_editor::build_window::Settings {
         input: s.input_actions()?.to_ron()?,

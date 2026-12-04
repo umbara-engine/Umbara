@@ -26,7 +26,8 @@ struct AoParams {
     // x: filter depth sensitivity, y: filter normal sensitivity, z: samples (CORTAO) or
     // slices (GTAO), w: steps (GTAO).
     e: vec4<f32>,
-    // x: orthographic (1).
+    // x: orthographic (1), y: how many full-resolution pixels each way one of its pixels is
+    // (1, or 2 at half resolution).
     f: vec4<f32>,
 };
 
@@ -40,6 +41,25 @@ struct AoParams {
 @group(0) @binding(7) var raw_out: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(8) var raw: texture_2d<f32>;
 @group(0) @binding(10) var ao_out: texture_storage_2d<rgba16float, write>;
+
+// At half resolution a pixel stands for the top-left one of the 2×2 it covers: its depth and
+// normal are that one's, and so is its position on screen.
+fn src(p: vec2<i32>) -> vec2<i32> {
+    return p * i32(params.f.y);
+}
+
+fn depth_at(p: vec2<i32>) -> f32 {
+    return textureLoad(depth_tex, src(p), 0);
+}
+
+fn normal_at(p: vec2<i32>) -> vec3<f32> {
+    return normalize(textureLoad(normal_tex, src(p), 0).xyz);
+}
+
+// The screen position of pixel `p`'s source (the centre of that full-resolution pixel).
+fn uv_of(p: vec2<i32>) -> vec2<f32> {
+    return (vec2<f32>(p) + 0.5 / params.f.y) * params.size.zw;
+}
 
 const PI2: f32 = 6.283185307179586;
 const GOLDEN: f32 = 2.3999632297286533;
@@ -90,7 +110,7 @@ fn cs_cortao_prepass(@builtin(global_invocation_id) id: vec3<u32>) {
     if (id.x >= res.x || id.y >= res.y) {
         return;
     }
-    let depth = textureLoad(depth_tex, vec2<i32>(id.xy), 0);
+    let depth = depth_at(vec2<i32>(id.xy));
     var data = 0u;
     if (depth < 1.0) {
         var linear: f32;
@@ -99,11 +119,11 @@ fn cs_cortao_prepass(@builtin(global_invocation_id) id: vec3<u32>) {
         } else {
             linear = 1.0 / (depth * params.d.z + params.d.w);
         }
-        let n = textureLoad(normal_tex, vec2<i32>(id.xy), 0).xyz;
+        let n = normal_at(vec2<i32>(id.xy));
         let s = hash1(seed_of(id.xy) + u32(params.a.z));
         let dither = vec2<f32>(unpack16(s)) * (1.0 / 65535.0);
         let mask = (1u << NORMAL_BITS) - 1u;
-        data = (bitcast<u32>(linear) & ~mask) | (encode_normal(normalize(n), dither) & mask);
+        data = (bitcast<u32>(linear) & ~mask) | (encode_normal(n, dither) & mask);
     }
     textureStore(packed_out, vec2<i32>(id.xy), vec4<u32>(data, 0u, 0u, 0u));
 }
@@ -165,13 +185,13 @@ fn cs_cortao_main(@builtin(global_invocation_id) id: vec3<u32>) {
     if (id.x >= res.x || id.y >= res.y) {
         return;
     }
-    let uv = (vec2<f32>(id.xy) + 0.5) / vec2<f32>(res);
+    let uv = uv_of(vec2<i32>(id.xy));
     let linear = bitcast<f32>(sample_packed(uv, 0.0));
     if (linear == 0.0) {
         textureStore(raw_out, vec2<i32>(id.xy), vec4<f32>(1.0));
         return;
     }
-    let normal = normalize(textureLoad(normal_tex, vec2<i32>(id.xy), 0).xyz);
+    let normal = normal_at(vec2<i32>(id.xy));
     var view_pos = unproject_offset(uv, linear, vec3<f32>(0.0));
     let seed = u32(params.a.z);
     let random = hash2(vec2<u32>(seed_of(id.xy)) + unpack16(seed));
@@ -372,23 +392,23 @@ fn cortao_blur(p: vec2<i32>, dir: vec2<i32>) {
     if (p.x >= size.x || p.y >= size.y) {
         return;
     }
-    if (textureLoad(depth_tex, p, 0) >= 1.0) {
+    if (depth_at(p) >= 1.0) {
         textureStore(ao_out, p, vec4<f32>(1.0, 0.0, 0.0, 1.0));
         return;
     }
     let z0 = view_at(p).z;
-    let n0 = normalize(textureLoad(normal_tex, p, 0).xyz);
+    let n0 = normal_at(p);
     var sum = textureLoad(raw, p, 0).r;
     var wsum = 1.0;
     for (var i = 1; i <= 4; i++) {
         let g = exp(-f32(i * i) / 8.0);
         for (var s = -1; s <= 1; s += 2) {
             let q = p + dir * (i * s);
-            if (any(q < vec2<i32>(0)) || any(q >= size) || textureLoad(depth_tex, q, 0) >= 1.0) {
+            if (any(q < vec2<i32>(0)) || any(q >= size) || depth_at(q) >= 1.0) {
                 continue;
             }
             let dz = abs(view_at(q).z - z0) / max(abs(z0), 1e-3);
-            let nd = max(dot(n0, normalize(textureLoad(normal_tex, q, 0).xyz)), 0.0);
+            let nd = max(dot(n0, normal_at(q)), 0.0);
             let w = g * exp2(-dz * 80.0) * pow(nd, 16.0);
             sum = sum + textureLoad(raw, q, 0).r * w;
             wsum = wsum + w;
@@ -410,8 +430,10 @@ fn cs_cortao_blur_y(@builtin(global_invocation_id) id: vec3<u32>) {
 // ---- GTAO. ----
 
 fn view_at(p: vec2<i32>) -> vec3<f32> {
-    let d = textureLoad(depth_tex, p, 0);
-    let uv = (vec2<f32>(p) + 0.5) * params.size.zw;
+    return view_from(uv_of(p), depth_at(p));
+}
+
+fn view_from(uv: vec2<f32>, d: f32) -> vec3<f32> {
     let ndc = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, d, 1.0);
     let v = params.inv_proj * ndc;
     return v.xyz / v.w;
@@ -431,12 +453,12 @@ fn cs_gtao(@builtin(global_invocation_id) id: vec3<u32>) {
     if (p.x >= size.x || p.y >= size.y) {
         return;
     }
-    if (textureLoad(depth_tex, p, 0) >= 1.0) {
+    if (depth_at(p) >= 1.0) {
         textureStore(raw_out, p, vec4<f32>(1.0));
         return;
     }
     let pos = view_at(p);
-    let n = normalize(textureLoad(normal_tex, p, 0).xyz);
+    let n = normal_at(p);
     var v = normalize(-pos);
     if (params.f.x > 0.5) {
         v = vec3<f32>(0.0, 0.0, 1.0);
@@ -529,4 +551,58 @@ fn cs_gtao_denoise(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let ao = pow(clamp(sum / max(wsum, 1e-5), 0.0, 1.0), params.a.y);
     textureStore(ao_out, p, vec4<f32>(ao, 0.0, 0.0, 1.0));
+}
+
+// ---- Half resolution, brought up to full. ----
+
+// The view-space depth of full-resolution pixel `q`.
+fn full_z(q: vec2<i32>) -> f32 {
+    let uv = (vec2<f32>(q) + 0.5) / vec2<f32>(textureDimensions(depth_tex));
+    return view_from(uv, textureLoad(depth_tex, q, 0)).z;
+}
+
+// Each full-resolution pixel from the four half-resolution ones around it (`raw`), weighed
+// bilinearly and by how close their depth is to its own: no dark fringe crosses an edge onto
+// what's in front. Where none is close, the closest in depth.
+@compute @workgroup_size(8, 8, 1)
+fn cs_upsample(@builtin(global_invocation_id) id: vec3<u32>) {
+    let full = vec2<i32>(textureDimensions(depth_tex));
+    let q = vec2<i32>(id.xy);
+    if (q.x >= full.x || q.y >= full.y) {
+        return;
+    }
+    if (textureLoad(depth_tex, q, 0) >= 1.0) {
+        textureStore(ao_out, q, vec4<f32>(1.0, 0.0, 0.0, 1.0));
+        return;
+    }
+    let low = vec2<i32>(textureDimensions(raw));
+    let z = full_z(q);
+    // A half-resolution pixel sits on the full one at twice its coordinates.
+    let f = vec2<f32>(q) * 0.5;
+    let base = vec2<i32>(floor(f));
+    let t = f - floor(f);
+    var sum = 0.0;
+    var wsum = 0.0;
+    var best = 1.0;
+    var best_dz = 1e30;
+    for (var y = 0; y <= 1; y++) {
+        for (var x = 0; x <= 1; x++) {
+            let p = min(base + vec2<i32>(x, y), low - 1);
+            let bilinear = select(1.0 - t.x, t.x, x == 1) * select(1.0 - t.y, t.y, y == 1);
+            let dz = abs(full_z(min(p * 2, full - 1)) - z) / max(abs(z), 1e-3);
+            let ao = textureLoad(raw, p, 0).r;
+            let w = bilinear * exp2(-dz * 80.0);
+            sum = sum + ao * w;
+            wsum = wsum + w;
+            if (dz < best_dz) {
+                best_dz = dz;
+                best = ao;
+            }
+        }
+    }
+    var ao = best;
+    if (wsum > 1e-4) {
+        ao = sum / wsum;
+    }
+    textureStore(ao_out, q, vec4<f32>(ao, 0.0, 0.0, 1.0));
 }

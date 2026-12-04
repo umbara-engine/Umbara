@@ -1651,3 +1651,914 @@ fn bodies_far_out_are_drawn_moving_smoothly() {
         );
     }
 }
+
+/// A body drawn between steps, moved by a script in a frame with no step: the next drawing
+/// leaves it where the script put it (not back on the old path), and the next step starts
+/// from there, continuous or not.
+#[test]
+fn bodies_drawn_between_steps_go_where_scripts_put_them() {
+    for continuous in [false, true] {
+        let (mut scene, _) = floor();
+        let c = crate_at(&mut scene, 0.5);
+        scene.insert(
+            c,
+            RigidBody {
+                interpolate: true,
+                continuous,
+                ..Default::default()
+            },
+        );
+        let mut physics = Physics::default();
+        run(&mut physics, &mut scene, 10);
+        physics.interpolate(&mut scene, 0.3);
+        // A frame with no step: the script moves it, then it's drawn again.
+        scene.set_transform(c, Transform::from_position(Vec3::new(5.0, 0.5, 0.0)));
+        physics.interpolate(&mut scene, 0.6);
+        assert!(
+            (scene.transform(c).position.x - 5.0).abs() < 1e-4,
+            "kept where the script put it ({continuous})"
+        );
+        physics.unsmooth(&mut scene);
+        run(&mut physics, &mut scene, 5);
+        physics.interpolate(&mut scene, 0.5);
+        let x = scene.transform(c).position.x;
+        assert!(
+            (x - 5.0).abs() < 0.01,
+            "the body is there too ({continuous}): {x}"
+        );
+    }
+}
+
+/// A flat floor of many triangles (and, apart, two tiles side by side): a ball rolled across
+/// keeps to it, not kicked up at the edges between triangles.
+fn roll_over_mesh(tiles: usize) -> f32 {
+    use umbara_assets::mesh::MeshData;
+    let mut scene = Scene::new("t");
+    let mut physics = Physics::default();
+    // A grid of 0.5 m squares, 8 m by 2 m, its top at y = 0, split along x into `tiles`.
+    let tile_len = 8.0 / tiles as f32;
+    for t in 0..tiles {
+        let (mut positions, mut indices) = (Vec::new(), Vec::new());
+        let n = (tile_len / 0.5) as u32;
+        for i in 0..=n {
+            for j in 0..=4u32 {
+                positions.push([i as f32 * 0.5, 0.0, j as f32 * 0.5 - 1.0]);
+            }
+        }
+        for i in 0..n {
+            for j in 0..4u32 {
+                let a = i * 5 + j;
+                indices.extend([a, a + 1, a + 5, a + 1, a + 6, a + 5]);
+            }
+        }
+        let name = format!("tile{t}");
+        let e = scene.spawn(&name, None);
+        scene.set_transform(
+            e,
+            Transform::from_position(Vec3::new(-4.0 + t as f32 * tile_len, 0.0, 0.0)),
+        );
+        scene.insert(e, umbara_scene::components::MeshRenderer::with_mesh(&name));
+        scene.insert(
+            e,
+            Collider {
+                shape: ColliderShape::Mesh,
+                ..Default::default()
+            },
+        );
+        physics.provide_mesh(&name, MeshData::new(positions, None, None, indices).into());
+    }
+    let ball = scene.spawn("Ball", None);
+    scene.set_transform(ball, Transform::from_position(Vec3::new(-3.8, 0.084, 0.1)));
+    scene.insert(
+        ball,
+        RigidBody {
+            continuous: true,
+            interpolate: true,
+            ..Default::default()
+        },
+    );
+    scene.insert(
+        ball,
+        Collider {
+            shape: ColliderShape::Sphere,
+            fit_to_mesh: false,
+            radius: 0.084,
+            ..Default::default()
+        },
+    );
+    run(&mut physics, &mut scene, 5);
+    physics.add_force(ball, Vec3::new(4.0, 0.0, 0.0), ForceMode::VelocityChange);
+    let mut most_up = 0.0_f32;
+    for _ in 0..240 {
+        run(&mut physics, &mut scene, 1);
+        if scene.transform(ball).position.x > 3.5 {
+            break;
+        }
+        most_up = most_up.max(physics.velocity(ball).y);
+    }
+    let at = scene.transform(ball).position;
+    assert!(at.x > 1.0 && at.y > 0.0, "it rolled: {at}");
+    most_up
+}
+
+#[test]
+fn balls_roll_over_mesh_colliders_without_hopping() {
+    for tiles in [1, 2] {
+        let up = roll_over_mesh(tiles);
+        assert!(up < 0.05, "no kick at an edge ({tiles} tiles): {up} m/s");
+    }
+}
+
+/// A ball rolled at `speed` along a course of tiles 1 m long, a mesh each (a floor 0.8 m wide
+/// at its height, with an end face down from it at either end, like a kit's straight piece),
+/// laid end to end along x: how fast it ever went up, and where it ended.
+fn roll_along_tiles(heights: &[f32], speed: f32, continuous: bool) -> (f32, Vec3) {
+    use umbara_assets::mesh::MeshData;
+    let mut scene = Scene::new("t");
+    let mut physics = Physics::default();
+    let (w, cap) = (0.4, 0.0633);
+    let positions = vec![
+        // The floor.
+        [-0.5, 0.0, -w],
+        [0.5, 0.0, -w],
+        [0.5, 0.0, w],
+        [-0.5, 0.0, w],
+        // Its ends, down from it.
+        [-0.5, -cap, -w],
+        [-0.5, -cap, w],
+        [0.5, -cap, -w],
+        [0.5, -cap, w],
+    ];
+    let indices = vec![0, 2, 1, 0, 3, 2, 0, 4, 5, 0, 5, 3, 1, 2, 7, 1, 7, 6];
+    physics.provide_mesh("tile", MeshData::new(positions, None, None, indices).into());
+    for (t, &h) in heights.iter().enumerate() {
+        let e = scene.spawn("tile", None);
+        scene.set_transform(e, Transform::from_position(Vec3::new(t as f32, h, 0.0)));
+        scene.insert(e, umbara_scene::components::MeshRenderer::with_mesh("tile"));
+        scene.insert(
+            e,
+            Collider {
+                shape: ColliderShape::Mesh,
+                ..Default::default()
+            },
+        );
+    }
+    let radius = 0.084;
+    let ball = scene.spawn("Ball", None);
+    scene.set_transform(
+        ball,
+        Transform::from_position(Vec3::new(-0.3, heights[0] + radius, 0.1)),
+    );
+    scene.insert(
+        ball,
+        RigidBody {
+            continuous,
+            interpolate: true,
+            ..Default::default()
+        },
+    );
+    scene.insert(
+        ball,
+        Collider {
+            shape: ColliderShape::Sphere,
+            fit_to_mesh: false,
+            radius,
+            ..Default::default()
+        },
+    );
+    run(&mut physics, &mut scene, 30);
+    physics.add_force(ball, Vec3::new(speed, 0.0, 0.0), ForceMode::VelocityChange);
+    let mut most_up = 0.0_f32;
+    for _ in 0..180 {
+        run(&mut physics, &mut scene, 1);
+        most_up = most_up.max(physics.velocity(ball).y);
+    }
+    (most_up, scene.transform(ball).position)
+}
+
+#[test]
+fn balls_roll_across_the_seams_between_mesh_tiles() {
+    for continuous in [false, true] {
+        // Level tiles: on over each seam, never kicked up, and off the end.
+        let (up, at) = roll_along_tiles(&[0.0; 5], 4.0, continuous);
+        assert!(
+            up < 0.05,
+            "no kick at a seam: {up} m/s (continuous {continuous})"
+        );
+        assert!(at.x > 4.5 && at.y < -1.0, "it rolled off the end: {at}");
+        // A step up is no seam: it stops the ball.
+        let (_, at) = roll_along_tiles(&[0.0, 0.04], 0.5, continuous);
+        assert!(at.x < 0.5 && at.y < 0.1, "stopped by the step: {at}");
+        // A step down is rolled off, not along.
+        let (_, at) = roll_along_tiles(&[0.0, -0.04], 1.0, continuous);
+        assert!(at.x > 1.0 && at.y < 0.05, "down the step: {at}");
+    }
+}
+
+/// A kinematic body moved and turned in the same step (a script's `move_position`, then
+/// `move_rotation`) does both; one moved alone keeps its turn.
+#[test]
+fn kinematic_bodies_moved_and_turned_in_a_step_do_both() {
+    let mut scene = Scene::new("t");
+    let mut physics = Physics::default();
+    let lift = scene.spawn("Lift", None);
+    scene.set_transform(lift, Transform::from_position(Vec3::new(0.0, -5.0, 0.0)));
+    scene.insert(
+        lift,
+        RigidBody {
+            body_type: umbara_scene::components::BodyType::Kinematic,
+            ..Default::default()
+        },
+    );
+    scene.insert(lift, Collider::default());
+    run(&mut physics, &mut scene, 2);
+    let turn = glam::Quat::from_rotation_y(1.0);
+    physics.move_to(lift, Some(Vec3::new(0.0, 3.0, 0.0)), None);
+    physics.move_to(lift, None, Some(turn));
+    run(&mut physics, &mut scene, 1);
+    let t = scene.transform(lift);
+    assert!(
+        (t.position - Vec3::new(0.0, 3.0, 0.0)).length() < 1e-4,
+        "{}",
+        t.position
+    );
+    assert!(t.rotation.angle_between(turn) < 1e-4);
+    physics.move_to(lift, Some(Vec3::new(1.0, 3.0, 0.0)), None);
+    run(&mut physics, &mut scene, 1);
+    let t = scene.transform(lift);
+    assert!((t.position.x - 1.0).abs() < 1e-4 && t.rotation.angle_between(turn) < 1e-4);
+}
+
+/// A ramp tile (a mesh sloping down 0.25 m over its metre, like a kit's ramp piece) and level
+/// tiles after it: a ball let go at its top rolls down and on along the level ones, never
+/// kicked up where the slope meets them, and goes on further than it came down.
+#[test]
+fn balls_roll_down_a_ramp_tile_and_on_across_the_level_ones() {
+    use umbara_assets::mesh::MeshData;
+    for continuous in [false, true] {
+        let mut scene = Scene::new("t");
+        let mut physics = Physics::default();
+        let w = 0.4;
+        let ramp = vec![
+            [-0.5, 0.25, -w],
+            [0.5, 0.0, -w],
+            [0.5, 0.0, w],
+            [-0.5, 0.25, w],
+        ];
+        let flat = vec![
+            [-0.5, 0.0, -w],
+            [0.5, 0.0, -w],
+            [0.5, 0.0, w],
+            [-0.5, 0.0, w],
+        ];
+        let quad = vec![0, 2, 1, 0, 3, 2];
+        physics.provide_mesh("ramp", MeshData::new(ramp, None, None, quad.clone()).into());
+        physics.provide_mesh("flat", MeshData::new(flat, None, None, quad).into());
+        for (x, mesh) in [(0.0, "ramp"), (1.0, "flat"), (2.0, "flat"), (3.0, "flat")] {
+            let e = scene.spawn(mesh, None);
+            scene.set_transform(e, Transform::from_position(Vec3::new(x, 0.0, 0.0)));
+            scene.insert(e, umbara_scene::components::MeshRenderer::with_mesh(mesh));
+            scene.insert(
+                e,
+                Collider {
+                    shape: ColliderShape::Mesh,
+                    ..Default::default()
+                },
+            );
+        }
+        let radius = 0.084;
+        let ball = scene.spawn("Ball", None);
+        // On the ramp's top, its surface 0.2375 m up at x = -0.45.
+        scene.set_transform(
+            ball,
+            Transform::from_position(Vec3::new(-0.45, 0.2375 + radius + 0.002, 0.0)),
+        );
+        scene.insert(
+            ball,
+            RigidBody {
+                continuous,
+                ..Default::default()
+            },
+        );
+        scene.insert(
+            ball,
+            Collider {
+                shape: ColliderShape::Sphere,
+                fit_to_mesh: false,
+                radius,
+                ..Default::default()
+            },
+        );
+        let mut most_up = 0.0_f32;
+        let mut lowest = f32::MAX;
+        for _ in 0..120 {
+            run(&mut physics, &mut scene, 1);
+            most_up = most_up.max(physics.velocity(ball).y);
+            lowest = lowest.min(scene.transform(ball).position.y);
+        }
+        let at = scene.transform(ball).position;
+        assert!(
+            most_up < 0.05,
+            "no kick where the ramp meets the level: {most_up} m/s"
+        );
+        // Never through the floor: its centre a radius above the level tiles at least.
+        assert!(
+            lowest > radius - 0.01,
+            "it stayed on the tiles: lowest {lowest}"
+        );
+        assert!(
+            at.x > 1.5 && (at.y - radius).abs() < 0.01,
+            "rolled on along the level: {at}"
+        );
+    }
+}
+
+/// A pyramid of crates and a column of cans (cylinders) stacked on the floor stand still: after
+/// three seconds none has moved a centimetre or turned a degree, and they've gone to sleep.
+#[test]
+fn stacks_of_crates_and_cans_stand_still() {
+    let (mut scene, _) = floor();
+    let mut physics = Physics::default();
+    let mut stacked = Vec::new();
+    // Crates of 0.5 m: 3, 2 and 1 high.
+    for (row, n) in [3, 2, 1].into_iter().enumerate() {
+        for i in 0..n {
+            let x = (i as f32 - (n as f32 - 1.0) / 2.0) * 0.5;
+            let e = scene.spawn("Crate", None);
+            scene.set_transform(
+                e,
+                Transform {
+                    position: Vec3::new(x, 0.25 + row as f32 * 0.5, 0.0),
+                    scale: Vec3::splat(0.5),
+                    ..Default::default()
+                },
+            );
+            scene.insert(e, RigidBody::default());
+            scene.insert(
+                e,
+                Collider {
+                    fit_to_mesh: false,
+                    ..Default::default()
+                },
+            );
+            stacked.push(e);
+        }
+    }
+    // Five cans, 0.12 m tall and 0.033 m round, one on another.
+    for i in 0..5 {
+        let e = scene.spawn("Can", None);
+        scene.set_transform(
+            e,
+            Transform::from_position(Vec3::new(3.0, 0.06 + i as f32 * 0.12, 0.0)),
+        );
+        scene.insert(
+            e,
+            RigidBody {
+                mass: 0.05,
+                ..Default::default()
+            },
+        );
+        scene.insert(
+            e,
+            Collider {
+                shape: ColliderShape::Cylinder,
+                fit_to_mesh: false,
+                radius: 0.033,
+                height: 0.12,
+                ..Default::default()
+            },
+        );
+        stacked.push(e);
+    }
+    let start: Vec<Transform> = stacked.iter().map(|&e| scene.transform(e)).collect();
+    run(&mut physics, &mut scene, 180);
+    for (e, was) in stacked.iter().zip(&start) {
+        let now = scene.transform(*e);
+        let name = scene.name(*e);
+        assert!(
+            now.position.distance(was.position) < 0.01,
+            "{name} moved: {} to {}",
+            was.position,
+            now.position
+        );
+        assert!(
+            now.rotation.angle_between(was.rotation).to_degrees() < 1.0,
+            "{name} turned"
+        );
+        assert!(physics.is_sleeping(*e), "{name} sleeps");
+    }
+}
+
+/// A rolling ball put back at the start through its transform (a game's reset) is there at
+/// the next step: it isn't swept through what's between (a wall it would hit) and goes on
+/// from there.
+#[test]
+fn bodies_put_somewhere_else_go_there_without_passing_between() {
+    let (mut scene, _) = floor();
+    let mut physics = Physics::default();
+    let wall = scene.spawn("Wall", None);
+    scene.set_transform(wall, Transform::from_position(Vec3::new(2.0, 0.5, 0.0)));
+    scene.insert(
+        wall,
+        Collider {
+            fit_to_mesh: false,
+            size: Vec3::new(0.2, 1.0, 4.0),
+            ..Default::default()
+        },
+    );
+    let ball = scene.spawn("Ball", None);
+    scene.set_transform(ball, Transform::from_position(Vec3::new(4.0, 0.1, 0.0)));
+    scene.insert(
+        ball,
+        RigidBody {
+            continuous: true,
+            ..Default::default()
+        },
+    );
+    scene.insert(
+        ball,
+        Collider {
+            shape: ColliderShape::Sphere,
+            fit_to_mesh: false,
+            radius: 0.1,
+            ..Default::default()
+        },
+    );
+    run(&mut physics, &mut scene, 20);
+    physics.add_force(ball, Vec3::new(1.0, 0.0, 0.0), ForceMode::VelocityChange);
+    run(&mut physics, &mut scene, 10);
+    // Back to the start, past the wall.
+    scene.set_transform(ball, Transform::from_position(Vec3::new(0.0, 0.1, 0.0)));
+    let contacts = run(&mut physics, &mut scene, 1);
+    let at = scene.transform(ball).position;
+    assert!(
+        at.x < 0.1 && (at.y - 0.1).abs() < 0.01,
+        "at the start: {at}"
+    );
+    assert!(
+        contacts.iter().all(|c| c.entity != wall && c.other != wall),
+        "it didn't touch the wall on the way"
+    );
+    // And it rolls on from there (as fast as it went).
+    run(&mut physics, &mut scene, 30);
+    assert!(scene.transform(ball).position.x > 0.2);
+}
+
+/// A crate on a kinematic lift goes up with it and stays on it.
+#[test]
+fn crates_ride_lifts() {
+    let (mut scene, _) = floor();
+    let mut physics = Physics::default();
+    let lift = scene.spawn("Lift", None);
+    scene.set_transform(lift, Transform::from_position(Vec3::new(0.0, 0.1, 0.0)));
+    scene.insert(
+        lift,
+        RigidBody {
+            body_type: umbara_scene::components::BodyType::Kinematic,
+            ..Default::default()
+        },
+    );
+    scene.insert(
+        lift,
+        Collider {
+            fit_to_mesh: false,
+            size: Vec3::new(2.0, 0.2, 2.0),
+            ..Default::default()
+        },
+    );
+    let c = crate_at(&mut scene, 0.71);
+    run(&mut physics, &mut scene, 30);
+    // Up 2 m over two seconds.
+    for i in 1..=120 {
+        physics.move_to(
+            lift,
+            Some(Vec3::new(0.0, 0.1 + 2.0 * i as f32 / 120.0, 0.0)),
+            None,
+        );
+        run(&mut physics, &mut scene, 1);
+    }
+    run(&mut physics, &mut scene, 30);
+    let at = scene.transform(c).position;
+    assert!(
+        (at.y - 2.7).abs() < 0.03 && at.x.abs() < 0.05,
+        "on the lift: {at}"
+    );
+}
+
+/// A body's mass changed while playing (its centre of mass and inertia its colliders'):
+/// it weighs what it now says.
+#[test]
+fn a_mass_changed_while_playing_is_the_bodys() {
+    let (mut scene, _) = floor();
+    let c = crate_at(&mut scene, 0.5);
+    let mut physics = Physics::default();
+    run(&mut physics, &mut scene, 2);
+    assert!((physics.mass(c) - 1.0).abs() < 1e-4, "{}", physics.mass(c));
+    let mut rb = scene.get::<RigidBody>(c).unwrap_or_default();
+    rb.mass = 5.0;
+    scene.insert(c, rb);
+    run(&mut physics, &mut scene, 1);
+    assert!((physics.mass(c) - 5.0).abs() < 1e-4, "{}", physics.mass(c));
+}
+
+/// A rigid body held to the world by a fixed joint, its anchor a meter up in its own space,
+/// scaled and turned: it stays where and as it was put.
+fn held_to_the_world(scale: Vec3, turn: Quat) -> (Vec3, Quat) {
+    let mut scene = Scene::new("t");
+    let c = crate_at(&mut scene, 0.0);
+    let start = Vec3::new(0.0, 5.0, 0.0);
+    scene.set_transform(
+        c,
+        Transform {
+            position: start,
+            rotation: turn,
+            scale,
+        },
+    );
+    scene.insert(
+        c,
+        Joint {
+            kind: JointKind::Fixed,
+            anchor: Vec3::new(0.0, 1.0, 0.0),
+            ..Default::default()
+        },
+    );
+    let mut physics = Physics::default();
+    run(&mut physics, &mut scene, 60);
+    let t = scene.transform(c);
+    (t.position - start, t.rotation)
+}
+
+#[test]
+fn joint_anchors_are_scaled_with_their_entity() {
+    let (moved, _) = held_to_the_world(Vec3::splat(2.0), Quat::IDENTITY);
+    assert!(moved.length() < 0.05, "it stays where it was: {moved}");
+}
+
+#[test]
+fn joints_keep_the_turn_their_bodies_start_with() {
+    let turn = Quat::from_rotation_y(0.8) * Quat::from_rotation_x(0.3);
+    let (moved, now) = held_to_the_world(Vec3::ONE, turn);
+    assert!(moved.length() < 0.05, "it stays where it was: {moved}");
+    assert!(
+        now.angle_between(turn) < 0.01,
+        "and as it was turned: {now}"
+    );
+    // Between two bodies too: a crate held to another, turned another way, hangs as it was.
+    let mut scene = Scene::new("t");
+    let base = scene.spawn("Base", None);
+    scene.set_transform(base, Transform::from_position(Vec3::new(0.0, 5.0, 0.0)));
+    scene.insert(
+        base,
+        Collider {
+            fit_to_mesh: false,
+            ..Default::default()
+        },
+    );
+    let c = crate_at(&mut scene, 0.0);
+    scene.set_transform(
+        c,
+        Transform {
+            position: Vec3::new(0.0, 3.0, 0.0),
+            rotation: turn,
+            scale: Vec3::ONE,
+        },
+    );
+    let base_id = scene.id(base);
+    scene.insert(
+        c,
+        Joint {
+            kind: JointKind::Fixed,
+            connected: base_id,
+            connected_anchor: Vec3::new(0.0, -2.0, 0.0),
+            ..Default::default()
+        },
+    );
+    let mut physics = Physics::default();
+    run(&mut physics, &mut scene, 60);
+    let t = scene.transform(c);
+    assert!((t.position.y - 3.0).abs() < 0.05, "{}", t.position);
+    assert!(t.rotation.angle_between(turn) < 0.01, "{}", t.rotation);
+}
+
+/// The body a joint holds to made again as another kind (a lone collider given a rigid body
+/// of its own): the joint is made again with it, and still holds.
+#[test]
+fn joints_hold_on_when_a_body_is_made_again() {
+    let mut scene = Scene::new("t");
+    let base = scene.spawn("Base", None);
+    scene.set_transform(base, Transform::from_position(Vec3::new(0.0, 5.0, 0.0)));
+    scene.insert(
+        base,
+        Collider {
+            fit_to_mesh: false,
+            ..Default::default()
+        },
+    );
+    let c = crate_at(&mut scene, 3.0);
+    let base_id = scene.id(base);
+    scene.insert(
+        c,
+        Joint {
+            kind: JointKind::Fixed,
+            connected: base_id,
+            connected_anchor: Vec3::new(0.0, -2.0, 0.0),
+            ..Default::default()
+        },
+    );
+    let mut physics = Physics::default();
+    run(&mut physics, &mut scene, 10);
+    scene.insert(
+        base,
+        RigidBody {
+            body_type: BodyType::Static,
+            ..Default::default()
+        },
+    );
+    run(&mut physics, &mut scene, 60);
+    let y = scene.transform(c).position.y;
+    assert!((y - 3.0).abs() < 0.05, "still held: {y}");
+    assert_eq!(physics.world.impulse_joints.len(), 1);
+}
+
+/// Bodies under bodies, both falling: each entity is where its body is, whichever order the
+/// bodies are kept in (a parent written after its child carried the child off).
+#[test]
+fn bodies_under_bodies_are_where_their_bodies_are() {
+    let mut scene = Scene::new("t");
+    let mut pairs = Vec::new();
+    for i in 0..12 {
+        let parent = crate_at(&mut scene, 10.0);
+        scene.set_transform(
+            parent,
+            Transform::from_position(Vec3::new(i as f32 * 3.0, 10.0, 0.0)),
+        );
+        let child = crate_at(&mut scene, 0.0);
+        scene.set_parent(child, Some(parent), None);
+        scene.set_transform(child, Transform::from_position(Vec3::new(1.5, 0.0, 0.0)));
+        pairs.push((parent, child));
+    }
+    let mut physics = Physics::default();
+    for _ in 0..10 {
+        physics.sync(&scene);
+        physics.step(&mut scene, DT);
+        for &(parent, child) in &pairs {
+            for e in [parent, child] {
+                let (p, _, _) = global(&scene, e);
+                let Some(body) = physics.bodies.get(&e) else {
+                    unreachable!()
+                };
+                let at = gv(physics.world.bodies[body.handle].position().translation);
+                assert!(p.distance(at) < 1e-3, "{p} against its body's {at}");
+            }
+        }
+        // And drawn between steps.
+        physics.unsmooth(&mut scene);
+        physics.interpolate(&mut scene, 0.5);
+        for &(parent, child) in &pairs {
+            let (pp, _, _) = global(&scene, parent);
+            let (cp, _, _) = global(&scene, child);
+            assert!(
+                (cp - pp - Vec3::new(1.5, 0.0, 0.0)).length() < 1e-3,
+                "{pp} {cp}"
+            );
+        }
+        physics.unsmooth(&mut scene);
+    }
+}
+
+/// A character's own colliders (a shield on a child) don't stop it.
+#[test]
+fn characters_are_not_stopped_by_their_own_colliders() {
+    let (mut scene, _) = floor();
+    let player = scene.spawn("Player", None);
+    scene.set_transform(player, Transform::from_position(Vec3::new(0.0, 0.05, 0.0)));
+    scene.insert(player, CharacterController::default());
+    let shield = scene.spawn("Shield", Some(player));
+    scene.set_transform(shield, Transform::from_position(Vec3::new(0.8, 1.0, 0.0)));
+    scene.insert(
+        shield,
+        Collider {
+            fit_to_mesh: false,
+            size: Vec3::new(0.2, 1.0, 1.0),
+            ..Default::default()
+        },
+    );
+    let mut physics = Physics::default();
+    run(&mut physics, &mut scene, 2);
+    for _ in 0..30 {
+        physics.sync(&scene);
+        physics.move_character(&mut scene, player, Vec3::new(0.1, -0.1, 0.0), DT);
+        physics.step(&mut scene, DT);
+    }
+    let x = scene.transform(player).position.x;
+    assert!(x > 2.9, "walked on, its shield with it: {x}");
+}
+
+/// A wedge (a corner of a cube) on the positive side of x.
+fn wedge() -> Arc<MeshData> {
+    Arc::new(MeshData {
+        positions: vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ],
+        indices: vec![0, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3],
+        min: Vec3::ZERO,
+        max: Vec3::ONE,
+        ..Default::default()
+    })
+}
+
+#[test]
+fn mirrored_mesh_colliders_are_mirrored() {
+    for shape in [
+        ColliderShape::ConvexHull,
+        ColliderShape::Mesh,
+        ColliderShape::Optimized,
+    ] {
+        let mut scene = Scene::new("t");
+        let e = scene.spawn("Wedge", None);
+        scene.set_transform(
+            e,
+            Transform {
+                scale: Vec3::new(-1.0, 1.0, 1.0),
+                ..Default::default()
+            },
+        );
+        scene.insert(e, MeshRenderer::with_mesh("test:wedge"));
+        scene.insert(
+            e,
+            Collider {
+                shape,
+                ..Default::default()
+            },
+        );
+        let mut physics = Physics::default();
+        physics.ask_meshes(&scene);
+        physics.provide_mesh("test:wedge", wedge());
+        run(&mut physics, &mut scene, 1);
+        let down = |x: f32| {
+            physics
+                .raycast(Vec3::new(x, 5.0, 0.2), Vec3::NEG_Y, 10.0, u32::MAX, false)
+                .map(|h| h.entity)
+        };
+        assert_eq!(down(-0.2), Some(e), "{shape:?} is on the negative side");
+        assert_eq!(down(0.2), None, "{shape:?} isn't on the positive side");
+    }
+}
+
+/// Bounds fitted to a mesh off its centre, mirrored: the box is on the mirrored side.
+#[test]
+fn mirrored_fitted_colliders_are_mirrored() {
+    let mut scene = Scene::new("t");
+    let e = scene.spawn("Wedge", None);
+    scene.set_transform(
+        e,
+        Transform {
+            scale: Vec3::new(-1.0, 1.0, 1.0),
+            ..Default::default()
+        },
+    );
+    scene.insert(e, MeshRenderer::with_mesh("test:wedge"));
+    scene.insert(e, Collider::default());
+    let mut physics = Physics::default();
+    physics.ask_meshes(&scene);
+    physics.provide_mesh("test:wedge", wedge());
+    run(&mut physics, &mut scene, 1);
+    let down = |x: f32| {
+        physics
+            .raycast(Vec3::new(x, 5.0, 0.5), Vec3::NEG_Y, 10.0, u32::MAX, false)
+            .is_some()
+    };
+    assert!(down(-0.5) && !down(0.5));
+}
+
+/// An entity scaled to nothing, or under one: no NaN reaches the world or the scene.
+#[test]
+fn bodies_scaled_to_nothing_stay_numbers() {
+    let (mut scene, _) = floor();
+    let flat = crate_at(&mut scene, 2.0);
+    scene.set_transform(
+        flat,
+        Transform {
+            position: Vec3::new(0.0, 2.0, 0.0),
+            rotation: Quat::from_rotation_y(0.5),
+            scale: Vec3::new(0.0, 1.0, 1.0),
+        },
+    );
+    let holder = scene.spawn("Holder", None);
+    let inside = crate_at(&mut scene, 0.0);
+    scene.set_parent(inside, Some(holder), None);
+    // Scaled to nothing once the crate is under it.
+    scene.set_transform(
+        holder,
+        Transform {
+            position: Vec3::new(5.0, 2.0, 0.0),
+            scale: Vec3::ZERO,
+            ..Default::default()
+        },
+    );
+    let mut physics = Physics::default();
+    run(&mut physics, &mut scene, 30);
+    for e in [flat, inside] {
+        let t = scene.transform(e);
+        assert!(
+            t.position.is_finite() && t.rotation.is_finite(),
+            "{}: {t:?}",
+            scene.name(e)
+        );
+    }
+    let (_, r, _) = global(&scene, flat);
+    assert!(r.is_finite());
+    for (_, b) in physics.world.bodies.iter() {
+        assert!(b.translation().is_finite() && b.rotation().is_finite());
+    }
+    assert!(
+        physics
+            .raycast(Vec3::new(3.0, 5.0, 0.0), Vec3::NEG_Y, 10.0, u32::MAX, false)
+            .is_some(),
+        "the floor is still met"
+    );
+}
+
+/// A layer that collides with nothing is still found by queries that ask for it.
+#[test]
+fn queries_find_layers_that_collide_with_nothing() {
+    let (mut scene, ground) = floor();
+    scene.set_layer(ground, 6);
+    let mut settings = PhysicsSettings::default();
+    for other in 0..32 {
+        settings.set_collides(6, other, false);
+    }
+    assert_eq!(settings.mask(6), 0);
+    let mut physics = Physics::new(settings);
+    run(&mut physics, &mut scene, 1);
+    let from = Vec3::new(0.0, 5.0, 0.0);
+    let hit = physics.raycast(from, Vec3::NEG_Y, 10.0, 1 << 6, false);
+    assert_eq!(hit.map(|h| h.entity), Some(ground));
+    assert!(
+        physics
+            .raycast(from, Vec3::NEG_Y, 10.0, !(1 << 6), false)
+            .is_none()
+    );
+    assert_eq!(
+        physics.overlap_sphere(Vec3::ZERO, 0.2, 1 << 6, false),
+        vec![ground]
+    );
+}
+
+/// Each body's colliders gathered at once are those found by looking through all of them
+/// body by body, in the same order; and a collider's body is found as by looking through
+/// every body.
+#[test]
+fn bodies_colliders_are_gathered_as_by_searching() {
+    let (mut scene, _) = floor();
+    for i in 0..6 {
+        let c = crate_at(&mut scene, 2.0 + i as f32 * 1.5);
+        for k in 0..i {
+            let part = scene.spawn("Part", Some(c));
+            scene.set_transform(
+                part,
+                Transform::from_position(Vec3::new(k as f32 * 0.3, 0.0, 0.0)),
+            );
+            scene.insert(
+                part,
+                Collider {
+                    fit_to_mesh: false,
+                    size: Vec3::splat(0.2),
+                    ..Default::default()
+                },
+            );
+        }
+    }
+    let mut physics = Physics::default();
+    run(&mut physics, &mut scene, 30);
+    let gathered = physics.attached_colliders();
+    for e in physics.bodies.keys() {
+        let mut searched: Vec<ColliderHandle> = physics
+            .colliders
+            .values()
+            .filter(|c| c.body == *e)
+            .map(|c| c.handle)
+            .collect();
+        searched.sort_by_key(|h| h.into_raw_parts());
+        assert_eq!(gathered.get(e).cloned().unwrap_or_default(), searched);
+    }
+    for (h, _) in physics.world.colliders.iter() {
+        let searched = physics
+            .world
+            .colliders
+            .get(h)
+            .and_then(|c| c.parent())
+            .and_then(|parent| {
+                physics
+                    .bodies
+                    .iter()
+                    .find(|(_, b)| b.handle == parent)
+                    .map(|(e, _)| *e)
+            });
+        assert_eq!(physics.body_entity(h), searched);
+    }
+}

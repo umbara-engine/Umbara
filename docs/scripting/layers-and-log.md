@@ -9,7 +9,7 @@ Settings > Tags and Layers.
 |---|---|
 | `Layers.name(index)` | Layer `index`'s name, or `nil` if it has none. |
 | `Layers.index(name)` | The layer called `name`, or `nil`. |
-| `Layers.mask(...names)` | A mask with the named layers' bits set: for physics queries and camera culling masks. |
+| `Layers.mask(...names)` | A mask with the named layers' bits set: for physics queries and camera culling masks. A name that's no layer is left out (the log warns about it, once). |
 
 ```lua
 -- Rays that only see the ground and walls.
@@ -71,7 +71,10 @@ Debug.draw_ray(eye, forward * (if hit then hit.distance else 50), if hit then ve
 ## Colours
 
 Colours are `vector`s with red, green and blue from 0 to 1 (sRGB, as colour pickers give
-them). `Color(r, g, b)` makes one (and declares a colour field when used as a field's value):
+them). `Color(r, g, b)` makes one (and declares a colour field when used as a field's value).
+Made at run time, it works as the vector it holds: `Color(1, 1, 1) * 0.5`, `a + (b - a) * t`,
+`c.r` (or `c.x`) give vectors and numbers. Comparing one with a `vector` with `==` is always
+false (Luau never compares a table with a vector); compare their parts, or use `vector.create`:
 
 ```lua
 local Lamp = GameScript()

@@ -7,7 +7,7 @@ menu, or settings picked by device. Changes apply from the next frame.
 | Setting | Values |
 |---|---|
 | `Graphics.render_scale` | `number`, 0.25 to 1 (kept within). |
-| `Graphics.upscaler` | `"Bilinear"`, `"DittoSR"`, `"Point"` (square pixels, unblurred) |
+| `Graphics.upscaler` | `"Point"` (square pixels, unblurred), `"Bilinear"`, `"DittoSR"` |
 | `Graphics.sharpness` | `number`, 0 to 1: DittoSR's sharpening. |
 | `Graphics.shadows` | `"Off"`, `"Low"`, `"Medium"`, `"High"` |
 | `Graphics.shadow_distance` | `number`, meters. |

@@ -64,7 +64,9 @@ declare Maths: {
 	to_hex: (color: vector) -> string,
 	-- A curve or a gradient made by a script: keys as Curve() and Gradient() take them.
 	curve: (keys: { { number } }?, smooth: boolean?) -> Curve,
-	gradient: (keys: { { any } }?) -> Gradient,
+	-- Two forms, not an optional argument: strict mode then types a key's mixed values
+	-- ({ 0, vector, 1 }) by what's expected, not by its first.
+	gradient: ((keys: { { any } }) -> Gradient) & (() -> Gradient),
 }
 
 -- Random numbers, called with a dot: `Random.range(1, 2)`.
@@ -184,6 +186,22 @@ declare extern type RigidBody with
 	inertia: vector
 	is_sleeping: boolean
 	exists: boolean
+	-- Its Rigid Body's fields.
+	enabled: boolean
+	body_type: "Dynamic" | "Kinematic" | "Static"
+	auto_center_of_mass: boolean
+	auto_inertia: boolean
+	linear_damping: number
+	angular_damping: number
+	gravity_scale: number
+	interpolate: boolean
+	continuous: boolean
+	freeze_position_x: boolean
+	freeze_position_y: boolean
+	freeze_position_z: boolean
+	freeze_rotation_x: boolean
+	freeze_rotation_y: boolean
+	freeze_rotation_z: boolean
 	function add_force(self, force: vector, mode: ForceMode?): ()
 	function add_force_at(self, force: vector, point: vector, mode: ForceMode?): ()
 	function add_torque(self, torque: vector, mode: ForceMode?): ()
@@ -219,6 +237,15 @@ declare extern type CharacterController with
 	velocity: vector
 	-- What its last move touched.
 	collision_flags: { below: boolean, above: boolean, sides: boolean }
+	-- Its Character Controller's fields.
+	enabled: boolean
+	height: number
+	radius: number
+	center: vector
+	step_offset: number
+	slope_limit: number
+	skin_width: number
+	snap_to_ground: number
 	function move(self, motion: vector): CharacterMove
 end
 
@@ -260,6 +287,8 @@ declare extern type AudioSource with
 	function fade_out(self, duration: number?): ()
 	-- Goes to `share` (0 to 1) of its volume over `duration` seconds (1 by default).
 	function fade_to(self, share: number, duration: number?): ()
+	-- Its component's other fields.
+	bus: "Effects" | "Music" | "Voice" | "Interface"
 end
 
 -- An entity's Animation component: playing its clip, its time; the component's fields.
@@ -315,6 +344,25 @@ declare extern type ParticleEmitter with
 	function resume(self): ()
 	-- Every particle gone at once.
 	function clear(self): ()
+	-- Its component's other fields.
+	play_on_start: boolean
+	bursts: { { time: number, count: number } }
+	shape: "Point" | "Sphere" | "Hemisphere" | "Cone" | "Box"
+	box_size: vector
+	size_over_life: { { time: number, value: number } }
+	color_over_life: { { time: number, color: vector, opacity: number } }
+	spin_min: number
+	spin_max: number
+	noise: { enabled: boolean, strength: number, frequency: number, scroll_speed: number }
+	collision: { enabled: boolean, bounce: number, dampen: number, lifetime_loss: number, kill: boolean }
+	trails: { enabled: boolean, length: number, width: number, points: number }
+	sub_emitter: { enabled: boolean, on: "Death" | "Collision", count: number }
+	blend: "Alpha" | "Additive"
+	render: "Billboard" | "Stretched" | "Mesh"
+	stretch: number
+	mesh: string
+	texture: string
+	texture_sheet: { enabled: boolean, columns: number, rows: number, mode: "OverLifetime" | "Fps", fps: number, random_start: boolean }
 end
 
 -- An entity's Mesh Renderer: its fields, and its material's properties for it alone (its
@@ -323,7 +371,7 @@ end
 declare extern type MeshRenderer with
 	enabled: boolean
 	material: string | Asset
-	mesh: string
+	mesh: string | GeneratedMesh
 	color: vector
 	cast_shadows: boolean
 	receive_shadows: boolean
@@ -339,6 +387,9 @@ declare extern type MeshRenderer with
 	function get_property(self, name: string): ...any
 	-- Back to the material's value (all of them if no name).
 	function clear_property(self, name: string?): ()
+	-- Its component's other fields.
+	texture: string
+	receive_decals: boolean
 end
 
 -- An entity's Wheel Collider: a wheel of the Rigid Body above it.
@@ -362,6 +413,9 @@ declare extern type Spline with
 	function at(self, distance: number): SplinePlace
 	-- How far along the place nearest `point` is, and that place.
 	function nearest(self, point: vector): (number, vector)
+	-- Its component's other fields.
+	points: { { position: vector, tilt: number, width: number } }
+	mode: "Smooth" | "Linear"
 end
 
 declare extern type PostVolume with
@@ -394,6 +448,11 @@ declare extern type PostVolume with
 		min_ev: number,
 		max_ev: number,
 		adaptation_speed: number,
+	}
+	local_exposure: {
+		enabled: boolean,
+		strength: number,
+		limit: number,
 	}
 	bloom: {
 		enabled: boolean,
@@ -439,11 +498,12 @@ declare extern type PostVolume with
 		intensity: number,
 		radius: number,
 		denoise: boolean,
+		resolution: "Full" | "Half",
 	}
 	global_illumination: {
 		enabled: boolean,
 		intensity: number,
-		resolution: "Half" | "Third" | "Quarter",
+		resolution: "Full" | "Half" | "Third" | "Quarter",
 		rays: number,
 		steps: number,
 		radius: number,
@@ -459,6 +519,7 @@ declare extern type PostVolume with
 		ambient_override: boolean,
 		ambient_removal: number,
 		ambient_reflectance: number,
+		keep_shadows: number,
 		debug: boolean,
 	}
 	reflections: {
@@ -557,6 +618,13 @@ declare extern type WheelCollider with
 	exists: boolean
 	-- Its centre and rotation (the body's, steered, spun): for its mesh.
 	function get_world_pose(self): (vector, Quat)
+	-- Its component's other fields.
+	tyre_model: "Simple" | "MagicFormula"
+	longitudinal: { stiffness: number, shape: number, peak: number, curvature: number }
+	lateral: { stiffness: number, shape: number, peak: number, curvature: number }
+	load_sensitivity: number
+	nominal_load: number
+	relaxation_length: number
 end
 
 -- An entity's Line Renderer: a ribbon through its points.
@@ -576,6 +644,10 @@ declare extern type LineRenderer with
 	-- One point (from 1), set or read.
 	function set_point(self, index: number, point: vector): ()
 	function get_point(self, index: number): vector?
+	-- Its component's other fields.
+	alignment: "View" | "TransformZ"
+	texture_mode: "Stretch" | "Tile"
+	cast_shadows: boolean
 end
 
 -- An entity's Trail Renderer: a ribbon left behind it as it moves.
@@ -593,6 +665,10 @@ declare extern type TrailRenderer with
 	exists: boolean
 	-- Every point gone at once (a teleport).
 	function clear(self): ()
+	-- Its component's other fields.
+	texture_mode: "Stretch" | "Tile"
+	cast_shadows: boolean
+	alignment: "View" | "TransformZ"
 end
 
 declare extern type AnimationPlayer with
@@ -610,6 +686,11 @@ declare extern type AnimationPlayer with
 	function stop(self): ()
 	function pause(self): ()
 	function resume(self): ()
+	-- Its component's other fields.
+	apply_root_motion: boolean
+	root_bone: string
+	retarget: boolean
+	unscaled_time: boolean
 end
 
 -- Where an Animator's layer is in its state. `normalized_time`: how many times through
@@ -651,6 +732,11 @@ declare extern type AnimatorPlayer with
 	function state_info(self, layer: (string | number)?): AnimatorStateInfo?
 	function is_in_state(self, name: string, layer: (string | number)?): boolean
 	function is_in_transition(self, layer: (string | number)?): boolean
+	-- Its component's other fields.
+	apply_root_motion: boolean
+	root_bone: string
+	retarget: boolean
+	unscaled_time: boolean
 end
 
 declare extern type Entity with
@@ -730,7 +816,8 @@ export type GameScript = {
 	stop_all_coroutines: (self: any) -> (),
 	invoke: (self: any, what: string | (self: any) -> (), delay: number?, every: number?) -> Coroutine,
 	get_component: (self: any, name: string) -> any,
-	on_input: (self: any, action: string, fn: (self: any, value: any, context: InputContext) -> (), phase: string?) -> (),
+	on_input: (self: any, action: string, fn: (self: any, value: any, context: InputContext) -> (), phase: string?) -> InputListener,
+	on_page: (self: any, name: string, fn: (self: any, data: any) -> ()) -> PageListener,
 	-- The lifecycle, typed so that `function Player:update(dt)` knows what `self` is.
 	init: (self: GameScript) -> (),
 	on_enable: (self: GameScript) -> (),
@@ -801,12 +888,20 @@ export type InputPlayer = {
 	number: number,
 }
 
+-- An Input.on (or self:on_input) callback: `stop()` and it's called no more.
+export type InputListener = {
+	action: string,
+	phase: string,
+	active: boolean,
+	stop: (self: InputListener) -> (),
+}
+
 declare Input: {
 	read: (action: string) -> any,
 	pressed: (action: string) -> boolean,
 	released: (action: string) -> boolean,
 	held: (action: string) -> boolean,
-	on: (action: string, fn: (value: any, context: InputContext) -> (), phase: string?) -> (),
+	on: (action: string, fn: (value: any, context: InputContext) -> (), phase: string?) -> InputListener,
 	enable_map: (name: string) -> boolean,
 	disable_map: (name: string) -> boolean,
 	switch_map: (name: string) -> boolean,
@@ -916,7 +1011,7 @@ declare Lighting: {
 declare Graphics: {
 	-- The share of the screen's resolution the 3D view is drawn at (0.25 to 1).
 	render_scale: number,
-	upscaler: "Bilinear" | "DittoSR" | "Point",
+	upscaler: "Point" | "Bilinear" | "DittoSR",
 	-- DittoSR's sharpening (0 to 1).
 	sharpness: number,
 	shadows: "Off" | "Low" | "Medium" | "High",
@@ -1066,6 +1161,44 @@ declare Net: {
 	listen: (port: number?, options: { [string]: any }?) -> Listener,
 }
 
+-- A Page.on listener: `stop()` and it hears no more.
+export type PageListener = {
+	name: string,
+	active: boolean,
+	stop: (self: PageListener) -> (),
+}
+
+-- A call to the page on its way: `done` once answered (or failed: `error`).
+export type PageCall = {
+	name: string,
+	done: boolean,
+	-- Answered (its handler's value, or what its promise resolved to: `value`).
+	ok: boolean,
+	value: any,
+	error: string?,
+	on_done: ((call: PageCall) -> ())?,
+	-- Inside a coroutine: waits for the answer.
+	wait: (self: PageCall) -> PageCall,
+}
+
+-- The web page the game runs in (a web build): messages to and from its JavaScript, which
+-- has `umbara.send`, `umbara.on` and `umbara.handle`. Data crosses as JSON (tables, strings,
+-- numbers, booleans, nil). Outside a page messages go nowhere and calls fail.
+declare Page: {
+	-- Whether the game runs in a web page.
+	available: boolean,
+	-- The page's address ("" outside one).
+	url: string,
+	-- The address's parameters (`?level=3` → { level = "3" }).
+	query: { [string]: string },
+	-- A message for the page's `umbara.on(name, fn)`.
+	send: (name: string, data: any?) -> (),
+	-- Calls `fn(data)` for each message the page sends with this name (`umbara.send`).
+	on: (name: string, fn: (data: any) -> ()) -> PageListener,
+	-- Asks the page's `umbara.handle(name, fn)`: its answer comes later.
+	call: (name: string, data: any?, options: { on_done: ((call: PageCall) -> ())? }?) -> PageCall,
+}
+
 export type TerrainHit = { entity: Entity, point: vector, distance: number }
 
 -- The ground: the terrains side by side as one (heights in the world; x and z anywhere over
@@ -1098,6 +1231,7 @@ declare Physics: {
 	gravity: vector,
 	raycast: (origin: vector, direction: vector, max_distance: number?, mask: number?, hit_triggers: boolean?) -> RaycastHit?,
 	raycast_all: (origin: vector, direction: vector, max_distance: number?, mask: number?, hit_triggers: boolean?) -> { RaycastHit },
+	raycast_batch: (origins: { vector }, directions: { vector }, max_distance: number?, mask: number?, hit_triggers: boolean?) -> { RaycastHit | false },
 	spherecast: (origin: vector, radius: number, direction: vector, max_distance: number?, mask: number?, hit_triggers: boolean?) -> RaycastHit?,
 	overlap_sphere: (center: vector, radius: number, mask: number?, hit_triggers: boolean?) -> { Entity },
 	overlap_box: (center: vector, half_size: vector, rotation: (vector | Quat)?, mask: number?, hit_triggers: boolean?) -> { Entity },
@@ -1205,7 +1339,7 @@ declare Debug: {
 
 -- The application: where it runs, what it is, quitting, the frame rate.
 declare App: {
-	-- "windows", "linux" or "macos".
+	-- "windows", "linux", "macos" or "web".
 	platform: string,
 	-- Playing in the editor (not a built game).
 	is_editor: boolean,
@@ -1312,7 +1446,7 @@ declare function AnimatorController(): Asset?
 -- A number along a span, set in the inspector: keys { {time, value}, … }.
 declare function Curve(keys: { { number } }?, smooth: boolean?): Curve
 -- A colour and opacity along a span: keys { {time, color, opacity?}, … }.
-declare function Gradient(keys: { { any } }?): Gradient
+declare Gradient: ((keys: { { any } }) -> Gradient) & (() -> Gradient)
 -- Layers, as a mask (Layers.mask): all of them unless `default` says.
 declare function LayerMask(default: number?): number
 declare function Color(r: number?, g: number?, b: number?): vector

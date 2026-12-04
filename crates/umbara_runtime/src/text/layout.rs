@@ -730,7 +730,16 @@ pub fn layout(
             } else {
                 0.0
             };
-            let mut color = st.color.unwrap_or(s.color);
+            // A colour of its own (a `<color>` tag) still fades as the text does (its groups).
+            let mut color = match st.color {
+                Some(c) => [
+                    c[0],
+                    c[1],
+                    c[2],
+                    ((u16::from(c[3]) * u16::from(s.color[3])) / 255) as u8,
+                ],
+                None => s.color,
+            };
             if let Some(a) = st.alpha {
                 color[3] = ((u16::from(color[3]) * u16::from(a)) / 255) as u8;
             }
@@ -1004,6 +1013,27 @@ mod tests {
     }
 
     /// Lines break at spaces to fit the width (a word too long anywhere), and at `\n`.
+    /// A `<color>` tag's colour fades as the text's own does (a group fading it): its alpha
+    /// times the text's.
+    #[test]
+    fn coloured_runs_fade_with_their_text() {
+        let alpha_of = |text_alpha: u8| {
+            let laid = set("plain <color=#ff0000>red</color>", 400.0, |s| {
+                s.rich = true;
+                s.color = [255, 255, 255, text_alpha];
+            });
+            let (plain, red): (Vec<&PlacedGlyph>, Vec<&PlacedGlyph>) = laid
+                .glyphs
+                .iter()
+                .partition(|g| g.color[0] == 255 && g.color[1] == 255);
+            assert!(!plain.is_empty() && !red.is_empty());
+            (plain[0].color[3], red[0].color)
+        };
+        assert_eq!(alpha_of(255), (255, [255, 0, 0, 255]));
+        assert_eq!(alpha_of(0), (0, [255, 0, 0, 0]), "faded out, the red too");
+        assert_eq!(alpha_of(128).1[3], 128);
+    }
+
     #[test]
     fn text_wraps_at_spaces_and_breaks() {
         let one = set("hello world again", 0.0, |_| {});

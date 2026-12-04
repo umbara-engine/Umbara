@@ -8,11 +8,14 @@
 Scene.find(name: string): Entity?
 ```
 
-The first entity with that name, or `nil`.
+The first entity with that name, in hierarchy order, or `nil`.
 
 ```lua
 local door = Scene.find("Front Door")
 ```
+
+It walks the scene until it finds one, so in a large scene it isn't free: find what a script
+needs once, in `start`, and keep it in a field rather than finding it every frame.
 
 ## Scene.find_all
 
@@ -114,6 +117,9 @@ A script's first instance (by the script's name, as `get_component` takes it) on
 entity, in hierarchy order; all of them; the active entities with a built-in component
 (`"Light"`, `"Rigid Body"`).
 
+The scripts are found among the entities that have one, so the first two stay quick however
+large the scene; `find_with_component` walks it.
+
 ```lua
 local manager = Scene.find_object("GameManager")
 for _, enemy in Scene.find_objects("Enemy") do
@@ -138,8 +144,8 @@ Scene.load(name: string)
 
 Switches to another scene of the game, by its file's name (without `.uscene`), at the end of
 the frame. The current scene's entities and scripts go; the new scene's start. In a built
-game, the scene must be in the build (scenes are included when anything refers to them, and
-every scene in `Assets/` is).
+game, the scene must be in the build: in Build Settings' **Scenes In Build**, or, when that
+lists none, anywhere in `Assets/` (every scene goes in then).
 
 ```lua
 function Goal:on_trigger_enter(other)
@@ -148,3 +154,10 @@ function Goal:on_trigger_enter(other)
     end
 end
 ```
+
+Asked for more than once in a frame, the last scene asked for is the one loaded (a
+`Scene.load_async` it replaces is done, with an `error` saying so). The scene playing can be
+loaded again, to start it over: nothing of the last run (destroys still to come, input
+callbacks, animations) reaches the new entities, though they have the same ids. What lives
+on through the change (`Scene.dont_destroy`) keeps its ids; an entity of the new scene with
+one of those ids gets a new one, and its scripts run as the others'.

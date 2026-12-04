@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
@@ -61,6 +61,13 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 opt-level = 2
 debug = false
+
+# Rapier 0.36.1's debug-only check of its persistent islands fails on its own bookkeeping
+# (a touching pair renumbered when another is removed, its island link left at the old
+# number): a car scraping a wall stopped the debug editor. Release builds never run the
+# check; debug ones now behave the same.
+[profile.dev.package.rapier3d]
+debug-assertions = false
 
 [profile.release]
 opt-level = 3

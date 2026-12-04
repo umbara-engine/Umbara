@@ -488,8 +488,10 @@ impl Timeline {
             }
         }
         let mut remove_track = None;
-        let mut delete_key =
-            ui.input(|i| i.key_pressed(egui::Key::Delete)) && ui.rect_contains_pointer(area);
+        // Delete over the tracks removes the selected key, unless a field is being typed in.
+        let mut delete_key = ui.input(|i| i.key_pressed(egui::Key::Delete))
+            && ui.rect_contains_pointer(area)
+            && !ui.ctx().egui_wants_keyboard_input();
         for (ti, track) in clip.tracks.iter_mut().enumerate() {
             let y = area.top() + RULER + ti as f32 * ROW;
             let row = Rect::from_min_size(pos2(list.left(), y), vec2(list.width(), ROW));
@@ -557,7 +559,14 @@ impl Timeline {
                 }
             }
             if self.drag.is_some_and(|(d, _)| d == ti) && !ui.input(|i| i.pointer.primary_down()) {
-                track.sort();
+                // In time order again: the selection stays on the key it was on.
+                let moved = sort_keys(track);
+                if let Some((st, sk)) = &mut self.selected
+                    && *st == ti
+                    && let Some(to) = moved.iter().position(|&from| from == *sk)
+                {
+                    *sk = to;
+                }
                 self.drag = None;
             }
         }
@@ -656,6 +665,15 @@ impl Timeline {
         self.dirty = false;
         action
     }
+}
+
+/// Puts `track`'s keys in time order (as [`AnimationTrack::sort`]): where each key was before,
+/// by its place now.
+fn sort_keys(track: &mut AnimationTrack) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..track.keys.len()).collect();
+    order.sort_by(|&a, &b| track.keys[a].time.total_cmp(&track.keys[b].time));
+    track.sort();
+    order
 }
 
 /// A key's diamond.
@@ -778,6 +796,7 @@ mod tests {
                 prefix: String::new(),
                 events: Default::default(),
                 view_camera: None,
+                euler_edits: Vec::new(),
             };
             let mut out = ctx.run_ui(Default::default(), |ui| {
                 tl.ui(ui, scene, Some(bob), &mut ictx, 0.0);
@@ -826,6 +845,151 @@ mod tests {
             unreachable!()
         };
         assert_eq!(back.transform(b).position, Vec3::ZERO);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A project folder (`tag`) with a clip of one position track, its keys at `times`
+    /// (each key's value its time on x), and an entity "Bob" playing it.
+    fn clip_scene(tag: &str, times: &[f32]) -> (std::path::PathBuf, Scene, Entity) {
+        let dir = std::env::temp_dir().join(format!("umbara-tl-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let mut track = AnimationTrack {
+            path: String::new(),
+            property: "Transform.position".to_owned(),
+            keys: Vec::new(),
+        };
+        for &t in times {
+            track.keys.push(umbara_scene::animation::Keyframe {
+                time: t,
+                value: KeyValue::Vector(Vec3::new(t, 0.0, 0.0)),
+                interpolation: Default::default(),
+            });
+        }
+        let clip = AnimationClip {
+            tracks: vec![track],
+            ..Default::default()
+        };
+        let Ok(guid) = umbara_assets::write_new_asset(&dir.join("Bob.uanim"), clip.to_ron()) else {
+            unreachable!("written");
+        };
+        let mut scene = Scene::new("t");
+        let bob = scene.spawn("Bob", None);
+        scene.insert(
+            bob,
+            Animation {
+                clip: AnimationClipRef::new(guid),
+                ..Default::default()
+            },
+        );
+        (dir, scene, bob)
+    }
+
+    /// One frame of the window (in `ctx`, which keeps the focus between frames) with
+    /// `events`; a text field above it has the keyboard when `typing`.
+    fn timeline_frame(
+        ctx: &egui::Context,
+        dir: &std::path::Path,
+        tl: &mut Timeline,
+        scene: &mut Scene,
+        bob: Entity,
+        events: Vec<egui::Event>,
+        typing: bool,
+    ) {
+        let (db, _) = umbara_assets::AssetDb::open(dir);
+        let mut cache = umbara_assets::AssetCache::default();
+        let mut scripts = crate::inspector::ScriptFields::default();
+        let mut clipboard = None;
+        let tags = umbara_scene::tags::TagsAndLayers::default();
+        let mut ictx = Context {
+            db: &db,
+            cache: &mut cache,
+            scripts: &mut scripts,
+            clipboard: &mut clipboard,
+            tags: &tags,
+            entities: Default::default(),
+            gpu: None,
+            pending: None,
+            file_edits: Vec::new(),
+            mixed: Vec::new(),
+            prefix: String::new(),
+            events: Default::default(),
+            view_camera: None,
+            euler_edits: Vec::new(),
+        };
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 600.0))),
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            let mut text = String::from("0.5");
+            let field = ui.text_edit_singleline(&mut text);
+            if typing {
+                field.request_focus();
+            }
+            tl.ui(ui, scene, Some(bob), &mut ictx, 0.0);
+        });
+        out.textures_delta.clear();
+    }
+
+    fn keys_in_file(dir: &std::path::Path) -> Vec<f32> {
+        let text = std::fs::read_to_string(dir.join("Bob.uanim")).unwrap_or_default();
+        AnimationClip::from_ron(&text)
+            .map(|c| c.tracks[0].keys.iter().map(|k| k.time).collect())
+            .unwrap_or_default()
+    }
+
+    /// A key dragged past the next one: let go, the keys are put in time order again, and
+    /// the selection is still on the key that was dragged.
+    #[test]
+    fn a_dragged_key_stays_selected_when_the_keys_are_sorted() {
+        // The first key (at 1 s) dragged to 3 s, past the one at 2 s.
+        let (dir, mut scene, bob) = clip_scene("sort", &[3.0, 2.0]);
+        let ctx = egui::Context::default();
+        let mut tl = Timeline {
+            selected: Some((0, 0)),
+            drag: Some((0, 0)),
+            ..Default::default()
+        };
+        timeline_frame(&ctx, &dir, &mut tl, &mut scene, bob, Vec::new(), false);
+        assert_eq!(keys_in_file(&dir), [2.0, 3.0], "sorted");
+        assert_eq!(tl.drag, None);
+        assert_eq!(tl.selected, Some((0, 1)), "still the key dragged (at 3 s)");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Delete removes the selected key, but not while a field is being typed in.
+    #[test]
+    fn delete_while_typing_keeps_the_key() {
+        let (dir, mut scene, bob) = clip_scene("delete", &[1.0, 2.0]);
+        let ctx = egui::Context::default();
+        let delete = || {
+            vec![
+                egui::Event::PointerMoved(pos2(600.0, 300.0)),
+                egui::Event::Key {
+                    key: egui::Key::Delete,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        let mut tl = Timeline {
+            selected: Some((0, 1)),
+            ..Default::default()
+        };
+        timeline_frame(&ctx, &dir, &mut tl, &mut scene, bob, Vec::new(), true);
+        timeline_frame(&ctx, &dir, &mut tl, &mut scene, bob, delete(), true);
+        assert_eq!(keys_in_file(&dir), [1.0, 2.0], "typing: the key stays");
+        // Not typing: it goes.
+        timeline_frame(&ctx, &dir, &mut tl, &mut scene, bob, Vec::new(), false);
+        if let Some(id) = ctx.memory(|m| m.focused()) {
+            ctx.memory_mut(|m| m.surrender_focus(id));
+        }
+        timeline_frame(&ctx, &dir, &mut tl, &mut scene, bob, delete(), false);
+        assert_eq!(keys_in_file(&dir), [1.0], "deleted");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

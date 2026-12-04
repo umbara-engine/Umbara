@@ -6,6 +6,31 @@ mod common;
 use common::*;
 use egui::Key;
 
+/// A newer release shows as a pill on the play bar; its menu skips that version, and an
+/// older or equal one shows nothing.
+#[test]
+fn newer_releases_show_on_the_play_bar() {
+    let (mut h, dir) = editor("update-pill");
+    // The tests' editor has no storage, so it never asks GitHub itself.
+    assert!(!shows(&h, "v99.0.0 available"));
+    let page = "https://github.com/umbara-engine/Umbara/releases/tag/v0.0.1";
+    h.state_mut().learn_release("0.0.1", page);
+    frames(&mut h, 2);
+    assert!(!shows(&h, "v0.0.1 available"));
+    let page = "https://github.com/umbara-engine/Umbara/releases/tag/v99.0.0";
+    h.state_mut().learn_release("99.0.0", page);
+    frames(&mut h, 2);
+    let pill = at(&h, "v99.0.0 available");
+    // At the right of the play bar, past Play, Pause and Step.
+    assert!(pill.x > 1600.0 * 0.75, "{pill:?}");
+    click_label(&mut h, "v99.0.0 available");
+    assert!(shows(&h, "Open the Release Page"));
+    click_label(&mut h, "Skip This Version");
+    frames(&mut h, 2);
+    assert!(!shows(&h, "v99.0.0 available"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Close the project, then Create on the home screen: named, in a folder given, it opens.
 #[test]
 fn new_projects_are_made_from_home() {
@@ -205,5 +230,80 @@ fn script_fields_are_live_while_playing() {
     ctrl(&mut h, Key::P);
     frames(&mut h, 3);
     assert_eq!(field(&h, "count"), None, "the scene as it was before Play");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Whether the editor asked for its next frame at once (not waiting for input or a while).
+fn repaints_at_once(h: &H) -> bool {
+    h.output()
+        .viewport_output
+        .get(&egui::ViewportId::ROOT)
+        .is_some_and(|v| v.repaint_delay.is_zero())
+}
+
+/// While the game is paused, the editor waits for input instead of drawing frame after
+/// frame; going on, it draws again.
+#[test]
+fn paused_play_waits_for_input() {
+    let (mut h, dir) = editor("play-paused");
+    ctrl(&mut h, Key::P);
+    frames(&mut h, 4);
+    assert!(h.state().is_playing());
+    assert!(repaints_at_once(&h), "playing: frame after frame");
+    ctrl_shift(&mut h, Key::P);
+    frames(&mut h, 4);
+    assert!(
+        !repaints_at_once(&h),
+        "paused: {:?}",
+        h.ctx.repaint_causes()
+    );
+    ctrl_shift(&mut h, Key::P);
+    frames(&mut h, 2);
+    assert!(repaints_at_once(&h), "going on");
+    ctrl(&mut h, Key::P);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Bakes and Apply to Prefab wait for the game to stop (what Play changes doesn't stay):
+/// they say so, and the prefab's file stays as it was.
+#[test]
+fn bakes_and_apply_to_prefab_wait_for_play_to_stop() {
+    let (mut h, dir) = editor("play-bake");
+    let Some(prefab) = h.state_mut().make_prefab("Cube") else {
+        unreachable!("the cube becomes a prefab");
+    };
+    frames(&mut h, 3);
+    let made = std::fs::read_to_string(&prefab).unwrap_or_default();
+    ctrl(&mut h, Key::P);
+    frames(&mut h, 4);
+    assert!(h.state().is_playing());
+    let baked = h.state_mut().bake_lightmaps();
+    assert!(
+        baked
+            .as_ref()
+            .is_err_and(|e| e.starts_with("Stop the game")),
+        "{baked:?}"
+    );
+    {
+        let s = h.state_mut().scene_mut();
+        let Some(cube) = s.find("Cube") else {
+            unreachable!()
+        };
+        if let Some(mut mr) = s.get::<umbara_scene::components::MeshRenderer>(cube) {
+            mr.color = umbara_scene::components::Color::rgb(1.0, 0.0, 0.0);
+            s.insert(cube, mr);
+        }
+    }
+    h.state_mut().apply_instance("Cube");
+    frames(&mut h, 2);
+    assert_eq!(std::fs::read_to_string(&prefab).unwrap_or_default(), made);
+    let errors = h.state().console_errors();
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.starts_with("Stop the game before applying")),
+        "{errors:?}"
+    );
+    ctrl(&mut h, Key::P);
     let _ = std::fs::remove_dir_all(dir);
 }

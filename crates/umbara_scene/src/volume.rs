@@ -355,13 +355,14 @@ mod override_tests {
         let kind = |e: &str, f: &str| effect(e).into_iter().find(|(n, _)| n == f).map(|(_, k)| k);
         assert_eq!(
             all.len(),
-            15,
+            16,
             "{:?}",
             all.iter().map(|(n, _)| n).collect::<Vec<_>>()
         );
         assert_eq!(kind("bloom", "enabled"), Some(SettingKind::Boolean));
         assert_eq!(kind("bloom", "intensity"), Some(SettingKind::Number));
         assert_eq!(kind("bloom", "tint"), Some(SettingKind::Vector));
+        assert_eq!(kind("local_exposure", "limit"), Some(SettingKind::Number));
         assert_eq!(kind("color_grading", "lift"), Some(SettingKind::Vector));
         assert_eq!(
             kind("global_illumination", "rays"),

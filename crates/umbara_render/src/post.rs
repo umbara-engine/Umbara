@@ -22,6 +22,8 @@ pub(crate) struct PostPipelines {
     smaa_weights: wgpu::RenderPipeline,
     smaa_blend: wgpu::RenderPipeline,
     taa: wgpu::RenderPipeline,
+    local_down: wgpu::RenderPipeline,
+    local_blur: wgpu::RenderPipeline,
     area: wgpu::TextureView,
     search: wgpu::TextureView,
     linear: wgpu::Sampler,
@@ -76,6 +78,11 @@ impl PostPipelines {
         let fxaa = util::module(device, "fxaa", &[fs, include_str!("shaders/fxaa.wgsl")]);
         let cas = util::module(device, "cas", &[fs, include_str!("shaders/cas.wgsl")]);
         let taa = util::module(device, "taa", &[fs, include_str!("shaders/taa.wgsl")]);
+        let local = util::module(
+            device,
+            "local exposure",
+            &[fs, include_str!("shaders/local_exposure.wgsl")],
+        );
         let smaa_src = include_str!("shaders/smaa.wgsl");
         let part = |name: &str| -> String {
             let head = smaa_src.split("//@@EDGES").next().unwrap_or_default();
@@ -128,6 +135,8 @@ impl PostPipelines {
             smaa_weights: util::fullscreen(device, &smaa_w, "fs_weights", LDR_FORMAT, None),
             smaa_blend: util::fullscreen(device, &smaa_b, "fs_blend", LDR_SRGB, None),
             taa: util::fullscreen(device, &taa, "fs_taa", util::HDR_FORMAT, None),
+            local_down: util::fullscreen(device, &local, "fs_down", util::HDR_FORMAT, None),
+            local_blur: util::fullscreen(device, &local, "fs_blur", util::HDR_FORMAT, None),
             area: lut(
                 device,
                 queue,
@@ -179,6 +188,8 @@ pub(crate) struct PostTextures {
     bloom_params: Vec<wgpu::Buffer>,
     texel: wgpu::Buffer,
     pub exposure_ready: bool,
+    /// Local exposure: its areas' brightness (an eighth of the scene's size), then smoothed.
+    local: [wgpu::TextureView; 2],
 }
 
 impl PostTextures {
@@ -248,8 +259,27 @@ impl PostTextures {
             wgpu::TextureFormat::Rgba16Float,
             wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         );
+        let eighth = [
+            scene_size[0].div_ceil(8).max(1),
+            scene_size[1].div_ceil(8).max(1),
+        ];
+        let local = [
+            util::view(&util::target(
+                device,
+                "local exposure",
+                eighth,
+                util::HDR_FORMAT,
+            )),
+            util::view(&util::target(
+                device,
+                "local exposure smoothed",
+                eighth,
+                util::HDR_FORMAT,
+            )),
+        ];
         PostTextures {
             size,
+            local,
             bloom_down,
             bloom_up,
             ldr,
@@ -273,7 +303,7 @@ impl PostTextures {
                 mapped_at_creation: false,
             }),
             exposure_params: util::uniform(device, "exposure params", 32),
-            composite_params: util::uniform(device, "composite params", 208),
+            composite_params: util::uniform(device, "composite params", 224),
             curves_view: util::view(&curves),
             curves,
             curves_of: None,
@@ -299,6 +329,10 @@ pub(crate) struct PostInput<'a> {
     /// Where on the output this view goes (pixels), and whether it's drawn over what's there.
     pub viewport: [f32; 4],
     pub overlay: bool,
+    /// The output's first view this frame: it clears the output (a clear takes the whole of
+    /// it, whatever the viewport); the next ones (split screen, picture in picture) draw
+    /// into their part, the rest kept.
+    pub first: bool,
     /// The scene stretched to the output by its nearest pixel (square blocks), not smoothly.
     pub point: bool,
 }
@@ -499,6 +533,39 @@ impl PostPipelines {
         } else {
             t.exposure_ready = false;
         }
+        // Local exposure: the areas' brightness, then smoothed among those alike.
+        let local_on = p.local_exposure > 0.0;
+        if local_on {
+            let down = util::bind_at(
+                device,
+                &self.local_down.get_bind_group_layout(0),
+                &[
+                    (0, wgpu::BindingResource::TextureView(input.scene)),
+                    (1, wgpu::BindingResource::Sampler(&self.linear)),
+                ],
+            );
+            util::draw_fullscreen(
+                encoder,
+                &self.local_down,
+                &[&down],
+                &t.local[0],
+                wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                None,
+            );
+            let blur = util::bind_at(
+                device,
+                &self.local_blur.get_bind_group_layout(0),
+                &[(0, wgpu::BindingResource::TextureView(&t.local[0]))],
+            );
+            util::draw_fullscreen(
+                encoder,
+                &self.local_blur,
+                &[&blur],
+                &t.local[1],
+                wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                None,
+            );
+        }
         // Composite.
         let tonemapper = match p.tonemapper {
             Tonemapper::None => 0.0,
@@ -520,7 +587,7 @@ impl PostPipelines {
         }
         let on = if p.grading.is_some() { 1.0 } else { 0.0 };
         let m = grading.mixer;
-        let params: [f32; 52] = [
+        let params: [f32; 56] = [
             p.exposure,
             if p.auto_exposure { 1.0 } else { 0.0 },
             tonemapper,
@@ -579,6 +646,14 @@ impl PostPipelines {
             grading.gain.y,
             grading.gain.z,
             0.0,
+            if local_on {
+                p.local_exposure.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
+            p.local_exposure_limit.clamp(0.5, 4.0),
+            0.0,
+            0.0,
         ];
         queue.write_buffer(&t.composite_params, 0, util::f32s(&params));
         let bloom_view = if bloom_on {
@@ -602,6 +677,14 @@ impl PostPipelines {
                 (4, t.exposure.as_entire_binding()),
                 (5, wgpu::BindingResource::TextureView(&t.curves_view)),
                 (
+                    7,
+                    wgpu::BindingResource::TextureView(if local_on {
+                        &t.local[1]
+                    } else {
+                        &self.black
+                    }),
+                ),
+                (
                     6,
                     wgpu::BindingResource::Sampler(if input.point {
                         &self.point
@@ -613,18 +696,18 @@ impl PostPipelines {
         );
         let aa_pass = matches!(input.aa, AntiAliasing::Fxaa | AntiAliasing::Smaa) && !input.overlay;
         let sharpen = p.sharpening > 0.0 && !input.overlay;
+        let out_load = if input.overlay || !input.first {
+            wgpu::LoadOp::Load
+        } else {
+            wgpu::LoadOp::Clear(wgpu::Color::BLACK)
+        };
         if !aa_pass && !sharpen {
-            let load = if input.overlay {
-                wgpu::LoadOp::Load
-            } else {
-                wgpu::LoadOp::Clear(wgpu::Color::BLACK)
-            };
             util::draw_fullscreen(
                 encoder,
                 pipeline,
                 &[&g],
                 out_srgb,
-                load,
+                out_load,
                 Some(input.viewport),
             );
             return;
@@ -642,10 +725,15 @@ impl PostPipelines {
         let rt = [1.0 / w as f32, 1.0 / h as f32, w as f32, h as f32];
         queue.write_buffer(&t.texel, 0, util::f32s(&rt));
         // Anti-aliased into the output, or (sharpening after it) into a texture of its own.
-        let (aa_plain, aa_srgb, aa_viewport) = if sharpen {
-            (&t.sharp_plain, &t.sharp_srgb, None)
+        let (aa_plain, aa_srgb, aa_viewport, aa_load) = if sharpen {
+            (
+                &t.sharp_plain,
+                &t.sharp_srgb,
+                None,
+                wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+            )
         } else {
-            (out_plain, out_srgb, Some(input.viewport))
+            (out_plain, out_srgb, Some(input.viewport), out_load)
         };
         match input.aa {
             _ if !aa_pass => {}
@@ -659,14 +747,7 @@ impl PostPipelines {
                         (2, t.texel.as_entire_binding()),
                     ],
                 );
-                util::draw_fullscreen(
-                    encoder,
-                    &self.fxaa,
-                    &[&g],
-                    aa_plain,
-                    wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                    aa_viewport,
-                );
+                util::draw_fullscreen(encoder, &self.fxaa, &[&g], aa_plain, aa_load, aa_viewport);
             }
             _ => {
                 let g = util::bind_at(
@@ -721,7 +802,7 @@ impl PostPipelines {
                     &self.smaa_blend,
                     &[&g],
                     aa_srgb,
-                    wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    aa_load,
                     aa_viewport,
                 );
             }
@@ -754,7 +835,7 @@ impl PostPipelines {
                 &self.cas,
                 &[&g],
                 out_plain,
-                wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                out_load,
                 Some(input.viewport),
             );
         }
@@ -776,12 +857,17 @@ impl PostPipelines {
         out: &wgpu::TextureView,
         size: [u32; 2],
         first: bool,
+        (history_share, clip): (f32, f32),
     ) {
         let p = [
             1.0 / size[0] as f32,
             1.0 / size[1] as f32,
             if first { 1.0 } else { 0.0 },
-            0.1,
+            1.0 - history_share.clamp(0.5, 0.97),
+            clip.clamp(0.5, 2.0),
+            0.0,
+            0.0,
+            0.0,
         ];
         queue.write_buffer(params, 0, util::f32s(&p));
         let g = util::bind_at(

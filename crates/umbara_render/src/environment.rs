@@ -28,6 +28,8 @@ pub(crate) struct Environment {
     pub grid_pipeline: wgpu::RenderPipeline,
     /// The sky and grid drawn into multisampled images (by sample count), made when needed.
     multisampled: std::collections::HashMap<u32, (wgpu::RenderPipeline, wgpu::RenderPipeline)>,
+    /// The background's motion, written in the prepass (by sample count), made when needed.
+    motion: std::collections::HashMap<u32, wgpu::RenderPipeline>,
     sky_module: wgpu::ShaderModule,
     sky_layout: wgpu::PipelineLayout,
     grid_layout: wgpu::PipelineLayout,
@@ -154,6 +156,7 @@ impl Environment {
             sky_pipeline,
             grid_pipeline,
             multisampled: std::collections::HashMap::new(),
+            motion: std::collections::HashMap::new(),
             sky_module,
             sky_layout,
             grid_layout,
@@ -181,6 +184,61 @@ impl Environment {
             )
         });
         (sky, grid)
+    }
+
+    /// Makes the pipeline that writes the background's motion into the prepass' normals and
+    /// motion (`samples` a pixel), if it isn't made yet.
+    pub fn ensure_sky_motion(&mut self, device: &wgpu::Device, samples: u32) {
+        let (module, layout) = (&self.sky_module, &self.grid_layout);
+        self.motion.entry(samples).or_insert_with(|| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("sky motion"),
+                layout: Some(layout),
+                vertex: wgpu::VertexState {
+                    module,
+                    entry_point: Some("vs_sky"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                primitive: Default::default(),
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: util::DEPTH_FORMAT,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: wgpu::MultisampleState {
+                    count: samples,
+                    ..Default::default()
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module,
+                    entry_point: Some("fs_sky_motion"),
+                    compilation_options: Default::default(),
+                    targets: &[
+                        // The normals left as cleared.
+                        Some(wgpu::ColorTargetState {
+                            format: util::HDR_FORMAT,
+                            blend: None,
+                            write_mask: wgpu::ColorWrites::empty(),
+                        }),
+                        Some(wgpu::ColorTargetState {
+                            format: wgpu::TextureFormat::Rg16Float,
+                            blend: None,
+                            write_mask: wgpu::ColorWrites::ALL,
+                        }),
+                    ],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        });
+    }
+
+    /// The pipeline [`ensure_sky_motion`](Environment::ensure_sky_motion) made.
+    pub fn sky_motion(&self, samples: u32) -> Option<&wgpu::RenderPipeline> {
+        self.motion.get(&samples)
     }
 
     /// Captures and filters the sky again if `key` (what it looks like) changed.

@@ -221,6 +221,49 @@ fn materials_dropped_on_instances_stay_after_reopening() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A package made with a newer editor is shown with a warning, before importing it and in
+/// the PKG Manager tab after.
+#[test]
+fn packages_from_newer_editors_warn() {
+    let (mut h, dir) = editor("package-newer");
+    let other = dir.join("Other/Assets");
+    let mat = umbara_assets::MaterialData::default()
+        .to_ron()
+        .unwrap_or_default();
+    let r = umbara_assets::write_new_asset(&other.join("Materials/Fern.umat"), mat);
+    assert!(r.is_ok(), "{r:?}");
+    let file = dir.join("Fern.umbarapkg");
+    let manifest = umbara_assets::package::Manifest {
+        name: "Fern".into(),
+        version: "1.0.0".into(),
+        made_with: "99.0.0".into(),
+        ..Default::default()
+    };
+    let r = umbara_assets::package::export(
+        &other,
+        &["Materials/Fern.umat".to_owned()],
+        &manifest,
+        None,
+        &file,
+    );
+    assert!(r.is_ok(), "{r:?}");
+    let root = h.state().project_root().unwrap_or_default();
+    h.state_mut().open_package(&file, &root);
+    frames(&mut h, 3);
+    let warning = format!(
+        "Made with Umbara 99.0.0, newer than this editor ({})",
+        env!("CARGO_PKG_VERSION")
+    );
+    assert!(h.query_by_label(&warning).is_some(), "before importing");
+    h.get_by_label("Import").click();
+    frames(&mut h, 4);
+    assert!(
+        h.query_by_label(&warning).is_some(),
+        "in the PKG Manager tab"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// A package made from another project's material is shown, imported with its GUID, and
 /// listed in the PKG Manager tab.
 #[test]
@@ -261,6 +304,120 @@ fn packages_are_imported_and_listed() {
     // The PKG Manager tab, open beside Game, shows it.
     assert!(h.query_by_label("Version 2.1.0").is_some());
     assert!(h.query_by_label("By Tester").is_some());
+    // An old package says nothing of its editor: no line, no warning.
+    assert!(h.query_by_label_contains("Made with Umbara").is_none());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A whole game's package (made with the project's settings) imported into a new project:
+/// its scene and settings replace the new project's (their conflicts start ticked), the open
+/// scene shows the game's, and the project takes its tags and layer names.
+#[test]
+fn whole_games_take_a_new_project() {
+    let (mut h, dir) = editor("game-package");
+    let game = Project::create(&dir, "Game");
+    let Ok(mut game) = game else {
+        unreachable!("{:?}", game.err())
+    };
+    let mut scene = umbara_scene::Scene::default_3d("Main");
+    scene.spawn("Hole 1", None);
+    let main = game.root.join("Assets/Scenes/Main.uscene");
+    let _ = std::fs::write(&main, scene.to_ron().unwrap_or_default());
+    game.tags_and_layers.tags.push("Ball".into());
+    game.tags_and_layers.layers[8] = "Ball".into();
+    let (db, _) = umbara_assets::AssetDb::open(&game.assets());
+    assert!(game.ensure_settings(&db).is_ok());
+    let (db, _) = umbara_assets::AssetDb::open(&game.assets());
+    let scene_guid = db.guid(&main).map(str::to_owned).unwrap_or_default();
+    assert!(!scene_guid.is_empty());
+    game.build.scenes = vec![scene_guid.clone()];
+    let files = umbara_assets::package::expand(&game.assets(), &[game.assets()]);
+    let manifest = umbara_assets::package::Manifest {
+        name: "Game".into(),
+        version: "1.0.0".into(),
+        project: Some(game.package_settings()),
+        ..Default::default()
+    };
+    let file = dir.join("Game.umbarapkg");
+    let r = umbara_assets::package::export(&game.assets(), &files, &manifest, None, &file);
+    assert!(r.is_ok(), "{r:?}");
+
+    let root = h.state().project_root().unwrap_or_default();
+    assert!(
+        h.state().scene().find("Hole 1").is_none(),
+        "the new project's scene"
+    );
+    h.state_mut().open_package(&file, &root);
+    frames(&mut h, 3);
+    assert!(h.query_by_label("Project settings").is_some(), "offered");
+    assert!(
+        h.query_all_by_label("Conflict").count() >= 2,
+        "{}",
+        "its scene and settings"
+    );
+    h.get_by_label("Import").click();
+    frames(&mut h, 4);
+    assert!(
+        h.state().scene().find("Hole 1").is_some(),
+        "the game's scene, open"
+    );
+    let (db, _) = umbara_assets::AssetDb::open(&root.join("Assets"));
+    assert_eq!(
+        db.guid(&root.join("Assets/Scenes/Main.uscene")),
+        Some(scene_guid.as_str())
+    );
+    let Ok(taken) = Project::open(&root) else {
+        unreachable!("the project")
+    };
+    assert_eq!(taken.tags_and_layers.layers[8], "Ball");
+    assert!(taken.tags_and_layers.tags.contains(&"Ball".to_owned()));
+    assert_eq!(taken.build.scenes, [scene_guid]);
+    assert_eq!(taken.settings.physics, game.settings.physics);
+    // Not a new project any more: another game's conflicts would start unticked.
+    assert!(!taken.is_untouched());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A package of settings without a scene, imported into a new project: its post-processing
+/// profile replaces the project's own, and the open scene's volume, which used that one, uses
+/// the package's (the scene opened again as its file now is).
+#[test]
+fn replaced_assets_are_used_in_their_place() {
+    use umbara_scene::components::Volume;
+    let (mut h, dir) = editor("replaced-profile");
+    let Ok(game) = Project::create(&dir, "Look") else {
+        unreachable!("made")
+    };
+    let (db, _) = umbara_assets::AssetDb::open(&game.assets());
+    let theirs = db
+        .guid(&game.assets().join("Settings/Post Process.upost"))
+        .map(str::to_owned)
+        .unwrap_or_default();
+    assert!(!theirs.is_empty());
+    let files = ["Settings/Post Process.upost".to_owned()];
+    let manifest = umbara_assets::package::Manifest {
+        name: "Look".into(),
+        ..Default::default()
+    };
+    let file = dir.join("Look.umbarapkg");
+    let r = umbara_assets::package::export(&game.assets(), &files, &manifest, None, &file);
+    assert!(r.is_ok(), "{r:?}");
+    let profile = |h: &Harness<'static, App>| {
+        let scene = h.state().scene();
+        scene
+            .find("Post Process Volume")
+            .and_then(|v| scene.get::<Volume>(v))
+            .map(|v| v.profile.0)
+            .unwrap_or_default()
+    };
+    assert_ne!(profile(&h), theirs, "the new project's own");
+    let root = h.state().project_root().unwrap_or_default();
+    h.state_mut().open_package(&file, &root);
+    frames(&mut h, 3);
+    h.get_by_label("Import").click();
+    frames(&mut h, 4);
+    assert_eq!(profile(&h), theirs, "the package's, in its place");
+    assert!(!h.state().has_unsaved_changes());
     let _ = std::fs::remove_dir_all(dir);
 }
 

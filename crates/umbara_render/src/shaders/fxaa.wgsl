@@ -40,8 +40,10 @@ fn fs_fxaa(v: FsOut) -> @location(0) vec4<f32> {
     let avg = (2.0 * (ln + ls + le + lw) + lnw + lne + lsw + lse) / 12.0;
     var subpix = smoothstep(0.0, 1.0, clamp(abs(avg - lm) / range, 0.0, 1.0));
     subpix = subpix * subpix * 0.75;
-    let edge_h = abs(lnw + lne - 2.0 * ln) + 2.0 * abs(lw + le - 2.0 * lm) + abs(lsw + lse - 2.0 * ls);
-    let edge_v = abs(lnw + lsw - 2.0 * lw) + 2.0 * abs(ln + ls - 2.0 * lm) + abs(lne + lse - 2.0 * le);
+    // A horizontal edge (between rows) changes going up and down: the second differences
+    // down the columns; a vertical one's along the rows.
+    let edge_h = abs(lnw + lsw - 2.0 * lw) + 2.0 * abs(ln + ls - 2.0 * lm) + abs(lne + lse - 2.0 * le);
+    let edge_v = abs(lnw + lne - 2.0 * ln) + 2.0 * abs(lw + le - 2.0 * lm) + abs(lsw + lse - 2.0 * ls);
     let horizontal = edge_h >= edge_v;
     let l1 = select(lw, ln, horizontal);
     let l2 = select(le, ls, horizontal);

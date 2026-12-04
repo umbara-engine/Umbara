@@ -13,8 +13,14 @@ use crate::theme::{self, Tokens};
 
 /// What the windows and the tab ask the editor for.
 pub enum PkgAction {
-    /// A package's files were written into the project: look again, and show it.
-    Imported(String),
+    /// A package's files were written into the project: look again, and show it (its name);
+    /// take the project settings it carries, when chosen, and open again a scene it wrote
+    /// over (`written`: where its files went, under `Assets/`).
+    Imported {
+        name: String,
+        settings: Option<toml::Table>,
+        written: Vec<String>,
+    },
     /// Show a file (under `Assets/`) in the Project panel.
     Ping(String),
     /// Files were moved to the trash: look again.
@@ -85,6 +91,10 @@ pub struct ExportWindow {
     picked: BTreeSet<String>,
     /// What the picked files use, added.
     dependencies: bool,
+    /// The project's settings ([`crate::project::Project::package_settings`]), and whether
+    /// the package carries them (a whole game's).
+    project_settings: toml::Table,
+    pub with_settings: bool,
     /// The files it'll hold: the picked ones, and what they use.
     files: Vec<String>,
     dirty: bool,
@@ -92,11 +102,14 @@ pub struct ExportWindow {
 }
 
 impl ExportWindow {
-    /// Opens it on `paths` (files and folders under the project's assets).
-    pub fn start(&mut self, db: &AssetDb, paths: &[PathBuf]) {
+    /// Opens it on `paths` (files and folders under the project's assets), for the project
+    /// whose settings are `project_settings`.
+    pub fn start(&mut self, db: &AssetDb, paths: &[PathBuf], project_settings: toml::Table) {
         let picked = package::expand(db.root(), paths);
         self.picked = picked.into_iter().collect();
         self.dependencies = true;
+        self.project_settings = project_settings;
+        self.with_settings = false;
         self.dirty = true;
         self.error = None;
         if self.manifest.version.is_empty() {
@@ -158,6 +171,7 @@ impl ExportWindow {
         out: &Path,
     ) -> Option<PkgAction> {
         self.manifest.made_with = env!("CARGO_PKG_VERSION").into();
+        self.manifest.project = self.with_settings.then(|| self.project_settings.clone());
         match package::export(
             db.root(),
             &self.files,
@@ -230,6 +244,11 @@ impl ExportWindow {
         ui.horizontal(|ui| {
             ui.label(RichText::new(count(self.files.len())).font(theme::semibold(12.0)));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.checkbox(&mut self.with_settings, "With the project's settings")
+                    .on_hover_text(
+                        "For a whole game: its tags, layers, input actions, graphics and physics \
+                         settings and Build Settings, taken by a new project it's imported into",
+                    );
                 if ui
                     .checkbox(&mut self.dependencies, "With what they use")
                     .on_hover_text(
@@ -308,18 +327,32 @@ pub struct ImportWindow {
     pkg: Package,
     planned: Vec<Planned>,
     chosen: HashSet<String>,
+    /// Whether the project settings it carries (if it does) are taken.
+    pub settings: bool,
     /// The same package imported before (its version).
     previous: Option<String>,
     error: Option<String>,
 }
 
 impl ImportWindow {
-    pub fn new(source: &Path, db: &AssetDb, project_root: &Path) -> Result<ImportWindow, String> {
+    /// `untouched`: the project holds only what a new one starts with
+    /// ([`crate::project::Project::is_untouched`]): a whole game's package then replaces its
+    /// scene and settings (the conflicts start ticked) and its project settings are taken.
+    pub fn new(
+        source: &Path,
+        db: &AssetDb,
+        project_root: &Path,
+        untouched: bool,
+    ) -> Result<ImportWindow, String> {
         let pkg = package::read(source)?;
         let planned = package::plan(&pkg, db);
         let chosen = planned
             .iter()
-            .filter(|p| !matches!(p.status, Status::Same | Status::Conflict))
+            .filter(|p| match p.status {
+                Status::Same => false,
+                Status::Conflict => untouched,
+                _ => true,
+            })
             .map(|p| p.path.clone())
             .collect();
         let previous = package::installed(project_root)
@@ -331,9 +364,35 @@ impl ImportWindow {
             pkg,
             planned,
             chosen,
+            settings: untouched,
             previous,
             error: None,
         })
+    }
+
+    /// What Import does: the chosen files written, the package noted.
+    pub fn import(&mut self, project_root: &Path) -> Option<PkgAction> {
+        match package::install(&self.pkg, &self.planned, &self.chosen, project_root) {
+            Ok(i) => Some(PkgAction::Imported {
+                name: i.manifest.name,
+                settings: self.pkg.manifest.project.clone().filter(|_| self.settings),
+                written: self
+                    .planned
+                    .iter()
+                    .filter(|p| p.status != Status::Same && self.chosen.contains(&p.path))
+                    .map(|p| p.target.clone())
+                    .chain(
+                        i.rewritten
+                            .iter()
+                            .filter_map(|r| r.strip_prefix("Assets/").map(str::to_owned)),
+                    )
+                    .collect(),
+            }),
+            Err(e) => {
+                self.error = Some(e);
+                None
+            }
+        }
     }
 
     /// Draws it; `Some` once it's done (imported or cancelled), with what to do.
@@ -373,6 +432,7 @@ impl ImportWindow {
                     line.push_str(&format!(" · by {}", m.author));
                 }
                 ui.label(RichText::new(line).color(t.text_dim));
+                made_with(ui, &m.made_with, &t);
                 if let Some(prev) = &self.previous {
                     let what = match package::compare_versions(&m.version, prev) {
                         std::cmp::Ordering::Greater => {
@@ -391,6 +451,18 @@ impl ImportWindow {
             });
         });
         ui.add_space(6.0);
+        if self.pkg.manifest.project.is_some() {
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.settings, "");
+                crate::icons::inline(ui, "settings", 14.0, t.icon);
+                ui.label(RichText::new("Project settings").size(12.0))
+                    .on_hover_text(
+                        "Its tags and layer names are added, its input actions and graphics and \
+                         physics settings used, its Scenes In Build added (with its whole Build \
+                         Settings when this project has none)",
+                    );
+            });
+        }
         ui.label(RichText::new(count(self.planned.len())).font(theme::semibold(12.0)));
         egui::ScrollArea::vertical()
             .max_height(ui.available_height() - 40.0)
@@ -398,7 +470,7 @@ impl ImportWindow {
             .show(ui, |ui| {
                 for p in &self.planned {
                     ui.horizontal(|ui| {
-                        let can = !matches!(p.status, Status::Same | Status::Conflict);
+                        let can = p.status != Status::Same;
                         let mut on = self.chosen.contains(&p.path);
                         if ui
                             .add_enabled(can, egui::Checkbox::without_text(&mut on))
@@ -434,7 +506,9 @@ impl ImportWindow {
                                 Status::Conflict => (
                                     "Conflict",
                                     t.danger,
-                                    "Another asset has its path: left alone".to_owned(),
+                                    "Another asset has its path: left alone, or replaced if \
+                                     ticked (what used that asset uses this one)"
+                                        .to_owned(),
                                 ),
                             };
                             ui.label(RichText::new(text).size(11.0).color(color))
@@ -460,11 +534,10 @@ impl ImportWindow {
                 .color(t.text_faint),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Import").clicked() {
-                    match package::install(&self.pkg, &self.planned, &self.chosen, project_root) {
-                        Ok(i) => out = Some(Some(PkgAction::Imported(i.manifest.name))),
-                        Err(e) => self.error = Some(e),
-                    }
+                if ui.button("Import").clicked()
+                    && let Some(done) = self.import(project_root)
+                {
+                    out = Some(Some(done));
                 }
                 if ui.button("Cancel").clicked() {
                     out = Some(None);
@@ -632,6 +705,7 @@ impl PackageManager {
                         if !m.author.is_empty() {
                             ui.label(RichText::new(format!("By {}", m.author)).color(t.text_dim));
                         }
+                        made_with(ui, &m.made_with, &t);
                         ui.label(RichText::new(format!("Imported {}", imported_text(i.imported))).size(11.0).color(t.text_faint));
                     });
                 });
@@ -716,6 +790,38 @@ impl PackageManager {
 }
 
 /// "1 file", "3 files".
+/// The editor version a package was made with (nothing if it doesn't say); a newer one than
+/// this editor's with a yellow warning: its assets may use what this one can't read.
+fn made_with(ui: &mut Ui, version: &str, t: &Tokens) {
+    let version = version.trim();
+    if version.is_empty() {
+        return;
+    }
+    let running = env!("CARGO_PKG_VERSION");
+    if package::made_with_newer(version, running) {
+        ui.horizontal(|ui| {
+            crate::icons::inline(ui, "triangle-alert", 14.0, t.warning);
+            ui.label(
+                RichText::new(format!(
+                    "Made with Umbara {version}, newer than this editor ({running})"
+                ))
+                .size(11.5)
+                .color(t.warning),
+            )
+            .on_hover_text(
+                "Some of its assets may use what this version can't read: update Umbara to \
+                 import it safely",
+            );
+        });
+    } else {
+        ui.label(
+            RichText::new(format!("Made with Umbara {version}"))
+                .size(11.0)
+                .color(t.text_faint),
+        );
+    }
+}
+
 fn count(n: usize) -> String {
     if n == 1 {
         "1 file".to_owned()

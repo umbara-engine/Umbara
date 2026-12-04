@@ -16,6 +16,37 @@ fn cli(args: &[&str]) -> (i32, String) {
 }
 
 #[test]
+fn a_new_projects_agents_md_names_real_commands() {
+    let dir = std::env::temp_dir().join(format!("umbara-cli-agents-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (code, out) = cli(&["new", &dir.to_string_lossy(), "Demo"]);
+    assert_eq!(code, 0, "{out}");
+    let agents = std::fs::read_to_string(dir.join("Demo/AGENTS.md")).unwrap_or_default();
+    let (_, help) = cli(&["help"]);
+    // Every `umbara-cli <command>` it shows, and the scene commands it lists by name.
+    let mut named: Vec<&str> = agents
+        .split("umbara-cli ")
+        .skip(1)
+        .filter_map(|s| s.split([' ', '`', '\n']).next())
+        .filter(|c| !c.is_empty() && *c != "help")
+        .collect();
+    let listed = agents
+        .lines()
+        .find(|l| l.starts_with("Scenes are changed with"))
+        .unwrap_or_default();
+    named.extend(listed.split('`').skip(1).step_by(2));
+    assert!(named.len() >= 10, "{named:?}");
+    for c in named {
+        assert!(
+            help.lines()
+                .any(|l| l.trim_start().starts_with(&format!("{c} "))),
+            "AGENTS.md names `umbara-cli {c}`, which isn't a command"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn projects_are_made_checked_and_run() {
     let dir = std::env::temp_dir().join(format!("umbara-cli-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -65,8 +96,34 @@ fn projects_are_made_checked_and_run() {
         out.contains("Cube (id") && out.contains("Mover.luau›"),
         "{out}"
     );
-    // Broken: a material that doesn't parse, a reference to nothing.
+    // Broken: a material that doesn't parse, a reference to nothing, a built-in shader
+    // misspelt. (An empty shader is the standard one: fine.)
     let _ = std::fs::write(dir.join("Demo/Assets/Materials/Bad.umat"), "(shader: \"x\"");
+    let _ = std::fs::write(
+        dir.join("Demo/Assets/Materials/Typo.umat"),
+        "(
+    shader: \"builtin:standart\",
+)",
+    );
+    let _ = std::fs::write(
+        dir.join("Demo/Assets/Materials/Empty.umat"),
+        "(shader: \"\")",
+    );
+    // A binding to a key there's none of.
+    let _ = std::fs::write(
+        dir.join("Demo/Assets/Settings/Typo.uinput"),
+        "(maps: [(name: \"Play\", actions: [(name: \"Jump\", kind: Button, bindings: [(source: Control(\"<Keyboard>/spcae\"))])])])",
+    );
+    // A property the standard shader doesn't have: it does nothing (a warning).
+    let _ = std::fs::write(
+        dir.join("Demo/Assets/Materials/Colour.umat"),
+        "(
+    properties: {
+        \"base_color\": Color((1.0, 0.0, 0.0, 1.0)),
+        \"base_colour\": Color((0.0, 1.0, 0.0, 1.0)),
+    },
+)",
+    );
     // A synth with a mistake on its third line, and one playing a clip that isn't there.
     let _ = std::fs::write(
         dir.join("Demo/Assets/Hum.usynth"),
@@ -91,6 +148,20 @@ fn projects_are_made_checked_and_run() {
     let (code, out) = cli(&["check", &project, "--no-types"]);
     assert_eq!(code, 1, "{out}");
     assert!(out.contains("Assets/Materials/Bad.umat:1: error"), "{out}");
+    assert!(
+        out.contains("Assets/Materials/Typo.umat:2: error: no built-in shader"),
+        "{out}"
+    );
+    assert!(!out.contains("Empty.umat"), "{out}");
+    assert!(
+        out.contains("Assets/Materials/Colour.umat:4: warning: \"base_colour\" isn't a property of its shader"),
+        "{out}"
+    );
+    assert!(!out.contains("\"base_color\" isn't"), "{out}");
+    assert!(
+        out.contains("Typo.uinput:1: error: Play/Jump: there's no control \"<Keyboard>/spcae\""),
+        "{out}"
+    );
     assert!(out.contains("Assets/Hum.usynth:3: error"), "{out}");
     assert!(
         out.contains("Assets/Loop.usynth") && out.contains("no audio clip"),
@@ -114,8 +185,18 @@ fn scenes_are_edited_and_built() {
     let project = dir.join("Demo").to_string_lossy().into_owned();
     let (code, out) = cli(&["new-scene", &project, "Scenes/Level.uscene"]);
     assert_eq!(code, 0, "{out}");
+    assert!(
+        out.contains("Level.uscene: Main Camera, Directional Light") && out.contains("Ground"),
+        "{out}"
+    );
     let (code, out) = cli(&["new-scene", &project, "Scenes/Level.uscene"]);
     assert_ne!(code, 0, "an existing scene is kept: {out}");
+    let (code, out) = cli(&["new-scene", &project, "Scenes/Bare", "--empty"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.contains("Post Process Volume") && !out.contains("Ground") && !out.contains("Cube"),
+        "{out}"
+    );
     let (code, out) = cli(&[
         "spawn",
         &project,
@@ -259,6 +340,141 @@ fn gltf(parts: &[&str]) -> String {
     )
 }
 
+/// Ground from the command line: a terrain made from a heightmap and a splat map, with its
+/// layers; changed again in place (its file, its GUID kept); the project still checks.
+#[test]
+fn terrains_are_made_from_the_command_line() {
+    let dir = std::env::temp_dir().join(format!("umbara-cli-terrain-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let parent = dir.to_string_lossy().into_owned();
+    let (code, out) = cli(&["new", &parent, "Demo"]);
+    assert_eq!(code, 0, "{out}");
+    let project = dir.join("Demo").to_string_lossy().into_owned();
+    // A ramp along x, as 16-bit RAW heights, 33 a side.
+    let raw: Vec<u8> = (0..33 * 33)
+        .flat_map(|i| (((i % 33) as f32 / 32.0 * 65535.0) as u16).to_le_bytes())
+        .collect();
+    let heights = dir.join("ramp.raw");
+    assert!(std::fs::write(&heights, raw).is_ok());
+    // The second layer everywhere.
+    let splat = umbara_assets::ImageData {
+        width: 8,
+        height: 8,
+        rgba: [0, 255, 0, 0].repeat(64),
+        bc: None,
+        hdr: Vec::new(),
+    };
+    let Ok(png) = umbara_assets::pak::encode_png(&splat) else {
+        unreachable!("a PNG")
+    };
+    let splat_path = dir.join("splat.png");
+    assert!(std::fs::write(&splat_path, png).is_ok());
+    let (code, out) = cli(&[
+        "terrain",
+        &project,
+        "Main",
+        "Hills",
+        "--at",
+        "-50,0,-50",
+        "--size",
+        "100,20,100",
+        "--resolution",
+        "65",
+        "--heightmap",
+        &heights.to_string_lossy(),
+        "--splat",
+        &splat_path.to_string_lossy(),
+        "--layers",
+        r#"[(name: "Grass", tile_size: 6), (name: "Rock", tile_size: 4)]"#,
+    ]);
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.contains("Assets/Terrains/Hills.uterrain")
+            && out.contains("100 x 100 m, 20 m high, 65 heights a side, layers Grass, Rock")
+            && out.contains("heights from"),
+        "{out}"
+    );
+    let file = dir.join("Demo/Assets/Terrains/Hills.uterrain");
+    let read = || {
+        let bytes = std::fs::read(&file).unwrap_or_default();
+        umbara_scene::terrain::TerrainData::from_bytes(&bytes)
+    };
+    let Ok(data) = read() else {
+        unreachable!("the data reads")
+    };
+    // The ramp: low at x = 0, the full height at the far side.
+    assert!(data.height(0, 10).abs() < 0.01 && (data.height(64, 10) - 20.0).abs() < 0.01);
+    assert_eq!(data.splat_resolution, 8);
+    assert!(data.weights(glam::Vec2::new(50.0, 50.0))[1] > 0.99);
+    let (_, dump) = cli(&["dump", &project, "Main"]);
+    assert!(
+        dump.contains("Hills") && dump.contains("Terrain("),
+        "{dump}"
+    );
+    let guid = std::fs::read_to_string(dir.join("Demo/Assets/Terrains/Hills.uterrain.meta"))
+        .unwrap_or_default();
+    // Changed again: taller, over the same file.
+    let (code, out) = cli(&["terrain", &project, "Main", "Hills", "--size", "100,40,100"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(read().is_ok_and(|d| (d.height(64, 10) - 20.0).abs() < 0.01 && d.size.y == 40.0));
+    let again = std::fs::read_to_string(dir.join("Demo/Assets/Terrains/Hills.uterrain.meta"))
+        .unwrap_or_default();
+    assert_eq!(guid, again);
+    let (code, out) = cli(&["terrain", &project, "Main", "Hills", "--resolution", "100"]);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("a power of two plus one"), "{out}");
+    let (code, out) = cli(&["check", &project, "--no-types"]);
+    assert_eq!(code, 0, "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A model saved away from its origin: `place` says so, and Root At Origin puts it there
+/// (the placed instance follows).
+#[test]
+fn models_saved_away_from_their_origin_are_put_on_it() {
+    let dir = std::env::temp_dir().join(format!("umbara-cli-origin-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let parent = dir.to_string_lossy().into_owned();
+    let (code, out) = cli(&["new", &parent, "Demo"]);
+    assert_eq!(code, 0, "{out}");
+    let project = dir.join("Demo").to_string_lossy().into_owned();
+    let _ = std::fs::create_dir_all(dir.join("Demo/Assets/Models"));
+    let far = gltf(&["Body"]).replace(
+        r#"{"name": "Thing", "children""#,
+        r#"{"name": "Thing", "translation": [20, 0, 0], "children""#,
+    );
+    assert!(std::fs::write(dir.join("Demo/Assets/Models/Thing.gltf"), far).is_ok());
+    let (code, out) = cli(&["place", &project, "Main", "Models/Thing.gltf"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.contains("note: its top node stands at (20.00, 0.00, 0.00)")
+            && out.contains("--root-at-origin true"),
+        "{out}"
+    );
+    let (_, out) = cli(&["dump", &project, "Main"]);
+    assert!(out.contains("Transform(position: (20, 0, 0)"), "{out}");
+    let (code, out) = cli(&[
+        "import",
+        &project,
+        "Models/Thing.gltf",
+        "--root-at-origin",
+        "true",
+    ]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("root at origin true"), "{out}");
+    let (code, out) = cli(&["sync", &project]);
+    assert_eq!(code, 0, "{out}");
+    let (_, out) = cli(&["dump", &project, "Main"]);
+    assert!(
+        !out.contains("Transform(position: (20, 0, 0)"),
+        "moved: {out}"
+    );
+    let (code, out) = cli(&["place", &project, "Main", "Models/Thing.gltf"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(!out.contains("note:"), "nothing to say now: {out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A placed model follows its file when it's edited, keeping what was changed in it.
 #[test]
 fn placed_models_follow_their_file() {
@@ -304,6 +520,20 @@ fn placed_models_follow_their_file() {
     );
     let (_, out) = cli(&["sync", &project]);
     assert!(out.contains("up to date"), "{out}");
+    // A part's mesh at a level of detail is a mesh of the model; a level after anything
+    // else, or not a number, isn't.
+    let scene = dir.join("Demo/Assets/Scenes/Main.uscene");
+    let text = std::fs::read_to_string(&scene).unwrap_or_default();
+    assert!(text.contains("#m0\""), "{text}");
+    for (level, good) in [("@2", true), ("@far", false)] {
+        let _ = std::fs::write(&scene, text.replacen("#m0\"", &format!("#m0{level}\""), 1));
+        let (code, out) = cli(&["check", &project, "--no-types"]);
+        assert_eq!(code == 0, good, "{level}: {out}");
+        assert_eq!(out.contains("a level of detail"), !good, "{level}: {out}");
+    }
+    let _ = std::fs::write(&scene, text.replacen("#m0\"", "#t0@1\"", 1));
+    let (code, out) = cli(&["check", &project, "--no-types"]);
+    assert_eq!(code, 1, "{out}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -351,6 +581,52 @@ fn impostors_are_made_from_the_command_line() {
         );
         let (code, out) = cli(&["place", &project, "Main", "Models/Thing Impostor.uprefab"]);
         assert_eq!(code, 0, "{out}");
+        // Made again with --replace: over the first, not beside it.
+        let (code, out) = cli(&[
+            "impostor",
+            &project,
+            "Models/Thing.gltf",
+            "--resolution",
+            "256",
+            "--replace",
+        ]);
+        assert_eq!(code, 0, "{out}");
+        assert!(out.contains("Thing Impostor.uprefab"), "{out}");
+        assert!(!dir.join("Demo/Assets/Models/Thing Impostor 1").exists());
+        // An entity of a scene, as placed there: beside the scene, one latitude round.
+        let (code, out) = cli(&[
+            "place",
+            &project,
+            "Main",
+            "Models/Thing.gltf",
+            "--name",
+            "Posed",
+        ]);
+        assert_eq!(code, 0, "{out}");
+        let (code, out) = cli(&["impostor", &project, "Nobody", "--scene", "Main"]);
+        assert_eq!(code, 1, "{out}");
+        assert!(out.contains("no entity"), "{out}");
+        let (code, out) = cli(&[
+            "impostor",
+            &project,
+            "Posed",
+            "--scene",
+            "Main",
+            "--resolution",
+            "256",
+            "--latitudes",
+            "1",
+            "--longitudes",
+            "8",
+        ]);
+        assert_eq!(code, 0, "{out}");
+        assert!(out.contains("8 views") && out.contains("card"), "{out}");
+        let scenes = dir.join("Demo/Assets/Scenes");
+        assert!(scenes.join("Posed Impostor.uprefab").is_file(), "{out}");
+        assert!(
+            scenes.join("Posed Impostor/Impostor.umat").is_file(),
+            "{out}"
+        );
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -388,7 +664,9 @@ fn models_are_imported_as_the_command_line_says() {
     );
     let (_, out) = cli(&["info", &project, "Models/Thing.gltf"]);
     assert!(
-        out.contains("part Thing/Spare (hidden)") && out.contains("part Thing/Body\n"),
+        out.contains("part Thing/Spare (hidden)")
+            && out.contains("part Thing/Body\n")
+            && out.contains("size (1.000, 1.000, 0.000)"),
         "{out}"
     );
     let (code, out) = cli(&["place", &project, "Main", "Models/Thing.gltf"]);
@@ -445,6 +723,28 @@ fn models_are_imported_as_the_command_line_says() {
         "Paint=Models/Thing.gltf",
     ]);
     assert_eq!(code, 1, "only materials: {out}");
+    // Mistakes in switches, scales and clips are said, and nothing is changed.
+    for bad in [
+        ["--materials", "yes"],
+        ["--root-at-origin", "1"],
+        ["--scale", "0"],
+        ["--clip", "Run=Walk:2-1"],
+    ] {
+        let (code, out) = cli(&["import", &project, "Models/Thing.gltf", bad[0], bad[1]]);
+        assert_eq!(code, 1, "{bad:?}: {out}");
+        assert!(out.contains(bad[0]), "{out}");
+    }
+    // New scenes go under Assets/, however they're named.
+    let outside = dir.join("Demo/Outside.uscene");
+    for name in ["../Outside", &outside.to_string_lossy()] {
+        let (code, out) = cli(&["new-scene", &project, name]);
+        assert_eq!(code, 1, "{name}: {out}");
+        assert!(out.contains("isn't under"), "{out}");
+    }
+    assert!(!outside.exists());
+    let (code, out) = cli(&["new-scene", &project, "Scenes/../Levels/One.USCENE"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(dir.join("Demo/Assets/Levels/One.USCENE").is_file(), "{out}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -468,12 +768,15 @@ set Wall --rotation 0,90,0
 prefab Wall --path Prefabs/Wall.uprefab
 place Prefabs/Wall.uprefab --name "Wall 2" --at 5,0.5,-2
 scene --lighting '(fog: true, fog_density: 0.05)'
+# Components taken off by the name a scene's file writes, or the one shown.
+set Cube --remove MeshRenderer
+set "Main Camera" --remove "Audio Listener"
 "#,
     );
     let (code, out) = cli(&["batch", &project, "Main", &batch.to_string_lossy()]);
     assert_eq!(code, 0, "{out}");
     assert!(
-        out.contains("made Assets/Prefabs/Wall.uprefab") && out.contains("(6 changes)"),
+        out.contains("made Assets/Prefabs/Wall.uprefab") && out.contains("(8 changes)"),
         "{out}"
     );
     assert!(dir.join("Demo/Assets/Prefabs/Wall.uprefab").is_file());
@@ -485,6 +788,10 @@ scene --lighting '(fog: true, fog_density: 0.05)'
     assert!(
         out.matches("Top Brick (id").count() == 2,
         "in both walls: {out}"
+    );
+    assert!(
+        out.matches("MeshRenderer((").count() == 1 && !out.contains("AudioListener"),
+        "the cube's renderer and the camera's listener gone: {out}"
     );
     let text =
         std::fs::read_to_string(dir.join("Demo/Assets/Scenes/Main.uscene")).unwrap_or_default();
@@ -642,5 +949,412 @@ fn packages_go_from_project_to_project() {
     assert!(out.contains("Moss 1.1.0 by Tester (2 files)"), "{out}");
     let (code, out) = cli(&["check", &into]);
     assert!(code == 0 && out.contains("0 errors"), "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A whole game's package (`--project-settings`): a new project takes it whole, its scene and
+/// settings in place of its own and its layers named; a project under way keeps its own
+/// unless `--replace-conflicts` and `--project-settings` say otherwise.
+#[test]
+fn whole_games_are_packed_with_their_settings() {
+    let dir = std::env::temp_dir().join(format!("umbara-cli-game-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let parent = dir.to_string_lossy().into_owned();
+    for name in ["Game", "Fresh", "Busy", "Kit"] {
+        let (code, out) = cli(&["new", &parent, name]);
+        assert_eq!(code, 0, "{out}");
+    }
+    let game = dir.join("Game").to_string_lossy().into_owned();
+    let toml = dir.join("Game/umbara.toml");
+    let mut text = std::fs::read_to_string(&toml).unwrap_or_default();
+    // Layer 8, the first of the project's own: the fourth unnamed (after 3, 6 and 7).
+    let unnamed = "    \"\",\n";
+    let Some((at, _)) = text.match_indices(unnamed).nth(3) else {
+        unreachable!("{text}")
+    };
+    text.replace_range(at..at + unnamed.len(), "    \"Ball\",\n");
+    let _ = std::fs::write(&toml, text);
+    let _ = std::fs::write(dir.join("Game/Assets/Scripts/Ball.luau"), "return {}");
+    let _ = std::fs::write(dir.join("Busy/Assets/Scripts/Mine.luau"), "return {}");
+    let file = dir.join("Game.umbarapkg").to_string_lossy().into_owned();
+    let (code, out) = cli(&[
+        "package",
+        "export",
+        &game,
+        "Scenes",
+        "Scripts",
+        "Settings",
+        "-o",
+        &file,
+        "--name",
+        "Game",
+        "--project-settings",
+    ]);
+    assert_eq!(code, 0, "{out}");
+    let layers = |p: &str| {
+        let text = std::fs::read_to_string(dir.join(p).join("umbara.toml")).unwrap_or_default();
+        text.contains("\"Ball\"")
+    };
+    assert!(layers("Game"), "the game names a layer");
+
+    let fresh = dir.join("Fresh").to_string_lossy().into_owned();
+    let (code, out) = cli(&["package", "import", &fresh, &file]);
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.contains("Assets/Scenes/Main.uscene: conflict: replaces the other asset"),
+        "{out}"
+    );
+    assert!(out.contains("Project settings: applied"), "{out}");
+    assert!(layers("Fresh"), "its layer named");
+    let guid = |p: &str| {
+        let meta = dir.join(p).join("Assets/Scenes/Main.uscene.meta");
+        std::fs::read_to_string(meta).unwrap_or_default()
+    };
+    assert_eq!(guid("Fresh"), guid("Game"), "the game's scene");
+
+    let busy = dir.join("Busy").to_string_lossy().into_owned();
+    let (code, out) = cli(&["package", "import", &busy, &file]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("left alone (--replace-conflicts)"), "{out}");
+    assert!(out.contains("Project settings: left alone"), "{out}");
+    assert_ne!(guid("Busy"), guid("Game"), "its own scene kept");
+    assert!(!layers("Busy"));
+    let (code, out) = cli(&[
+        "package",
+        "import",
+        &busy,
+        &file,
+        "--replace-conflicts",
+        "--project-settings",
+    ]);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(guid("Busy"), guid("Game"), "replaced when asked");
+    assert!(layers("Busy"));
+    let (code, out) = cli(&["check", &busy]);
+    assert!(code == 0 && out.contains("0 errors"), "{out}");
+
+    // A package without a Main scene: the new project's own keeps its post-processing
+    // profile, now the package's (at the same path).
+    let settings = dir
+        .join("Settings.umbarapkg")
+        .to_string_lossy()
+        .into_owned();
+    let (code, out) = cli(&[
+        "package", "export", &game, "Settings", "-o", &settings, "--name", "Settings",
+    ]);
+    assert_eq!(code, 0, "{out}");
+    let kit = dir.join("Kit").to_string_lossy().into_owned();
+    let (code, out) = cli(&["package", "import", &kit, &settings]);
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.contains("Assets/Scenes/Main.uscene: refers to the package's assets"),
+        "{out}"
+    );
+    let (code, out) = cli(&["check", &kit]);
+    assert!(code == 0 && out.contains("0 errors"), "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn smoke_files_run_a_projects_own_tests() {
+    let dir = std::env::temp_dir().join(format!("umbara-cli-smoke-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (code, out) = cli(&["new", &dir.to_string_lossy(), "Demo"]);
+    assert_eq!(code, 0, "{out}");
+    let project = dir.join("Demo");
+    let p = project.to_string_lossy().into_owned();
+    let _ = std::fs::write(
+        project.join("smoke.txt"),
+        "# Checked, then played.\ncheck --no-types\nrun Main --seconds 1 --watch Cube\nexpect Cube: position\nnever error\n",
+    );
+    let (code, out) = cli(&["smoke", &p]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("ok    smoke.txt:2: check --no-types"), "{out}");
+    assert!(out.ends_with("2 of 2 passed\n"), "{out}");
+    // What isn't printed fails, saying why.
+    let _ = std::fs::write(
+        project.join("smoke.txt"),
+        "run Main --seconds 1\nexpect the cube flew away\n",
+    );
+    let (code, out) = cli(&["smoke", &p]);
+    assert_eq!(code, 1, "{out}");
+    assert!(
+        out.contains("FAIL  smoke.txt:1: run Main --seconds 1"),
+        "{out}"
+    );
+    assert!(out.contains("printed no \"the cube flew away\""), "{out}");
+    let _ = std::fs::write(project.join("smoke.txt"), "play Main\n");
+    let (code, out) = cli(&["smoke", &p]);
+    assert_eq!(code, 2, "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A kit's tile as a glTF of its own (a 1 m square floor, 0.8 m wide, its mesh on its one
+/// node, beside a .bin of its data), as model packs come.
+fn tile_gltf(dir: &std::path::Path) {
+    let w = 0.4_f32;
+    let positions = [
+        [-0.5, 0.0, -w],
+        [0.5, 0.0, -w],
+        [0.5, 0.0, w],
+        [-0.5, 0.0, w],
+    ];
+    let mut bin: Vec<u8> = positions
+        .iter()
+        .flatten()
+        .flat_map(|v: &f32| v.to_le_bytes())
+        .collect();
+    bin.extend([0u16, 2, 1, 0, 3, 2].iter().flat_map(|i| i.to_le_bytes()));
+    assert!(std::fs::write(dir.join("Tile.bin"), &bin).is_ok());
+    let gltf = format!(
+        r#"{{
+  "asset": {{"version": "2.0"}},
+  "scene": 0,
+  "scenes": [{{"nodes": [0]}}],
+  "nodes": [{{"name": "Tile", "mesh": 0}}],
+  "meshes": [{{"name": "Tile", "primitives": [{{"attributes": {{"POSITION": 0}}, "indices": 1}}]}}],
+  "accessors": [
+    {{"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3", "min": [-0.5, 0, -{w}], "max": [0.5, 0, {w}]}},
+    {{"bufferView": 1, "componentType": 5123, "count": 6, "type": "SCALAR"}}
+  ],
+  "bufferViews": [{{"buffer": 0, "byteLength": 48}}, {{"buffer": 0, "byteOffset": 48, "byteLength": 12}}],
+  "buffers": [{{"byteLength": {}, "uri": "Tile.bin"}}]
+}}"#,
+        bin.len()
+    );
+    assert!(std::fs::write(dir.join("Tile.gltf"), gltf).is_ok());
+}
+
+/// A model pack's tiles placed end to end as the floor of a level (mesh colliders from their
+/// meshes), and a ball rolled along them: it crosses every seam on top and goes on to the
+/// last one, as the game would play it.
+#[test]
+fn kit_tiles_placed_end_to_end_carry_a_rolling_ball() {
+    let dir = std::env::temp_dir().join(format!("umbara-cli-kit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (code, out) = cli(&["new", &dir.to_string_lossy(), "Demo"]);
+    assert_eq!(code, 0, "{out}");
+    let root = dir.join("Demo");
+    let project = root.to_string_lossy().into_owned();
+    let models = root.join("Assets/Models");
+    let _ = std::fs::create_dir_all(&models);
+    tile_gltf(&models);
+    let (code, out) = cli(&["info", &project, "Models/Tile.gltf"]);
+    assert_eq!(code, 0, "{out}");
+    for name in ["Ground", "Cube"] {
+        let (code, out) = cli(&["set", &project, "Main", name, "--delete"]);
+        assert_eq!(code, 0, "{out}");
+    }
+    for i in 0..5 {
+        let (code, out) = cli(&[
+            "place",
+            &project,
+            "Main",
+            "Models/Tile.gltf",
+            "--name",
+            &format!("Tile {i}"),
+            "--at",
+            &format!("{i},0,0"),
+        ]);
+        assert_eq!(code, 0, "{out}");
+    }
+    // A mesh collider on a placed model's own entity: its mesh is on the one under it, so it
+    // collides with nothing, and running says so.
+    let (code, out) = cli(&[
+        "set",
+        &project,
+        "Main",
+        "Tile 0",
+        "--component",
+        "Collider((shape: Mesh))",
+    ]);
+    assert_eq!(code, 0, "{out}");
+    let (_, out) = cli(&["run", &project, "Main", "--seconds", "0.1"]);
+    assert!(
+        out.contains("warning: Tile 0: its Collider (Mesh) has no mesh to be made from (a placed model's meshes are on the entities under it"),
+        "{out}"
+    );
+    let (code, out) = cli(&["set", &project, "Main", "Tile 0", "--remove", "Collider"]);
+    assert_eq!(code, 0, "{out}");
+    for i in 0..5 {
+        let (code, out) = cli(&[
+            "set",
+            &project,
+            "Main",
+            &format!("Tile {i}/Tile"),
+            "--component",
+            "Collider((shape: Mesh))",
+        ]);
+        assert_eq!(code, 0, "{out}");
+    }
+    // A ball pushed along them by its script.
+    let _ = std::fs::write(
+        root.join("Assets/Scripts/Push.luau"),
+        "local Push = GameScript()\nfunction Push:start()\n    self.rigidbody.velocity = vector.create(2.5, 0, 0)\nend\nreturn Push\n",
+    );
+    let (_, guid) = cli(&["guid", &project, "Scripts/Push.luau"]);
+    let (code, out) = cli(&[
+        "spawn",
+        &project,
+        "Main",
+        "Ball",
+        "--at",
+        "-0.3,0.1,0",
+        "--component",
+        "RigidBody((continuous: true))",
+        "--component",
+        "Collider((shape: Sphere, fit_to_mesh: false, radius: 0.1))",
+        "--component",
+        &format!(
+            "Scripts((slots: [(script: \"{}\", enabled: true, fields: [])]))",
+            guid.trim()
+        ),
+    ]);
+    assert_eq!(code, 0, "{out}");
+    let (code, out) = cli(&[
+        "run",
+        &project,
+        "Main",
+        "--seconds",
+        "1.6",
+        "--watch",
+        "Ball",
+    ]);
+    assert_eq!(code, 0, "{out}");
+    assert!(!out.contains("warning"), "{out}");
+    // Where it is each second: on the tiles (its centre 0.1 up), further on each time.
+    let at: Vec<[f32; 3]> = out
+        .lines()
+        .filter_map(|l| l.split_once("Ball: position (")?.1.split_once(')'))
+        .map(|(p, _)| {
+            let v: Vec<f32> = p.split(", ").filter_map(|n| n.parse().ok()).collect();
+            [v[0], v[1], v[2]]
+        })
+        .collect();
+    assert_eq!(at.len(), 2, "{out}");
+    for p in &at {
+        assert!((p[1] - 0.1).abs() < 0.01, "on the tiles: {p:?}\n{out}");
+    }
+    // Pushed at 2.5 m/s, rolling at 5/7 of it once it grips (about 1.8 m/s): across two
+    // seams in a second, a third by 1.6 s.
+    assert!(
+        at[0][0] > 1.3 && at[1][0] > 2.4 && at[1][0] < 3.5,
+        "rolled on: {at:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Edits that fail leave no files behind: a batch's prefab and terrain are put back, a terrain
+/// is refused in a run's copy of the scene. A broken scene elsewhere doesn't stop a sync or a
+/// build of the others. Packages take files by their full path; the import cache names the
+/// files a model was read from as the editor does (without Windows' `\?\`).
+#[test]
+fn failed_edits_leave_no_files_behind() {
+    let dir = std::env::temp_dir().join(format!("umbara-cli-undo-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let parent = dir.to_string_lossy().into_owned();
+    let (code, out) = cli(&["new", &parent, "Demo"]);
+    assert_eq!(code, 0, "{out}");
+    let project = dir.join("Demo").to_string_lossy().into_owned();
+    let assets = dir.join("Demo/Assets");
+    let batch = dir.join("level.txt");
+    let run_batch = |text: &str| {
+        let _ = std::fs::write(&batch, text);
+        cli(&["batch", &project, "Main", &batch.to_string_lossy()])
+    };
+    let (code, out) = run_batch(
+        "spawn Wall\nprefab Wall --path Prefabs/Wall.uprefab\nterrain Hills --size 10,2,10\n\
+         set Nobody --at 0,0,0\n",
+    );
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("nothing saved"), "{out}");
+    for f in ["Prefabs/Wall.uprefab", "Terrains/Hills.uterrain"] {
+        assert!(!assets.join(f).exists(), "{f}: {out}");
+        assert!(
+            !assets.join(format!("{f}.meta")).exists(),
+            "{f}.meta: {out}"
+        );
+    }
+    // A terrain there already, changed by a batch that fails: as it was.
+    let (code, out) = cli(&["terrain", &project, "Main", "Hills", "--size", "10,2,10"]);
+    assert_eq!(code, 0, "{out}");
+    let terrain = assets.join("Terrains/Hills.uterrain");
+    let before = std::fs::read(&terrain).unwrap_or_default();
+    assert!(!before.is_empty());
+    let (code, out) = run_batch("terrain Hills --size 50,9,50\nset Nobody --at 0,0,0\n");
+    assert_eq!(code, 1, "{out}");
+    assert_eq!(std::fs::read(&terrain).unwrap_or_default(), before);
+    // In a run's copy of the scene: refused, nothing written.
+    let _ = std::fs::write(&batch, "terrain Dunes\n");
+    let (code, out) = cli(&[
+        "run",
+        &project,
+        "Main",
+        "--seconds",
+        "0",
+        "--edit",
+        &batch.to_string_lossy(),
+    ]);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("writes a file of its own"), "{out}");
+    assert!(!assets.join("Terrains/Dunes.uterrain").exists(), "{out}");
+    // A model read from a file beside it: the cache names it as the editor does.
+    let _ = std::fs::create_dir_all(assets.join("Models"));
+    let tri: Vec<u8> = [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let _ = std::fs::write(assets.join("Models/tri.bin"), tri);
+    let _ = std::fs::write(
+        assets.join("Models/Tri.gltf"),
+        gltf(&["Part"]).replace(
+            "data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAA",
+            "tri.bin",
+        ),
+    );
+    let (code, out) = cli(&["place", &project, "Main", "Models/Tri.gltf"]);
+    assert_eq!(code, 0, "{out}");
+    let cached: Vec<Vec<u8>> = std::fs::read_dir(dir.join("Demo/Library/Imported"))
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| e.path().extension().is_some_and(|x| x == "model"))
+                .filter_map(|e| std::fs::read(e.path()).ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    assert_eq!(cached.len(), 1);
+    assert!(String::from_utf8_lossy(&cached[0]).contains("tri.bin\t"));
+    assert!(
+        !cached[0].windows(4).any(|w| w == br"\?\"),
+        "no verbatim paths"
+    );
+    // A package of a file named by its full path.
+    let moss = assets.join("Moss.umat");
+    let made = umbara_assets::write_new_asset(&moss, "(shader: \"builtin:standard\")");
+    assert!(made.is_ok());
+    let pkg = dir.join("Moss.umbarapkg").to_string_lossy().into_owned();
+    let (code, out) = cli(&[
+        "package",
+        "export",
+        &project,
+        &moss.to_string_lossy(),
+        "-o",
+        &pkg,
+        "--name",
+        "Moss",
+    ]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("Assets/Moss.umat"), "{out}");
+    // A broken scene beside the others: said, the rest synced; a build gets past it.
+    let _ = std::fs::write(assets.join("Scenes/Broken.uscene"), "(not a scene");
+    let (code, out) = cli(&["sync", &project]);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("Broken.uscene"), "{out}");
+    let (code, out) = cli(&["build", &project, "--platform", "amiga"]);
+    assert_eq!(code, 1, "{out}");
+    assert!(
+        out.contains("warning: ") && out.contains("no platform \"amiga\""),
+        "{out}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

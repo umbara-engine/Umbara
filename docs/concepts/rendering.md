@@ -38,7 +38,7 @@ each pixel instead, to see why something looks as it does:
 | Roughness | White where surfaces are rough, black where they're smooth. |
 | Metallic | White where they're metal. |
 | Wireframe | Every triangle's edges, hidden ones too, over black. |
-| Path Traced | The scene path traced: from each pixel a path bounces round it (up to five surfaces), each surface lit by every light through a shadow ray, the sky where it leaves; one more path a pixel each frame, averaged while nothing changes (it starts again when the view, the scene or a light does). A reference for what the real-time image approximates: surfaces count by their colour and glow (not textures' detail), and what's transparent or skinned isn't in it. Shown through the camera's post-processing. |
+| Path Traced | The scene path traced: from each pixel a path bounces round it (up to five surfaces), each surface lit by every light through a shadow ray, the sky where it leaves; one more path a pixel each frame, averaged while nothing changes (it starts again when the view, the scene or a light does). A reference for what the real-time image approximates: surfaces count by their colour and glow (not textures' detail; a project shader's, by its main colour and texture), and what's transparent or skinned isn't in it. What's cut out (leaves, grass cards) is met only where its picture shows (its outline kept 512 cells a side), and impostors are left out (their cards turn to whoever looks). A scene whose triangles are too many for the GPU's buffers isn't traced: the view shows it lit. Shown through the camera's post-processing. |
 | Overdraw | How many surfaces each pixel draws, one over another, added up: the brighter, the more the GPU draws what's then hidden (or blended over). |
 
 They're shown as they are (but Path Traced): no post-processing, bloom or reflections over them. The Game view
@@ -55,7 +55,7 @@ scripts can change them while the game runs (an options menu, see
 | Setting | What it does |
 |---|---|
 | Render Scale | The share of the screen's resolution the 3D view is drawn at, from 0.25 to 1. Lower is faster; the upscaler brings it to the screen's size. |
-| Upscaler | **Bilinear**: stretched smoothly, cheap, softer as the scale goes down. **DittoSR**: rebuilds detail from several frames; sharp even at half resolution. **Point**: square blocks, for a pixelated look. |
+| Upscaler | **Point**: square blocks, for a pixelated look. **Bilinear**: stretched smoothly, cheap, softer as the scale goes down. **DittoSR**: rebuilds detail from several frames; sharp even at half resolution. |
 | DittoSR Sharpness | 0 soft, 0.6 as reconstructed, 1 sharpened. |
 | Shadows | **Off**, **Low** (1024 px maps), **Medium** (2048) or **High** (4096). |
 | Shadow Distance | How far from the camera directional shadows reach, in meters. Shorter is sharper. |
@@ -101,7 +101,16 @@ its way:
 - **SMAA** detects edges, works out the shape of each stair and blends exactly along it:
   sharper than FXAA, still cheap.
 - **TAA** jitters each frame and blends it with the previous ones (reprojected with motion
-  vectors), which also calms flickering on fine detail. It can blur fast motion a little.
+  vectors), which also calms flickering on fine detail. It can blur fast motion a little,
+  and leave a trail behind what moves across a busy background. The camera's *TAA History*
+  (0.5 to 0.97, 0.9 by default) is how much of each frame the earlier ones make: less leaves
+  shorter trails and flickers more. *TAA Clip* (0.5 to 2, 1.25 by default) is how far the
+  earlier frames may stray from what's around each pixel now: less cuts trails and ghosts
+  sooner, more keeps fine detail steadier. Against trails in a fast game (a racing car over
+  the track) start at History 0.85 and Clip 0.75. What's behind everything (the sky, where
+  nothing is drawn) moves as the camera turns, like the rest: what stands against it doesn't
+  trail over it in a turn. Things that move without motion vectors (transparent ones,
+  particles) still can.
 - **MSAA** (the camera's *MSAA*, on its own or with one of the above) draws opaque objects
   and the sky with 2, 4 or 8 samples a pixel and averages them: edges come out exactly
   smooth and sharp. Being a forward renderer, Umbara can do it cheaply; screen-space effects
@@ -123,7 +132,11 @@ mesh, as the game measures it), so which level shows from there.
 
 **Entity > Generate LODs** turns a selected mesh into an LOD group with three levels: the
 mesh itself and two simplified versions (about half and a quarter of the triangles), made
-with meshoptimizer when they're first needed.
+with meshoptimizer when they're first needed. A mesh's open edges stay where they are (meshes
+side by side stay joined), except in meshes made of many small open pieces, such as leaves
+and grass cards, where keeping them would keep nearly everything. A level is a mesh
+reference too: `GUID#m0@1` is a model's first mesh at level 1, in a Mesh Renderer or from
+the command line.
 
 ### Impostors
 
@@ -139,7 +152,9 @@ by longitudes round it (one latitude: round the horizon only, and the card stays
 turning about the vertical; for what's only seen from the ground, each view sharper), into two atlases: its colours, unlit, and its normals. It shows how
 many views that makes, how many pixels each gets and how much of the atlas they fill, and the
 source inside a sphere of the directions, seen from a little above. **Generate** makes, beside
-the source (an entity's: beside the scene; nothing is overwritten):
+the source (an entity's: beside the scene). Made again, it goes beside the last one (`<Name>
+Impostor 1`); with *Replace* on, over it, keeping its files' GUIDs, so what uses it shows the
+new one:
 
 - `<Name> Impostor.uprefab`: a LOD Group with the original as LOD 0 and the card as LOD 1;
   the card takes over below *Card below* of the screen's height, and both go below *Culled
@@ -150,9 +165,9 @@ the source (an entity's: beside the scene; nothing is overwritten):
 The card is the built-in `impostor` mesh, placed at the model's centre and scaled to its
 size, with the built-in **Impostor** shader: lit like everything else (shadows received,
 lights, fog), blending the four views nearest the camera's direction (*View smoothing*), its
-normals as strong as *Normal strength*. It casts no shadow, as a flat card turning with the
-camera would cast one that turns too. Its material's brightness and saturation can be
-changed without capturing it again.
+normals as strong as *Normal strength*. Its shadow is the card turned to the light, showing
+the view from it, set back along the light's rays so the card the camera sees isn't darkened
+by it. Its material's brightness and saturation can be changed without capturing it again.
 
 What's captured: the active Mesh Renderers (a LOD Group's first level only), with their
 material's base colour and map, normal map and cutout. Effects a shader adds (wind,
@@ -196,8 +211,9 @@ While the game plays, each camera finds its cell and leaves out the occludees th
 seen from it (each its own, or a static batch whose every member can't). One that casts
 shadows still casts them, as its shadow may fall where the camera sees. A camera outside the
 baked cells, or with *Occlusion Culling* off, culls nothing. Bake again after the scene
-changes: what's moved, or new, isn't known. *Visualize in the Scene view* shows what a camera
-where the Scene view is would leave out, and the tab counts the objects it leaves out from
+changes: what's moved, or new, isn't known. *Visualize in the Scene view* (on while the tab is open)
+shows what a camera where the Scene view is would leave out; with a camera selected, what that
+camera would (its cell's culling and its frustum), so the Scene view shows only what it draws, and the tab counts the objects it leaves out from
 there.
 
 What helps: buildings, walls, hills, tunnels and rooms hiding much of the rest. In open spaces

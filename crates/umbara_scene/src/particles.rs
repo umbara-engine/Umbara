@@ -428,6 +428,8 @@ pub struct EmitParams {
 /// Particles a script emitted with parameters: the first one's number, how many.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Emission {
+    /// When: the emitter's seconds of running (`Particles::run_time`).
+    pub time: f64,
     pub first: u64,
     pub count: u32,
     pub params: EmitParams,
@@ -535,6 +537,7 @@ impl Particles {
             }
         }
         self.emissions.push(Emission {
+            time: self.run_time,
             first,
             count: n,
             params: p,

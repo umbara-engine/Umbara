@@ -323,3 +323,45 @@ impl std::hash::Hasher for PtrHasher {
 pub(crate) type PtrBuild = std::hash::BuildHasherDefault<PtrHasher>;
 /// What's been seen: an address and two numbers that go with it.
 pub(crate) type PtrSet = std::collections::HashSet<(usize, usize, u64), PtrBuild>;
+
+/// Work done on a worker thread (in the browser, which has none, at once on this one), its
+/// result taken when it's wanted. A panic in it is the waiting thread's, as if it had done the
+/// work itself.
+pub(crate) struct Job<R> {
+    #[cfg(not(target_arch = "wasm32"))]
+    rx: std::sync::mpsc::Receiver<std::thread::Result<R>>,
+    #[cfg(target_arch = "wasm32")]
+    done: Option<R>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<R: Send + 'static> Job<R> {
+    pub fn spawn(f: impl FnOnce() -> R + Send + 'static) -> Job<R> {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        rayon::spawn(move || {
+            let _ = tx.send(std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)));
+        });
+        Job { rx }
+    }
+
+    /// Its result, waited for.
+    pub fn join(self) -> Option<R> {
+        match self.rx.recv() {
+            Ok(Ok(r)) => Some(r),
+            Ok(Err(panic)) => std::panic::resume_unwind(panic),
+            Err(_) => None,
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl<R> Job<R> {
+    pub fn spawn(f: impl FnOnce() -> R) -> Job<R> {
+        Job { done: Some(f()) }
+    }
+
+    /// Its result.
+    pub fn join(self) -> Option<R> {
+        self.done
+    }
+}

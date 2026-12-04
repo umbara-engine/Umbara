@@ -228,15 +228,16 @@ pub struct BackdropFx {
     pub dispersion: f32,
     pub highlight: f32,
     pub light: f32,
+    /// How much of it shows (its groups' alpha): 0 none.
+    pub opacity: f32,
 }
 
-fn straight(c: Rgba) -> [f32; 4] {
-    [c.r, c.g, c.b, c.a.clamp(0.0, 1.0)]
-}
-
-/// `e`'s effects, at `scale` pixels a reference pixel.
-fn effects(scene: &Scene, e: Entity, scale: f32) -> Option<Box<UiFx>> {
+/// `e`'s effects, at `scale` pixels a reference pixel, faded with its groups (`alpha`): a
+/// group at 0 shows none of them, the blurred picture behind included.
+fn effects(scene: &Scene, e: Entity, scale: f32, alpha: f32) -> Option<Box<UiFx>> {
     let fx: UiEffects = scene.get::<UiEffects>(e).filter(|f| f.enabled)?;
+    let alpha = alpha.clamp(0.0, 1.0);
+    let straight = |c: Rgba| [c.r, c.g, c.b, c.a.clamp(0.0, 1.0) * alpha];
     let s = scale;
     let out = UiFx {
         shadow: fx.shadow.then(|| {
@@ -284,12 +285,18 @@ fn effects(scene: &Scene, e: Entity, scale: f32) -> Option<Box<UiFx>> {
                 kind: if k == BackgroundBlur::Glass { 2.0 } else { 1.0 },
                 radius: fx.blur_radius.max(0.0) * s,
                 saturation: fx.backdrop_saturation.max(0.0),
-                tint: straight(fx.tint_color),
+                tint: [
+                    fx.tint_color.r,
+                    fx.tint_color.g,
+                    fx.tint_color.b,
+                    fx.tint_color.a.clamp(0.0, 1.0),
+                ],
                 refraction: fx.refraction * s,
                 rim: fx.rim_width.max(0.0) * s,
                 dispersion: fx.dispersion.clamp(0.0, 1.0),
                 highlight: fx.highlight.clamp(0.0, 1.0),
                 light: fx.light_angle.to_radians(),
+                opacity: alpha,
             }),
         },
     };
@@ -822,7 +829,7 @@ fn element(
                 fill_amount: img.fill_amount.clamp(0.0, 1.0),
                 clockwise: img.fill_clockwise,
             },
-            fx: effects(scene, e, f.scale),
+            fx: effects(scene, e, f.scale, f.alpha),
         });
     }
     if let Some(line) = scene
@@ -903,7 +910,7 @@ fn element(
                 paragraph_spacing: t.paragraph_spacing * f.scale,
                 visible: usize::try_from(t.visible_characters).ok(),
             }),
-            fx: effects(scene, e, f.scale),
+            fx: effects(scene, e, f.scale, f.alpha),
         });
     }
     if state.show_focus && state.focused == Some(e) {
@@ -1160,6 +1167,15 @@ pub fn interact(
 ) -> Vec<UiEvent> {
     let mut events = Vec::new();
     let items = layout(scene, screen, state);
+    // What's no longer laid out (hidden by a script, switched off, gone) keeps no focus, isn't
+    // typed into and doesn't stay open: Submit (Space, Enter, a gamepad's south button) would
+    // act on it, and typing would keep the game's keys.
+    let shown = |e: &Entity| items.iter().any(|i| i.entity == *e);
+    state.focused = state.focused.filter(shown);
+    state.editing = state.editing.filter(shown);
+    state.open_dropdown = state.open_dropdown.filter(shown);
+    state.pressed = state.pressed.filter(shown);
+    state.dragging = state.dragging.filter(shown);
     pointer_events(&items, input, state, &mut events);
     let p = input.pointer;
     let hit = p.and_then(|p| button_at(scene, &items, p));
@@ -1196,12 +1212,13 @@ pub fn interact(
         if state.editing != hit {
             state.editing = None;
         }
-        if let Some(e) = hit {
-            state.focused = Some(e);
-            if let (Some(s), Some(r), Some(p)) = (scene.get::<UiSlider>(e), rect_of(e), p) {
-                state.dragging = Some(e);
-                events.extend(set_slider(scene, e, slider_value(&s, r, p.x)));
-            }
+        // Pressed off every button: nothing keeps the focus.
+        state.focused = hit;
+        if let Some(e) = hit
+            && let (Some(s), Some(r), Some(p)) = (scene.get::<UiSlider>(e), rect_of(e), p)
+        {
+            state.dragging = Some(e);
+            events.extend(set_slider(scene, e, slider_value(&s, r, p.x)));
         }
     } else if input.down && state.down {
         if let (Some(e), Some(p)) = (state.dragging, p)
@@ -1517,6 +1534,69 @@ type ImagePieces = Vec<Vec<(Pos2, Pos2)>>;
 
 /// The pieces image `look` draws over `rect` (screen points) from the texture's part `uv`
 /// (its `size` in pixels, if known; `to_points` points a screen pixel).
+/// A plain-colour bar's filled part (a Filled image, Horizontal or Vertical) and its corners,
+/// as the whole image's rounded rectangle cuts it: the corners on its origin's side keep their
+/// rounding; those on its moving edge are square until it nears the far end, where they round
+/// as the image's own corners there do. None for a radial fill.
+pub fn rounded_bar(
+    rect: Rect,
+    look: &ImageLook,
+    radius: f32,
+) -> Option<(Rect, egui::CornerRadius)> {
+    let a = look.fill_amount.clamp(0.0, 1.0);
+    let horizontal = match look.fill_method {
+        UiFillMethod::Horizontal => true,
+        UiFillMethod::Vertical => false,
+        UiFillMethod::Radial => return None,
+    };
+    let from_end = matches!(
+        (horizontal, look.fill_origin),
+        (true, UiFillOrigin::Right) | (false, UiFillOrigin::Bottom)
+    );
+    let length = if horizontal {
+        rect.width()
+    } else {
+        rect.height()
+    };
+    let filled = length * a;
+    let r = radius
+        .min(rect.width() * 0.5)
+        .min(rect.height() * 0.5)
+        .max(0.0);
+    // The far end's corners, rounding in over its last `r`; the origin's, at most as deep as
+    // the fill.
+    let edge = (r - (length - filled)).clamp(0.0, r).min(filled);
+    let base = r.min(filled);
+    let u = |v: f32| v.round().clamp(0.0, 255.0) as u8;
+    let (part, (nw, ne, sw, se)) = match (horizontal, from_end) {
+        (true, false) => (
+            Rect::from_min_size(rect.min, vec2(filled, rect.height())),
+            (base, edge, base, edge),
+        ),
+        (true, true) => (
+            Rect::from_min_max(pos2(rect.right() - filled, rect.top()), rect.max),
+            (edge, base, edge, base),
+        ),
+        (false, false) => (
+            Rect::from_min_size(rect.min, vec2(rect.width(), filled)),
+            (base, base, edge, edge),
+        ),
+        (false, true) => (
+            Rect::from_min_max(pos2(rect.left(), rect.bottom() - filled), rect.max),
+            (edge, edge, base, base),
+        ),
+    };
+    Some((
+        part,
+        egui::CornerRadius {
+            nw: u(nw),
+            ne: u(ne),
+            sw: u(sw),
+            se: u(se),
+        },
+    ))
+}
+
 pub fn image_pieces(
     rect: Rect,
     uv: Rect,
@@ -1903,7 +1983,18 @@ pub fn paint(
                         );
                     }
                 }
-                // A plain colour: filled as asked, otherwise (rounded) as a rectangle.
+                // A plain colour: filled as asked (a rounded bar cut as its rectangle is),
+                // otherwise (rounded) as a rectangle.
+                None if look.kind == UiImageType::Filled
+                    && *radius > 0.0
+                    && look.fill_method != UiFillMethod::Radial =>
+                {
+                    if look.fill_amount > 0.0
+                        && let Some((part, corners)) = rounded_bar(rect, look, *radius * to_points)
+                    {
+                        p.rect_filled(part, corners, *color);
+                    }
+                }
                 None if look.kind == UiImageType::Filled => {
                     let white = Rect::from_min_max(egui::epaint::WHITE_UV, egui::epaint::WHITE_UV);
                     let pieces = image_pieces(rect, white, None, look, to_points);
@@ -2614,7 +2705,7 @@ fn shape_fx(
     }
     if let Some(b) = fx.backdrop {
         s.backdrop = [b.kind, b.radius * tp, b.saturation, b.tint[3]];
-        s.tint = [b.tint[0], b.tint[1], b.tint[2], 1.0];
+        s.tint = [b.tint[0], b.tint[1], b.tint[2], b.opacity];
         s.glass = [b.refraction * tp, b.rim * tp, b.dispersion, b.highlight];
         s.flags[3] = b.light;
     } else {

@@ -5,6 +5,8 @@
 struct TaaParams {
     // xy: texel size, z: first frame (1), w: blend towards the current frame.
     p: vec4<f32>,
+    // x: how far the history may stray from the neighbourhood (in its spread).
+    q: vec4<f32>,
 };
 
 @group(0) @binding(0) var current: texture_2d<f32>;
@@ -95,8 +97,8 @@ fn fs_taa(v: FsOut) -> @location(0) vec4<f32> {
     }
     var hist = to_ycocg(compress(history_sample(prev_uv)));
     // Clip the history towards the box's centre (variance clipping).
-    let lo = mean - sigma * 1.25;
-    let hi = mean + sigma * 1.25;
+    let lo = mean - sigma * params.q.x;
+    let hi = mean + sigma * params.q.x;
     let center = (lo + hi) * 0.5;
     let extent = (hi - lo) * 0.5 + 1e-5;
     let dv = hist - center;
@@ -108,7 +110,7 @@ fn fs_taa(v: FsOut) -> @location(0) vec4<f32> {
     let c = to_ycocg(compress(cur.rgb));
     // Faster motion trusts the current frame more.
     let speed = length(motion / params.p.xy);
-    let blend = clamp(params.p.w + speed * 0.01, params.p.w, 0.4);
+    let blend = clamp(params.p.w + speed * 0.01, params.p.w, max(params.p.w, 0.4));
     let out_ = expand(from_ycocg(mix(hist, c, blend)));
     return vec4<f32>(out_, cur.a);
 }

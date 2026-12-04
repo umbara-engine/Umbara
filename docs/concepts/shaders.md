@@ -86,7 +86,7 @@ comment above it is its tooltip in the Inspector, where it's labelled from its n
 | Type | In the Inspector | In the shader |
 |---|---|---|
 | `Float = 1.5` | a number | `props.name: f32` |
-| `Range(0, 1) = 0.5` | a slider (values kept within) | `props.name: f32` |
+| `Range(0, 1) = 0.5` | a slider (values kept within; the lowest first) | `props.name: f32` |
 | `Int = 3` | a whole number | `props.name: i32` |
 | `Toggle = true` | a checkbox | `props.name: u32`, 1 or 0: test with `props.name != 0u` |
 | `Enum(Calm, Storm) = Calm` | a drop-down | `props.name: u32`, compared with the constants `NAME_CALM`, `NAME_STORM` |
@@ -94,6 +94,13 @@ comment above it is its tooltip in the Inspector, where it's labelled from its n
 | `Color(hdr) = (4, 1, 0, 1)` | a colour and an intensity | `props.name: vec4<f32>`, linear, brighter than 1 allowed (it glows with bloom) |
 | `Vector = (x, y, z, w)` | four numbers | `props.name: vec4<f32>` |
 | `Texture2D = white` | a texture picker | a texture named `name`: `sample(name, uv)` |
+
+Some names tell what can't run the shader's code what a surface is: rays traced through
+the scene (the [path traced view](rendering.md#debug-views), realtime global illumination,
+lightmap bakes) and impostor captures. Its colour is `base_color` (else its first colour)
+times `base_map` (else its first texture white by default). A cut-out one's outline is the
+red of `alpha_map` or `opacity_map`, white where it shows, if it has one (a picture's outline
+kept as a picture of its own, as in a JPEG's): else that texture's alpha.
 
 ### Static properties
 
@@ -121,8 +128,20 @@ or off; use ordinary properties for values that change often (each variant is co
 first time it's drawn).
 
 A texture's default (`white`, `black`, `gray` or `normal`: a flat normal map) is what it
-samples when the material sets none. A shader has at most **5 textures**; they share one
-sampler, set by the first texture's import settings (filter, wrap, anisotropy).
+samples when the material sets none. A shader has at most **5 textures**. Each is sampled as
+its own import settings say (filter, wrap, anisotropy): a clamped mask beside repeating
+pictures works as it should. A texture passed to a function of your own (a
+`texture_2d<f32>` parameter) is sampled by `sample()` with the first texture's settings; to
+keep its own, pass its sampler with it, named after it (`grass_sampler`), and sample with
+WGSL's `textureSample`:
+
+```wgsl
+fn tiled(t: texture_2d<f32>, s: sampler, uv: vec2<f32>) -> vec4<f32> {
+    return textureSample(t, s, uv * 8.0);
+}
+// …
+let g = tiled(grass, grass_sampler, in.uv);
+```
 
 Materials keep only the values they set; the rest follow the shader's defaults. Switching a
 material to another shader keeps the values of properties with the same name and type.
@@ -154,7 +173,8 @@ fn vertex(in: VertexInput) -> Vertex {
 | `position`, `normal`, `tangent`, `uv`, `uv1`, `color` | The mesh's vertex, in object space. |
 | `world` | Where the vertex is in the world, before it moves (to vary along the scene). |
 | `time` | Seconds of game time. |
-| `eye` | Where the camera looks from, in object space: what a billboard turns to face. For an orthographic camera, far back along its view; in shadow passes, far above. |
+| `eye` | Where the camera looks from, in object space: what a billboard turns to face. For an orthographic camera, far back along its view. In shadow passes, the light (far back towards a directional one): a billboard turned to it casts the shadow of its side facing the light. |
+| `shadow` | `true` while it's drawn into a shadow map (to cast a shadow shaped otherwise, or none: move it away). |
 | `origin` | The object's pivot in the world: to vary things object by object (each plant its own phase). |
 | `to_object` | From the world to the object's space: `(in.to_object * vec4<f32>(dir, 0.0)).xyz` turns a world direction (wind, gravity) into the vertex's. |
 

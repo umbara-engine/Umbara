@@ -10,8 +10,8 @@ use crate::args::Args;
 use crate::session::open_first;
 
 const USAGE: &str = "package export <project> <path>... -o FILE --name N [--author A] \
-[--description D] [--version V] [--icon PICTURE] [--no-dependencies]
-       package import <project> <file> [--plan]
+[--description D] [--version V] [--icon PICTURE] [--no-dependencies] [--project-settings]
+       package import <project> <file> [--plan] [--replace-conflicts] [--project-settings]
        package list <project>";
 
 pub fn main(all: &[String]) -> i32 {
@@ -36,7 +36,7 @@ fn find(root: &Path, assets: &Path, name: &str) -> Option<PathBuf> {
 }
 
 fn export(all: &[String]) -> i32 {
-    let Ok(args) = Args::parse(all, &["no-dependencies"]) else {
+    let Ok(args) = Args::parse(all, &["no-dependencies", "project-settings"]) else {
         return 2;
     };
     let Ok(s) = open_first(&args, USAGE) else {
@@ -77,6 +77,9 @@ fn export(all: &[String]) -> i32 {
         version: args.get("version").unwrap_or("1.0.0").to_owned(),
         made_with: env!("CARGO_PKG_VERSION").to_owned(),
         files: Vec::new(),
+        project: args
+            .flag("project-settings")
+            .then(|| s.project.package_settings()),
     };
     match package::export(&assets, &files, &manifest, icon.as_deref(), Path::new(out)) {
         Ok(()) => {
@@ -94,10 +97,10 @@ fn export(all: &[String]) -> i32 {
 }
 
 fn import(all: &[String]) -> i32 {
-    let Ok(args) = Args::parse(all, &["plan"]) else {
+    let Ok(args) = Args::parse(all, &["plan", "replace-conflicts", "project-settings"]) else {
         return 2;
     };
-    let Ok(s) = open_first(&args, USAGE) else {
+    let Ok(mut s) = open_first(&args, USAGE) else {
         return 2;
     };
     let Some(file) = args.positional.get(1) else {
@@ -113,6 +116,14 @@ fn import(all: &[String]) -> i32 {
     };
     let m = &pkg.manifest;
     println!("{} {} by {}", m.name, m.version, m.author);
+    // A project as it was made takes a whole game's package whole: its scene and settings
+    // in place of the new project's, and its project settings.
+    let untouched = s.project.is_untouched();
+    let replace = untouched || args.flag("replace-conflicts");
+    let settings = m
+        .project
+        .as_ref()
+        .filter(|_| untouched || args.flag("project-settings"));
     let planned = package::plan(&pkg, &s.db);
     for p in &planned {
         let what = match &p.status {
@@ -120,24 +131,63 @@ fn import(all: &[String]) -> i32 {
             Status::Same => "same".to_owned(),
             Status::Changed => "replaces".to_owned(),
             Status::Moved(at) => format!("replaces Assets/{at}"),
-            Status::Conflict => "conflict: another asset has this path, left alone".to_owned(),
+            Status::Conflict if replace => {
+                "conflict: replaces the other asset at this path".to_owned()
+            }
+            Status::Conflict => {
+                "conflict: another asset has this path, left alone (--replace-conflicts)".to_owned()
+            }
         };
         println!("  Assets/{}: {what}", p.path);
+    }
+    match (&m.project, settings) {
+        (Some(_), Some(_)) => println!("  Project settings: applied"),
+        (Some(_), None) => println!("  Project settings: left alone (--project-settings)"),
+        _ => {}
     }
     if args.flag("plan") {
         return 0;
     }
-    let chosen: HashSet<String> = planned.iter().map(|p| p.path.clone()).collect();
-    match package::install(&pkg, &planned, &chosen, s.root()) {
-        Ok(i) => {
-            println!("Imported {} files", i.placed.len());
-            0
-        }
+    let chosen: HashSet<String> = planned
+        .iter()
+        .filter(|p| replace || p.status != Status::Conflict)
+        .map(|p| p.path.clone())
+        .collect();
+    let imported = match package::install(&pkg, &planned, &chosen, s.root()) {
+        Ok(i) => i,
         Err(e) => {
             eprintln!("umbara-cli: {e}");
-            1
+            return 1;
+        }
+    };
+    println!("Imported {} files", imported.placed.len());
+    for f in &imported.rewritten {
+        println!("  {f}: refers to the package's assets in place of those replaced");
+    }
+    // `umbara.toml` may have been, too.
+    match umbara_editor::project::Project::open(&s.project.root) {
+        Ok(p) => s.project = p,
+        Err(e) => {
+            eprintln!("umbara-cli: {e}");
+            return 1;
         }
     }
+    if let Some(settings) = settings {
+        let (db, _) = umbara_assets::AssetDb::open(&s.project.assets());
+        let exists = |g: &str| db.get(g).is_some();
+        match s.project.apply_package_settings(settings, &exists) {
+            Ok(notes) => {
+                for n in notes {
+                    println!("  Project settings: {n}");
+                }
+            }
+            Err(e) => {
+                eprintln!("umbara-cli: {e}");
+                return 1;
+            }
+        }
+    }
+    0
 }
 
 fn list(all: &[String]) -> i32 {

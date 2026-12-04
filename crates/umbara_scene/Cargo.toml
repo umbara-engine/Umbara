@@ -18,5 +18,9 @@ serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
 
+# Work split over the CPU's cores (`par`): not in the browser, which runs it on one thread.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rayon = "1.12"
+
 [lints]
 workspace = true

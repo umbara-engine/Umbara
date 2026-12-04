@@ -11,6 +11,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -51,6 +52,16 @@ use crate::widgets;
 /// (`ShowWindow(SW_MAXIMIZE)`) before anything is painted, a white flash on Windows.
 pub static MAXIMIZE_WHEN_SHOWN: AtomicBool = AtomicBool::new(false);
 
+/// The package the editor was opened with (`umbara path/to/Thing.umbarapkg`, as a
+/// double-click in the system's file browser runs it): shown to be imported once a project
+/// is open.
+pub fn package_argument(args: &[String]) -> Option<PathBuf> {
+    args.iter().skip(1).map(PathBuf::from).find(|p| {
+        p.extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case(umbara_assets::package::EXT))
+    })
+}
+
 /// What survives a restart.
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -65,6 +76,7 @@ struct Saved {
     game_aspect: GameAspect,
     game_stats: bool,
     prefs: Preferences,
+    update: crate::update::UpdateState,
 }
 
 /// The editor's areas, for maximizing one (Shift+Space) and the window shortcuts.
@@ -253,6 +265,16 @@ pub struct App {
     references: Option<References>,
     /// Images' thumbnails in the Project panel: the file's stamp and the texture.
     thumb_images: HashMap<PathBuf, (u64, egui::TextureHandle)>,
+    /// Thumbnails that can't be made (models and prefabs with nothing to show): the file's
+    /// stamp and the imports' generation then.
+    thumb_never: HashMap<PathBuf, (u64, u64)>,
+    /// What each model, prefab and material thumbnail shows (see [`thumb_version`]), with
+    /// the file's stamp and the imports' generation it was worked out for.
+    thumb_versions: HashMap<PathBuf, (u64, u64, u64)>,
+    /// The graphics and physics settings as last read, with the text they were read from
+    /// (the asset cache's copy: a new one when the file changes).
+    graphics_read: Option<(Arc<String>, umbara_scene::settings::GraphicsSettings)>,
+    physics_read: Option<(Arc<String>, umbara_scene::settings::PhysicsSettings)>,
     hierarchy: Hierarchy,
     scene_view: SceneView,
     tool: Tool,
@@ -300,6 +322,9 @@ pub struct App {
     game_aspect: GameAspect,
     prefs: Preferences,
     prefs_window: PreferencesWindow,
+    /// What GitHub said about the latest release, and the check under way.
+    update: crate::update::UpdateState,
+    update_rx: Option<std::sync::mpsc::Receiver<Result<crate::update::Release, String>>>,
     /// The Stats overlay, and what it shows.
     game_stats: Option<GameStats>,
     /// Whether the game gets the keyboard and the mouse: from Play or a click on the Game
@@ -327,6 +352,9 @@ pub struct App {
     game_volume: f32,
     /// Save… was clicked: take the screenshot once the Game view has drawn.
     shot_requested: bool,
+    /// A package to show for importing as soon as a project is open (the one the editor was
+    /// opened with).
+    pending_package: Option<PathBuf>,
 }
 
 /// The sections of Edit > Project Settings.
@@ -421,6 +449,10 @@ fn tags_and_layers_ui(
 }
 
 const RECENT_MAX: usize = 12;
+/// What bakes and Apply to Prefab say while the game runs (what it changed doesn't stay).
+const PLAYING_BAKE: &str = "Stop the game before baking: what Play changes doesn't stay";
+const PLAYING_APPLY: &str =
+    "Stop the game before applying to the prefab: what Play changes doesn't stay";
 const HIERARCHY_W: f32 = 270.0;
 /// The Inspector's width until the user resizes it.
 const INSPECTOR_W: f32 = 495.0;
@@ -492,6 +524,10 @@ impl App {
             quick_open_entries: None,
             references: None,
             thumb_images: HashMap::new(),
+            thumb_never: HashMap::new(),
+            thumb_versions: HashMap::new(),
+            graphics_read: None,
+            physics_read: None,
             hierarchy: Hierarchy::default(),
             scene_view: SceneView::new(saved.camera, saved.view),
             tool: saved.tool,
@@ -530,6 +566,8 @@ impl App {
             game_aspect: saved.game_aspect,
             prefs: saved.prefs.clone(),
             prefs_window: PreferencesWindow::default(),
+            update: saved.update.clone(),
+            update_rx: None,
             game_stats: saved.game_stats.then(GameStats::default),
             game_focus: false,
             game_cursor: umbara_script::Cursor::default(),
@@ -543,6 +581,7 @@ impl App {
             shot_scale: 1.0,
             game_volume: 1.0,
             shot_requested: false,
+            pending_package: package_argument(&std::env::args().collect::<Vec<_>>()),
         };
         // `UMBARA_PLAY_FPS=<project>`: open it, play for three seconds, print the frames a
         // second and quit (a check of the editor's frame pacing).
@@ -550,7 +589,88 @@ impl App {
             app.open_project(Path::new(&project));
             app.fps_check = Some((None, 0));
         }
+        // A newer release? Asked in the background. Not without storage (tests): there'd be
+        // nowhere to keep the answer.
+        if cc.storage.is_some() && app.prefs.check_updates && app.update.due(crate::update::now()) {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let ctx = cc.egui_ctx.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(crate::update::latest());
+                ctx.request_repaint();
+            });
+            app.update_rx = Some(rx);
+        }
         app
+    }
+
+    /// Takes `version` (its page at `url`) as the latest release, as if GitHub had just
+    /// named it (what the e2e tests show the pill with).
+    pub fn learn_release(&mut self, version: &str, url: &str) {
+        let release = crate::update::Release {
+            version: version.to_owned(),
+            url: url.to_owned(),
+        };
+        self.update.record(crate::update::now(), Ok(release));
+    }
+
+    /// GitHub's answer about the latest release, once it's in.
+    fn poll_update(&mut self) {
+        let Some(rx) = &self.update_rx else { return };
+        let Ok(answer) = rx.try_recv() else { return };
+        self.update_rx = None;
+        self.update.record(crate::update::now(), answer);
+    }
+
+    /// The pill at the right of the play bar while a newer release is out: its menu opens
+    /// the release's page or skips that version.
+    fn update_pill(&mut self, ui: &mut Ui) {
+        if !self.prefs.check_updates {
+            return;
+        }
+        let current = crate::update::CURRENT;
+        let Some(release) = self.update.available(current).cloned() else {
+            return;
+        };
+        let t = Tokens::get(ui.ctx());
+        let pill = ui
+            .add(
+                egui::Button::new(
+                    RichText::new(format!("v{} available", release.version))
+                        .color(t.accent_text)
+                        .size(11.5),
+                )
+                .fill(t.accent)
+                .corner_radius(10.0),
+            )
+            .on_hover_text("A newer Umbara is out");
+        egui::Popup::menu(&pill)
+            .style(theme::menu_style)
+            .show(|ui| {
+                // Menus have no side margin (their buttons pad themselves): the text gets the
+                // buttons' own.
+                egui::Frame::new()
+                    .inner_margin(egui::Margin {
+                        left: 16,
+                        right: 16,
+                        top: 4,
+                        bottom: 6,
+                    })
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "Umbara {} is out (you have {current}).",
+                                release.version
+                            ))
+                            .color(t.text_dim),
+                        );
+                    });
+                if ui.button("Open the Release Page").clicked() {
+                    let _ = open::that_detached(&release.url);
+                }
+                if ui.button("Skip This Version").clicked() {
+                    self.update.skip();
+                }
+            });
     }
 
     /// `UMBARA_PLAY_FPS`: plays, counts frames for three seconds (after sixty to settle: the
@@ -816,6 +936,7 @@ impl App {
         match Project::open(root) {
             Ok(mut project) => {
                 self.stop();
+                self.forget_project_state();
                 self.home_error = None;
                 self.console.info(format!(
                     "Opened project {} ({})",
@@ -1001,7 +1122,7 @@ impl App {
         self.right_tab = RightTab::Inspector;
         self.lighting_tab = false;
         self.occlusion_tab = false;
-        self.occlusion.visualize = false;
+        self.occlusion.visualize = true;
         self.profiler_tab = false;
         self.animation_tab = false;
         self.console.info("Layout reset");
@@ -1125,6 +1246,7 @@ impl App {
     /// Back to the start page.
     pub fn close_project(&mut self) {
         self.stop();
+        self.forget_project_state();
         if let Some(p) = self.project.take() {
             self.console.info(format!("Closed project {}", p.name));
         }
@@ -1550,7 +1672,21 @@ impl App {
         }
     }
 
+    /// Whether `why` (a bake, Apply to Prefab: what writes files from the scene) has to wait
+    /// for the game to stop, as the console then says. What Play changes doesn't stay.
+    fn refuse_in_play(&mut self, why: &str) -> bool {
+        if self.playing.is_none() {
+            return false;
+        }
+        self.console.error(why);
+        self.bottom = Bottom::Console;
+        true
+    }
+
     fn apply_prefab(&mut self, root: Entity) {
+        if self.refuse_in_play(PLAYING_APPLY) {
+            return;
+        }
         let Some(guid) = self
             .scene
             .get::<umbara_scene::components::PrefabLink>(root)
@@ -1571,6 +1707,9 @@ impl App {
 
     /// One override of `e` into its prefab, which every instance then follows.
     fn apply_override(&mut self, e: Entity, field: &str) {
+        if self.refuse_in_play(PLAYING_APPLY) {
+            return;
+        }
         let Some(guid) = self
             .scene
             .get::<umbara_scene::components::PrefabLink>(e)
@@ -1612,6 +1751,9 @@ impl App {
                 .get(g)
                 .map(|x| Prefab::new(g.to_owned(), x.data.clone()))
         });
+        // The file as it was, for undo (which writes it back).
+        self.history
+            .touch_file(&path, std::fs::read_to_string(&path).ok());
         match umbara_scene::data_to_ron(&data)
             .and_then(|t| std::fs::write(&path, t).map_err(|e| e.to_string()))
         {
@@ -1740,6 +1882,20 @@ impl App {
             .iter()
             .map(|&e| self.scene.id(e))
             .collect();
+        // What the Inspector is locked on and the References window lists, by id: the new
+        // scene's entities are made anew, and an old handle could name another of them.
+        let locked = self.inspector_lock.as_ref().map(|l| {
+            let mut l = l.clone();
+            l.retain_alive(&self.scene);
+            l.ids(&self.scene)
+        });
+        let referenced: Option<Vec<EntityId>> = self.references.as_ref().map(|r| {
+            r.entities
+                .iter()
+                .filter(|&&e| self.scene.contains(e))
+                .map(|&e| self.scene.id(e))
+                .collect()
+        });
         self.scene = scene;
         self.hierarchy.expanded = expanded
             .into_iter()
@@ -1747,6 +1903,37 @@ impl App {
             .collect();
         self.hierarchy.renaming = None;
         self.selection = Selection::from_ids(&self.scene, selected);
+        self.inspector_lock = locked.map(|ids| Selection::from_ids(&self.scene, &ids));
+        if let (Some(r), Some(ids)) = (&mut self.references, referenced) {
+            r.entities = ids.iter().filter_map(|&id| self.scene.entity(id)).collect();
+        }
+    }
+
+    /// Another scene is opened (or a new one): what pointed at the last one's entities goes.
+    fn forget_scene_state(&mut self) {
+        self.inspector_lock = None;
+        self.references = None;
+    }
+
+    /// What belongs to the open project, forgotten when another one opens (or it closes):
+    /// what the Inspector shows or is locked on, the files the editors have open, the
+    /// Animation window's preview, prefab mode.
+    fn forget_project_state(&mut self) {
+        self.end_animation_preview();
+        self.timeline = crate::timeline::Timeline::default();
+        self.forget_scene_state();
+        self.inspected_asset = None;
+        self.input_editor = crate::input_editor::InputEditor::default();
+        self.graph_editor = crate::shader_graph::GraphEditor::default();
+        self.animator_graph.clear();
+        self.animator_followed = None;
+        self.prefab_return = None;
+        self.prefabs.clear();
+        self.preview.stop();
+        self.preview = crate::preview::Preview::default();
+        self.thumb_images.clear();
+        self.thumb_never.clear();
+        self.thumb_versions.clear();
     }
 
     /// A scene was opened: nothing to undo, nothing unsaved.
@@ -1766,6 +1953,8 @@ impl App {
     /// them: the prefabs it has instances of (`None`: it couldn't be read).
     fn read_scene(&mut self, path: &Path) -> Option<Vec<String>> {
         self.stop();
+        // The Animation window's preview (and recording) ends with the scene it posed.
+        self.end_animation_preview();
         let loaded = std::fs::read_to_string(path)
             .map_err(|e| e.to_string())
             .and_then(|text| Scene::from_ron(Self::scene_name(path), &text));
@@ -1774,6 +1963,7 @@ impl App {
                 // Shaders' global values outlive the scene.
                 scene.shader_globals = std::mem::take(&mut self.scene.shader_globals);
                 self.replace_scene(scene, &[]);
+                self.forget_scene_state();
                 self.vis = Visibility::default();
                 self.hierarchy = Hierarchy::default();
                 self.scene_path = Some(path.to_owned());
@@ -1808,11 +1998,15 @@ impl App {
 
     fn new_scene(&mut self) {
         self.stop();
+        self.end_animation_preview();
         let scene = Scene::default_3d("Untitled");
         self.replace_scene(scene, &[]);
+        self.forget_scene_state();
         self.vis = Visibility::default();
         self.hierarchy = Hierarchy::default();
         self.scene_path = None;
+        // Not a prefab being edited: nothing to go back to.
+        self.prefab_return = None;
         self.reset_history();
     }
 
@@ -1861,12 +2055,16 @@ impl App {
         let Some(path) = self.scene_path.clone() else {
             return self.save_scene_as();
         };
-        if self.playing.is_none() {
+        // The Animation window's preview poses the scene for a while: the scene as it was
+        // before it is what's saved.
+        let previewed = self.timeline.preview.as_ref().map(|p| p.before.clone());
+        if self.playing.is_none() && previewed.is_none() {
             self.update_all_overrides();
         }
-        let data = match &self.playing {
-            Some(p) => p.before.clone(),
-            None => self.scene.to_data(),
+        let data = match (&self.playing, previewed) {
+            (Some(p), _) => p.before.clone(),
+            (None, Some(before)) => before,
+            (None, None) => self.scene.to_data(),
         };
         match umbara_scene::data_to_ron(&data).and_then(|text| {
             std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))
@@ -2016,8 +2214,9 @@ impl App {
     fn watch(&mut self) {
         let _s = umbara_assets::profile::scope("Editor: Watching Files");
         // The Animation window's preview isn't an edit: the scene goes back afterwards.
+        // What the Inspector shows: the selection, and what it's locked on.
         if self.playing.is_none() && !self.timeline.previewing() {
-            for &e in self.selection.as_slice() {
+            for e in self.inspected_entities() {
                 self.history.touch(&self.scene, e);
             }
         }
@@ -2109,7 +2308,7 @@ impl App {
         if !busy && !self.history.pending() {
             self.history.renote();
         }
-        for &e in self.selection.as_slice() {
+        for e in self.inspected_entities() {
             self.history.touch(&self.scene, e);
         }
     }
@@ -2153,7 +2352,7 @@ impl App {
                 .into_iter()
                 .filter_map(|id| self.scene.entity(id))
                 .collect();
-            for &e in self.selection.as_slice() {
+            for e in self.inspected_entities() {
                 if !touched.contains(&e) {
                     touched.push(e);
                 }
@@ -2235,24 +2434,23 @@ impl App {
             let Some(gpu) = self.gpu.as_mut() else {
                 continue;
             };
+            // One that can't be made (nothing to show, an import that failed): not tried
+            // again until its file or what's imported changes.
+            let generation = self.cache.generation();
+            if self.thumb_never.get(&path) == Some(&(stamp, generation)) {
+                continue;
+            }
             let key = format!("thumb:{}", path.display());
-            // What it shows: the file (and a material's textures and shader as they load).
-            let version = {
-                use std::hash::{Hash, Hasher};
-                let mut h = std::collections::hash_map::DefaultHasher::new();
-                stamp.hash(&mut h);
-                if kind == AssetKind::Material
-                    && let Some(m) = self.cache.material(&self.db, &guid)
-                {
-                    format!("{m:?}").hash(&mut h);
-                    for t in m.textures() {
-                        self.cache.image(&self.db, t).is_some().hash(&mut h);
-                    }
-                    if let Ok(d) = self.cache.shader(&self.db, &m.shader) {
-                        d.code.hash(&mut h);
-                    }
+            // What it shows: the file (and a material's textures and shader as they load),
+            // worked out again only when the file or what's imported changed.
+            let version = match self.thumb_versions.get(&path) {
+                Some(&(s, g, v)) if s == stamp && g == generation => v,
+                _ => {
+                    let v = thumb_version(&mut self.cache, &self.db, &guid, kind, stamp);
+                    let g = self.cache.generation();
+                    self.thumb_versions.insert(path.clone(), (stamp, g, v));
+                    v
                 }
-                h.finish()
             };
             let disc = kind == AssetKind::Material;
             // A post-processing material draws no surface: its icon.
@@ -2279,14 +2477,24 @@ impl App {
                 cache: &mut self.cache,
                 graphics: &graphics,
             };
-            let scene = if disc {
-                Some(crate::preview::material_scene(&guid))
+            let made = if disc {
+                crate::preview::Made::Done(crate::preview::material_scene(&guid))
             } else {
                 crate::preview::asset_scene(&path, &mut assets)
             };
-            let Some(scene) = scene else {
-                pending = true;
-                continue;
+            let scene = match made {
+                crate::preview::Made::Done(scene) => scene,
+                crate::preview::Made::Waiting => {
+                    pending = true;
+                    continue;
+                }
+                crate::preview::Made::Never(_) => {
+                    // Its kind's icon shows instead.
+                    self.browser.thumbs.remove(&path);
+                    self.thumb_never
+                        .insert(path, (stamp, self.cache.generation()));
+                    continue;
+                }
             };
             rendered += 1;
             // Models and prefabs: cut out, no background; materials: their sphere as lit.
@@ -2319,9 +2527,10 @@ impl App {
             .filter_map(|p| self.db.guid(p).map(str::to_owned))
             .collect();
         self.cache.invalidate(&guids);
-        // Terrains' data is read again from their files.
+        // Terrains' data is read again from their files, prefabs too.
         for g in &guids {
             umbara_scene::terrain::forget(g);
+            self.prefabs.remove(g);
         }
         // Editors with the file open read it again, or they'd write their copy back.
         if self
@@ -2625,7 +2834,10 @@ impl App {
         let Some(p) = &mut self.playing else {
             return;
         };
-        ctx.request_repaint();
+        // Paused, the game waits: frames come with input (or a step) only.
+        if !p.paused || p.step {
+            ctx.request_repaint();
+        }
         p.audio.set_paused(p.paused && !p.step);
         // Paused, the gamepads are still (scripts shake them again as it goes on).
         if p.paused
@@ -3132,15 +3344,22 @@ impl App {
         self.selection.set_all(copies);
     }
 
-    fn copy_selected(&mut self) {
+    /// Copies the selection (and what's under it): kept here for Paste, and put on the
+    /// system's clipboard as text, so another scene, project or editor window can paste it.
+    fn copy_selected(&mut self, ctx: &egui::Context) {
         let tops = self.tops();
-        if !tops.is_empty() {
-            self.clipboard = Some(self.scene.copy(&tops));
+        if tops.is_empty() {
+            return;
         }
+        let data = self.scene.copy(&tops);
+        if let Some(text) = entities_text(&data) {
+            ctx.copy_text(text);
+        }
+        self.clipboard = Some(data);
     }
 
-    fn cut_selected(&mut self) {
-        self.copy_selected();
+    fn cut_selected(&mut self, ctx: &egui::Context) {
+        self.copy_selected(ctx);
         self.delete_selected();
     }
 
@@ -3251,10 +3470,69 @@ impl App {
         match self.browser.delete(path) {
             project_browser::Action::Info(s) => {
                 self.console.info(s);
+                self.forget_deleted(path);
                 self.refresh_assets();
             }
             project_browser::Action::Error(e) => self.console.error(e),
             _ => {}
+        }
+    }
+
+    /// A file or folder renamed or moved in the Project panel (`from` is now `to`): what the
+    /// editor has open there follows it (the scene, the one prefab mode goes back to, the
+    /// asset the Inspector shows).
+    fn follow_move(&mut self, from: &Path, to: &Path) {
+        let moved = |p: &Path| -> Option<PathBuf> {
+            let rest = p.strip_prefix(from).ok()?;
+            Some(if rest.as_os_str().is_empty() {
+                to.to_owned()
+            } else {
+                to.join(rest)
+            })
+        };
+        if let Some(p) = self.scene_path.as_deref().and_then(moved) {
+            // A scene is named after its file.
+            self.scene.name = Self::scene_name(&p);
+            if AssetKind::of(&p) == AssetKind::Scene
+                && let Some(project) = &self.project
+            {
+                project.set_last_scene(&p);
+            }
+            self.scene_path = Some(p);
+        }
+        if let Some(p) = self.prefab_return.as_deref().and_then(moved) {
+            self.prefab_return = Some(p);
+        }
+        if let Some(p) = self.inspected_asset.as_deref().and_then(moved) {
+            self.inspected_asset = Some(p);
+        }
+    }
+
+    /// A file or folder moved to the trash: the open scene, if it was there, is left without
+    /// a file (unsaved: Save asks where); nothing goes back to a scene that went.
+    fn forget_deleted(&mut self, path: &Path) {
+        if self
+            .scene_path
+            .as_deref()
+            .is_some_and(|p| p.starts_with(path))
+        {
+            self.scene_path = None;
+            // No history version is this one: the scene shows as unsaved.
+            self.saved_version = u64::MAX;
+        }
+        if self
+            .prefab_return
+            .as_deref()
+            .is_some_and(|p| p.starts_with(path))
+        {
+            self.prefab_return = None;
+        }
+        if self
+            .inspected_asset
+            .as_deref()
+            .is_some_and(|p| p.starts_with(path))
+        {
+            self.inspected_asset = None;
         }
     }
 
@@ -3919,6 +4197,19 @@ impl App {
         let keymap = self.prefs.keymap();
         let fired = ctx.input(|i| keymap.fired(i));
         let elsewhere = self.keys_elsewhere(ctx);
+        let project_keys = self.focus == Area::Bottom && self.bottom == Bottom::Project;
+        // Entities copied as text (by this editor or another) are what Ctrl+V pastes.
+        if !typing {
+            let pasted = ctx.input(|i| {
+                i.events.iter().find_map(|e| match e {
+                    egui::Event::Paste(text) => entities_of_text(text),
+                    _ => None,
+                })
+            });
+            if let Some(data) = pasted {
+                self.clipboard = Some(data);
+            }
+        }
         for c in fired {
             // The play controls work even while the game has the keyboard or a field is
             // being typed in; the rest wait.
@@ -3929,6 +4220,15 @@ impl App {
             // A window or panel with its own selection (the Animation timeline's keys, a
             // shader graph's nodes) keeps Delete, Copy and the like to itself.
             if elsewhere && scene_selection_command(c) {
+                continue;
+            }
+            // The Project panel's keys are its files' (it selects them all with Ctrl+A): the
+            // scene's selection isn't copied, cut, hidden or framed from there. Pasting
+            // entities still works (the panel pastes nothing of its own).
+            if project_keys
+                && scene_selection_command(c)
+                && !matches!(c, Command::Paste | Command::PasteAsChild)
+            {
                 continue;
             }
             self.run_command(ctx, c);
@@ -4012,8 +4312,8 @@ impl App {
             Command::Duplicate if project_keys => {}
             Command::Duplicate => self.duplicate_selected(),
             Command::SelectAll => self.selection.set_all(self.scene.walk()),
-            Command::Copy => self.copy_selected(),
-            Command::Cut => self.cut_selected(),
+            Command::Copy => self.copy_selected(ctx),
+            Command::Cut => self.cut_selected(ctx),
             Command::Paste => self.paste(false),
             Command::PasteAsChild => self.paste(true),
             Command::MoveToView => self.move_to_view(),
@@ -4195,10 +4495,10 @@ impl App {
                             .clicked()
                     };
                     if item(ui, some, "Cut", &km.text(Command::Cut)) {
-                        self.cut_selected();
+                        self.cut_selected(ui.ctx());
                     }
                     if item(ui, some, "Copy", &km.text(Command::Copy)) {
-                        self.copy_selected();
+                        self.copy_selected(ui.ctx());
                     }
                     let can_paste = editing && self.clipboard.is_some();
                     if item(ui, can_paste, "Paste", &km.text(Command::Paste)) {
@@ -4470,6 +4770,14 @@ impl App {
                 self.step();
             }
         });
+        // A newer release, at the right end.
+        let right = egui::Rect::from_min_max(egui::pos2(center.max.x, full.min.y), full.max);
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(right.shrink2(vec2(10.0, 0.0)))
+                .layout(Layout::right_to_left(Align::Center)),
+        );
+        self.update_pill(&mut child);
     }
 
     fn status_bar(&mut self, ui: &mut Ui) {
@@ -4580,7 +4888,6 @@ impl App {
                 RightTab::Lighting => self.lighting_tab = false,
                 RightTab::Occlusion => {
                     self.occlusion_tab = false;
-                    self.occlusion.visualize = false;
                 }
                 RightTab::Inspector => {}
             }
@@ -4627,6 +4934,7 @@ impl App {
             prefix: String::new(),
             events: Default::default(),
             view_camera: Some(crate::lod_bar::ViewCamera::of(&self.scene_view.camera)),
+            euler_edits: Vec::new(),
         };
         if !shown.is_empty() {
             self.inspected_asset = None;
@@ -4785,8 +5093,8 @@ impl App {
             Some(hierarchy::Action::Create { what, parent }) => self.create(what, parent),
             Some(hierarchy::Action::Delete) if editing => self.delete_selected(),
             Some(hierarchy::Action::Duplicate) if editing => self.duplicate_selected(),
-            Some(hierarchy::Action::Copy) => self.copy_selected(),
-            Some(hierarchy::Action::Cut) if editing => self.cut_selected(),
+            Some(hierarchy::Action::Copy) => self.copy_selected(ui.ctx()),
+            Some(hierarchy::Action::Cut) if editing => self.cut_selected(ui.ctx()),
             Some(hierarchy::Action::Paste { as_child }) if editing => self.paste(as_child),
             Some(hierarchy::Action::CreatePrefab(e)) if editing => {
                 let dir = self.browser_dir();
@@ -5371,6 +5679,7 @@ impl App {
                     prefix: String::new(),
                     events: Default::default(),
                     view_camera: None,
+                    euler_edits: Vec::new(),
                 };
                 let action = self
                     .timeline
@@ -5447,6 +5756,10 @@ impl App {
                         self.create_prefabs(&dir, &ids);
                     }
                     Some(project_browser::Action::Changed) => self.refresh_assets(),
+                    Some(project_browser::Action::Moved { from, to }) => {
+                        self.refresh_assets();
+                        self.follow_move(&from, &to);
+                    }
                     Some(project_browser::Action::CreateVariant(path)) => {
                         self.create_variant(&path);
                     }
@@ -5466,6 +5779,11 @@ impl App {
                         self.export_package(&paths);
                     }
                     Some(project_browser::Action::ImportPackage) => self.import_package(),
+                    Some(project_browser::Action::OpenPackage(file)) => {
+                        if let Some(root) = self.project.as_ref().map(|p| p.root.clone()) {
+                            self.open_package(&file, &root);
+                        }
+                    }
                     None => {}
                 }
             }
@@ -5475,7 +5793,20 @@ impl App {
     /// The start page, until a project is open.
     fn home(&mut self, ui: &mut Ui) {
         let recent = self.recent.clone();
-        match home::ui(ui, &recent, &self.gpu_name, self.home_error.as_deref()) {
+        let notice = self.pending_package.as_ref().map(|p| {
+            format!(
+                "Open or create a project to import {} into",
+                p.file_name()
+                    .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
+            )
+        });
+        match home::ui(
+            ui,
+            &recent,
+            &self.gpu_name,
+            self.home_error.as_deref(),
+            notice.as_deref(),
+        ) {
             Some(home::Action::Open(path)) => self.start_opening_project(&path),
             Some(home::Action::Forget(i)) => {
                 if i < self.recent.len() {
@@ -5724,6 +6055,7 @@ impl App {
             prefix: String::new(),
             events: Default::default(),
             view_camera: None,
+            euler_edits: Vec::new(),
         };
         let (saved, error) = self.animator_graph.ui(ui, &mut ictx, live.as_ref());
         let edits = std::mem::take(&mut ictx.file_edits);
@@ -5836,6 +6168,7 @@ impl App {
             prefix: String::new(),
             events: Default::default(),
             view_camera: None,
+            euler_edits: Vec::new(),
         };
         let Some(project) = &mut self.project else {
             return;
@@ -6025,10 +6358,19 @@ impl App {
             .as_ref()
             .map(|p| p.settings.graphics.clone())
             .unwrap_or_default();
-        self.cache
-            .text(&self.db, &guid)
-            .and_then(|t| umbara_scene::settings::GraphicsSettings::from_ron(&t).ok())
-            .unwrap_or_default()
+        let text = self.cache.text(&self.db, &guid);
+        // Read again only when the asset's text did (the cache's copy is a new one then).
+        if let (Some(t), Some((seen, g))) = (&text, &self.graphics_read)
+            && Arc::ptr_eq(t, seen)
+        {
+            return g.clone();
+        }
+        let read = text
+            .as_ref()
+            .and_then(|t| umbara_scene::settings::GraphicsSettings::from_ron(t).ok())
+            .unwrap_or_default();
+        self.graphics_read = text.map(|t| (t, read.clone()));
+        read
     }
 
     /// The project's physics settings, from its settings asset (the defaults without one).
@@ -6038,10 +6380,18 @@ impl App {
             .as_ref()
             .map(|p| p.settings.physics.clone())
             .unwrap_or_default();
-        self.cache
-            .text(&self.db, &guid)
-            .and_then(|t| umbara_scene::settings::PhysicsSettings::from_ron(&t).ok())
-            .unwrap_or_default()
+        let text = self.cache.text(&self.db, &guid);
+        if let (Some(t), Some((seen, p))) = (&text, &self.physics_read)
+            && Arc::ptr_eq(t, seen)
+        {
+            return p.clone();
+        }
+        let read = text
+            .as_ref()
+            .and_then(|t| umbara_scene::settings::PhysicsSettings::from_ron(t).ok())
+            .unwrap_or_default();
+        self.physics_read = text.map(|t| (t, read.clone()));
+        read
     }
 
     /// A built-in shader (`key`) copied beside `material` as a project shader, which the
@@ -6078,12 +6428,40 @@ impl App {
     }
 
     /// The Scene view culled as a camera there would be, while the Occlusion Culling tab is
-    /// open and says so.
+    /// open and says so; with a camera selected, as that camera: only what it draws (its
+    /// occlusion cell and its frustum, at 16:9).
     fn occlusion_preview(&mut self) {
         let on = self.occlusion_tab && self.occlusion.visualize;
+        let camera = if on {
+            self.selected_camera_view()
+        } else {
+            None
+        };
         if let Some(g) = self.gpu.as_mut() {
             g.set_occlusion_preview(on);
+            g.set_occlusion_camera(camera);
         }
+    }
+
+    /// Whether the Scene view is culled as a camera would be (the Occlusion Culling tab open,
+    /// Visualize on), and the camera it culls as, if one is selected.
+    pub fn occlusion_preview_state(&self) -> (bool, Option<String>) {
+        let on = self.occlusion_tab && self.occlusion.visualize;
+        let camera = self
+            .selected_camera_view()
+            .and(self.selection.primary())
+            .map(|e| self.scene.name(e));
+        (on, camera)
+    }
+
+    /// The selected camera's place and view-projection, if a camera is selected.
+    fn selected_camera_view(&self) -> Option<(Vec3, glam::Mat4)> {
+        let e = self.selection.primary()?;
+        let cam = self.scene.get::<umbara_scene::components::Camera>(e)?;
+        let world = self.scene.global_matrix(e);
+        let cv =
+            umbara_scene::camera::CameraView::new(&cam, world, [16.0, 9.0], [0.0, 0.0, 1.0, 1.0])?;
+        Some((world.w_axis.truncate(), cv.proj * cv.view))
     }
 
     /// Window > Occlusion Culling's tab: its settings (undoable), and baking with the
@@ -6106,10 +6484,17 @@ impl App {
             )
         });
         let culled = self.gpu.as_ref().map(Gpu::scene_occlusion_culled);
-        match self
-            .occlusion
-            .ui(ui, &mut self.scene, baked.as_deref(), culled)
-        {
+        let camera = self
+            .selected_camera_view()
+            .and(self.selection.primary())
+            .map(|e| self.scene.name(e));
+        match self.occlusion.ui(
+            ui,
+            &mut self.scene,
+            baked.as_deref(),
+            culled,
+            camera.as_deref(),
+        ) {
             Some(Action::Bake) => {
                 let result = self.bake_occlusion();
                 if let Err(e) = &result {
@@ -6129,6 +6514,9 @@ impl App {
     /// The scene's occlusion culling baked into "<scene> Occlusion.uocc" beside it, and the
     /// scene pointed at it: what it says, done.
     fn bake_occlusion(&mut self) -> Result<String, String> {
+        if self.playing.is_some() {
+            return Err(PLAYING_BAKE.to_owned());
+        }
         if self.cache.import_progress().is_some() {
             return Err("Assets are still importing: bake once they're done".to_owned());
         }
@@ -6432,10 +6820,10 @@ impl App {
     /// Export Package, on files and folders of the project (none: the window, to pick them
     /// from the Project panel).
     fn export_package(&mut self, paths: &[PathBuf]) {
-        if self.project.is_none() {
+        let Some(settings) = self.project.as_ref().map(|p| p.package_settings()) else {
             return;
-        }
-        self.pkg_export.start(&self.db, paths);
+        };
+        self.pkg_export.start(&self.db, paths, settings);
     }
 
     /// Import Package: a `.umbarapkg` picked, shown before it's imported.
@@ -6453,9 +6841,41 @@ impl App {
         self.open_package(&file, &root);
     }
 
+    /// The package the editor was opened with, shown for importing once a project is open
+    /// (until then the home screen says it's waiting).
+    fn open_pending_package(&mut self) {
+        if self.loading.is_some() {
+            return;
+        }
+        let Some(root) = self.project.as_ref().map(|p| p.root.clone()) else {
+            return;
+        };
+        if let Some(file) = self.pending_package.take() {
+            self.open_package(&file, &root);
+        }
+    }
+
+    /// The package waiting for a project to be imported into, if any.
+    pub fn pending_package(&self) -> Option<&Path> {
+        self.pending_package.as_deref()
+    }
+
+    /// Opens `file` (a `.umbarapkg`) as the editor opened with it does: shown for importing
+    /// now if a project is open, or once one is.
+    pub fn open_package_file(&mut self, file: &Path) {
+        self.pending_package = Some(file.to_owned());
+        self.open_pending_package();
+    }
+
+    /// Whether an Import Package window is showing.
+    pub fn importing_package(&self) -> bool {
+        self.pkg_import.is_some()
+    }
+
     /// Shows `file`'s Import Package window.
     pub fn open_package(&mut self, file: &Path, root: &Path) {
-        match crate::packages::ImportWindow::new(file, &self.db, root) {
+        let untouched = self.project.as_ref().is_some_and(|p| p.is_untouched());
+        match crate::packages::ImportWindow::new(file, &self.db, root, untouched) {
             Ok(w) => self.pkg_import = Some(w),
             Err(e) => self.console.error(format!("Import Package: {e}")),
         }
@@ -6478,8 +6898,42 @@ impl App {
     fn package_action(&mut self, action: Option<crate::packages::PkgAction>) {
         use crate::packages::PkgAction;
         match action {
-            Some(PkgAction::Imported(name)) => {
+            Some(PkgAction::Imported {
+                name,
+                settings,
+                written,
+            }) => {
                 self.refresh_assets();
+                // What `umbara.toml` names may have been replaced (and refer to the package's
+                // assets now).
+                if let Some(project) = &mut self.project
+                    && let Ok(on_disk) = crate::project::Project::open(&project.root)
+                {
+                    project.build = on_disk.build;
+                    project.input_system = on_disk.input_system;
+                    project.tags_and_layers = on_disk.tags_and_layers;
+                    project.settings = on_disk.settings;
+                }
+                if let Some(settings) = settings
+                    && let Some(project) = &mut self.project
+                {
+                    let db = &self.db;
+                    match project.apply_package_settings(&settings, &|g| db.get(g).is_some()) {
+                        Ok(notes) => {
+                            for n in notes {
+                                self.console.warn(format!("Project settings: {n}"));
+                            }
+                        }
+                        Err(e) => self.console.error(e),
+                    }
+                }
+                // The open scene, written over: shown as the package has it.
+                let assets = self.db.root().to_owned();
+                if let Some(open) = self.scene_path.clone()
+                    && written.iter().any(|w| assets.join(w) == open)
+                {
+                    self.load_scene(&open);
+                }
                 self.console.info(format!("Imported package {name}"));
                 self.open_packages_tab();
                 self.pkg_manager.selected = Some(name);
@@ -6547,6 +7001,7 @@ impl App {
             prefix: String::new(),
             events: Default::default(),
             view_camera: None,
+            euler_edits: Vec::new(),
         };
         let mut bake = false;
         let mut bake_light = false;
@@ -6816,6 +7271,9 @@ impl App {
     /// file (in "<scene> Probes/"), and points the probe at it.
     fn bake_probes(&mut self) {
         use umbara_scene::components::{ProbeRef, ReflectionProbe};
+        if self.refuse_in_play(PLAYING_BAKE) {
+            return;
+        }
         if self.cache.import_progress().is_some() {
             self.console
                 .warn("Assets are still importing: bake the reflection probes once they're done");
@@ -6910,6 +7368,9 @@ impl App {
     pub fn bake_lightmaps(&mut self) -> Result<String, String> {
         use umbara_assets::lightmap::{self, LightmapData};
         use umbara_scene::components::{LightmapRef, MeshRenderer};
+        if self.playing.is_some() {
+            return Err(PLAYING_BAKE.to_owned());
+        }
         if self.cache.import_progress().is_some() {
             return Err("Assets are still importing: bake once they're done".to_owned());
         }
@@ -7015,7 +7476,10 @@ impl App {
             settings.samples.clamp(1, 65_536),
             settings.bounces.min(16),
         ) else {
-            return Err("The lightmap couldn't be read back".to_owned());
+            return Err(format!(
+                "The GPU couldn't bake a {}x{} lightmap: try a smaller resolution",
+                size[0], size[1]
+            ));
         };
         umbara_render::lightmap::dilate(&mut pixels, size, 4);
         let data = LightmapData {
@@ -7064,6 +7528,9 @@ impl App {
     /// and keeps it as the light a surface facing each way gets.
     fn bake_light_probes(&mut self) {
         use umbara_scene::components::LightProbeGroup;
+        if self.refuse_in_play(PLAYING_BAKE) {
+            return;
+        }
         if self.cache.import_progress().is_some() {
             self.console
                 .warn("Assets are still importing: bake the light probes once they're done");
@@ -7550,6 +8017,8 @@ impl eframe::App for App {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
         self.advance_loading(&ctx);
+        self.open_pending_package();
+        self.poll_update();
         // eframe shows the window after the first frame; maximize it on the next one.
         if MAXIMIZE_WHEN_SHOWN.load(Ordering::Relaxed) {
             if ctx.cumulative_frame_nr() >= 1 {
@@ -7596,14 +8065,11 @@ impl eframe::App for App {
             let dt = ctx.input(|i| i.stable_dt).min(0.1);
             let gravity = self.physics_settings().gravity;
             umbara_scene::particles::step_all(&mut self.scene, dt, gravity);
-            if self
-                .scene
-                .world()
-                .query::<&umbara_scene::particles::Particles>()
-                .iter()
-                .next()
-                .is_some()
-            {
+            // Frames keep coming while a system shows something moving (in the Scene or
+            // Game view, whichever is in front), not for those stopped or switched off.
+            let shown = matches!(self.center, Center::Scene | Center::Game)
+                && self.maximized.is_none_or(|a| a == Area::Center);
+            if shown && particles_moving(&self.scene) {
                 ctx.request_repaint();
             }
         }
@@ -7773,6 +8239,7 @@ impl eframe::App for App {
             game_aspect: self.game_aspect,
             game_stats: self.game_stats.is_some(),
             prefs: self.prefs.clone(),
+            update: self.update.clone(),
         };
         eframe::set_value(storage, eframe::APP_KEY, &saved);
     }
@@ -7862,6 +8329,65 @@ struct BuildJob {
     name: String,
     platform: umbara_runtime::export::Platform,
     started: Instant,
+}
+
+/// What the system's clipboard holds of copied entities: RON (a scene file's), after a line
+/// saying what it is.
+const ENTITIES_TEXT: &str = "// Umbara entities\n";
+
+fn entities_text(data: &SceneData) -> Option<String> {
+    umbara_scene::data_to_ron(data)
+        .ok()
+        .map(|ron| format!("{ENTITIES_TEXT}{ron}"))
+}
+
+/// Entities copied as [`entities_text`]; `None` for any other text.
+fn entities_of_text(text: &str) -> Option<SceneData> {
+    let ron = text.replace("\r\n", "\n");
+    let ron = ron.strip_prefix(ENTITIES_TEXT)?;
+    ron::from_str::<SceneData>(ron)
+        .ok()
+        .filter(|d| !d.entities.is_empty())
+}
+
+/// What a thumbnail of the asset `guid` shows, as a number: its file's `stamp`, and a
+/// material's values, its textures as they load and its shader's code.
+fn thumb_version(
+    cache: &mut AssetCache,
+    db: &AssetDb,
+    guid: &str,
+    kind: AssetKind,
+    stamp: u64,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    stamp.hash(&mut h);
+    if kind == AssetKind::Material
+        && let Some(m) = cache.material(db, guid)
+    {
+        format!("{m:?}").hash(&mut h);
+        for t in m.textures() {
+            cache.image(db, t).is_some().hash(&mut h);
+        }
+        if let Ok(d) = cache.shader(db, &m.shader) {
+            d.code.hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
+/// Whether a particle system of the scene shows something moving: enabled, on an active
+/// entity, not paused, and emitting or with particles alive.
+fn particles_moving(scene: &Scene) -> bool {
+    use umbara_scene::particles::{ParticleSystem, Particles};
+    scene.active_with::<ParticleSystem>().into_iter().any(|e| {
+        scene
+            .get_ref::<ParticleSystem>(e)
+            .is_some_and(|s| s.enabled)
+            && scene
+                .get_ref::<Particles>(e)
+                .is_some_and(|p| !p.paused && (p.playing || p.alive() > 0))
+    })
 }
 
 /// Commands that act on the scene's selection: held back while the keyboard is another
@@ -8055,9 +8581,22 @@ pub(crate) fn physics_settings_ui(
 }
 
 #[cfg(test)]
+mod regressions;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use umbara_scene::components::{Light, LightKind, ProbeMode, ReflectionProbe, ShadowType};
+
+    /// Every key the editor gives scripts is one they're told exists (`Input.key` warns
+    /// about the others).
+    #[test]
+    fn keys_scripts_read_are_known_names() {
+        for k in egui::Key::ALL {
+            let name = key_name(*k);
+            assert!(umbara_script::input::is_key_name(&name), "{name}");
+        }
+    }
 
     /// The Lighting tab counts the enabled lights by kind, those casting shadows, and the
     /// probes by how they're made.

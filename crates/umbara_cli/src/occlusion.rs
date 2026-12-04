@@ -36,7 +36,7 @@ fn run(s: &mut session::Session, args: &Args) -> Result<(), String> {
     let mut scene = s.load_scene(&path)?;
     let rel = s.rel(&path);
     let save = |scene: &umbara_scene::Scene| -> Result<(), String> {
-        std::fs::write(&path, scene.to_ron()?).map_err(|e| format!("{rel}: {e}"))
+        umbara_assets::write_atomic(&path, scene.to_ron()?).map_err(|e| format!("{rel}: {e}"))
     };
     if args.flag("clear") {
         scene.settings.occlusion.data = OcclusionRef::default();
@@ -95,7 +95,7 @@ fn run(s: &mut session::Session, args: &Args) -> Result<(), String> {
         .map_or_else(|| "Scene".to_owned(), |s| s.to_string_lossy().into_owned());
     let file = path.with_file_name(format!("{stem} Occlusion.uocc"));
     let bytes = data.to_bytes();
-    std::fs::write(&file, &bytes).map_err(|e| format!("{}: {e}", s.rel(&file)))?;
+    umbara_assets::write_atomic(&file, &bytes).map_err(|e| format!("{}: {e}", s.rel(&file)))?;
     s.db.refresh();
     let guid =
         s.db.guid(&file)

@@ -17,6 +17,10 @@ struct Store {
     meshes: HashMap<String, Arc<MeshData>>,
     images: HashMap<String, (Arc<ImageData>, TextureImport)>,
     materials: HashMap<String, Arc<crate::MaterialData>>,
+    /// Each name's [`revision`] when it was last set or removed.
+    revisions: HashMap<String, u64>,
+    /// How many hold each name ([`hold`]).
+    holders: HashMap<String, u32>,
 }
 
 fn store() -> MutexGuard<'static, Store> {
@@ -46,14 +50,28 @@ pub fn revision() -> u64 {
     REVISION.load(Ordering::Relaxed)
 }
 
-fn changed() {
-    REVISION.fetch_add(1, Ordering::Relaxed);
+fn changed(s: &mut Store, name: &str) {
+    let r = REVISION.fetch_add(1, Ordering::Relaxed) + 1;
+    s.revisions.insert(name.to_owned(), r);
+}
+
+/// What `names` were made from, as one number: the same until one of them is set again or
+/// removed (unlike [`revision`], which any generated asset moves).
+pub fn stamp<'a>(names: impl IntoIterator<Item = &'a str>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let s = store();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for n in names {
+        (n, s.revisions.get(n).copied().unwrap_or(0)).hash(&mut h);
+    }
+    h.finish()
 }
 
 pub fn set_mesh(name: &str, mesh: MeshData) -> Arc<MeshData> {
     let m = Arc::new(mesh);
-    store().meshes.insert(name.to_owned(), m.clone());
-    changed();
+    let mut s = store();
+    s.meshes.insert(name.to_owned(), m.clone());
+    changed(&mut s, name);
     m
 }
 
@@ -62,10 +80,9 @@ pub fn mesh(name: &str) -> Option<Arc<MeshData>> {
 }
 
 pub fn set_material(name: &str, material: crate::MaterialData) {
-    store()
-        .materials
-        .insert(name.to_owned(), Arc::new(material));
-    changed();
+    let mut s = store();
+    s.materials.insert(name.to_owned(), Arc::new(material));
+    changed(&mut s, name);
 }
 
 pub fn material(name: &str) -> Option<Arc<crate::MaterialData>> {
@@ -73,25 +90,48 @@ pub fn material(name: &str) -> Option<Arc<crate::MaterialData>> {
 }
 
 pub fn set_image(name: &str, image: ImageData, import: TextureImport) {
-    store()
-        .images
-        .insert(name.to_owned(), (Arc::new(image), import));
-    changed();
+    let mut s = store();
+    s.images.insert(name.to_owned(), (Arc::new(image), import));
+    changed(&mut s, name);
 }
 
 pub fn image(name: &str) -> Option<(Arc<ImageData>, TextureImport)> {
     store().images.get(name).cloned()
 }
 
-/// Forgets `name` (drawn as missing from then on).
+/// Notes one more holder of `name` (what made it, for a view of its own: two views of a
+/// scene make its terrains' meshes by the same names). [`release`] lets go of it.
+pub fn hold(name: &str) {
+    *store().holders.entry(name.to_owned()).or_default() += 1;
+}
+
+/// One holder of `name` lets go of it: forgotten when none holds it (or none ever did).
+pub fn release(name: &str) {
+    let mut s = store();
+    match s.holders.get_mut(name) {
+        Some(n) if *n > 1 => *n -= 1,
+        _ => {
+            s.holders.remove(name);
+            forget(&mut s, name);
+        }
+    }
+}
+
+/// Forgets `name` (drawn as missing from then on), whoever holds it.
 pub fn remove(name: &str) {
     let mut s = store();
+    s.holders.remove(name);
+    forget(&mut s, name);
+}
+
+fn forget(s: &mut Store, name: &str) {
     let had = s.meshes.remove(name).is_some()
         | s.images.remove(name).is_some()
         | s.materials.remove(name).is_some();
-    drop(s);
     if had {
-        changed();
+        // Unset again: what was made with it is out of date, as with any other change.
+        REVISION.fetch_add(1, Ordering::Relaxed);
+        s.revisions.remove(name);
     }
 }
 
@@ -117,7 +157,25 @@ mod tests {
         assert!(revision() > before);
         assert_eq!(mesh(&a).map(|m| m.indices.len()), Some(3));
         assert!(mesh(&b).is_none());
+        let stamp_a = stamp([a.as_str()]);
+        assert_eq!(stamp([a.as_str()]), stamp_a, "the same while untouched");
+        set_mesh(&b, tri.clone());
+        assert_eq!(
+            stamp([a.as_str()]),
+            stamp_a,
+            "another one changing doesn't move it"
+        );
+        remove(&b);
         remove(&a);
+        assert_ne!(stamp([a.as_str()]), stamp_a, "removing it does");
+        // Held twice (two views made it): kept until both let go.
+        set_mesh(&a, tri.clone());
+        hold(&a);
+        hold(&a);
+        release(&a);
+        assert!(mesh(&a).is_some(), "one still holds it");
+        release(&a);
+        assert!(mesh(&a).is_none(), "gone with the last");
         assert!(mesh(&a).is_none());
         let t = new_name("texture");
         let img = ImageData {

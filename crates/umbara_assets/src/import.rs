@@ -36,6 +36,14 @@ pub fn load_image(path: &Path) -> Result<ImageData, String> {
             .map(from_dynamic)
             .map_err(|e| format!("{}: {e}", path.display()));
     }
+    if ext == "tga" {
+        let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        if crate::tga::is_color_mapped(&bytes) {
+            return crate::tga::decode(&bytes)
+                .map(from_dynamic)
+                .map_err(|e| format!("{}: {e}", path.display()));
+        }
+    }
     let img = image::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(from_dynamic(img))
 }
@@ -330,6 +338,10 @@ pub struct ModelImport {
     /// gives meshes of their real size, to use on their own. Not for skinned or animated
     /// models, which keep their nodes as they are.
     pub bake_scale: bool,
+    /// Its top nodes moved together so they stand at the model's origin (one top node: at
+    /// it), their animation too: a kit's piece saved away from the origin sits on the entity
+    /// it's placed as.
+    pub root_at_origin: bool,
     /// The file's materials (by name) a material of the project (its GUID) replaces: where
     /// the file's lack their textures, or to share one across models.
     pub remap: std::collections::BTreeMap<String, String>,
@@ -346,6 +358,7 @@ impl Default for ModelImport {
             clips: Vec::new(),
             remap: std::collections::BTreeMap::new(),
             bake_scale: false,
+            root_at_origin: false,
         }
     }
 }
@@ -418,6 +431,19 @@ pub enum NormalsImport {
 impl ModelData {
     /// Node `n`'s path from the model's top: names, `/`-separated.
     pub fn node_path(&self, n: usize) -> String {
+        self.path_with(&self.node_parents(), n)
+    }
+
+    /// Every node's path ([`Self::node_path`]), worked out together.
+    pub fn node_paths(&self) -> Vec<String> {
+        let parents = self.node_parents();
+        (0..self.nodes.len())
+            .map(|n| self.path_with(&parents, n))
+            .collect()
+    }
+
+    /// Each node's parent (the last that names it as a child).
+    fn node_parents(&self) -> Vec<Option<usize>> {
         let mut parent = vec![None; self.nodes.len()];
         for (i, node) in self.nodes.iter().enumerate() {
             for &c in &node.children {
@@ -426,6 +452,10 @@ impl ModelData {
                 }
             }
         }
+        parent
+    }
+
+    fn path_with(&self, parent: &[Option<usize>], n: usize) -> String {
         let mut names = Vec::new();
         let mut at = Some(n);
         while let Some(i) = at {
@@ -442,9 +472,51 @@ impl ModelData {
         names.join("/")
     }
 
+    /// Warns of each material that's cut out or see-through (alpha MASK or BLEND) but drawn
+    /// with a base colour picture that has no transparency (a JPEG, say: such files often
+    /// bring their cutout as a picture of its own), so nothing would be cut away. Not of one
+    /// remapped to a material of the project, which may take its cutout from elsewhere.
+    fn tell_opaque_cutouts(&mut self) {
+        let mut opaque: Vec<Option<bool>> = vec![None; self.images.len()];
+        let mut told: Vec<&str> = Vec::new();
+        for m in &self.meshes {
+            let mat = &m.material;
+            if mat.remap.is_some()
+                || mat.surface == SurfaceMode::Opaque
+                || m.color[3] < 1.0
+                || told.contains(&mat.name.as_str())
+            {
+                continue;
+            }
+            let Some(i) = m.texture.filter(|&i| i < self.images.len()) else {
+                continue;
+            };
+            let img = &self.images[i];
+            let is_opaque = *opaque[i].get_or_insert_with(|| {
+                !img.rgba.is_empty() && img.rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 255)
+            });
+            if !is_opaque {
+                continue;
+            }
+            told.push(&mat.name);
+            let (what, so) = if mat.surface == SurfaceMode::Cutout {
+                ("cut out (alpha MASK)", "nothing is cut away")
+            } else {
+                ("see-through (alpha BLEND)", "it shows opaque")
+            };
+            self.warnings.push(format!(
+                "material \"{}\" is {what}, but its base colour picture has no transparency: \
+                 {so}. Its cutout may be a picture of its own: remap the material to one that \
+                 uses it",
+                mat.name
+            ));
+        }
+    }
+
     /// The model with `settings` applied.
     pub fn with_import(mut self, settings: &ModelImport) -> ModelData {
         if *settings == ModelImport::default() {
+            self.tell_opaque_cutouts();
             return self;
         }
         // Turned to look along -Z: its top nodes, and their animation.
@@ -476,8 +548,7 @@ impl ModelData {
                 }
             }
         }
-        for n in 0..self.nodes.len() {
-            let path = self.node_path(n);
+        for (n, path) in self.node_paths().into_iter().enumerate() {
             self.nodes[n].hidden = settings.hidden.contains(&path);
         }
         for m in &mut self.meshes {
@@ -487,6 +558,7 @@ impl ModelData {
                 .filter(|r| !r.is_empty())
                 .cloned();
         }
+        self.tell_opaque_cutouts();
         // Clips cut from the animations (from the file's own, as they were).
         let cut: Vec<ModelAnimation> = settings
             .clips
@@ -502,7 +574,18 @@ impl ModelData {
         } else {
             1.0
         };
+        // At its own size with its own normals, a mesh stays as it was read (made again it
+        // would come out the same, its tangents worked out again for nothing).
+        let remade = scale != 1.0 || settings.normals != NormalsImport::Import;
         for m in &mut self.meshes {
+            if !settings.materials {
+                m.color = [1.0; 4];
+                m.texture = None;
+                m.material = ModelMaterial::default();
+            }
+            if !remade {
+                continue;
+            }
             let d = &*m.data;
             let scaled = |p: &[f32; 3]| p.map(|c| c * scale);
             fn some<T>(v: Vec<T>) -> Option<Vec<T>> {
@@ -587,11 +670,6 @@ impl ModelData {
                 data.with_morphs(morphs, d.morph_weights.clone())
             };
             m.data = Arc::new(data);
-            if !settings.materials {
-                m.color = [1.0; 4];
-                m.texture = None;
-                m.material = ModelMaterial::default();
-            }
         }
         if !settings.materials {
             self.images.clear();
@@ -619,10 +697,53 @@ impl ModelData {
                 }
             }
         }
+        if settings.root_at_origin {
+            self.roots_to_origin();
+        }
         if settings.bake_scale && self.skins.is_empty() && self.animations.is_empty() {
             self.bake_node_scales();
         }
         self
+    }
+
+    /// Where its top nodes stand on average: how far from its origin the model is drawn.
+    pub fn roots_offset(&self) -> Vec3 {
+        let at: Vec<Vec3> = self
+            .roots
+            .iter()
+            .filter_map(|&r| self.nodes.get(r).map(|n| n.position))
+            .collect();
+        if at.is_empty() {
+            return Vec3::ZERO;
+        }
+        at.iter().sum::<Vec3>() / at.len() as f32
+    }
+
+    /// Its top nodes (and their animation) moved by as much as puts them at its origin.
+    fn roots_to_origin(&mut self) {
+        let by = self.roots_offset();
+        if by == Vec3::ZERO {
+            return;
+        }
+        let roots = self.roots.clone();
+        for &r in &roots {
+            if let Some(n) = self.nodes.get_mut(r) {
+                n.position -= by;
+            }
+        }
+        for a in &mut self.animations {
+            for c in a
+                .channels
+                .iter_mut()
+                .filter(|c| roots.contains(&c.node) && c.property == ChannelProperty::Translation)
+            {
+                for v in &mut c.values {
+                    for (x, d) in v.iter_mut().zip(by.to_array()) {
+                        *x -= d;
+                    }
+                }
+            }
+        }
     }
 
     /// Each node's uniform scale (times its parents') into its meshes and its children's
@@ -638,7 +759,13 @@ impl ModelData {
         // The factor each mesh was scaled by (a copy made for another).
         let mut done: HashMap<(usize, u32), usize> = HashMap::new();
         let mut todo: Vec<(usize, f32)> = self.roots.iter().map(|&r| (r, 1.0)).collect();
+        // Each node once: a file whose nodes loop (or share a child) isn't followed round.
+        let mut seen = vec![false; self.nodes.len()];
         while let Some((n, inherited)) = todo.pop() {
+            if seen.get(n).is_none_or(|s| *s) {
+                continue;
+            }
+            seen[n] = true;
             let Some(node) = self.nodes.get_mut(n) else {
                 continue;
             };
@@ -786,15 +913,33 @@ pub fn fit_size(img: ImageData, max: u32) -> ImageData {
     }
 }
 
+/// `img` at `w` × `h` (scaled if it's another size); `None` if it has no pixels to scale.
+fn sized_as(img: &ImageData, w: u32, h: u32) -> Option<std::borrow::Cow<'_, ImageData>> {
+    let n = (w as usize) * (h as usize);
+    if img.width == w && img.height == h && img.rgba.len() == n * 4 {
+        return Some(std::borrow::Cow::Borrowed(img));
+    }
+    let src = image::RgbaImage::from_raw(img.width, img.height, img.rgba.clone())?;
+    let out = image::imageops::resize(&src, w, h, image::imageops::FilterType::Triangle);
+    Some(std::borrow::Cow::Owned(ImageData {
+        width: w,
+        height: h,
+        rgba: out.into_raw(),
+        bc: None,
+        hdr: Vec::new(),
+    }))
+}
+
 /// A mask map (R metallic, G occlusion, A smoothness) from glTF's metallic/roughness texture
-/// (B metallic, G roughness) and occlusion texture (R), either of which may be missing.
+/// (B metallic, G roughness) and occlusion texture (R), either of which may be missing. The
+/// first gives the size; the other is scaled to it.
 fn mask_from_gltf(mr: Option<&ImageData>, ao: Option<&ImageData>) -> Option<ImageData> {
     let base = mr.or(ao)?;
     let (w, h) = (base.width, base.height);
     let n = (w * h) as usize;
-    let fits = |i: &ImageData| i.width == w && i.height == h && i.rgba.len() == n * 4;
-    let mr = mr.filter(|i| fits(i));
-    let ao = ao.filter(|i| fits(i));
+    let mr = mr.and_then(|i| sized_as(i, w, h));
+    let ao = ao.and_then(|i| sized_as(i, w, h));
+    let (mr, ao) = (mr.as_deref(), ao.as_deref());
     let mut rgba = vec![0u8; n * 4];
     for p in 0..n {
         let (metal, rough) = mr.map_or((255, 255), |i| (i.rgba[p * 4 + 2], i.rgba[p * 4 + 1]));
@@ -1651,11 +1796,23 @@ fn load_ufbx(path: &Path) -> Result<ModelData, String> {
                 if look.emission_map.is_some() && look.emission == [0.0; 3] {
                     look.emission = [1.0; 3];
                 }
-                // See-through: its opacity under 1, or an opacity map.
+                // See-through: its opacity under 1, or an opacity map. A classic (Phong,
+                // Lambert) material without a PBR opacity (3ds Max's, Maya's) keeps it as its
+                // transparency: its factor times its colour's (glass: 0.47 white, 0.53 opaque).
+                let classic = || {
+                    let factor = value(&m.fbx.transparency_factor)?;
+                    let tc = &m.fbx.transparency_color;
+                    let colour = if tc.has_value && !tc.feature_disabled {
+                        ((tc.value_vec4.x + tc.value_vec4.y + tc.value_vec4.z) / 3.0) as f32
+                    } else {
+                        1.0
+                    };
+                    Some(1.0 - factor * colour)
+                };
                 let opacity = if blender {
                     value(&m.fbx.transparency_factor).map(|t| 1.0 - t)
                 } else {
-                    value(&m.pbr.opacity)
+                    value(&m.pbr.opacity).or_else(classic)
                 }
                 .unwrap_or(1.0);
                 if opacity < 0.999 || tex(&m.pbr.opacity).is_some() {
@@ -1915,7 +2072,7 @@ fn fbx_camera(c: &ufbx::Camera) -> ModelCamera {
 
 /// A mask map (R metallic, G occlusion, A smoothness) from separate greyscale maps (their
 /// red channel): metal, roughness (or glossiness when `glossy`) and occlusion. The first
-/// map there gives the size; maps of another size are left out.
+/// map there gives the size; maps of another size are scaled to it.
 fn mask_from_maps(
     metal: Option<&ImageData>,
     rough: Option<&ImageData>,
@@ -1925,8 +2082,10 @@ fn mask_from_maps(
     let base = metal.or(rough).or(ao)?;
     let (w, h) = (base.width, base.height);
     let n = (w * h) as usize;
-    let fits = |i: &&ImageData| i.width == w && i.height == h && i.rgba.len() == n * 4;
-    let (metal, rough, ao) = (metal.filter(fits), rough.filter(fits), ao.filter(fits));
+    let metal = metal.and_then(|i| sized_as(i, w, h));
+    let rough = rough.and_then(|i| sized_as(i, w, h));
+    let ao = ao.and_then(|i| sized_as(i, w, h));
+    let (metal, rough, ao) = (metal.as_deref(), rough.as_deref(), ao.as_deref());
     let mut rgba = vec![0u8; n * 4];
     for p in 0..n {
         let r = |i: Option<&ImageData>, d: u8| i.map_or(d, |i| i.rgba[p * 4]);
@@ -2089,11 +2248,23 @@ fn ufbx_texture(
             .into_iter()
             .find_map(|n| finder.find(n))
     });
-    found.and_then(|p| {
-        let img = load_image(&p).ok();
-        sources.push(p);
-        img
-    })
+    let Some(p) = found else {
+        // Not there yet: where it's looked for first (beside the model, by its name) is noted
+        // as a source too, so the model is imported again when it comes.
+        let beside = [&t.filename, &t.relative_filename, &t.absolute_filename]
+            .into_iter()
+            .find_map(|n| n.rsplit(['\\', '/']).next().filter(|f| !f.is_empty()))
+            .map(|f| dir.join(f));
+        if let Some(b) = beside
+            && !sources.contains(&b)
+        {
+            sources.push(b);
+        }
+        return None;
+    };
+    let img = load_image(&p).ok();
+    sources.push(p);
+    img
 }
 
 pub(crate) fn convert_image(img: &gltf::image::Data) -> ImageData {
@@ -2127,7 +2298,41 @@ pub(crate) fn convert_image(img: &gltf::image::Data) -> ImageData {
             .iter()
             .flat_map(|c| [c[1], c[3], c[5], 255])
             .collect(),
-        _ => vec![255; (img.width * img.height * 4) as usize],
+        // Grey (and grey with alpha), 16-bit.
+        Format::R16 => px
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .flat_map(|c| [c[1], c[1], c[1], 255])
+            .collect(),
+        Format::R16G16 => px
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|c| [c[1], c[1], c[1], c[3]])
+            .collect(),
+        // Floats: high dynamic range, as an HDR file's pixels are kept.
+        Format::R32G32B32FLOAT | Format::R32G32B32A32FLOAT => {
+            let n = if img.format == Format::R32G32B32FLOAT {
+                3
+            } else {
+                4
+            };
+            let f: Vec<f32> = px
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| f32::from_ne_bytes(*b))
+                .collect();
+            let rgba: Vec<f32> = f
+                .chunks_exact(n)
+                .flat_map(|c| [c[0], c[1], c[2], if n == 4 { c[3] } else { 1.0 }])
+                .collect();
+            if rgba.len() == (img.width * img.height * 4) as usize {
+                return ImageData::from_hdr(img.width, img.height, &rgba);
+            }
+            Vec::new()
+        }
     };
     let expected = (img.width * img.height * 4) as usize;
     let rgba = if rgba.len() == expected {
@@ -2162,6 +2367,188 @@ mod tests {
 
     fn le(v: &[f32]) -> Vec<u8> {
         v.iter().flat_map(|x| x.to_le_bytes()).collect()
+    }
+
+    /// 16-bit grey pictures (in a data URI, which the glTF reader decodes) keep their greys,
+    /// with their alpha.
+    #[test]
+    fn sixteen_bit_grey_images_keep_their_greys() {
+        let grey =
+            image::ImageBuffer::<image::Luma<u16>, _>::from_pixel(2, 2, image::Luma([0x4080]));
+        let grey_alpha = image::ImageBuffer::<image::LumaA<u16>, _>::from_pixel(
+            2,
+            2,
+            image::LumaA([0x4080, 0x8000]),
+        );
+        for (img, want) in [
+            (image::DynamicImage::ImageLuma16(grey), [64, 64, 64, 255]),
+            (
+                image::DynamicImage::ImageLumaA16(grey_alpha),
+                [64, 64, 64, 128],
+            ),
+        ] {
+            let mut png = std::io::Cursor::new(Vec::new());
+            assert!(img.write_to(&mut png, image::ImageFormat::Png).is_ok());
+            let uri = format!(
+                "data:image/png;base64,{}",
+                crate::testing::base64(png.get_ref())
+            );
+            let source = gltf::image::Source::Uri {
+                uri: &uri,
+                mime_type: None,
+            };
+            let data = gltf::image::Data::from_source(source, Some(&std::env::temp_dir()), &[]);
+            let Ok(data) = data else {
+                unreachable!("{:?}", data.err())
+            };
+            let got = convert_image(&data);
+            assert!(
+                got.rgba.as_chunks::<4>().0.iter().all(|p| *p == want),
+                "{:?}",
+                &got.rgba[..4]
+            );
+        }
+    }
+
+    /// An occlusion map of another size than the metallic/roughness one is scaled to it, not
+    /// left out; maps of one size are combined as they were.
+    #[test]
+    fn mask_maps_scale_maps_of_another_size() {
+        let flat = |w: u32, px: [u8; 4]| ImageData {
+            width: w,
+            height: w,
+            rgba: px.repeat((w * w) as usize),
+            bc: None,
+            hdr: Vec::new(),
+        };
+        let mr = flat(4, [0, 64, 200, 255]);
+        let small_ao = flat(2, [100, 100, 100, 255]);
+        let same_ao = flat(4, [100, 100, 100, 255]);
+        for ao in [&small_ao, &same_ao] {
+            let mask = mask_from_gltf(Some(&mr), Some(ao));
+            let Some(mask) = mask else {
+                unreachable!("a mask")
+            };
+            assert_eq!((mask.width, mask.height), (4, 4));
+            assert!(
+                mask.rgba
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|p| *p == [200, 100, 0, 191]),
+                "{:?}",
+                &mask.rgba[..8]
+            );
+            let maps = mask_from_maps(Some(&mr), None, false, Some(ao));
+            assert!(maps.is_some_and(|m| m.rgba.as_chunks::<4>().0.iter().all(|p| p[1] == 100)));
+        }
+    }
+
+    /// A mesh made again as import settings used to make every mesh (at its own size, with
+    /// its own normals).
+    fn remade_as_before(d: &MeshData) -> MeshData {
+        fn some<T>(v: Vec<T>) -> Option<Vec<T>> {
+            (!v.is_empty()).then_some(v)
+        }
+        let one = |p: &[f32; 3]| p.map(|c| c * 1.0);
+        let data = MeshData::new(
+            d.positions.iter().map(one).collect(),
+            Some(d.normals.clone()),
+            Some(d.uvs.clone()),
+            d.indices.clone(),
+        )
+        .with_colors(some(d.colors.clone()))
+        .with_uv1(some(d.uvs1.clone()))
+        .with_skin(some(d.joints.clone()), some(d.weights.clone()));
+        if d.morphs.is_empty() {
+            return data;
+        }
+        let morphs = d
+            .morphs
+            .iter()
+            .map(|t| crate::mesh::MorphTarget {
+                name: t.name.clone(),
+                positions: t.positions.iter().map(one).collect(),
+                normals: t.normals.clone(),
+            })
+            .collect();
+        data.with_morphs(morphs, d.morph_weights.clone())
+    }
+
+    /// Settings that keep a model's size and normals (turned, parts hidden) leave its meshes
+    /// as they were read: the same as made again. Nodes' paths worked out together are each
+    /// node's own.
+    #[test]
+    fn meshes_at_their_own_size_are_kept_as_read() {
+        for (name, json) in [
+            ("keep-rich", crate::testing::rich_gltf()),
+            ("keep-skinned", crate::testing::skinned_gltf()),
+        ] {
+            let read = || {
+                let m = read_gltf(name, &json);
+                let Ok(m) = m else {
+                    unreachable!("{name}: {:?}", m.err());
+                };
+                m
+            };
+            let before: Vec<MeshData> = read()
+                .meshes
+                .iter()
+                .map(|m| remade_as_before(&m.data))
+                .collect();
+            let model = read();
+            let paths = model.node_paths();
+            assert_eq!(paths.len(), model.nodes.len());
+            for (n, p) in paths.iter().enumerate() {
+                assert_eq!(*p, model.node_path(n));
+            }
+            let settings = ModelImport {
+                forward: ModelForward::PosZ,
+                hidden: vec![paths[0].clone()],
+                ..Default::default()
+            };
+            let model = model.with_import(&settings);
+            assert!(model.nodes[0].hidden);
+            let after: Vec<MeshData> = model.meshes.iter().map(|m| (*m.data).clone()).collect();
+            assert!(!after.is_empty());
+            assert_eq!(after, before, "{name}");
+        }
+    }
+
+    /// Baking scales follows each node once: nodes that loop don't hang it, a child two
+    /// parents name is scaled once.
+    #[test]
+    fn baking_scales_follows_each_node_once() {
+        let node = |name: &str, scale: f32, children: Vec<usize>| ModelNode {
+            name: name.into(),
+            position: Vec3::X,
+            rotation: Quat::IDENTITY,
+            scale: Vec3::splat(scale),
+            meshes: Vec::new(),
+            children,
+            light: None,
+            camera: None,
+            skin: None,
+            hidden: false,
+        };
+        let model = ModelData {
+            nodes: vec![
+                node("A", 2.0, vec![2]),
+                node("B", 3.0, vec![2]),
+                node("C", 1.0, vec![3]),
+                node("D", 1.0, vec![2]),
+            ],
+            roots: vec![0, 1],
+            ..Default::default()
+        };
+        let model = model.with_import(&ModelImport {
+            bake_scale: true,
+            ..Default::default()
+        });
+        let p = |n: usize| model.nodes[n].position.x;
+        assert_eq!((p(0), p(1)), (1.0, 1.0));
+        assert!(p(2) == 2.0 || p(2) == 3.0, "scaled once: {}", p(2));
+        assert_eq!(p(3), p(2));
     }
 
     /// Morph targets come in named, with the mesh's weights, and their weights' animation
@@ -2314,6 +2701,126 @@ mod tests {
             "unscaled: its own copy"
         );
         assert_eq!(baked.meshes.len(), 2);
+    }
+
+    /// A kit's piece saved away from the origin: Root At Origin puts its top node there
+    /// (its animation too), its parts kept where they are on it.
+    #[test]
+    fn models_saved_away_from_the_origin_are_put_on_it() {
+        let node = |name: &str, position: Vec3, children: Vec<usize>| ModelNode {
+            name: name.to_owned(),
+            position,
+            rotation: Quat::IDENTITY,
+            scale: Vec3::ONE,
+            meshes: vec![],
+            children,
+            light: None,
+            camera: None,
+            skin: None,
+            hidden: false,
+        };
+        let model = || ModelData {
+            nodes: vec![
+                node("Ship", Vec3::new(20.0, 2.0, 18.0), vec![1]),
+                node("Wing", Vec3::new(1.0, 0.0, 0.0), vec![]),
+            ],
+            roots: vec![0],
+            animations: vec![ModelAnimation {
+                name: "Hover".to_owned(),
+                channels: vec![ModelChannel {
+                    node: 0,
+                    property: ChannelProperty::Translation,
+                    times: vec![0.0, 1.0],
+                    values: vec![[20.0, 2.0, 18.0, 0.0], [20.0, 3.0, 18.0, 0.0]],
+                    step: false,
+                }],
+            }],
+            ..Default::default()
+        };
+        assert_eq!(model().roots_offset(), Vec3::new(20.0, 2.0, 18.0));
+        let kept = model().with_import(&ModelImport::default());
+        assert_eq!(
+            kept.nodes[0].position,
+            Vec3::new(20.0, 2.0, 18.0),
+            "as saved"
+        );
+        let m = model().with_import(&ModelImport {
+            root_at_origin: true,
+            ..Default::default()
+        });
+        assert_eq!(m.nodes[0].position, Vec3::ZERO);
+        assert_eq!(
+            m.nodes[1].position,
+            Vec3::new(1.0, 0.0, 0.0),
+            "the part on it"
+        );
+        assert_eq!(
+            m.animations[0].channels[0].values[1][..3],
+            [0.0, 1.0, 0.0],
+            "it hovers in place"
+        );
+    }
+
+    /// A cut-out material whose picture has no alpha is told (once), unless it's remapped;
+    /// one whose picture has alpha isn't.
+    #[test]
+    fn cutouts_without_alpha_are_told() {
+        use crate::testing::base64;
+        let png = |alpha: u8| {
+            let img = ImageData {
+                width: 2,
+                height: 2,
+                rgba: [40, 160, 40, alpha].repeat(4),
+                bc: None,
+                hdr: Vec::new(),
+            };
+            let Ok(bytes) = crate::pak::encode_png(&img) else {
+                unreachable!("a PNG")
+            };
+            base64(&bytes)
+        };
+        let data = le(&[0., 0., 0., 1., 0., 0., 0., 1., 0.]);
+        let json = format!(
+            r#"{{"asset": {{"version": "2.0"}}, "scenes": [{{"nodes": [0]}}], "scene": 0,
+            "nodes": [{{"mesh": 0}}],
+            "meshes": [{{"name": "Plant", "primitives": [
+                {{"attributes": {{"POSITION": 0}}, "material": 0}},
+                {{"attributes": {{"POSITION": 0}}, "material": 0}},
+                {{"attributes": {{"POSITION": 0}}, "material": 1}}]}}],
+            "materials": [
+                {{"name": "Leaves", "alphaMode": "MASK",
+                  "pbrMetallicRoughness": {{"baseColorTexture": {{"index": 0}}}}}},
+                {{"name": "Petals", "alphaMode": "MASK",
+                  "pbrMetallicRoughness": {{"baseColorTexture": {{"index": 1}}}}}}],
+            "textures": [{{"source": 0}}, {{"source": 1}}],
+            "images": [{{"uri": "data:image/png;base64,{}"}}, {{"uri": "data:image/png;base64,{}"}}],
+            "buffers": [{{"byteLength": 36, "uri": "data:application/octet-stream;base64,{}"}}],
+            "bufferViews": [{{"buffer": 0, "byteLength": 36}}],
+            "accessors": [{{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+                "min": [0, 0, 0], "max": [1, 1, 0]}}]}}"#,
+            png(255),
+            png(0),
+            base64(&data)
+        );
+        let model = read_gltf("cutouts", &json);
+        let Ok(model) = model else {
+            unreachable!("{:?}", model.err());
+        };
+        let told = model.with_import(&ModelImport::default()).warnings;
+        let leaves: Vec<_> = told.iter().filter(|w| w.contains("\"Leaves\"")).collect();
+        assert_eq!(leaves.len(), 1, "{told:?}");
+        assert!(leaves[0].contains("nothing is cut away"), "{told:?}");
+        assert!(!told.iter().any(|w| w.contains("Petals")), "{told:?}");
+        let mut remapped = ModelImport::default();
+        remapped
+            .remap
+            .insert("Leaves".into(), "0123456789abcdef0123456789abcdef".into());
+        let again = read_gltf("cutouts", &json);
+        let Ok(again) = again else {
+            unreachable!("{:?}", again.err());
+        };
+        let told = again.with_import(&remapped).warnings;
+        assert!(!told.iter().any(|w| w.contains("Leaves")), "{told:?}");
     }
 
     /// A missing image leaves white and a warning, not a failed model; strips become

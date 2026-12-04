@@ -84,6 +84,8 @@ fn input_actions_are_added_in_their_window() {
     let before = actions(&file);
     open_in_project(&mut h, Some("Settings"), "Input.uinput");
     assert!(shows(&h, "Input Actions · Input"), "open");
+    // The whole game's gamepad dead zones, under the maps.
+    assert!(shows(&h, "Stick Dead Zone") && shows(&h, "Trigger Dead Zone"));
     // The headers' Add buttons: Action Maps' on the left, Actions' right of it.
     let add = h
         .query_all_by_label("Add")
@@ -93,6 +95,15 @@ fn input_actions_are_added_in_their_window() {
     click(&mut h, add);
     frames(&mut h, 2);
     assert_eq!(actions(&file), before + 1, "added and saved");
+    let zones = std::fs::read_to_string(&file)
+        .ok()
+        .and_then(|t| umbara_script::InputActions::from_ron(&t).ok())
+        .map(|a| a.dead_zones);
+    assert_eq!(
+        zones,
+        Some(umbara_script::DeadZones::default()),
+        "saved with it"
+    );
     h.event(egui::Event::PointerMoved(egui::pos2(100.0, 400.0)));
     ctrl(&mut h, Key::Z);
     frames(&mut h, 2);
@@ -200,6 +211,10 @@ fn packages_are_exported_from_the_project_panel() {
         h.query_all_by_label_contains("Rocks/Rock.umat").count() > 0,
         "listed"
     );
+    // With the project's settings (for a whole game): its tags, layers, settings and Build
+    // Settings, but not its platform or output folder.
+    h.get_by_label("With the project's settings").click();
+    frames(&mut h, 2);
     let out = dir.join("Rocks.umbarapkg");
     let ctx = h.ctx.clone();
     h.state_mut().export_package_to(&ctx, &out);
@@ -210,6 +225,14 @@ fn packages_are_exported_from_the_project_panel() {
     };
     assert_eq!(pkg.manifest.name, "Rocks");
     assert_eq!(pkg.manifest.files, ["Rocks/Rock.umat"]);
+    let Some(settings) = &pkg.manifest.project else {
+        unreachable!("the project's settings")
+    };
+    for key in ["build", "input_system", "tags_and_layers", "settings"] {
+        assert!(settings.contains_key(key), "{key}");
+    }
+    let build = settings.get("build").and_then(|b| b.as_table());
+    assert!(build.is_some_and(|b| !b.contains_key("platform") && !b.contains_key("output")));
     assert!(!shows(&h, "Export Package"), "closed");
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -253,6 +276,7 @@ fn packages_take_every_file_selected() {
     let mut files = pkg.manifest.files.clone();
     files.sort();
     assert_eq!(files, ["Rocks/Rock.umat", "Trees/Tree.umat"]);
+    assert!(pkg.manifest.project.is_none(), "no settings unless asked");
 
     // A box from the space right of the tiles, back over both (and the folders between).
     click(&mut h, rocks);

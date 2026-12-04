@@ -9,7 +9,10 @@
 //! naga before the GPU sees it, and errors are pointed at the shader's own lines.
 //!
 //! Group 2, a material's: binding 0 the engine's settings (tiling, cutoff, flags), binding 1
-//! the properties, bindings 2… the textures in their declared order, then the sampler.
+//! the properties, bindings 2… the textures in their declared order, then the shared sampler
+//! (`s_material`: the first texture's), then each texture's own sampler (`<name>_sampler`, as
+//! its import settings say), in the same order. `sample(name, …)` and `sample_level(name, …)`
+//! of a texture property are made to use its own sampler ([`own_code`]).
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -126,9 +129,17 @@ fn generated(decl: &ShaderDecl, group: u32) -> String {
         ));
     }
     s.push_str(&format!(
-        "@group({group}) @binding({}) var s_material: sampler;\n\n",
+        "@group({group}) @binding({}) var s_material: sampler;\n",
         2 + textures.len()
     ));
+    for (i, t) in textures.iter().enumerate() {
+        s.push_str(&format!(
+            "@group({group}) @binding({}) var {}_sampler: sampler;\n",
+            3 + textures.len() + i,
+            t.name
+        ));
+    }
+    s.push('\n');
     for p in &decl.properties {
         if let PropertyKind::Enum(variants) = &p.kind {
             for (i, v) in variants.iter().enumerate() {
@@ -161,7 +172,8 @@ fn default_surface() -> Surface {
     return Surface(vec3<f32>(1.0), 1.0, vec3<f32>(0.0, 0.0, 1.0), 0.0, 0.5, 1.0, vec3<f32>(0.0));
 }
 
-// A texture property at `uv`, with the material's sampler.
+// A texture at `uv`. A texture property named here is sampled with its own sampler (its
+// import settings); one passed in as a parameter, with the first texture's.
 fn sample(t: texture_2d<f32>, uv: vec2<f32>) -> vec4<f32> {
     return textureSample(t, s_material, uv);
 }
@@ -255,6 +267,13 @@ fn material_light(s: Lit, si: SurfaceInput, l_dir: vec3<f32>, radiance: vec3<f32
     var li: LightInput;
     li.direction = l_dir;
     li.color = radiance;
+    // An area light's comes divided by how square on it is (Standard's own cosine takes it
+    // back): a shader's own light() (half Lambert, translucency) lights where that's near
+    // nothing, so it's kept within four times, and none where it's behind.
+    if (kind == 3u) {
+        let nol = dot(s.n, l_dir);
+        li.color = select(vec3<f32>(0.0), radiance * max(nol, 1e-3) / max(nol, 0.25), nol > 0.0);
+    }
     li.shadow = shadow;
     li.kind = kind;
     li.normal = s.n;
@@ -472,14 +491,72 @@ pub fn post_source(decl: &ShaderDecl) -> (String, usize) {
     s.push_str(POST_HEAD);
     s.push_str(&generated(decl, 1));
     let line = s.matches('\n').count() + 1;
-    s.push_str(&decl.code);
+    s.push_str(&own_code(decl));
     s.push('\n');
     s.push_str(POST_TAIL);
     (s, line)
 }
 
+/// The shader's code with each `sample(t, …)` and `sample_level(t, …)` of one of its texture
+/// properties sampling `t` with its own sampler (`t_sampler`), so each texture repeats,
+/// clamps and filters as its import settings say. Lines stay where they are.
+pub fn own_code(decl: &ShaderDecl) -> String {
+    let names: Vec<&str> = decl.textures().map(|t| t.name.as_str()).collect();
+    let code = decl.code.as_str();
+    if names.is_empty() {
+        return code.to_owned();
+    }
+    let b = code.as_bytes();
+    let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let skip_ws = |mut j: usize| {
+        while j < b.len() && b[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        j
+    };
+    let mut out = String::with_capacity(code.len() + 64);
+    let (mut i, mut last) = (0, 0);
+    while i < b.len() {
+        if !ident(b[i]) || (i > 0 && ident(b[i - 1])) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < b.len() && ident(b[i]) {
+            i += 1;
+        }
+        let func = match &code[start..i] {
+            "sample" => "textureSample",
+            "sample_level" => "textureSampleLevel",
+            _ => continue,
+        };
+        let open = skip_ws(i);
+        if b.get(open) != Some(&b'(') {
+            continue;
+        }
+        let t0 = skip_ws(open + 1);
+        let mut t1 = t0;
+        while t1 < b.len() && ident(b[t1]) {
+            t1 += 1;
+        }
+        let texture = &code[t0..t1];
+        if !names.contains(&texture) || b.get(skip_ws(t1)) != Some(&b',') {
+            continue;
+        }
+        out.push_str(&code[last..start]);
+        out.push_str(func);
+        out.push_str(&code[i..t1]);
+        out.push_str(&format!(", {texture}_sampler"));
+        last = t1;
+        i = t1;
+    }
+    out.push_str(&code[last..]);
+    out
+}
+
 pub fn sources(decl: &ShaderDecl) -> Sources {
     let generated = generated(decl, 2);
+    let code = own_code(decl);
     let build = |head: &[&str], extra: &[&str], tail: &str| {
         let mut s = String::new();
         for h in head {
@@ -488,7 +565,7 @@ pub fn sources(decl: &ShaderDecl) -> Sources {
         }
         s.push_str(&generated);
         let line = s.matches('\n').count() + 1;
-        s.push_str(&decl.code);
+        s.push_str(&code);
         s.push('\n');
         s.push_str(ADAPTER);
         s.push_str(if decl.has_vertex {
@@ -716,12 +793,15 @@ impl CustomGpu {
                 count: None,
             });
         }
-        entries.push(wgpu::BindGroupLayoutEntry {
-            binding: 2 + textures,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-            count: None,
-        });
+        // The shared sampler, then each texture's own.
+        for i in 0..=textures {
+            entries.push(wgpu::BindGroupLayoutEntry {
+                binding: 2 + textures + i,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            });
+        }
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("custom material"),
             entries: &entries,
@@ -765,6 +845,13 @@ mod tests {
             .count();
         assert_eq!(own, 11, "the view's textures");
         assert!(own + umbara_assets::shader::MAX_TEXTURES <= 16);
+        // And their samplers: the view's, the shared one and each texture's (16 too).
+        let samplers = view
+            .lines()
+            .filter(|l| l.trim_start().starts_with("@group(0)") && l.contains(": sampler"))
+            .count();
+        assert_eq!(samplers, 2, "the view's samplers");
+        assert!(samplers + 1 + umbara_assets::shader::MAX_TEXTURES <= 16);
     }
 
     use super::*;
@@ -883,6 +970,64 @@ fn surface(in: SurfaceInput) -> Surface {
     return s;
 }
 "#;
+
+    /// Each texture property is sampled with its own sampler (its import settings): a splat
+    /// map clamped and its layers repeating. A texture passed to a function samples with the
+    /// shared one; its sampler can be passed with it. Lines stay where they were.
+    #[test]
+    fn each_texture_samples_with_its_own_sampler() -> Result<(), ShaderError> {
+        let decl = ShaderDecl::parse(
+            r#"shader "Test/Layers" { lighting: lit }
+properties { mask: Texture2D = black, grass: Texture2D = white, }
+fn tiled(t: texture_2d<f32>, uv: vec2<f32>) -> vec4<f32> { return sample(t, uv * 8.0); }
+fn surface(in: SurfaceInput) -> Surface {
+    var s = default_surface();
+    let m = sample( mask ,
+        in.uv).r;
+    let g = textureSample(grass, grass_sampler, in.uv * 4.0) + sample_level(grass, in.uv, 0.0);
+    // resample(grass, …) and a sample of a parameter are left as they are.
+    s.albedo = mix(g.rgb, tiled(grass, in.uv).rgb, m);
+    return s;
+}
+"#,
+        )?;
+        let code = own_code(&decl);
+        assert_eq!(code.lines().count(), decl.code.lines().count());
+        assert!(
+            code.contains(
+                "textureSample( mask, mask_sampler ,
+"
+            ),
+            "{code}"
+        );
+        assert!(
+            code.contains("textureSampleLevel(grass, grass_sampler, in.uv, 0.0)"),
+            "{code}"
+        );
+        assert!(code.contains("return sample(t, uv * 8.0)"), "{code}");
+        assert!(code.contains("resample(grass"), "{code}");
+        check(&decl)?;
+        let s = sources(&decl);
+        assert!(
+            s.forward
+                .contains("@group(2) @binding(4) var s_material: sampler;")
+        );
+        assert!(
+            s.forward
+                .contains("@group(2) @binding(6) var grass_sampler: sampler;")
+        );
+        // The built-in terrain's layers each have theirs.
+        let Some(terrain) = ShaderDecl::builtin("builtin:terrain") else {
+            unreachable!("the terrain is built in")
+        };
+        let code = own_code(&terrain);
+        assert!(code.contains("layer4_map_sampler"), "{code}");
+        assert!(
+            code.contains("textureSample(splat_map, splat_map_sampler"),
+            "{code}"
+        );
+        check(&terrain)
+    }
 
     /// A vertex function moves vertices in every pass; the header widens the bounds.
     #[test]

@@ -25,6 +25,7 @@ about nine times), with the same results. In the browser they're interpreted.
 | [Saving](save.md) | Keeping progress between sessions: `Save`, its values and slots, where they're written. |
 | [Meshes and textures](meshes-and-textures.md) | Making meshes and textures from code while the game runs. |
 | [Network](network.md) | HTTP requests; TCP, UDP and WebSocket connections; WebRTC between browsers. |
+| [The web page](page.md) | Messages between a web build and the page around it: its address, sending, hearing, asking. |
 | [Data files](data.md) | Reading JSON, CSV and text files from the project: levels, dialogue, tables of stats. |
 | [Application and screen](application.md) | Quitting, the platform and language, the frame rate, full screen and resolutions, focus and pause. |
 | [Graphics](graphics.md) | Changing the graphics settings at run time (an options menu), and the scene's lighting (sky, ambient light, fog). |

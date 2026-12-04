@@ -199,15 +199,15 @@ impl Default for OcclusionSettings {
 /// How a frame smaller than the screen is brought up to its size.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Reflect, Serialize, Deserialize)]
 pub enum Upscaler {
+    /// Each pixel made a square block, unblurred: a pixelated look (pixel art games, with a
+    /// low render scale). First: the options go from the plainest to the sharpest.
+    Point,
     /// Stretched smoothly: cheap, softer as the scale goes down.
     #[default]
     Bilinear,
     /// DittoSR 0.7.0: temporal reconstruction from several frames, sharp even well below
     /// full resolution. It also smooths edges (no other anti-aliasing is needed).
     DittoSr,
-    /// Each pixel made a square block, unblurred: a pixelated look (pixel art games, with a
-    /// low render scale).
-    Point,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Reflect, Serialize, Deserialize)]
@@ -423,6 +423,21 @@ impl GraphicsSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The inspector lists the upscalers as declared: from the plainest (square pixels) to the
+    /// sharpest, smooth stretching still the default.
+    #[test]
+    fn upscalers_go_from_plainest_to_sharpest() {
+        use bevy_reflect::{TypeInfo, Typed};
+        let TypeInfo::Enum(info) = Upscaler::type_info() else {
+            unreachable!("an enum")
+        };
+        assert_eq!(
+            info.variant_names().to_vec(),
+            ["Point", "Bilinear", "DittoSr"]
+        );
+        assert_eq!(Upscaler::default(), Upscaler::Bilinear);
+    }
 
     #[test]
     fn settings_read_back_with_their_defaults() {

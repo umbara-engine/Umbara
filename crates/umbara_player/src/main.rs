@@ -20,6 +20,8 @@ mod keys;
 mod web;
 #[cfg(target_arch = "wasm32")]
 mod web_net;
+#[cfg(target_arch = "wasm32")]
+mod web_page;
 
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -215,14 +217,45 @@ struct Player {
     /// The pointer as the window has it (what scripts asked, while the window has focus).
     cursor: Cursor,
     focused: bool,
-    /// Minimized (or the window is out of sight).
+    /// Minimized (or the window is out of sight): the game goes on, not drawn, at
+    /// [`HIDDEN_FPS`].
     hidden: bool,
+    /// Where the pointer is is known (it moved in the window since it came in): its first
+    /// move only tells where it is, not a move of the mouse.
+    pointer_known: bool,
     /// The window has been shown. It opens hidden, and shows once its first frame is drawn:
     /// while the GPU was being set up, the system painted it white.
     shown: bool,
     /// The GPU while it's being set up (in the browser that's asynchronous): taken when it's
     /// ready.
     pending: Rc<RefCell<Option<Result<Gfx, String>>>>,
+}
+
+/// How often a game out of sight is updated (it isn't drawn).
+const HIDDEN_FPS: f64 = 20.0;
+
+/// The pointer at `p` (points): moved by how far it went, unless where it was isn't `known`
+/// (it just came into the window: it only says where it is).
+fn pointer_moved(input: &mut Input, p: [f32; 2], known: bool) {
+    if known {
+        let [x, y] = input.mouse;
+        // Up is positive, as for the mouse axes.
+        input.mouse_delta[0] += p[0] - x;
+        input.mouse_delta[1] -= p[1] - y;
+    }
+    input.mouse = p;
+}
+
+/// Every key and button held let go of (the window lost the focus: their releases go
+/// elsewhere), each released this frame as scripts expect.
+fn let_go(input: &mut Input) {
+    let held: Vec<String> = input.down.drain().collect();
+    input.released.extend(held);
+    for (i, b) in input.buttons.iter_mut().enumerate() {
+        if std::mem::take(b) {
+            input.released.insert(format!("mouse{i}"));
+        }
+    }
 }
 
 impl Player {
@@ -252,6 +285,7 @@ impl Player {
             cursor: Cursor::default(),
             focused: true,
             hidden: false,
+            pointer_known: false,
             shown: false,
             pending: Rc::default(),
         }
@@ -524,7 +558,7 @@ impl Player {
         }
         self.apply_cursor();
         // Where it can't be locked, it's kept from the window's edges: back to the middle.
-        if self.cursor.locked
+        if self.locked()
             && let Some(w) = &self.window
         {
             let [x, y] = self.centre();
@@ -543,6 +577,10 @@ impl Player {
         self.input.wheel = 0.0;
         self.input.text.clear();
         self.print_logs();
+        // Out of sight: nothing to draw (in the browser the page stops asking instead).
+        if self.hidden && cfg!(not(target_arch = "wasm32")) {
+            return;
+        }
         let Some(g) = &mut self.gfx else {
             return;
         };
@@ -690,6 +728,19 @@ impl Player {
         }
         w.set_cursor_visible(want.shown());
         self.cursor = want;
+    }
+
+    /// Whether the pointer is locked now: as scripts asked, unless the browser let it go
+    /// (Esc frees it there; a click locks it again).
+    fn locked(&self) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.cursor.locked && web::pointer_locked()
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.cursor.locked
+        }
     }
 
     /// The middle of the window, in points.
@@ -859,17 +910,15 @@ impl ApplicationHandler for Player {
                 }
             }
             // Locked, the pointer stays in the middle and the mouse's own motion moves.
-            WindowEvent::CursorMoved { .. } if self.cursor.locked => {
+            WindowEvent::CursorMoved { .. } if self.locked() => {
                 self.input.mouse = self.centre();
             }
             WindowEvent::CursorMoved { position, .. } => {
                 let p = position.to_logical::<f32>(scale);
-                let [x, y] = self.input.mouse;
-                // Up is positive, as for the mouse axes.
-                self.input.mouse_delta[0] += p.x - x;
-                self.input.mouse_delta[1] -= p.y - y;
-                self.input.mouse = [p.x, p.y];
+                pointer_moved(&mut self.input, [p.x, p.y], self.pointer_known);
+                self.pointer_known = true;
             }
+            WindowEvent::CursorLeft { .. } => self.pointer_known = false,
             WindowEvent::MouseWheel { delta, .. } => {
                 self.input.wheel += match delta {
                     MouseScrollDelta::LineDelta(_, y) => y,
@@ -906,9 +955,10 @@ impl ApplicationHandler for Player {
                 if cfg!(target_arch = "wasm32") {
                     self.keep_saves();
                 }
-                // Keys released while away would stay down.
-                self.input.down.clear();
-                self.input.buttons = [false; 3];
+                // Keys released while away would stay down: let go of now. A button of the
+                // interface held isn't clicked by it.
+                let_go(&mut self.input);
+                self.game.ui.pressed = None;
                 self.focused = false;
                 self.apply_cursor();
                 self.game
@@ -926,7 +976,7 @@ impl ApplicationHandler for Player {
     fn device_event(&mut self, _: &ActiveEventLoop, _: DeviceId, event: DeviceEvent) {
         // The mouse's own motion: what moves things while the pointer is locked.
         if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event
-            && self.cursor.locked
+            && self.locked()
             && self.focused
         {
             let scale = self.window.as_ref().map_or(1.0, |w| w.scale_factor());
@@ -948,6 +998,18 @@ impl ApplicationHandler for Player {
             if let Some(w) = &self.window {
                 w.set_visible(true);
             }
+        }
+        // Out of sight (minimized): the game goes on at a few frames a second, not drawn (a
+        // hidden window isn't asked to redraw everywhere: its frames are run from here).
+        if self.hidden && cfg!(not(target_arch = "wasm32")) {
+            let due = self.last + std::time::Duration::from_secs_f64(1.0 / HIDDEN_FPS);
+            if Instant::now() >= due {
+                self.frame();
+            }
+            event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(
+                self.last + std::time::Duration::from_secs_f64(1.0 / HIDDEN_FPS),
+            ));
+            return;
         }
         // The frame rate scripts asked for: wait until the next frame is due (not while
         // timing frames).
@@ -976,7 +1038,33 @@ impl ApplicationHandler for Player {
 
 #[cfg(test)]
 mod tests {
-    use super::kept_for;
+    use super::{Input, kept_for, let_go, pointer_moved};
+
+    /// The pointer's first move in the window only tells where it is; then it moves by as far
+    /// as it went.
+    #[test]
+    fn the_pointer_moves_from_where_it_was_known() {
+        let mut input = Input::default();
+        pointer_moved(&mut input, [500.0, 300.0], false);
+        assert_eq!(input.mouse, [500.0, 300.0]);
+        assert_eq!(input.mouse_delta, [0.0, 0.0], "no jump from the corner");
+        pointer_moved(&mut input, [510.0, 290.0], true);
+        assert_eq!(input.mouse_delta, [10.0, 10.0], "up is positive");
+    }
+
+    /// Losing the focus lets go of what's held, each released (not only no longer down).
+    #[test]
+    fn losing_the_focus_releases_what_is_held() {
+        let mut input = Input::default();
+        input.down.insert("space".into());
+        input.buttons[1] = true;
+        let_go(&mut input);
+        assert!(input.down.is_empty());
+        assert_eq!(input.buttons, [false; 3]);
+        assert!(input.released.contains("space"));
+        assert!(input.released.contains("mouse1"));
+        assert!(!input.released.contains("mouse0"));
+    }
 
     /// A value is made once for its key, and again only when the key changes.
     #[test]

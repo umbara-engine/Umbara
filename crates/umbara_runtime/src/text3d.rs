@@ -4,7 +4,6 @@
 //! change. Drawn as a mesh renderer would draw it.
 
 use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use umbara_assets::shader::PropertyValue;
@@ -57,15 +56,17 @@ pub fn renderer(scene: &Scene, e: umbara_scene::Entity) -> Option<MeshRenderer> 
 /// What each entity's text was last made from.
 #[derive(Default)]
 pub struct Texts3D {
-    made: HashMap<EntityId, u64>,
+    /// Each text as it was made, and the glyph atlas's version then.
+    made: HashMap<EntityId, (Text3D, u64)>,
     atlas: u64,
 }
 
 impl Drop for Texts3D {
     fn drop(&mut self) {
+        // Let go of (another view may still hold them).
         for id in self.made.keys() {
-            generated::remove(&mesh_name(*id));
-            generated::remove(&material_name(*id));
+            generated::release(&mesh_name(*id));
+            generated::release(&material_name(*id));
         }
     }
 }
@@ -73,10 +74,10 @@ impl Drop for Texts3D {
 impl Texts3D {
     /// Makes again the meshes of the scene's 3D texts that changed; forgets those gone.
     pub fn update(&mut self, scene: &Scene, src: &dyn AssetSource, cache: &mut AssetCache) {
-        let texts: Vec<(umbara_scene::Entity, Text3D)> = scene
+        let texts: Vec<_> = scene
             .active_with::<Text3D>()
             .into_iter()
-            .filter_map(|e| Some((e, scene.get::<Text3D>(e).filter(|t| t.enabled)?)))
+            .filter_map(|e| Some((e, scene.get_ref::<Text3D>(e).filter(|t| t.enabled)?)))
             .collect();
         let mut seen = Vec::new();
         if !texts.is_empty() {
@@ -86,21 +87,26 @@ impl Texts3D {
             for (e, t) in &texts {
                 let id = scene.id(*e);
                 seen.push(id);
-                let mut h = std::collections::hash_map::DefaultHasher::new();
-                format!("{t:?}").hash(&mut h);
-                eng.atlas.version.hash(&mut h);
-                let key = h.finish();
-                if self.made.get(&id) == Some(&key) {
+                let version = eng.atlas.version;
+                if self
+                    .made
+                    .get(&id)
+                    .is_some_and(|(made, v)| *v == version && *made == **t)
+                {
                     continue;
                 }
                 let (mesh, material) = make(&mut eng, t, src, cache);
                 generated::set_mesh(&mesh_name(id), mesh);
                 generated::set_material(&material_name(id), material);
-                // Its glyphs may have been made just now: its key with the atlas as it is.
-                let mut h = std::collections::hash_map::DefaultHasher::new();
-                format!("{t:?}").hash(&mut h);
-                eng.atlas.version.hash(&mut h);
-                self.made.insert(id, h.finish());
+                // Its glyphs may have been made just now: kept with the atlas as it is.
+                if self
+                    .made
+                    .insert(id, ((**t).clone(), eng.atlas.version))
+                    .is_none()
+                {
+                    generated::hold(&mesh_name(id));
+                    generated::hold(&material_name(id));
+                }
             }
             if eng.atlas.version != self.atlas {
                 self.atlas = eng.atlas.version;
@@ -126,8 +132,8 @@ impl Texts3D {
         self.made.retain(|id, _| {
             let keep = seen.contains(id);
             if !keep {
-                generated::remove(&mesh_name(*id));
-                generated::remove(&material_name(*id));
+                generated::release(&mesh_name(*id));
+                generated::release(&material_name(*id));
             }
             keep
         });

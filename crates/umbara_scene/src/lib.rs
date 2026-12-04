@@ -17,6 +17,7 @@ pub mod decal;
 pub mod history;
 pub mod lines;
 pub mod merge;
+pub mod par;
 pub mod particles;
 pub mod prefab;
 pub mod registry;
@@ -331,13 +332,28 @@ impl Scene {
 
     /// A scene built from its file form. Entities whose parent isn't in the file (or would be
     /// their own ancestor) become roots. A parent may come after its children in the file.
+    /// An id the file gives twice (a bad merge, a hand edit) is the first entity's: the later
+    /// one gets a new id, so both are there and can be found.
     pub fn from_data(name: impl Into<String>, data: &SceneData) -> Self {
         let mut scene = Scene::new(name);
         scene.settings = data.settings.clone();
         let mut made = Vec::with_capacity(data.entities.len());
+        let given: std::collections::HashSet<EntityId> =
+            data.entities.iter().map(|ed| ed.id).collect();
         for ed in &data.entities {
-            let e = scene.world.spawn((Name(ed.name.clone()), ed.id));
-            scene.ids.insert(ed.id, e);
+            let id = if scene.ids.contains_key(&ed.id) {
+                // Not one the file gives later either.
+                loop {
+                    let id = scene.new_id();
+                    if !given.contains(&id) {
+                        break id;
+                    }
+                }
+            } else {
+                ed.id
+            };
+            let e = scene.world.spawn((Name(ed.name.clone()), id));
+            scene.ids.insert(id, e);
             scene.fill(e, ed);
             made.push(e);
         }
@@ -440,10 +456,16 @@ impl Scene {
         (tops, new_ids)
     }
 
-    /// In the scripts of `entities` (and the calls their interface events make), points
-    /// references to `map`'s keys at its values: copies refer to each other.
+    /// In the scripts of `entities` (and the calls their interface events make, and the
+    /// bodies their joints tie them to), points references to `map`'s keys at its values:
+    /// copies refer to each other.
     pub fn remap_refs(&mut self, map: &HashMap<EntityId, EntityId>, entities: &[Entity]) {
         for &e in entities {
+            if let Ok(mut j) = self.world.get::<&mut components::Joint>(e)
+                && let Some(new) = map.get(&j.connected)
+            {
+                j.connected = *new;
+            }
             // The functions interface events call: on the copies' scripts.
             components::event_lists_mut(&mut self.world, e, &mut |calls| {
                 for c in calls {
@@ -526,9 +548,24 @@ impl Scene {
             .filter(|e| self.world.contains(*e))
     }
 
-    /// The first entity named `name`, in hierarchy order.
+    /// The first entity named `name`, in hierarchy order: the walk stops there, and no name
+    /// is copied on the way.
     pub fn find(&self, name: &str) -> Option<Entity> {
-        self.walk().into_iter().find(|&e| self.name(e) == name)
+        let mut stack: Vec<Entity> = self.roots.iter().rev().copied().collect();
+        while let Some(e) = stack.pop() {
+            if self.has_name(e, name) {
+                return Some(e);
+            }
+            if let Ok(c) = self.world.get::<&Children>(e) {
+                stack.extend(c.0.iter().rev().copied());
+            }
+        }
+        None
+    }
+
+    /// Whether `e` is named `name` (without copying its name, as [`Scene::name`] does).
+    pub fn has_name(&self, e: Entity, name: &str) -> bool {
+        self.world.get::<&Name>(e).is_ok_and(|n| n.0 == name)
     }
 
     /// A new entity's id: random, so entities added on two branches of a project don't
@@ -590,7 +627,7 @@ impl Scene {
 
         let cube = scene.spawn("Cube", None);
         scene.set_transform(cube, Transform::from_position(Vec3::new(0.0, 0.5, 0.0)));
-        scene.insert(cube, MeshRenderer::default());
+        scene.insert(cube, MeshRenderer::with_mesh("builtin:cube"));
         if let Some(c) = components::Collider::for_builtin("builtin:cube") {
             scene.insert(cube, c);
         }
@@ -760,6 +797,24 @@ impl Scene {
         out
     }
 
+    /// The entities active in the hierarchy, parents before their children, in hierarchy
+    /// order: [`Scene::walk`] without what's switched off or under it, in one pass (rather
+    /// than asking each entity's ancestors).
+    pub fn walk_active(&self) -> Vec<Entity> {
+        let mut out = Vec::new();
+        let mut stack: Vec<Entity> = self.roots.iter().rev().copied().collect();
+        while let Some(e) = stack.pop() {
+            if !self.is_active(e) {
+                continue;
+            }
+            out.push(e);
+            if let Ok(c) = self.world.get::<&Children>(e) {
+                stack.extend(c.0.iter().rev().copied());
+            }
+        }
+        out
+    }
+
     /// Puts `list` in hierarchy order (as [`Scene::walk`] has them). Entities the scene
     /// doesn't have go last.
     pub fn sort_in_hierarchy_order(&self, list: &mut [Entity]) {
@@ -828,17 +883,37 @@ impl Scene {
         self.attach(e, parent, index);
         // Same place in the world under the new parent.
         let parent_matrix = parent.map_or(Mat4::IDENTITY, |p| self.global_matrix(p));
-        let local = parent_matrix.inverse() * world_matrix;
-        let (scale, rotation, position) = local.to_scale_rotation_translation();
-        self.set_transform(
-            e,
-            Transform {
-                position,
-                rotation,
-                scale,
-            },
-        );
+        let finite = |m: Mat4| {
+            let (scale, rotation, position) = m.to_scale_rotation_translation();
+            (scale.is_finite() && rotation.is_finite() && position.is_finite()).then_some(
+                Transform {
+                    position,
+                    rotation,
+                    scale,
+                },
+            )
+        };
+        // A parent squashed flat (a zero scale) can't be undone: then only its turn and place
+        // are, and the child keeps its own size.
+        let local = finite(parent_matrix.inverse() * world_matrix).or_else(|| {
+            let rigid = parent.map_or(Mat4::IDENTITY, |p| self.rigid_matrix(p));
+            finite(rigid.inverse() * world_matrix).map(|t| Transform {
+                scale: self.transform(e).scale,
+                ..t
+            })
+        });
+        if let Some(t) = local {
+            self.set_transform(e, t);
+        }
         true
+    }
+
+    /// `e`'s world matrix without anyone's scale: its and its ancestors' turns and places.
+    fn rigid_matrix(&self, e: Entity) -> Mat4 {
+        self.ancestors_and_self(e).fold(Mat4::IDENTITY, |m, a| {
+            let t = self.transform(a);
+            Mat4::from_rotation_translation(t.rotation, t.position) * m
+        })
     }
 
     /// Removes `e` and everything under it.
@@ -906,7 +981,38 @@ impl Scene {
 
     /// Moves `roots` and everything under them into `to`, as its last roots: every component
     /// and id goes with them (what lives on across a scene change). Returns them in `to`.
+    /// An entity of `to` that has the id of one coming in (the same scene loaded again) gets a
+    /// new id, and what in `to` referred to it refers to the new one: both are there, each
+    /// found by its own id.
     pub fn move_into(&mut self, roots: &[Entity], to: &mut Scene) -> Vec<Entity> {
+        let coming: std::collections::HashSet<EntityId> = roots
+            .iter()
+            .filter(|&&r| self.world.contains(r))
+            .flat_map(|&r| self.subtree(r))
+            .map(|e| self.id(e))
+            .collect();
+        let mut renamed: HashMap<EntityId, EntityId> = HashMap::new();
+        for &id in &coming {
+            let Some(e) = to.entity(id) else {
+                continue;
+            };
+            let new = loop {
+                let new = to.new_id();
+                if !coming.contains(&new) {
+                    break new;
+                }
+            };
+            to.ids.remove(&id);
+            to.ids.insert(new, e);
+            if let Ok(mut c) = to.world.get::<&mut EntityId>(e) {
+                *c = new;
+            }
+            renamed.insert(id, new);
+        }
+        if !renamed.is_empty() {
+            let all = to.walk();
+            to.remap_refs(&renamed, &all);
+        }
         let mut moved = Vec::new();
         for &root in roots {
             if !self.world.contains(root) {
@@ -1143,6 +1249,162 @@ pub fn data_to_ron(data: &SceneData) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Put under a parent squashed to a zero scale, an entity keeps a finite place, turn and
+    /// size (the parent's own can't be undone): no NaN reaches what's drawn or simulated.
+    #[test]
+    fn parenting_under_a_zero_scale_stays_finite() {
+        let mut s = Scene::new("t");
+        let flat = s.spawn("Flat", None);
+        s.set_transform(
+            flat,
+            Transform {
+                position: Vec3::new(1.0, 2.0, 3.0),
+                rotation: Quat::from_rotation_y(0.5),
+                scale: Vec3::new(1.0, 0.0, 1.0),
+            },
+        );
+        let child = s.spawn("Child", None);
+        s.set_transform(
+            child,
+            Transform {
+                position: Vec3::new(4.0, 5.0, 6.0),
+                rotation: Quat::IDENTITY,
+                scale: Vec3::splat(2.0),
+            },
+        );
+        assert!(s.set_parent(child, Some(flat), None));
+        let t = s.transform(child);
+        assert!(
+            t.position.is_finite() && t.rotation.is_finite() && t.scale.is_finite(),
+            "{t:?}"
+        );
+        assert_eq!(t.scale, Vec3::splat(2.0), "its own size");
+        // Its place relative to the parent's turn and place.
+        let back = Quat::from_rotation_y(0.5).inverse()
+            * (Vec3::new(4.0, 5.0, 6.0) - Vec3::new(1.0, 2.0, 3.0));
+        assert!((t.position - back).length() < 1e-4, "{t:?}");
+        assert!(s.global_matrix(child).is_finite());
+        // Taken out again: still finite.
+        assert!(s.set_parent(child, None, None));
+        let t = s.transform(child);
+        assert!(t.position.is_finite() && t.rotation.is_finite() && t.scale.is_finite());
+    }
+
+    /// What lives on across a scene change moves into a scene with an entity of the same id
+    /// (the same scene loaded again): the newcomer keeps its id, the scene's own entity gets a
+    /// new one, and what pointed at it there (a script's field, a joint) follows it. Both are
+    /// found by their ids.
+    #[test]
+    fn moving_in_an_id_the_scene_has_gives_its_entity_a_new_one() {
+        use crate::components::{Joint, ScriptField, ScriptRef, ScriptSlot, ScriptValue, Scripts};
+        let level = |name: &str| {
+            let mut s = Scene::new(name);
+            let music = s.spawn("Music", None);
+            let player = s.spawn("Player", None);
+            let id = s.id(music);
+            let mut slot = ScriptSlot::new(ScriptRef::new("follow"));
+            slot.fields.push(ScriptField {
+                name: "target".into(),
+                value: ScriptValue::Entity(Some(id)),
+            });
+            s.insert(player, Scripts { slots: vec![slot] });
+            s.insert(
+                player,
+                Joint {
+                    connected: id,
+                    ..Default::default()
+                },
+            );
+            s
+        };
+        let mut old = level("old");
+        let data = old.to_data();
+        let mut next = Scene::from_data("next", &data);
+        let Some(music) = old.find("Music") else {
+            unreachable!()
+        };
+        let id = old.id(music);
+        let moved = old.move_into(&[music], &mut next);
+        assert_eq!(moved.len(), 1);
+        assert_eq!(next.id(moved[0]), id, "what lives on keeps its id");
+        assert_eq!(next.entity(id), Some(moved[0]));
+        let theirs: Vec<Entity> = next
+            .walk()
+            .into_iter()
+            .filter(|&e| next.name(e) == "Music" && e != moved[0])
+            .collect();
+        assert_eq!(theirs.len(), 1, "the scene's own Music is still there");
+        let new_id = next.id(theirs[0]);
+        assert_ne!(new_id, id);
+        assert_eq!(
+            next.entity(new_id),
+            Some(theirs[0]),
+            "and found by its new id"
+        );
+        let Some(player) = next.find("Player") else {
+            unreachable!()
+        };
+        let field = next
+            .get::<Scripts>(player)
+            .and_then(|s| s.slots[0].field("target").cloned());
+        assert_eq!(field, Some(ScriptValue::Entity(Some(new_id))));
+        assert_eq!(next.get::<Joint>(player).map(|j| j.connected), Some(new_id));
+        assert_eq!(next.walk().len(), 3);
+    }
+
+    /// A file giving one id to two entities (a bad merge): both are there, the first with the
+    /// id, the second with a new one.
+    #[test]
+    fn an_id_given_twice_in_a_file_is_the_first_entitys() {
+        let mut s = Scene::new("t");
+        let a = s.spawn("A", None);
+        s.spawn("B", None);
+        let mut data = s.to_data();
+        let id = s.id(a);
+        data.entities[1].id = id;
+        let back = Scene::from_data("t", &data);
+        assert_eq!(back.walk().len(), 2);
+        let (Some(a), Some(b)) = (back.find("A"), back.find("B")) else {
+            unreachable!()
+        };
+        assert_eq!(back.entity(id), Some(a));
+        assert_ne!(back.id(b), id);
+        assert_eq!(back.entity(back.id(b)), Some(b));
+    }
+
+    /// Copies' joints tie them to the copies of the bodies they were tied to.
+    #[test]
+    fn pasted_joints_tie_to_the_copies() {
+        use crate::components::Joint;
+        let mut s = Scene::new("t");
+        let root = s.spawn("Ragdoll", None);
+        let arm = s.spawn("Arm", Some(root));
+        let id = s.id(root);
+        s.insert(
+            arm,
+            Joint {
+                connected: id,
+                ..Default::default()
+            },
+        );
+        let data = s.copy(&[root]);
+        let (tops, made) = s.paste_mapped(&data, None, None);
+        let new_root = s.id(tops[0]);
+        let Some(&new_arm) = made.get(&s.id(arm)) else {
+            unreachable!()
+        };
+        assert_eq!(s.get::<Joint>(new_arm).map(|j| j.connected), Some(new_root));
+        let Some(dup) = s.duplicate(root) else {
+            unreachable!()
+        };
+        let dup_arm = s.children(dup)[0];
+        assert_eq!(
+            s.get::<Joint>(dup_arm).map(|j| j.connected),
+            Some(s.id(dup))
+        );
+        assert_eq!(s.get::<Joint>(arm).map(|j| j.connected), Some(id));
+    }
 
     /// A file may list children before their parents (other tools write them so): they're
     /// still put under them, siblings in the file's order; a parent loop is broken, not
@@ -1432,6 +1694,32 @@ mod tests {
         assert_eq!(s.children(a), vec![c]);
         assert_eq!(s.parent(c), Some(a));
         assert_eq!(names(&s, &s.walk()), ["a", "c", "b"]);
+    }
+
+    /// find takes the first of a name in hierarchy order (a child before a later root); the
+    /// active walk leaves out what's switched off and what's under it, as asking each
+    /// entity would.
+    #[test]
+    fn find_and_walk_active_follow_hierarchy_order() {
+        let mut s = Scene::new("t");
+        let a = s.spawn("a", None);
+        let b = s.spawn("twin", None);
+        let c = s.spawn("twin", Some(a));
+        let off = s.spawn("off", Some(a));
+        let under = s.spawn("under", Some(off));
+        let d = s.spawn("d", None);
+        s.set_active(off, false);
+        assert_eq!(s.find("twin"), Some(c));
+        assert_eq!(s.find("under"), Some(under), "found switched off too");
+        assert_eq!(s.find("none"), None);
+        assert!(s.has_name(b, "twin") && !s.has_name(b, "twi"));
+        assert_eq!(s.walk_active(), vec![a, c, b, d]);
+        let asked: Vec<Entity> = s
+            .walk()
+            .into_iter()
+            .filter(|&e| s.active_in_hierarchy(e))
+            .collect();
+        assert_eq!(s.walk_active(), asked);
     }
 
     #[test]

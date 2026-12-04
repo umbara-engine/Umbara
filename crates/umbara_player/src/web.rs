@@ -29,6 +29,7 @@ pub fn start(pak: Vec<u8>) -> Result<(), JsValue> {
         let store = BrowserSaves::new(game.name());
         game.set_save_store(Box::new(store));
         game.set_net_host(Box::new(crate::web_net::BrowserNet::default()));
+        game.set_page_host(Box::new(crate::web_page::BrowserPage));
         let event_loop = EventLoop::new().map_err(|e| e.to_string())?;
         use winit::platform::web::EventLoopExtWebSys;
         event_loop.spawn_app(Player::new(game, None));

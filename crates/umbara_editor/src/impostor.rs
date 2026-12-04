@@ -2,7 +2,8 @@
 //! entity of the scene, captured from around it ([`umbara_render::impostor`]) and saved as a
 //! prefab that shows it as it is up close and as one card facing the camera far away.
 //!
-//! What it makes, beside each other (nothing existing is overwritten):
+//! What it makes, beside each other (beside an earlier one, as `Tree Impostor 1`; or, with
+//! *Replace*, over it, keeping its files' GUIDs so what uses it shows the new one):
 //!
 //! ```text
 //! Tree Impostor.uprefab      LOD Group: LOD 0 the original, LOD 1 the card
@@ -12,14 +13,14 @@
 //! ```
 //!
 //! The card is the built-in `impostor` mesh, placed at the model's centre and scaled to its
-//! radius, with a material of the built-in `impostor` shader. It casts no shadow: a flat card
-//! turning with the camera would cast a shadow that turns too.
+//! radius, with a material of the built-in `impostor` shader. Its shadow is the card turned
+//! to the light, showing the view from it.
 
 use std::path::{Path, PathBuf};
 
 use glam::Vec3;
 use umbara_assets::material::{SurfaceMode, TextureKind, TextureWrap};
-use umbara_assets::shader::PropertyValue;
+use umbara_assets::shader::{PropertyValue, ShaderDecl};
 use umbara_assets::{AssetCache, AssetDb, AssetKind, MaterialData, TextureImport};
 use umbara_render::impostor::{self, AtlasLayout, ImpostorPart};
 use umbara_render::wgpu;
@@ -47,6 +48,8 @@ pub struct ImpostorSettings {
     /// Alpha below this is a hole in the card.
     pub cutoff: f32,
     pub view_smoothing: f32,
+    /// Made over the last one of its name (its prefab and folder), keeping their GUIDs.
+    pub replace: bool,
 }
 
 impl Default for ImpostorSettings {
@@ -60,6 +63,7 @@ impl Default for ImpostorSettings {
             normal_strength: 1.0,
             cutoff: 0.5,
             view_smoothing: 0.5,
+            replace: false,
         }
     }
 }
@@ -167,7 +171,8 @@ impl Captured {
 }
 
 /// What of `root` is captured: its active Mesh Renderers (a LOD Group's first level only),
-/// where they are under it, with their materials' colour, maps, cutout and sides.
+/// where they are under it, with their materials' colour, maps, cutout and sides (its
+/// shader's main colour, texture and normal map: Standard's, or a shader's own).
 pub fn parts(
     scene: &Scene,
     root: Entity,
@@ -199,7 +204,15 @@ pub fn parts(
             continue;
         };
         let m = cache.material(db, &r.material.0).unwrap_or_default();
-        let base = m.color("base_color", [1.0; 4]);
+        // Its shader's main colour, texture and normal map (Standard's, or a shader's own).
+        let decl = cache.shader(db, &m.shader).ok();
+        let role = |f: fn(&ShaderDecl) -> Option<&str>, standard: &str| {
+            decl.as_deref().and_then(f).unwrap_or(standard).to_owned()
+        };
+        let main_color = role(ShaderDecl::main_color, "base_color");
+        let main_texture = role(ShaderDecl::main_texture, "base_map");
+        let normal_texture = role(ShaderDecl::normal_texture, "normal_map");
+        let base = m.color(&main_color, [1.0; 4]);
         let lin = umbara_render::srgb_to_linear;
         let tint = r.color.to_array().map(lin);
         let color = [
@@ -212,8 +225,8 @@ pub fn parts(
             let t = m.texture(name);
             (!t.is_empty()).then(|| cache.image(db, t)).flatten()
         };
-        let base_map = image(cache, "base_map");
-        let normal_map = image(cache, "normal_map");
+        let base_map = image(cache, &main_texture);
+        let normal_map = image(cache, &normal_texture);
         let cutoff = match m.surface {
             SurfaceMode::Cutout => Some(m.cutoff),
             SurfaceMode::Opaque => None,
@@ -255,9 +268,24 @@ pub fn generate(
     scratch.set_transform(root, Transform::default());
     let parts = parts(&scratch, root, db, cache);
     let baked = impostor::bake(device, queue, &parts, settings.layout())?;
-    // The files, beside each other.
-    let stem = format!("{name} Impostor");
-    let folder = crate::project_browser::unique(dir, &stem, "");
+    // The files, beside each other: the folder and the prefab of one name, over the last ones
+    // or beside them.
+    let base = format!("{name} Impostor");
+    let stem = if settings.replace {
+        base.clone()
+    } else {
+        (0..)
+            .map(|n| {
+                if n == 0 {
+                    base.clone()
+                } else {
+                    format!("{base} {n}")
+                }
+            })
+            .find(|s| !dir.join(s).exists() && !dir.join(format!("{s}.uprefab")).exists())
+            .unwrap_or_else(|| base.clone())
+    };
+    let folder = dir.join(&stem);
     std::fs::create_dir_all(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
     let write = |file: &str, bytes: Vec<u8>| -> Result<PathBuf, String> {
         let p = folder.join(file);
@@ -322,7 +350,7 @@ pub fn generate(
     let mat_guid = guid_of(db, &mat_path)?;
     // The prefab: the original as LOD 0, the card as LOD 1.
     let mut s = Scene::new("impostor");
-    let top = s.spawn(&stem, None);
+    let top = s.spawn(&base, None);
     s.insert(
         top,
         LodGroup {
@@ -352,12 +380,11 @@ pub fn generate(
         MeshRenderer {
             mesh: MeshRef::new("builtin:impostor"),
             material: MaterialRef::new(mat_guid),
-            cast_shadows: false,
             ..MeshRenderer::default()
         },
     );
     let (data, _) = umbara_scene::prefab::make(&s, top);
-    let prefab = crate::project_browser::unique(dir, &stem, "uprefab");
+    let prefab = dir.join(format!("{stem}.uprefab"));
     let text = umbara_scene::data_to_ron(&data)?;
     std::fs::write(&prefab, text).map_err(|e| format!("{}: {e}", prefab.display()))?;
     db.refresh();
@@ -573,6 +600,13 @@ impl ImpostorWindow {
                         );
                         crate::widgets::slider(ui, &mut s.view_smoothing, 0.0..=1.0, 2);
                         ui.end_row();
+
+                        ui.label("Replace").on_hover_text(
+                            "Made over the last impostor of this name, keeping its GUIDs: what \
+                             uses it shows the new one. Off: made beside it",
+                        );
+                        ui.checkbox(&mut s.replace, "");
+                        ui.end_row();
                     });
                 // What the atlas will be.
                 let l = s.layout();
@@ -768,7 +802,7 @@ fn preview(
     let root = captured.place(&mut s, None)?;
     // Where it is in its own space, as it's captured.
     s.set_transform(root, Transform::default());
-    let (center, radius) = crate::preview::bounds(&s, assets)?;
+    let (center, radius) = crate::preview::bounds(&s, assets).done()?;
     let sun = s.spawn("Sun", None);
     s.insert(
         sun,
@@ -998,6 +1032,72 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A material of a shader of the project's own is captured by its shader's main colour,
+    /// texture and normal map, whatever they're called.
+    #[test]
+    fn a_shaders_own_maps_are_captured() {
+        let (dir, mut db, _) = project("own-shader");
+        let assets = dir.join("Assets");
+        let shader = "shader \"Own\" {}\nproperties {\n  tint: Color = (1, 1, 1, 1),\n  \
+                      albedo: Texture2D = white,\n  bump: Texture2D = normal,\n}\n\
+                      fn surface(in: SurfaceInput) -> Surface {\n    return default_surface();\n}\n";
+        let _ = std::fs::write(assets.join("Own.ushader"), shader);
+        let pixel = umbara_assets::ImageData {
+            width: 1,
+            height: 1,
+            rgba: vec![255, 255, 255, 255],
+            ..umbara_assets::ImageData::default()
+        };
+        let png = umbara_assets::pak::encode_png(&pixel).unwrap_or_default();
+        let _ = std::fs::write(assets.join("Skin.png"), &png);
+        let _ = std::fs::write(assets.join("Bumps.png"), &png);
+        db.refresh();
+        let guid = |db: &AssetDb, f: &str| db.guid(&assets.join(f)).unwrap_or_default().to_owned();
+        let mat = MaterialData {
+            shader: guid(&db, "Own.ushader"),
+            properties: [
+                (
+                    "tint".to_owned(),
+                    PropertyValue::Color([0.0, 1.0, 0.0, 1.0]),
+                ),
+                (
+                    "albedo".to_owned(),
+                    PropertyValue::Texture(guid(&db, "Skin.png")),
+                ),
+                (
+                    "bump".to_owned(),
+                    PropertyValue::Texture(guid(&db, "Bumps.png")),
+                ),
+            ]
+            .into(),
+            ..MaterialData::default()
+        };
+        let _ = std::fs::write(assets.join("Own.umat"), mat.to_ron().unwrap_or_default());
+        db.refresh();
+        let mut s = Scene::new("t");
+        let e = s.spawn("Thing", None);
+        s.insert(
+            e,
+            MeshRenderer {
+                mesh: MeshRef::new("builtin:cube"),
+                material: MaterialRef::new(guid(&db, "Own.umat")),
+                color: umbara_scene::components::Color::WHITE,
+                ..MeshRenderer::default()
+            },
+        );
+        let mut cache = AssetCache::default();
+        let p = parts(&s, e, &db, &mut cache);
+        assert_eq!(p.len(), 1);
+        assert!(
+            p[0].color[0] < 1e-5 && (p[0].color[1] - 1.0).abs() < 1e-5,
+            "the tint: {:?}",
+            p[0].color
+        );
+        assert!(p[0].base_map.is_some(), "the albedo");
+        assert!(p[0].normal_map.is_some(), "the bumps");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Generated: atlases imported without mipmaps (the normals as numbers), a material of
     /// the impostor shader, and a prefab with the original as LOD 0 and the card as LOD 1.
     #[test]
@@ -1071,14 +1171,39 @@ mod tests {
                 .any(|&e| s.get::<MeshRenderer>(e).is_some())
         );
         let card = s.get::<MeshRenderer>(kids[1]);
-        assert!(card.is_some_and(|r| r.mesh.0 == "builtin:impostor" && !r.cast_shadows));
+        assert!(card.is_some_and(|r| r.mesh.0 == "builtin:impostor" && r.cast_shadows));
         let t = s.transform(kids[1]);
         assert!((t.scale.x - g.radius).abs() < 1e-4);
         // Made again: beside the first, nothing overwritten.
         let again = generate(
             &mut db, &mut cache, &device, &queue, &source, &assets, &settings,
         );
-        assert!(again.is_ok_and(|a| a.prefab == assets.join("Crate Impostor 1.uprefab")));
+        let Ok(again) = again else {
+            unreachable!("made again");
+        };
+        assert_eq!(again.prefab, assets.join("Crate Impostor 1.uprefab"));
+        assert_eq!(again.folder, assets.join("Crate Impostor 1"));
+        // Replacing: over the first, its prefab's and material's GUIDs kept.
+        let guid_of = |db: &AssetDb, p: &Path| db.guid(p).map(str::to_owned);
+        let prefab_guid = guid_of(&db, &g.prefab);
+        let mat_guid = guid_of(&db, &g.folder.join("Impostor.umat"));
+        let replaced = generate(
+            &mut db,
+            &mut cache,
+            &device,
+            &queue,
+            &source,
+            &assets,
+            &ImpostorSettings {
+                replace: true,
+                ..settings
+            },
+        );
+        assert!(replaced.is_ok_and(|r| r.prefab == g.prefab && r.folder == g.folder));
+        assert!(prefab_guid.is_some() && mat_guid.is_some());
+        assert_eq!(guid_of(&db, &g.prefab), prefab_guid);
+        assert_eq!(guid_of(&db, &g.folder.join("Impostor.umat")), mat_guid);
+        assert!(!assets.join("Crate Impostor 2").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

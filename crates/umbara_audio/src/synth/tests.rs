@@ -633,3 +633,17 @@ fn the_v8_sounds_like_an_engine_not_a_synth() {
         }
     }
 }
+
+/// A pitch that isn't a number (a script's 0/0) leaves the synth playing as it was.
+#[test]
+fn pitches_that_are_not_numbers_are_kept_out() {
+    let p = program(r#"Synth(nodes: [("x", Osc(wave: Sine, freq: "220"))], output: "x")"#);
+    let data = SynthData::new(p).pitch(f32::NAN);
+    assert_eq!(data.pitch, 1.0);
+    let Ok((_, handle)) = data.pitch(2.0).into_sound() else {
+        unreachable!()
+    };
+    handle.set_pitch(f32::NAN);
+    handle.set_pitch(f32::INFINITY);
+    assert_eq!(load(&handle.shared.pitch), 2.0);
+}

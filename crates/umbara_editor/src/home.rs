@@ -17,7 +17,14 @@ pub enum Action {
     Create,
 }
 
-pub fn ui(ui: &mut Ui, recent: &[PathBuf], gpu: &str, error: Option<&str>) -> Option<Action> {
+/// `notice`: what's waiting for a project (a package the editor was opened with).
+pub fn ui(
+    ui: &mut Ui,
+    recent: &[PathBuf],
+    gpu: &str,
+    error: Option<&str>,
+    notice: Option<&str>,
+) -> Option<Action> {
     let t = Tokens::get(ui.ctx());
     let mut action = None;
     egui::ScrollArea::vertical()
@@ -69,6 +76,10 @@ pub fn ui(ui: &mut Ui, recent: &[PathBuf], gpu: &str, error: Option<&str>) -> Op
                 if let Some(err) = error {
                     ui.add_space(12.0);
                     ui.colored_label(t.danger, err);
+                }
+                if let Some(n) = notice {
+                    ui.add_space(12.0);
+                    ui.colored_label(t.accent, n);
                 }
 
                 ui.add_space(30.0);

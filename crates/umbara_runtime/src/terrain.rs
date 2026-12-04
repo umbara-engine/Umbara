@@ -78,12 +78,13 @@ pub struct Terrains {
 
 impl Drop for Terrains {
     fn drop(&mut self) {
+        // Let go of (another view may still hold them).
         for id in self.meshes.keys() {
-            generated::remove(&mesh_name(*id));
+            generated::release(&mesh_name(*id));
         }
         for g in self.materials.keys() {
-            generated::remove(&material_name(g));
-            generated::remove(&splat_name(g));
+            generated::release(&material_name(g));
+            generated::release(&splat_name(g));
         }
     }
 }
@@ -127,7 +128,9 @@ impl Terrains {
             let key = mesh_key(&set, i);
             if self.meshes.get(&id) != Some(&key) {
                 generated::set_mesh(&mesh_name(id), make_mesh(&set, t));
-                self.meshes.insert(id, key);
+                if self.meshes.insert(id, key).is_none() {
+                    generated::hold(&mesh_name(id));
+                }
             }
             if seen_data.contains(&t.guid) {
                 continue;
@@ -139,21 +142,24 @@ impl Terrains {
                     generated::set_image(&splat_name(&t.guid), splat_image(&d), splat_import());
                     generated::set_material(&material_name(&t.guid), material(&t.guid, &d));
                 }
-                self.materials.insert(t.guid.clone(), v);
+                if self.materials.insert(t.guid.clone(), v).is_none() {
+                    generated::hold(&material_name(&t.guid));
+                    generated::hold(&splat_name(&t.guid));
+                }
             }
         }
         self.meshes.retain(|id, _| {
             let keep = seen_meshes.contains(id);
             if !keep {
-                generated::remove(&mesh_name(*id));
+                generated::release(&mesh_name(*id));
             }
             keep
         });
         self.materials.retain(|g, _| {
             let keep = seen_data.contains(g);
             if !keep {
-                generated::remove(&material_name(g));
-                generated::remove(&splat_name(g));
+                generated::release(&material_name(g));
+                generated::release(&splat_name(g));
             }
             keep
         });

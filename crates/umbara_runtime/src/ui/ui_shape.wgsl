@@ -235,9 +235,10 @@ fn fs_shape(in: VsOut) -> @location(0) vec4<f32> {
         }
         let grey = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
         c = max(mix(vec3<f32>(grey), c, in.backdrop.z), vec3<f32>(0.0));
-        c = mix(c, to_linear(in.tint.rgb), in.backdrop.w * in.tint.a);
+        c = mix(c, to_linear(in.tint.rgb), in.backdrop.w);
         c = c + light;
-        out = over(vec4<f32>(c, 1.0) * coverage, out);
+        // tint.a: how much of it shows (its groups' alpha).
+        out = over(vec4<f32>(c, 1.0) * coverage * in.tint.a, out);
     }
     // The fill: a colour, times a gradient's.
     if (has(bits, 8u)) {

@@ -103,12 +103,30 @@ impl Keys {
 
     /// Whether these keys went down this frame, with exactly these modifiers.
     pub fn pressed(&self, i: &InputState) -> bool {
-        i.key_pressed(self.key) && self.matches(i.modifiers)
+        (i.key_pressed(self.key) || clipboard_keys(i).contains(&self.key))
+            && self.matches(i.modifiers)
     }
 
     pub fn matches(&self, m: Modifiers) -> bool {
         m.command == self.ctrl && m.shift == self.shift && m.alt == self.alt
     }
+}
+
+/// The keys behind this frame's Copy, Cut and Paste events. The window turns Ctrl+C, Ctrl+X
+/// and Ctrl+V (and Ctrl+Insert, Shift+Delete, Shift+Insert) into those instead of key
+/// presses (a paste only when the system's clipboard holds text), so shortcuts on them would
+/// never fire.
+fn clipboard_keys(i: &InputState) -> Vec<Key> {
+    let command = i.modifiers.command;
+    i.events
+        .iter()
+        .filter_map(|e| match e {
+            egui::Event::Copy => Some(if command { Key::C } else { Key::Insert }),
+            egui::Event::Cut => Some(if command { Key::X } else { Key::Delete }),
+            egui::Event::Paste(_) => Some(if command { Key::V } else { Key::Insert }),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Digits read better as "1" than as egui's "Num1".

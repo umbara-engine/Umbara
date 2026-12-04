@@ -1704,7 +1704,12 @@ impl SynthData {
 
     /// How fast it plays: every frequency and time in it, scaled.
     pub fn pitch(mut self, p: f32) -> Self {
-        self.pitch = p.clamp(0.05, 8.0);
+        // (What isn't a number plays as it is.)
+        self.pitch = if p.is_finite() {
+            p.clamp(0.05, 8.0)
+        } else {
+            1.0
+        };
         self
     }
 
@@ -1824,7 +1829,9 @@ impl SynthHandle {
     }
 
     pub fn set_pitch(&self, p: f32) {
-        store(&self.shared.pitch, p.clamp(0.05, 8.0));
+        if p.is_finite() {
+            store(&self.shared.pitch, p.clamp(0.05, 8.0));
+        }
     }
 
     pub fn set_looping(&self, l: bool) {

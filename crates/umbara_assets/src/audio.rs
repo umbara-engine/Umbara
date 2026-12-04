@@ -70,9 +70,16 @@ impl Pcm {
     }
 }
 
-/// An audio file decoded.
+/// An audio file decoded (as much of it as reads: see [`decode_with_warnings`]).
 pub fn decode(bytes: &[u8]) -> Result<Pcm, String> {
+    decode_with_warnings(bytes).map(|(pcm, _)| pcm)
+}
+
+/// An audio file decoded, and what was wrong with it: a damaged stretch is left out (the rest
+/// kept), a file cut short keeps what came before. Only a file with nothing to hear fails.
+pub fn decode_with_warnings(bytes: &[u8]) -> Result<(Pcm, Vec<String>), String> {
     use symphonia::core::codecs::CodecParameters;
+    use symphonia::core::errors::Error;
     use symphonia::core::formats::TrackType;
     use symphonia::core::io::MediaSourceStream;
     let mss = MediaSourceStream::new(
@@ -101,27 +108,65 @@ pub fn decode(bytes: &[u8]) -> Result<Pcm, String> {
     let mut samples = Vec::new();
     let mut channels = 0;
     let mut packet_samples: Vec<f32> = Vec::new();
+    let mut warnings = Vec::new();
+    // Damaged packets left out, and the first reason.
+    let mut skipped: (usize, Option<String>) = (0, None);
     loop {
         match reader.next_packet() {
             Ok(Some(packet)) => {
                 if packet.track_id != id {
                     continue;
                 }
-                let buffer = decoder.decode(&packet).map_err(|e| e.to_string())?;
-                channels = buffer.num_planes().max(1);
+                let buffer = match decoder.decode(&packet) {
+                    Ok(b) => b,
+                    Err(e @ Error::DecodeError(_)) => {
+                        skipped.0 += 1;
+                        skipped.1.get_or_insert_with(|| e.to_string());
+                        continue;
+                    }
+                    Err(e) => return Err(e.to_string()),
+                };
+                // A packet laid out unlike the rest isn't mixed in.
+                let n = buffer.num_planes().max(1);
+                if channels != 0 && n != channels {
+                    skipped.0 += 1;
+                    continue;
+                }
+                channels = n;
                 packet_samples.clear();
                 buffer.copy_to_vec_interleaved(&mut packet_samples);
                 samples.extend_from_slice(&packet_samples);
             }
             Ok(None) => break,
+            // Cut short, or damaged past reading on: what came before is kept.
+            Err(e) if !samples.is_empty() => {
+                warnings.push(format!(
+                    "the sound stops at {:.2} s, where its file can't be read on ({e})",
+                    samples.len() as f32 / channels.max(1) as f32 / sample_rate as f32
+                ));
+                break;
+            }
             Err(e) => return Err(e.to_string()),
         }
     }
-    Ok(Pcm {
-        sample_rate,
-        channels: channels.max(1),
-        samples,
-    })
+    if let (n @ 1.., why) = skipped {
+        if samples.is_empty() {
+            return Err(why.unwrap_or_else(|| "nothing in it could be decoded".to_owned()));
+        }
+        warnings.push(format!(
+            "{n} damaged stretch{} left out ({})",
+            if n == 1 { "" } else { "es" },
+            why.unwrap_or_else(|| "channels that change".to_owned())
+        ));
+    }
+    Ok((
+        Pcm {
+            sample_rate,
+            channels: channels.max(1),
+            samples,
+        },
+        warnings,
+    ))
 }
 
 /// Without the importers (in the browser) there's no Vorbis encoder.
@@ -273,5 +318,29 @@ mod tests {
             },
         );
         assert!(both.and_then(|b| decode(&b)).is_ok_and(|p| p.channels == 1));
+    }
+
+    /// A clip cut short part way (a copy that stopped) keeps what came before, and says
+    /// where it stops; one with nothing to hear is still an error.
+    #[test]
+    fn clips_cut_short_keep_what_reads() {
+        let wav = encode_wav(&tone());
+        // Three fifths of it, and half a sample.
+        let cut = &wav[..44 + (wav.len() - 44) * 3 / 5 + 1];
+        let got = decode_with_warnings(cut);
+        let Ok((pcm, warnings)) = got else {
+            unreachable!("{:?}", got.err())
+        };
+        assert_eq!(pcm.channels, 2);
+        assert!(
+            pcm.frames().abs_diff(44_100 * 3 / 5) < 2_048,
+            "{}",
+            pcm.frames()
+        );
+        assert!(
+            warnings.len() == 1 && warnings[0].contains("stops at 0.6"),
+            "{warnings:?}"
+        );
+        assert!(decode(&wav[..30]).is_err());
     }
 }

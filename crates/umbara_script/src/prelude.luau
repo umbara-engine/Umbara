@@ -13,8 +13,31 @@ end
 
 -- Script instances by entity and script name, for get_component.
 local registry = {}
+-- Every script instance of each entity (two of one script too): marked gone with it.
+local instances_of = {}
+-- What scripts made elements with, by entity: their events' functions (UI.button's
+-- `on_click`, the others' `on_value_changed`), called after the entity's own scripts.
+local ui_handlers: { [number]: { [string]: (any) -> () } } = {}
+
+-- Whether a script instance is still there (its entity wasn't destroyed or left behind by a
+-- scene change, its script wasn't removed).
+local function instance_alive(inst)
+	return not rawget(inst, "__gone") and engine.exists(rawget(inst, "__id"))
+end
+
+-- The ids of the entities with a script named `name` (in no order).
+local function scripted(name)
+	local ids = {}
+	for id, scripts in registry do
+		if scripts[name] then
+			table.insert(ids, id)
+		end
+	end
+	return ids
+end
 
 local make_entity
+local unknown_component
 
 local function make_transform(id)
 	local methods = {}
@@ -81,15 +104,26 @@ local function make_rigidbody(id)
 	function methods:wake_up()
 		engine.rb_sleep(id, false)
 	end
+	-- The body's own (in the world at once); its other fields (gravity_scale, linear_damping,
+	-- freeze_rotation_x…) are its Rigid Body's.
+	local physical = { velocity = true, angular_velocity = true, mass = true, center_of_mass = true, inertia = true }
 	return setmetatable({}, {
 		__index = function(_, k)
 			if methods[k] then
 				return methods[k]
 			end
-			return engine.rb_get(id, k)
+			local v = engine.rb_get(id, k)
+			if v ~= nil then
+				return v
+			end
+			return engine.component_get(id, "RigidBody", k)
 		end,
 		__newindex = function(_, k, v)
-			engine.rb_set(id, k, v)
+			if physical[k] then
+				engine.rb_set(id, k, v)
+			else
+				engine.component_set(id, "RigidBody", k, v)
+			end
 		end,
 		__tostring = function()
 			return "RigidBody(" .. engine.get_name(id) .. ")"
@@ -137,7 +171,15 @@ local function make_character(id)
 			if methods[k] then
 				return methods[k]
 			end
-			return engine.character_get(id, k)
+			local v = engine.character_get(id, k)
+			if v ~= nil then
+				return v
+			end
+			-- Its fields (height, slope_limit, step_offset…).
+			return engine.component_get(id, "CharacterController", k)
+		end,
+		__newindex = function(_, k, v)
+			engine.component_set(id, "CharacterController", k, v)
 		end,
 		__tostring = function()
 			return "CharacterController(" .. engine.get_name(id) .. ")"
@@ -711,6 +753,23 @@ api.Shader = {
 }
 
 -- A built-in component (Light, Camera, MeshRenderer…): its fields read and set by name.
+-- Settings of a component's own (a particle system's `noise`, a wheel's `lateral` friction):
+-- their fields read and set by name, on the component (`ps.noise.strength = 2`). Rust hands
+-- these out for such a field.
+engine.nested = function(id, name, path)
+	return setmetatable({}, {
+		__index = function(_, k)
+			return engine.component_get(id, name, path .. "." .. k)
+		end,
+		__newindex = function(_, k, v)
+			engine.component_set(id, name, path .. "." .. k, asset_guid(v))
+		end,
+		__tostring = function()
+			return name .. "." .. path .. "(" .. engine.get_name(id) .. ")"
+		end,
+	})
+end
+
 local function make_component(id, name)
 	local probe = string.lower(string.gsub(name, "%s", "")) == "reflectionprobe"
 	return setmetatable({}, {
@@ -751,7 +810,51 @@ local added = {}
 -- known) the first time add_component adds one.
 local lazy_classes = {}
 
+-- Built-in components with more than fields (a renderer's material properties, a body's
+-- forces…), by name as written or shown, lower case without spaces: get_component gives
+-- the same as entity.renderer, entity.rigidbody…
+local component_handles = {
+	transform = make_transform,
+	rigidbody = make_rigidbody,
+	meshrenderer = make_renderer,
+	linerenderer = make_line,
+	trailrenderer = make_trail,
+	spline = make_spline,
+	wheelcollider = make_wheel,
+	volume = make_volume,
+	charactercontroller = make_character,
+	audiosource = make_audio,
+	animation = make_animation,
+	animator = make_animator,
+	particlesystem = make_particles,
+}
+
+-- Names of the game's other scripts (WebAssembly modules) that get_component knows.
+local known_names = {}
+function api.know_name(name)
+	known_names[name] = true
+end
+-- A component or script by a name there's none of (misspelt): said once.
+local warned_names = {}
+unknown_component = function(name)
+	if type(name) ~= "string" or classes[name] or lazy_classes[name] or known_names[name] or warned_names[name] then
+		return
+	end
+	if engine.component_known(name) then
+		return
+	end
+	warned_names[name] = true
+	engine.log("warn", `get_component("{name}"): there's no component or script called that: it's always nil`)
+end
+
+-- An entity's handle holds only its id, so one per id does for every script: made once (its
+-- methods are many closures) and kept while anything holds it.
+local entity_handles = setmetatable({}, { __mode = "v" })
 make_entity = function(id)
+	local known = entity_handles[id]
+	if known then
+		return known
+	end
 	local methods = {}
 	function methods:destroy(delay)
 		engine.destroy(id, delay)
@@ -762,8 +865,13 @@ make_entity = function(id)
 			return scripts[name]
 		end
 		if engine.has_component(id, name) then
+			local make = component_handles[string.lower(string.gsub(name, "%s", ""))]
+			if make then
+				return make(id)
+			end
 			return make_component(id, name)
 		end
+		unknown_component(name)
 		return nil
 	end
 	-- On it or below it (in order), on it or above it.
@@ -819,7 +927,7 @@ make_entity = function(id)
 				return nil
 			end
 			local inst = api.instance(class, id, {}, slot, name)
-			table.insert(added, { inst = inst, id = id, slot = slot, guid = class_guids[name], name = name })
+			table.insert(added, { inst = inst, class = class, id = id, slot = slot, guid = class_guids[name], name = name })
 			return inst
 		end
 		if engine.add_component(id, name) then
@@ -828,6 +936,16 @@ make_entity = function(id)
 		error("there is no component or script called '" .. tostring(name) .. "'", 2)
 	end
 	function methods:remove_component(name)
+		-- A script, by its name: its slot is emptied, and it hears on_disable and on_destroy
+		-- at the frame's end.
+		local scripts = registry[id]
+		local inst = scripts and scripts[name]
+		if inst then
+			scripts[name] = nil
+			rawset(inst, "__gone", true)
+			engine.remove_script_slot(id, rawget(inst, "__slot"))
+			return
+		end
 		engine.remove_component(id, name)
 	end
 	function methods:compare_tag(tag)
@@ -868,7 +986,7 @@ make_entity = function(id)
 		local found = search(id)
 		return if found then make_entity(found) else nil
 	end
-	return setmetatable({}, {
+	local handle = setmetatable({}, {
 		__index = function(_, k)
 			if k == "id" then
 				return id
@@ -943,6 +1061,8 @@ make_entity = function(id)
 			return "Entity(" .. engine.get_name(id) .. ")"
 		end,
 	})
+	entity_handles[id] = handle
+	return handle
 end
 
 local function show(...)
@@ -1020,8 +1140,46 @@ end
 api.LayerMask = function(default)
 	return field("layer_mask", default or 4294967295)
 end
+-- A colour made at run time works as the vector it holds: `Color(1, 1, 1) * 0.5`, `c.x`, `c.r`.
+local ColorField = {}
+local function color_vector(v)
+	if type(v) == "table" and rawget(v, "__field") == true then
+		return v.default
+	end
+	return v
+end
+ColorField.__add = function(a, b)
+	return color_vector(a) + color_vector(b)
+end
+ColorField.__sub = function(a, b)
+	return color_vector(a) - color_vector(b)
+end
+ColorField.__mul = function(a, b)
+	return color_vector(a) * color_vector(b)
+end
+ColorField.__div = function(a, b)
+	return color_vector(a) / color_vector(b)
+end
+ColorField.__unm = function(a)
+	return -a.default
+end
+ColorField.__eq = function(a, b)
+	return color_vector(a) == color_vector(b)
+end
+local COLOR_PARTS = { x = "x", y = "y", z = "z", r = "x", g = "y", b = "z" }
+ColorField.__index = function(c, k)
+	local part = COLOR_PARTS[k]
+	if part then
+		return rawget(c, "default")[part]
+	end
+	return nil
+end
+ColorField.__tostring = function(c)
+	local v = c.default
+	return string.format("Color(%g, %g, %g)", v.x, v.y, v.z)
+end
 api.Color = function(r, g, b)
-	return field("color", vector.create(r or 1, g or 1, b or 1))
+	return setmetatable(field("color", vector.create(r or 1, g or 1, b or 1)), ColorField)
 end
 -- A script's class: `local Player = GameScript()`. A plain table, typed for --!strict (its own
 -- fields, its methods' `self.entity`, `self.transform`…).
@@ -1085,10 +1243,9 @@ api.Time = setmetatable({}, {
 	end,
 	__newindex = function(_, k, v)
 		if k == "time_scale" then
-			engine.set_time_scale(v)
-			engine.time_scale = v
+			engine.time_scale = engine.set_time_scale(v)
 		elseif k == "fixed_dt" then
-			engine.set_fixed_dt(v)
+			engine.fixed_dt = engine.set_fixed_dt(v)
 		else
 			error("Time." .. tostring(k) .. " can't be set", 2)
 		end
@@ -1104,8 +1261,15 @@ local function read_action(name, player)
 	return x
 end
 
--- Callbacks on actions: { action, phase, fn, owner (an entity id, or nil) }.
+-- Callbacks on actions: { action, phase, fn, owner (a script instance, or nil), active }.
 local handlers = {}
+
+-- An Input.on listener: `stop()` and it's called no more.
+local InputListener = {}
+InputListener.__index = InputListener
+function InputListener:stop()
+	self.active = false
+end
 -- Called when an interactive rebind ends.
 local rebind_done = nil
 
@@ -1155,9 +1319,12 @@ api.Input = {
 	held = function(name)
 		return engine.input_state(name, 1, "held")
 	end,
-	-- Calls fn(value, context) when the action is performed (or "started", "canceled").
+	-- Calls fn(value, context) when the action is performed (or "started", "canceled"),
+	-- until the listener it returns is stopped.
 	on = function(name, fn, phase)
-		table.insert(handlers, { action = name, phase = phase or "performed", fn = fn })
+		local h = setmetatable({ action = name, phase = phase or "performed", fn = fn, active = true }, InputListener)
+		table.insert(handlers, h)
+		return h
 	end,
 	enable_map = function(name)
 		return engine.input_map(name, "enable")
@@ -1261,14 +1428,17 @@ function api.dispatch_input(events)
 				end
 			end
 		else
-			local value = if ev.y ~= 0 then vector.create(ev.x, ev.y, 0) else ev.x
+			-- A 2D action's value is a vector, even when it lies along x.
+			local value = if ev.kind == "vector" then vector.create(ev.x, ev.y, 0) else ev.x
 			local context = { action = ev.action, phase = ev.phase, player = ev.player }
 			local keep = {}
 			for _, h in ipairs(handlers) do
-				local alive = h.owner == nil or engine.exists(h.owner)
+				local alive = h.active and (h.owner == nil or instance_alive(h.owner))
 				if alive then
 					table.insert(keep, h)
 					if h.phase == ev.phase and matches(h.action, ev.action) then
+						-- Each callback has the whole time a script call has.
+						engine.rearm()
 						local ok, err = pcall(h.fn, value, context)
 						if not ok then
 							engine.log("error", tostring(err))
@@ -1312,7 +1482,7 @@ local graphics = {
 }
 local graphics_changed = false
 local graphics_choices = {
-	upscaler = { "Bilinear", "DittoSR", "Point" },
+	upscaler = { "Point", "Bilinear", "DittoSR" },
 	shadows = { "Off", "Low", "Medium", "High" },
 	shadow_filtering = { "PerLight", "Hard", "Soft", "PCSS" },
 }
@@ -1383,6 +1553,8 @@ api.Graphics = setmetatable({}, {
 
 -- The project's layer names (Project Settings > Tags and Layers), set by the host.
 local layer_names = {}
+-- Layers named by Layers.mask that there are none of: said once.
+local warned_layers = {}
 api.set_layer_names = function(names)
 	layer_names = names
 end
@@ -1408,10 +1580,16 @@ api.Layers = {
 	mask = function(...)
 		local m = 0
 		for _, name in ipairs({ ... }) do
+			local found = false
 			for i, s in ipairs(layer_names) do
 				if s ~= "" and s == name then
 					m = bit32.bor(m, bit32.lshift(1, i - 1))
+					found = true
 				end
+			end
+			if not found and not warned_layers[name] then
+				warned_layers[name] = true
+				engine.log("warn", `Layers.mask: there's no layer "{tostring(name)}" (Project Settings > Tags and Layers): it's left out`)
 			end
 		end
 		return m
@@ -1458,7 +1636,7 @@ api.Scene = {
 			local c = classes_by_guid[spec.guid]
 			if c then
 				local inst = api.instance(c.class, spec.id, spec.fields, spec.slot, c.name)
-				table.insert(added, { inst = inst, id = spec.id, slot = spec.slot, guid = spec.guid, name = c.name })
+				table.insert(added, { inst = inst, class = c.class, id = spec.id, slot = spec.slot, guid = spec.guid, name = c.name })
 			end
 		end
 		return wrap(id)
@@ -1492,29 +1670,22 @@ api.Scene = {
 						end
 					end
 				end
-				table.insert(added, { inst = inst, id = spec.id, slot = spec.slot, guid = spec.guid, name = c.name })
+				table.insert(added, { inst = inst, class = c.class, id = spec.id, slot = spec.slot, guid = spec.guid, name = c.name })
 			end
 		end
 		return wrap(id)
 	end,
 	-- The first instance of a script (by its name) on an active entity, in hierarchy order;
 	-- all of them.
+	-- (Asked of the entities with that script, not of every entity in the scene.)
 	find_object = function(name)
-		for _, id in engine.walk_ids() do
-			local s = registry[id]
-			if s and s[name] then
-				return s[name]
-			end
-		end
-		return nil
+		local first = engine.order_active(scripted(name))[1]
+		return if first then registry[first][name] else nil
 	end,
 	find_objects = function(name)
 		local out = {}
-		for _, id in engine.walk_ids() do
-			local s = registry[id]
-			if s and s[name] then
-				table.insert(out, s[name])
-			end
+		for _, id in engine.order_active(scripted(name)) do
+			table.insert(out, registry[id][name])
 		end
 		return out
 	end,
@@ -1546,8 +1717,19 @@ api.Scene = {
 	-- take over once loaded (allow_activation).
 	load_async = function(name, additive)
 		local id = engine.scene_load(name, additive == true, true)
+		-- How it ended, kept once seen: the engine forgets loads that ended long ago.
+		local ended = nil
 		return setmetatable({}, {
 			__index = function(_, k)
+				if ended == nil and engine.load_op(id, "is_done", nil) then
+					ended = {}
+					for _, key in { "progress", "is_done", "error", "allow_activation" } do
+						ended[key] = engine.load_op(id, key, nil)
+					end
+				end
+				if ended then
+					return ended[k]
+				end
 				return engine.load_op(id, k, nil)
 			end,
 			__newindex = function(_, k, v)
@@ -1702,12 +1884,23 @@ api.print = function(...)
 	engine.log("info", show(...))
 end
 
+-- How long a wait is: `default` when not given, none when negative or not a number (NaN).
+local function wait_length(n, default)
+	if n == nil then
+		return default
+	end
+	if type(n) ~= "number" or n ~= n or n < 0 then
+		return 0
+	end
+	return n
+end
+
 -- Coroutines: `wait(seconds)` and `wait_frames(n)` inside one, pausing the coroutine.
 api.wait = function(seconds)
 	if not coroutine.isyieldable() then
 		error("wait() works inside a coroutine (self:start_coroutine)", 2)
 	end
-	coroutine.yield({ seconds = seconds or 0 })
+	coroutine.yield({ seconds = wait_length(seconds, 0) })
 end
 
 -- Seconds of real time, whatever the time scale (a pause menu, a slow-motion effect's end).
@@ -1715,14 +1908,14 @@ api.wait_realtime = function(seconds)
 	if not coroutine.isyieldable() then
 		error("wait_realtime() works inside a coroutine (self:start_coroutine)", 2)
 	end
-	coroutine.yield({ real_seconds = seconds or 0 })
+	coroutine.yield({ real_seconds = wait_length(seconds, 0) })
 end
 
 api.wait_frames = function(n)
 	if not coroutine.isyieldable() then
 		error("wait_frames() works inside a coroutine (self:start_coroutine)", 2)
 	end
-	coroutine.yield({ frames = n or 1 })
+	coroutine.yield({ frames = wait_length(n, 1) })
 end
 
 local function resume(entry, ...)
@@ -1771,6 +1964,13 @@ function script_base:stop_coroutine(entry)
 end
 
 function script_base:stop_all_coroutines()
+	-- Those the frame is stepping through now too (stopped from inside one).
+	local list = rawget(self, "__coroutines")
+	if list then
+		for _, e in list do
+			e.dead = true
+		end
+	end
 	rawset(self, "__coroutines", {})
 end
 
@@ -1796,16 +1996,20 @@ function script_base:get_component(name)
 	return make_entity(rawget(self, "__id")):get_component(name)
 end
 
--- Input.on for this script: the callback goes when its entity does.
+-- Input.on for this script: the callback goes when the script does (its entity destroyed or
+-- left behind by a scene change, the script removed), or its listener is stopped.
 function script_base:on_input(name, fn, phase)
-	table.insert(handlers, {
+	local h = setmetatable({
 		action = name,
 		phase = phase or "performed",
 		fn = function(value, context)
 			fn(self, value, context)
 		end,
-		owner = rawget(self, "__id"),
-	})
+		owner = self,
+		active = true,
+	}, InputListener)
+	table.insert(handlers, h)
+	return h
 end
 
 -- Runs the instance's coroutines that are due.
@@ -1850,7 +2054,10 @@ local function as_hit(h)
 	if h == nil then
 		return nil
 	end
-	return { entity = make_entity(h.id), point = h.point, normal = h.normal, distance = h.distance }
+	-- The engine's table made the hit (no second one).
+	h.entity = make_entity(h.id)
+	h.id = nil
+	return h
 end
 
 local function as_entities(ids)
@@ -1930,6 +2137,17 @@ api.Physics = setmetatable({
 		local out = {}
 		for i, h in engine.physics_raycast(origin, direction, max_distance, mask, hit_triggers, true) do
 			out[i] = as_hit(h)
+		end
+		return out
+	end,
+	-- Many rays at once (worked out on the worker threads when there are many): what each
+	-- meets, or false, in the same order.
+	raycast_batch = function(origins, directions, max_distance, mask, hit_triggers)
+		local out = engine.physics_raycast_batch(origins, directions, max_distance, mask, hit_triggers)
+		for i, h in out do
+			if h then
+				out[i] = as_hit(h)
+			end
 		end
 		return out
 	end,
@@ -2156,9 +2374,18 @@ function api.take_added()
 	return out
 end
 
--- An entity is gone: its scripts can't be found any more.
+-- An entity is gone: its scripts can't be found any more, their callbacks go, and so do the
+-- functions its interface element was made with.
 function api.forget(id)
+	local list = instances_of[id]
+	if list then
+		for _, inst in list do
+			rawset(inst, "__gone", true)
+		end
+	end
+	instances_of[id] = nil
 	registry[id] = nil
+	ui_handlers[id] = nil
 end
 
 -- Reads go to the script's table (declared fields giving their default), then to what every
@@ -2228,6 +2455,8 @@ function api.instance(class, id, fields, slot, name)
 	rawset(inst, "__slot", slot or 0)
 	rawset(inst, "__id", id)
 	setmetatable(inst, metatable_for(class, id, slot or 0))
+	instances_of[id] = instances_of[id] or {}
+	table.insert(instances_of[id], inst)
 	if name then
 		registry[id] = registry[id] or {}
 		registry[id][name] = inst
@@ -2326,6 +2555,7 @@ local net_objects = {}
 local function net_call(obj, name, ...)
 	local f = rawget(obj, name)
 	if f then
+		engine.rearm()
 		local ok, err = pcall(f, ...)
 		if not ok then
 			engine.log("error", tostring(err))
@@ -2629,6 +2859,139 @@ function api.dispatch_net()
 	end
 end
 
+-- The web page the game runs in: messages to and from its JavaScript (`umbara.send`,
+-- `umbara.on`, `umbara.handle`). Listeners: { name, fn, owner (a script instance, or nil) }.
+local page_listeners = {}
+-- Messages that came with nobody listening for their name, kept for the first who does
+-- (a page may speak before the scene's scripts have started).
+local page_waiting = {}
+local PAGE_WAITING_MAX = 64
+-- Calls the page hasn't answered yet, by id.
+local page_calls = {}
+
+local PageListener = {}
+PageListener.__index = PageListener
+function PageListener:stop()
+	self.active = false
+end
+
+local function page_listen(name, fn, owner)
+	if type(name) ~= "string" or type(fn) ~= "function" then
+		error("Page.on(name, fn): a message's name and the function that hears it", 3)
+	end
+	local listener = setmetatable({ name = name, fn = fn, owner = owner, active = true }, PageListener)
+	table.insert(page_listeners, listener)
+	-- What came before anyone listened.
+	local waiting = page_waiting[name]
+	if waiting then
+		page_waiting[name] = nil
+		for _, data in ipairs(waiting) do
+			local ok, err = pcall(fn, data)
+			if not ok then
+				engine.log("error", tostring(err))
+			end
+		end
+	end
+	return listener
+end
+
+local PageCall = {}
+PageCall.__index = PageCall
+function PageCall:wait()
+	return net_wait(self, function(c)
+		return c.done
+	end)
+end
+
+api.Page = setmetatable({
+	send = function(name, data)
+		if type(name) ~= "string" then
+			error("Page.send(name, data): a message's name", 2)
+		end
+		engine.page_send(name, data)
+	end,
+	on = function(name, fn)
+		return page_listen(name, fn, nil)
+	end,
+	call = function(name, data, options)
+		if type(name) ~= "string" then
+			error("Page.call(name, data): the name of a page's handler", 2)
+		end
+		local call = setmetatable({
+			name = name,
+			done = false,
+			ok = false,
+			on_done = options and options.on_done,
+		}, PageCall)
+		page_calls[engine.page_call(name, data)] = call
+		return call
+	end,
+}, {
+	__index = function(_, k)
+		if loading then
+			return nil
+		end
+		if k == "available" then
+			return engine.page_url() ~= nil
+		elseif k == "url" then
+			return engine.page_url() or ""
+		elseif k == "query" then
+			return engine.page_query()
+		end
+		return nil
+	end,
+})
+
+-- Page.on for this script: the function goes when the script does (its entity destroyed or
+-- left behind by a scene change, the script removed).
+function script_base:on_page(name, fn)
+	return page_listen(name, function(data)
+		fn(self, data)
+	end, self)
+end
+
+-- What the page sent since the last frame, and its answers, from Rust.
+function api.dispatch_page()
+	local events = engine.page_poll()
+	for _, ev in ipairs(events) do
+		if ev.type == "message" then
+			local heard = false
+			local keep = {}
+			for _, l in ipairs(page_listeners) do
+				if l.active and (l.owner == nil or instance_alive(l.owner)) then
+					table.insert(keep, l)
+					if l.name == ev.name then
+						heard = true
+						engine.rearm()
+						local ok, err = pcall(l.fn, ev.data)
+						if not ok then
+							engine.log("error", tostring(err))
+						end
+					end
+				end
+			end
+			page_listeners = keep
+			if not heard then
+				local waiting = page_waiting[ev.name] or {}
+				if #waiting < PAGE_WAITING_MAX then
+					table.insert(waiting, ev.data)
+				end
+				page_waiting[ev.name] = waiting
+			end
+		elseif ev.type == "answer" then
+			local call = page_calls[ev.id]
+			if call then
+				page_calls[ev.id] = nil
+				call.done = true
+				call.ok = ev.ok
+				call.value = ev.value
+				call.error = ev.error
+				net_call(call, "on_done", call)
+			end
+		end
+	end
+end
+
 -- After a script is edited while playing: its instances pick up the new functions.
 function api.rebind(inst, class)
 	setmetatable(inst, metatable_for(class, rawget(inst, "__id"), rawget(inst, "__slot") or 0))
@@ -2714,10 +3077,6 @@ local function ui_fields(id: number, component: string, props, skip, kind: strin
 		end
 	end
 end
-
--- What scripts made elements with, by entity: their events' functions (UI.button's
--- `on_click`, the others' `on_value_changed`), called after the entity's own scripts.
-local ui_handlers: { [number]: { [string]: (any) -> () } } = {}
 
 function api.ui_handler(id: number, event: string, value: any)
 	local h = ui_handlers[id]
@@ -2833,7 +3192,7 @@ for k, v in {
 		local text, font_size, text_color = props.text or "Button", props.font_size, props.text_color
 		local p = table.clone(props)
 		p.text, p.font_size, p.text_color = nil, nil, nil
-		local made = ui_make("button", parent, { name = props.name or "Button" }, nil, ui_vec(320, 80))
+		local made = ui_make("button", parent, { name = props.name or "Button", effects = props.effects }, nil, ui_vec(320, 80))
 		local id = made.id
 		p = ui_handlers_of(id, p)
 		ui_place(id, p, ui_vec(320, 80), "button")
@@ -2849,7 +3208,7 @@ for k, v in {
 		local text, font_size, text_color = props.text or "Toggle", props.font_size, props.text_color
 		local p = table.clone(props)
 		p.text, p.font_size, p.text_color = nil, nil, nil
-		local made = ui_make("toggle", parent, { name = props.name or "Toggle" }, nil, ui_vec(240, 40))
+		local made = ui_make("toggle", parent, { name = props.name or "Toggle", effects = props.effects }, nil, ui_vec(240, 40))
 		local id = made.id
 		p = ui_handlers_of(id, p)
 		ui_place(id, p, ui_vec(240, 40), "toggle")
@@ -2861,7 +3220,7 @@ for k, v in {
 	-- A slider from `min` to `max` (`value`); `on_value_changed(value)`.
 	slider = function(parent, props)
 		props = props or {}
-		local made = ui_make("slider", parent, { name = props.name or "Slider" }, nil, ui_vec(320, 32))
+		local made = ui_make("slider", parent, { name = props.name or "Slider", effects = props.effects }, nil, ui_vec(320, 32))
 		local id = made.id
 		local p = ui_handlers_of(id, props)
 		ui_place(id, p, ui_vec(320, 32), "slider")
@@ -2872,7 +3231,7 @@ for k, v in {
 	-- A choice from `options` (texts; `value` from 1); `on_value_changed(index)`.
 	dropdown = function(parent, props)
 		props = props or {}
-		local made = ui_make("dropdown", parent, { name = props.name or "Dropdown" }, nil, ui_vec(360, 56))
+		local made = ui_make("dropdown", parent, { name = props.name or "Dropdown", effects = props.effects }, nil, ui_vec(360, 56))
 		local id = made.id
 		local p = ui_handlers_of(id, props)
 		ui_place(id, p, ui_vec(360, 56), "dropdown")

@@ -16,6 +16,13 @@ on:
 permissions:
   contents: write
 
+# Released programs are optimized across crates as a whole (fat LTO, one codegen unit): the
+# player, copied into every game, is a fifth smaller (44 to 36 MB on Windows). Slower to
+# build, so only here: local release builds keep Cargo.toml's thin LTO.
+env:
+  CARGO_PROFILE_RELEASE_LTO: fat
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
+
 jobs:
   build:
     strategy:

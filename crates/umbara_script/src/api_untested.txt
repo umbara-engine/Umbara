@@ -1,0 +1,1 @@
+# The script API's names no test runs yet (see contract.rs). Only ever shorter.

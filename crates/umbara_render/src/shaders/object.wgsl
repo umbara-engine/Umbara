@@ -102,12 +102,15 @@ struct VertexInput {
     // Seconds of game time.
     time: f32,
     // Where the camera looks from, in object space (for things that face it). Orthographic
-    // cameras: far back along their view. Shadow passes: far above.
+    // cameras: far back along their view. Shadow passes: the light (far back towards a
+    // directional one), so what faces the camera casts the shadow of its side facing the light.
     eye: vec3<f32>,
     // The object's pivot in the world (to vary things object by object).
     origin: vec3<f32>,
     // From the world to the object's own space (for world directions: wind, gravity).
     to_object: mat4x4<f32>,
+    // Drawn into a shadow map (false: seen by a camera).
+    shadow: bool,
 };
 
 // What it returns: where the vertex goes, its normal and tangent (object space; w: the

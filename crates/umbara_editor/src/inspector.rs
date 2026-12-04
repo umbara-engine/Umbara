@@ -185,6 +185,9 @@ pub struct Context<'a> {
     pub events: EventScripts,
     /// The Scene view's camera (an LOD group's bar marks how tall it sees the object).
     pub view_camera: Option<crate::lod_bar::ViewCamera>,
+    /// Rotations edited this frame (their paths, `rotation`), and the angles typed (degrees,
+    /// those of the axes changed): the rest of the selection gets those axes only.
+    pub euler_edits: Vec<(String, [Option<f32>; 3])>,
 }
 
 impl Context<'_> {
@@ -855,12 +858,31 @@ pub fn ui(
                             {
                                 *action = Some(a);
                             }
-                            // The same fields, changed in the rest of the selection.
+                            // The same fields, changed in the rest of the selection. A
+                            // rotation edited by one angle turns each by that angle only.
+                            let eulers = std::mem::take(&mut ctx.euler_edits);
                             if let Some(after) = after {
-                                let paths: Vec<&str> = changed.iter().map(String::as_str).collect();
+                                let paths: Vec<&str> = changed
+                                    .iter()
+                                    .map(String::as_str)
+                                    .filter(|p| {
+                                        !eulers.iter().any(|(q, _)| {
+                                            *p == q.as_str()
+                                                || p.strip_prefix(q.as_str())
+                                                    .is_some_and(|r| r.starts_with('.'))
+                                        })
+                                    })
+                                    .collect();
                                 for &x in all.iter().filter(|&&x| x != e) {
                                     info.edit(scene.world(), x, &mut |value| {
                                         registry::apply_paths(value, after.as_ref(), &paths);
+                                        for (path, axes) in &eulers {
+                                            if let Ok(f) = value.reflect_path_mut(path.as_str())
+                                                && let Some(q) = f.try_downcast_mut::<Quat>()
+                                            {
+                                                *q = with_euler_axes(*q, *axes);
+                                            }
+                                        }
                                     });
                                 }
                             }
@@ -3303,10 +3325,14 @@ fn range_for(name: &str) -> Option<std::ops::RangeInclusive<f32>> {
         | "decay"
         | "weight" => Some(0.0..=1.0),
         "near_blur" | "far_blur" | "max_blur" => Some(0.0..=64.0),
-        "hit_rejection" | "diffuse_reflectance" | "ambient_removal" | "ambient_reflectance" => {
-            Some(0.0..=1.0)
-        }
+        "hit_rejection"
+        | "diffuse_reflectance"
+        | "ambient_removal"
+        | "ambient_reflectance"
+        | "keep_shadows" => Some(0.0..=1.0),
         "temporal_weight" => Some(0.0..=0.95),
+        "taa_history" => Some(0.5..=0.97),
+        "taa_clip" => Some(0.5..=2.0),
         "dispersion" | "highlight" | "cascade_split" => Some(0.0..=1.0),
         "rim_width" | "blur_radius" | "glow_size" | "inner_shadow_size" | "shadow_softness"
         | "softness" => Some(0.0..=f32::MAX),
@@ -3517,7 +3543,9 @@ fn field_ui(
             *v = glam::Vec2::from_array(a);
         }
     } else if let Some(q) = field.try_downcast_mut::<Quat>() {
-        rotation(ui, q, id, mixed);
+        if let Some(axes) = rotation(ui, q, id, mixed) {
+            ctx.euler_edits.push((path, axes));
+        }
     } else if let Some(c) = field.try_downcast_mut::<Color>() {
         let mut rgb = c.to_array();
         if crate::color_field::rgb(ui, &mut rgb) {
@@ -4042,26 +4070,57 @@ fn vector_with(ui: &mut Ui, v: &mut [f32], speed: f64, mixed: &[bool], channels:
     changed
 }
 
+/// `q`'s Euler angles in degrees, as the Inspector shows them (applied Z, then X, then Y).
+fn euler_degrees(q: Quat) -> Vec3 {
+    let (y, x, z) = q.to_euler(EulerRot::YXZ);
+    // `+ 0.0` turns -0 into 0, which reads better.
+    Vec3::new(x, y, z) * (180.0 / std::f32::consts::PI) + Vec3::ZERO
+}
+
+/// The rotation from Euler angles in degrees (see [`euler_degrees`]).
+fn from_euler_degrees(e: Vec3) -> Quat {
+    let r = e * (std::f32::consts::PI / 180.0);
+    Quat::from_euler(EulerRot::YXZ, r.y, r.x, r.z)
+}
+
+/// `q` with some of its Euler angles (degrees) set, the others as they were.
+fn with_euler_axes(q: Quat, axes: [Option<f32>; 3]) -> Quat {
+    let mut e = euler_degrees(q).to_array();
+    for (v, set) in e.iter_mut().zip(axes) {
+        if let Some(s) = set {
+            *v = s;
+        }
+    }
+    from_euler_degrees(Vec3::from_array(e))
+}
+
 /// A rotation shown as Euler angles in degrees (applied Z, then X, then Y). The angles
-/// typed are remembered, so editing doesn't make them jump between equivalent forms.
-fn rotation(ui: &mut Ui, q: &mut Quat, id: egui::Id, mixed: bool) {
+/// typed are remembered, so editing doesn't make them jump between equivalent forms. When
+/// edited: the angles of the axes changed (the others `None`).
+fn rotation(ui: &mut Ui, q: &mut Quat, id: egui::Id, mixed: bool) -> Option<[Option<f32>; 3]> {
     let cached: Option<(Quat, Vec3)> = ui.data(|d| d.get_temp(id));
     let euler = match cached {
         Some((last, e)) if last.abs_diff_eq(*q, 1e-6) => e,
-        _ => {
-            let (y, x, z) = q.to_euler(EulerRot::YXZ);
-            // `+ 0.0` turns -0 into 0, which reads better.
-            Vec3::new(x, y, z) * (180.0 / std::f32::consts::PI) + Vec3::ZERO
-        }
+        _ => euler_degrees(*q),
     };
     let mut a = euler.to_array();
     if vector(ui, &mut a, 0.2, &[mixed; 3]) {
         let e = Vec3::from_array(a);
-        let r = e * (std::f32::consts::PI / 180.0);
-        *q = Quat::from_euler(EulerRot::YXZ, r.y, r.x, r.z);
+        *q = from_euler_degrees(e);
         ui.data_mut(|d| d.insert_temp(id, (*q, e)));
-    } else if cached.is_none_or(|(last, _)| !last.abs_diff_eq(*q, 1e-6)) {
-        ui.data_mut(|d| d.insert_temp(id, (*q, euler)));
+        let was = euler.to_array();
+        let mut axes = [None; 3];
+        for i in 0..3 {
+            if a[i] != was[i] {
+                axes[i] = Some(a[i]);
+            }
+        }
+        Some(axes)
+    } else {
+        if cached.is_none_or(|(last, _)| !last.abs_diff_eq(*q, 1e-6)) {
+            ui.data_mut(|d| d.insert_temp(id, (*q, euler)));
+        }
+        None
     }
 }
 

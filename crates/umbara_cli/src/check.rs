@@ -154,10 +154,50 @@ fn check_asset(
                     .map_err(|e| e.to_string())
                     .and_then(|t| umbara_scene::prefab::Prefab::from_ron(guid, &t).map(|_| ())),
             ),
+            // Its shader one there is: a built-in's name misspelt draws nothing right.
             AssetKind::Material => Some(
                 text()
                     .map_err(|e| e.to_string())
-                    .and_then(|t| umbara_assets::MaterialData::from_ron(&t).map(|_| ())),
+                    .and_then(|t| umbara_assets::MaterialData::from_ron(&t))
+                    .map(|m| {
+                        if m.builtin_shader()
+                            && umbara_assets::shader::ShaderDecl::builtin(&m.shader).is_none()
+                        {
+                            let line = text()
+                                .ok()
+                                .and_then(|t| t.lines().position(|l| l.contains(&m.shader)))
+                                .map(|i| i + 1);
+                            r.add(
+                                Level::Error,
+                                file,
+                                line,
+                                format!("no built-in shader \"{}\"", m.shader),
+                            );
+                        } else if let Some(decl) = shader_decl(s, &m.shader) {
+                            // A property its shader doesn't have (misspelt, or left from
+                            // another shader) does nothing.
+                            let names: Vec<&str> =
+                                decl.properties.iter().map(|p| p.name.as_str()).collect();
+                            for key in m.properties.keys() {
+                                if names.contains(&key.as_str()) {
+                                    continue;
+                                }
+                                let line = text().ok().and_then(|t| {
+                                    t.lines().position(|l| l.contains(&format!("\"{key}\"")))
+                                });
+                                r.add(
+                                    Level::Warning,
+                                    file,
+                                    line.map(|i| i + 1),
+                                    format!(
+                                        "\"{key}\" isn't a property of its shader {}: it does nothing                                          (the shader's: {})",
+                                        decl.name,
+                                        names.join(", ")
+                                    ),
+                                );
+                            }
+                        }
+                    }),
             ),
             AssetKind::AnimationClip => Some(
                 text()
@@ -187,10 +227,38 @@ fn check_asset(
                     umbara_scene::settings::PhysicsSettings::from_ron(&t).map(|_| ())
                 }))
             }
+            // Every binding's controls are ones there are: a misspelt key is never pressed.
             AssetKind::InputActions => Some(
                 text()
                     .map_err(|e| e.to_string())
-                    .and_then(|t| umbara_script::InputActions::from_ron(&t).map(|_| ())),
+                    .and_then(|t| umbara_script::InputActions::from_ron(&t))
+                    .map(|a| {
+                        let lines = text().unwrap_or_default();
+                        for m in &a.maps {
+                            for action in &m.actions {
+                                for b in &action.bindings {
+                                    for (_, path) in b.source.parts() {
+                                        if umbara_script::input::control_exists(path) {
+                                            continue;
+                                        }
+                                        let line = lines
+                                            .lines()
+                                            .position(|l| l.contains(&format!("\"{path}\"")))
+                                            .map(|i| i + 1);
+                                        r.add(
+                                            Level::Error,
+                                            file,
+                                            line,
+                                            format!(
+                                                "{}/{}: there's no control \"{path}\"",
+                                                m.name, action.name
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }),
             ),
             AssetKind::RenderTexture => Some(
                 text()
@@ -222,6 +290,17 @@ fn check_asset(
             AssetKind::Script => {
                 match text() {
                     Ok(t) => {
+                        for (line, name) in umbara_script::shadowed_globals(&t) {
+                            r.add(
+                                Level::Warning,
+                                file,
+                                Some(line),
+                                format!(
+                                    "the local `{name}` hides the engine's `{name}`: in this \
+                                     script, `{name}` is the local"
+                                ),
+                            );
+                        }
                         if let Err(e) = umbara_script::compile(t.as_bytes(), file) {
                             // `name:line: message`
                             let rest = e.strip_prefix(file).unwrap_or(&e);
@@ -278,6 +357,24 @@ fn check_asset(
     {
         check_references(s, r, &t, file);
     }
+}
+
+/// The shader a material names (built in, or a `.ushader` or shader graph of the project),
+/// read; `None` when it can't be (said where the shader is checked).
+fn shader_decl(s: &Session, shader: &str) -> Option<umbara_assets::shader::ShaderDecl> {
+    if let Some(d) = umbara_assets::shader::ShaderDecl::builtin(shader) {
+        return Some(d);
+    }
+    let info = s.db.get(shader)?;
+    let text = std::fs::read_to_string(&info.path).ok()?;
+    let code = if info.kind == AssetKind::ShaderGraph {
+        umbara_assets::graph::ShaderGraph::from_ron(&text)
+            .and_then(|g| g.to_shader())
+            .ok()?
+    } else {
+        text
+    };
+    umbara_assets::shader::ShaderDecl::parse(&code).ok()
 }
 
 /// A shader (or a graph's) parsed and validated as the renderer would.
@@ -350,22 +447,38 @@ fn check_references(s: &mut Session, r: &mut Report, text: &str, file: &str) {
         }
         let (kind, path) = (info.kind, s.rel(&info.path));
         let frames = info.texture.frames();
-        let (letter, n) = split_part(part);
-        let ok = match (kind, letter) {
-            (AssetKind::Texture, "f") => n.is_some_and(|n| n < frames),
-            (AssetKind::Model, _) => match s.cache.model(&s.db, guid) {
-                Ok(m) => match letter {
-                    "m" | "mat" => n.is_some_and(|n| (n as usize) < m.meshes.len()),
-                    "t" => n.is_some_and(|n| (n as usize) < m.images.len()),
-                    "s" => n.is_some_and(|n| (n as usize) < m.skins.len()),
-                    "a" => n.is_some_and(|n| (n as usize) < m.animations.len()),
-                    _ => false,
-                },
-                Err(_) => true, // Said where the model is checked.
-            },
-            _ => false,
+        // `m3@1`: a model's mesh at a level of detail (made simplified when it's drawn).
+        let (part, level) = match part.split_once('@') {
+            Some((p, l)) => (p, Some(l)),
+            None => (part, None),
         };
-        if !ok {
+        let (letter, n) = split_part(part);
+        let level_ok = level.is_none_or(|l| letter == "m" && l.parse::<u32>().is_ok());
+        let ok = level_ok
+            && match (kind, letter) {
+                (AssetKind::Texture, "f") => n.is_some_and(|n| n < frames),
+                (AssetKind::Model, _) => match s.cache.model(&s.db, guid) {
+                    Ok(m) => match letter {
+                        "m" | "mat" => n.is_some_and(|n| (n as usize) < m.meshes.len()),
+                        "t" => n.is_some_and(|n| (n as usize) < m.images.len()),
+                        "s" => n.is_some_and(|n| (n as usize) < m.skins.len()),
+                        "a" => n.is_some_and(|n| (n as usize) < m.animations.len()),
+                        _ => false,
+                    },
+                    Err(_) => true, // Said where the model is checked.
+                },
+                _ => false,
+            };
+        if !level_ok {
+            r.add(
+                Level::Error,
+                file,
+                Some(line),
+                format!(
+                    "refers to {lit}: a level of detail (@1, @2…) follows a model's mesh (#m0@1)"
+                ),
+            );
+        } else if !ok {
             r.add(
                 Level::Error,
                 file,

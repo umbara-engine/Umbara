@@ -298,6 +298,45 @@ impl ShaderDecl {
         self.properties.iter().find(|p| p.name == name)
     }
 
+    /// Its property for a surface's main colour, for what only knows a surface by its colour,
+    /// texture and normal map (an impostor's capture): Standard's `base_color` when it has
+    /// one, else its first colour.
+    pub fn main_color(&self) -> Option<&str> {
+        self.role("base_color", |p| {
+            matches!(p.kind, PropertyKind::Color { .. })
+        })
+    }
+
+    /// Its main texture: `base_map`, else its first texture white by default.
+    pub fn main_texture(&self) -> Option<&str> {
+        self.role("base_map", |p| {
+            p.kind == PropertyKind::Texture(TextureDefault::White)
+        })
+    }
+
+    /// Its cut-out outline, for what can't run its code (rays traced through the scene): a
+    /// texture named `alpha_map` or `opacity_map`, the outline in its red (white where it
+    /// shows). Without one, its main texture's alpha is.
+    pub fn alpha_texture(&self) -> Option<&str> {
+        ["alpha_map", "opacity_map"]
+            .into_iter()
+            .find_map(|n| self.property(n).filter(|p| !p.engine && p.is_texture()))
+            .map(|p| p.name.as_str())
+    }
+
+    /// Its normal map: `normal_map`, else its first texture a flat normal by default.
+    pub fn normal_texture(&self) -> Option<&str> {
+        self.role("normal_map", |p| {
+            p.kind == PropertyKind::Texture(TextureDefault::Normal)
+        })
+    }
+
+    fn role(&self, standard: &str, kind: impl Fn(&PropertyDecl) -> bool) -> Option<&str> {
+        let p = self.property(standard).filter(|p| !p.engine && kind(p));
+        p.or_else(|| self.properties.iter().find(|p| !p.engine && kind(p)))
+            .map(|p| p.name.as_str())
+    }
+
     /// The texture properties, in binding order.
     pub fn textures(&self) -> impl Iterator<Item = &PropertyDecl> {
         self.properties.iter().filter(|p| p.is_texture())
@@ -332,6 +371,26 @@ impl ShaderDecl {
                 (p.name.clone(), v)
             })
             .collect()
+    }
+
+    /// A colour's or vector's value in a packed uniform ([`ShaderDecl::pack`]): as packed
+    /// (a colour linear). `None` for another kind of property, or one it doesn't have.
+    pub fn packed_vec4(&self, packed: &[u8], name: &str) -> Option<[f32; 4]> {
+        let mut at = 0;
+        for p in self.uniform_fields() {
+            if p.name == name {
+                if !p.is_vec4() {
+                    return None;
+                }
+                let f = |i: usize| {
+                    let b = packed.get(at + i * 4..at + i * 4 + 4)?;
+                    Some(f32::from_le_bytes(b.try_into().ok()?))
+                };
+                return Some([f(0)?, f(1)?, f(2)?, f(3)?]);
+            }
+            at += if p.is_vec4() { 16 } else { 4 };
+        }
+        None
     }
 
     /// The uniform's size in bytes: its fields, rounded up to 16 (at least 16).
@@ -381,7 +440,9 @@ impl ShaderDecl {
                         .for_each(|x| out.extend_from_slice(&x.to_le_bytes()));
                 }
                 (PropertyKind::Range(lo, hi), PropertyValue::Float(f)) => {
-                    out.extend_from_slice(&f.clamp(*lo, *hi).to_le_bytes());
+                    // A range made by hand the wrong way round isn't kept to.
+                    let f = if lo <= hi { f.clamp(*lo, *hi) } else { *f };
+                    out.extend_from_slice(&f.to_le_bytes());
                 }
                 (_, PropertyValue::Float(f)) => out.extend_from_slice(&f.to_le_bytes()),
                 (_, PropertyValue::Int(i)) => out.extend_from_slice(&i.to_le_bytes()),
@@ -898,6 +959,12 @@ impl<'a> Parser<'a> {
                 self.expect(',')?;
                 let hi = self.number()?;
                 self.expect(')')?;
+                if lo > hi {
+                    return Err(ShaderError {
+                        line,
+                        message: format!("Range({lo}, {hi}): the lowest first (Range({hi}, {lo}))"),
+                    });
+                }
                 (K::Range(lo, hi), V::Float(lo))
             }
             "Int" => (K::Int, V::Int(0)),
@@ -1015,6 +1082,45 @@ fn surface(in: SurfaceInput) -> Surface {
     return s;
 }
 "#;
+
+    /// A surface's main colour, texture and normal map: Standard's own names, else the first
+    /// of each kind (a texture white or a flat normal by default); none in a shader without.
+    #[test]
+    fn shaders_name_their_main_surface_properties() -> Result<(), ShaderError> {
+        let own = ShaderDecl::parse(
+            "shader \"Own\" {}\nproperties {\n  speed: Float = 1,\n  mask: Texture2D = black,\n  \
+             tint: Color = (1, 1, 1, 1),\n  albedo: Texture2D = white,\n  bump: Texture2D = normal,\n  \
+             detail: Texture2D = white,\n}\nfn surface() {}",
+        )?;
+        assert_eq!(own.main_color(), Some("tint"));
+        assert_eq!(own.main_texture(), Some("albedo"));
+        assert_eq!(own.normal_texture(), Some("bump"));
+        let standard = ShaderDecl::builtin(STANDARD).ok_or(ShaderError {
+            line: 0,
+            message: "no Standard".into(),
+        })?;
+        assert_eq!(standard.main_color(), Some("base_color"));
+        assert_eq!(standard.main_texture(), Some("base_map"));
+        assert_eq!(standard.normal_texture(), Some("normal_map"));
+        let dissolve = ShaderDecl::parse(DISSOLVE)?;
+        assert_eq!(
+            dissolve.main_texture(),
+            Some("base_map"),
+            "before its noise"
+        );
+        let bare = ShaderDecl::parse(
+            "shader \"Bare\" {}\nproperties {\n  speed: Float = 1,\n}\nfn surface() {}",
+        )?;
+        assert_eq!(
+            (
+                bare.main_color(),
+                bare.main_texture(),
+                bare.normal_texture()
+            ),
+            (None, None, None)
+        );
+        Ok(())
+    }
 
     #[test]
     fn shaders_declare_their_lighting_and_properties() -> Result<(), ShaderError> {
@@ -1194,5 +1300,34 @@ properties { specular_highlights: Toggle = false, }
         assert!(
             ShaderDecl::builtin(STANDARD).is_some_and(|s| s.builtin && s.textures().count() == 4)
         );
+    }
+
+    /// A range the wrong way round is a mistake, said where it is; one made by hand that way
+    /// still packs (unclamped) rather than panicking.
+    #[test]
+    fn ranges_the_wrong_way_round_are_refused() -> Result<(), ShaderError> {
+        let backwards = "shader \"A\" {}
+properties {
+  x: Range(1, 0),
+}
+fn surface() {}";
+        let err = ShaderDecl::parse(backwards).err();
+        assert!(
+            err.as_ref()
+                .is_some_and(|e| e.line == 3 && e.message.contains("Range(0, 1)")),
+            "{err:?}"
+        );
+        let mut d = ShaderDecl::parse(
+            "shader \"A\" { lighting: unlit }
+properties {
+  x: Range(0, 1) = 0.5,
+}
+fn surface() {}",
+        )?;
+        d.properties[0].kind = PropertyKind::Range(1.0, 0.0);
+        let mut values = BTreeMap::new();
+        values.insert("x".to_owned(), PropertyValue::Float(3.0));
+        assert_eq!(&d.pack(&values)[..4], &3.0f32.to_le_bytes());
+        Ok(())
     }
 }

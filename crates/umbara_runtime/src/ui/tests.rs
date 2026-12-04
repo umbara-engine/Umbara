@@ -167,6 +167,53 @@ fn buttons_click_when_pressed_and_released_over_them() {
     assert!(!state.over_ui);
 }
 
+/// A button clicked and then hidden (a pause menu's Resume) isn't pressed again by Submit (the
+/// Space a jump takes); a field hidden while typed into gives the keys back; clicking off
+/// every button leaves nothing focused.
+#[test]
+fn hidden_elements_lose_the_focus() {
+    let (mut scene, canvas) = canvas();
+    let button = scene.spawn("Resume", Some(canvas));
+    scene.insert(button, UiRect::default());
+    scene.insert(button, UiImage::default());
+    scene.insert(button, UiButton::default());
+    let field = scene.spawn("Name", Some(canvas));
+    scene.insert(
+        field,
+        UiRect {
+            position: Vec2::new(0.0, -200.0),
+            ..Default::default()
+        },
+    );
+    scene.insert(field, UiInputField::default());
+    let mut state = UiState::default();
+    let on = pos2(960.0, 540.0);
+    assert_eq!(click(&mut scene, &mut state, on).len(), 1);
+    assert_eq!(state.focused, Some(button));
+    let submit = UiInput {
+        submit: true,
+        ..Default::default()
+    };
+    scene.set_active(button, false);
+    assert!(
+        act(&mut scene, SCREEN, &submit, &mut state).is_empty(),
+        "hidden, it isn't pressed"
+    );
+    assert_eq!(state.focused, None);
+    // Shown again and clicked, then a click off it: nothing focused.
+    scene.set_active(button, true);
+    click(&mut scene, &mut state, on);
+    click(&mut scene, &mut state, pos2(10.0, 10.0));
+    assert_eq!(state.focused, None);
+    assert!(act(&mut scene, SCREEN, &submit, &mut state).is_empty());
+    // Typing into the field, which is hidden: no longer typed into.
+    click(&mut scene, &mut state, pos2(960.0, 140.0));
+    assert_eq!(state.editing, Some(field));
+    scene.set_active(field, false);
+    act(&mut scene, SCREEN, &UiInput::default(), &mut state);
+    assert_eq!(state.editing, None);
+}
+
 /// An image that only shows (a crosshair) lets the game's clicks through; others take them,
 /// and a button's always does.
 #[test]
@@ -488,6 +535,56 @@ fn groups_fade_and_turn_off_what_is_under_them() {
         _ => None,
     });
     assert!(alpha.is_some_and(|a| (120..=135).contains(&a)), "{alpha:?}");
+    // Its effects fade with it: their colours, and the blurred picture behind.
+    scene.insert(
+        button,
+        umbara_scene::components::UiEffects {
+            enabled: true,
+            glow: true,
+            shadow: true,
+            background_blur: umbara_scene::components::BackgroundBlur::Blur,
+            ..Default::default()
+        },
+    );
+    let fx_of = |scene: &Scene| {
+        let items = layout(scene, SCREEN, &UiState::default());
+        let fx = items.iter().find_map(|i| match &i.kind {
+            UiKind::Image { fx: Some(fx), .. } => Some(**fx),
+            _ => None,
+        });
+        let Some(fx) = fx else {
+            unreachable!("the button's effects")
+        };
+        let (Some(glow), Some(shadow), Some(behind)) = (fx.glow, fx.shadow, fx.backdrop) else {
+            unreachable!("{fx:?}")
+        };
+        (glow.0[3], shadow.0[3], behind.opacity)
+    };
+    let (glow, shadow, behind) = fx_of(&scene);
+    assert_eq!(behind, 0.5);
+    let solid = umbara_scene::components::UiEffects::default();
+    assert!((glow - solid.glow_color.a * 0.5).abs() < 1e-6, "{glow}");
+    assert!(
+        (shadow - solid.shadow_color.a * 0.5).abs() < 1e-6,
+        "{shadow}"
+    );
+    scene.insert(
+        panel,
+        UiGroup {
+            alpha: 0.0,
+            interactable: false,
+            ..Default::default()
+        },
+    );
+    assert_eq!(fx_of(&scene), (0.0, 0.0, 0.0), "none of them at 0");
+    scene.insert(
+        panel,
+        UiGroup {
+            alpha: 0.5,
+            interactable: false,
+            ..Default::default()
+        },
+    );
     assert!(click(&mut scene, &mut state, on).is_empty(), "not usable");
     assert!(state.over_ui, "it still takes the pointer");
     scene.insert(
@@ -742,6 +839,62 @@ fn tiled_images_repeat_at_their_size() {
         close(t, egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(0.5, 1.0))),
         "{t:?}"
     );
+}
+
+/// A rounded plain-colour bar's fill is cut as its rectangle is: round at its origin, square
+/// at its moving edge until it nears the far end.
+#[test]
+fn rounded_bars_keep_their_corners() {
+    let rect = egui::Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(34.0, 220.0));
+    let bar = |amount| ImageLook {
+        kind: UiImageType::Filled,
+        fill_method: UiFillMethod::Vertical,
+        fill_origin: UiFillOrigin::Bottom,
+        fill_amount: amount,
+        ..Default::default()
+    };
+    // Half full: rounded at the bottom only.
+    let Some((part, c)) = rounded_bar(rect, &bar(0.5), 6.0) else {
+        unreachable!("a vertical bar")
+    };
+    assert!(
+        close(
+            part,
+            egui::Rect::from_min_max(pos2(0.0, 110.0), pos2(34.0, 220.0))
+        ),
+        "{part:?}"
+    );
+    assert_eq!((c.nw, c.ne, c.sw, c.se), (0, 0, 6, 6));
+    // Full: all four, as the image's own.
+    let Some((_, c)) = rounded_bar(rect, &bar(1.0), 6.0) else {
+        unreachable!("a vertical bar")
+    };
+    assert_eq!((c.nw, c.ne, c.sw, c.se), (6, 6, 6, 6));
+    // Nearly full: the top rounding in; barely filled: no deeper than the fill.
+    let Some((_, c)) = rounded_bar(rect, &bar(1.0 - 3.0 / 220.0), 6.0) else {
+        unreachable!("a vertical bar")
+    };
+    assert_eq!((c.nw, c.sw), (3, 6));
+    let Some((_, c)) = rounded_bar(rect, &bar(2.0 / 220.0), 6.0) else {
+        unreachable!("a vertical bar")
+    };
+    assert_eq!(c.sw, 2);
+    // From the left: the left corners round.
+    let left = ImageLook {
+        fill_method: UiFillMethod::Horizontal,
+        fill_origin: UiFillOrigin::Left,
+        ..bar(0.5)
+    };
+    let Some((_, c)) = rounded_bar(rect, &left, 6.0) else {
+        unreachable!("a horizontal bar")
+    };
+    assert_eq!((c.nw, c.sw, c.ne, c.se), (6, 6, 0, 0));
+    // Radial: not a bar.
+    let radial = ImageLook {
+        fill_method: UiFillMethod::Radial,
+        ..bar(0.5)
+    };
+    assert!(rounded_bar(rect, &radial, 6.0).is_none());
 }
 
 /// Filled images show as much as their amount: a bar from its origin, or a radial sweep.

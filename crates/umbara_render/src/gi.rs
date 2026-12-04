@@ -38,6 +38,9 @@ struct Group {
     positions: Arc<Vec<Vec3>>,
     at: wgpu::Buffer,
     sh: wgpu::Buffer,
+    /// Its own parameters: every group's dispatch is recorded before any runs, so one
+    /// buffer written for each would leave them all the last one's.
+    params: wgpu::Buffer,
     slots: Vec<Readback>,
     /// The latest read back: 27 numbers a probe.
     latest: Vec<f32>,
@@ -47,7 +50,6 @@ struct Group {
 
 pub(crate) struct Gi {
     update: wgpu::ComputePipeline,
-    params: wgpu::Buffer,
     bvh_group: Option<(u64, wgpu::BindGroup)>,
     groups: HashMap<u64, Group>,
     frame: u64,
@@ -66,7 +68,6 @@ impl Gi {
         );
         Gi {
             update: util::compute(device, &module, "cs_update"),
-            params: util::uniform(device, "realtime light probes", 32),
             bvh_group: None,
             groups: HashMap::new(),
             frame: 0,
@@ -125,6 +126,7 @@ impl Gi {
                         positions: r.positions.clone(),
                         at,
                         sh,
+                        params: util::uniform(device, "realtime light probes", 32),
                         slots: Vec::new(),
                         latest: Vec::new(),
                         frames: 0,
@@ -140,7 +142,7 @@ impl Gi {
             let keep = if g.frames == 0 { 0.0 } else { KEEP };
             g.frames += 1;
             queue.write_buffer(
-                &self.params,
+                &g.params,
                 0,
                 util::f32s(&[
                     n as f32,
@@ -157,7 +159,7 @@ impl Gi {
                 device,
                 &self.update.get_bind_group_layout(0),
                 &[
-                    (0, self.params.as_entire_binding()),
+                    (0, g.params.as_entire_binding()),
                     (1, g.at.as_entire_binding()),
                     (2, g.sh.as_entire_binding()),
                     (3, lights.0.as_entire_binding()),

@@ -1019,6 +1019,7 @@ mod tests {
         d.born = 5;
         d.time = 0.001;
         d.emissions = vec![crate::types::ParticleEmission {
+            time: 0.0,
             first: 0,
             count: 5,
             position: Some(glam::Vec3::new(3.0, 4.0, 5.0)),

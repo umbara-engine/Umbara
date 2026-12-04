@@ -343,3 +343,12 @@ pub fn in_hierarchy(h: &H, label: &str) -> Pos2 {
         egui::Rect::from_min_max(egui::pos2(0.0, 60.0), egui::pos2(268.0, 660.0)),
     )
 }
+
+/// What the last change was called (the Edit menu's Undo label).
+pub fn last_label(h: &H) -> Option<String> {
+    h.state()
+        .history()
+        .undo_actions()
+        .last()
+        .map(|a| a.label.clone())
+}

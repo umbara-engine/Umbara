@@ -243,7 +243,7 @@ impl Create {
                 scene.set_transform(e, Transform::from_position(origin));
                 scene.insert(e, umbara_scene::spline::Spline::default());
                 scene.insert(e, umbara_scene::spline::SplineMesh::default());
-                scene.insert(e, MeshRenderer::default());
+                scene.insert(e, MeshRenderer::with_mesh("builtin:cube"));
                 scene.insert(
                     e,
                     umbara_scene::components::Collider {

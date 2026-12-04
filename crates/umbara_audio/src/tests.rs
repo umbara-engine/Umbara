@@ -594,3 +594,194 @@ fn sources_of_another_scene_start_as_new() {
     assert!(a.is_playing(f), "plays on start");
     assert!(synth_of(&a, f).is_some(), "its own clip (the synth)");
 }
+
+/// Many spatial sources on one bus: each has its own placed track (kira's default room for
+/// 128 left the rest unplaced).
+#[test]
+fn every_spatial_source_is_placed() {
+    let mut scene = Scene::default_3d("t");
+    let mut sources = Vec::new();
+    for i in 0..200 {
+        let e = scene.spawn("Speaker", None);
+        scene.set_transform(e, Transform::from_position(Vec3::new(i as f32, 0.0, 0.0)));
+        scene.insert(
+            e,
+            AudioSource {
+                clip: AudioClipRef::new("beep"),
+                spatial: true,
+                ..Default::default()
+            },
+        );
+        sources.push(e);
+    }
+    let mut a = audio();
+    let mut clips = |g: &str| (g == "beep").then(|| beep(0.25));
+    a.update(&scene, Vec::new(), &mut clips);
+    let placed = sources
+        .iter()
+        .filter(|e| a.sources.get(e).is_some_and(|s| s.track.is_some()))
+        .count();
+    assert_eq!(placed, sources.len());
+}
+
+/// A playing source moved to another bus, or given other distances, plays on from where it
+/// was (it was stopped); a paused one stays paused.
+#[test]
+fn sources_play_on_through_a_new_bus_or_distances() {
+    let (mut scene, e) = scene_with_source(true, true);
+    let mut a = audio();
+    let mut clips = |g: &str| (g == "beep").then(|| beep(2.0));
+    a.update(&scene, Vec::new(), &mut clips);
+    run(&mut a, 20);
+    let before = a.position(e).unwrap_or(0.0);
+    assert!(before > 0.2, "{before}");
+    let mut s = scene.get::<AudioSource>(e).unwrap_or_default();
+    s.min_distance = 3.0;
+    s.max_distance = 30.0;
+    scene.insert(e, s.clone());
+    a.update(&scene, Vec::new(), &mut clips);
+    run(&mut a, 4);
+    a.update(&scene, Vec::new(), &mut clips);
+    assert!(a.is_playing(e), "playing on with other distances");
+    let now = a.position(e).unwrap_or(0.0);
+    assert!(now > before, "from where it was: {before} → {now}");
+    s.bus = AudioBus::Voice;
+    scene.insert(e, s.clone());
+    a.update(&scene, Vec::new(), &mut clips);
+    run(&mut a, 4);
+    a.update(&scene, Vec::new(), &mut clips);
+    assert!(a.is_playing(e), "playing on on its new bus");
+    assert!(a.position(e).unwrap_or(0.0) > now);
+    // Paused, then moved: still paused, where it was.
+    let id = scene.id(e);
+    a.update(&scene, vec![AudioCommand::Pause(id)], &mut clips);
+    run(&mut a, 4);
+    let paused_at = a.position(e).unwrap_or(0.0);
+    s.bus = AudioBus::Effects;
+    scene.insert(e, s);
+    a.update(&scene, Vec::new(), &mut clips);
+    run(&mut a, 4);
+    a.update(&scene, Vec::new(), &mut clips);
+    assert!(!a.is_playing(e), "still paused");
+    // Resumed, it goes on from where it was paused.
+    a.update(&scene, vec![AudioCommand::Resume(id)], &mut clips);
+    run(&mut a, 4);
+    assert!(a.is_playing(e));
+    let resumed_at = a.position(e).unwrap_or(0.0);
+    assert!(
+        resumed_at > paused_at && resumed_at < paused_at + 0.2,
+        "{paused_at} → {resumed_at}"
+    );
+}
+
+/// Stopping and pausing fade over a few milliseconds instead of cutting the wave (a click):
+/// at 48 kHz, a block of 128 samples in, the sound is still going silent.
+#[test]
+fn stops_and_pauses_fade_out_without_a_click() {
+    let (scene, e) = scene_with_source(true, true);
+    let id = scene.id(e);
+    let mut a = Audio::with_settings(AudioManagerSettings {
+        backend_settings: MockBackendSettings {
+            sample_rate: 48_000,
+        },
+        ..Default::default()
+    });
+    let mut clips = |g: &str| (g == "beep").then(|| beep(1.0));
+    a.update(&scene, Vec::new(), &mut clips);
+    run(&mut a, 4);
+    let state = |a: &Audio<MockBackend>| a.sources[&e].sound.as_ref().map(Playing::state);
+    a.update(&scene, vec![AudioCommand::Pause(id)], &mut clips);
+    run(&mut a, 1);
+    assert_eq!(state(&a), Some(PlaybackState::Pausing));
+    run(&mut a, 8);
+    assert_eq!(state(&a), Some(PlaybackState::Paused));
+    a.update(&scene, vec![AudioCommand::Resume(id)], &mut clips);
+    run(&mut a, 8);
+    a.update(&scene, vec![AudioCommand::Stop(id)], &mut clips);
+    run(&mut a, 1);
+    assert_eq!(state(&a), Some(PlaybackState::Stopping));
+    run(&mut a, 8);
+    assert_eq!(state(&a), Some(PlaybackState::Stopped));
+}
+
+/// Values that aren't numbers (a script's 0/0) don't reach kira: the source plays on as
+/// before, and changes over an endless time don't panic.
+#[test]
+fn values_that_are_not_numbers_are_kept_out() {
+    let (mut scene, e) = scene_with_source(true, true);
+    let id = scene.id(e);
+    let mut a = audio();
+    let mut clips = |g: &str| (g == "beep").then(|| beep(1.0));
+    a.update(&scene, Vec::new(), &mut clips);
+    let mut s = scene.get::<AudioSource>(e).unwrap_or_default();
+    s.pitch = f32::NAN;
+    s.volume = f32::NAN;
+    s.min_distance = f32::NAN;
+    s.max_distance = f32::INFINITY;
+    scene.insert(e, s.clone());
+    let applied = Applied::of(&s);
+    assert_eq!((applied.volume, applied.pitch), (0.0, 1.0));
+    assert!(applied.distances.0.is_finite() && applied.distances.1.is_finite());
+    let commands = vec![
+        AudioCommand::Bus {
+            bus: AudioBus::Effects,
+            volume: f32::NAN,
+            seconds: f32::INFINITY,
+        },
+        AudioCommand::BusFilter {
+            bus: AudioBus::Effects,
+            filter: umbara_scene::audio::BusFilter::LowPass,
+            cutoff: f32::NAN,
+            resonance: f32::NAN,
+            seconds: f32::NAN,
+        },
+        AudioCommand::Fade {
+            id,
+            to: f32::NAN,
+            seconds: f32::INFINITY,
+            stop: false,
+        },
+        AudioCommand::OneShot {
+            clip: "beep".into(),
+            from: None,
+            at: Some(Vec3::NAN),
+            volume: f32::NAN,
+            pitch: f32::NAN,
+            params: Vec::new(),
+        },
+    ];
+    a.update(&scene, commands, &mut clips);
+    run(&mut a, 8);
+    a.update(&scene, Vec::new(), &mut clips);
+    assert!(a.is_playing(e));
+    assert_eq!(a.one_shots(), 1);
+}
+
+/// Clips a scene didn't play are let go when the one after it begins; those it played are
+/// kept for the next.
+#[test]
+fn clips_of_scenes_before_last_are_let_go() {
+    let (scene, _) = scene_with_source(true, false);
+    let mut a = audio();
+    let mut clips = |g: &str| matches!(g, "beep" | "boop").then(|| beep(0.1));
+    a.update(&scene, Vec::new(), &mut clips);
+    assert!(a.clips.contains_key("beep"));
+    // The next scene plays another clip.
+    a.reset();
+    let mut next = Scene::default_3d("next");
+    let f = next.spawn("Speaker", None);
+    next.insert(
+        f,
+        AudioSource {
+            clip: AudioClipRef::new("boop"),
+            play_on_start: true,
+            ..Default::default()
+        },
+    );
+    a.update(&next, Vec::new(), &mut clips);
+    assert!(a.clips.contains_key("beep") && a.clips.contains_key("boop"));
+    // And the one after it the same again: the first scene's clip goes.
+    a.reset();
+    a.update(&next, Vec::new(), &mut clips);
+    assert!(!a.clips.contains_key("beep") && a.clips.contains_key("boop"));
+}

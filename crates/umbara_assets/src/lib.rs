@@ -26,6 +26,7 @@ pub mod psd;
 pub mod shader;
 pub mod svg;
 pub mod testing;
+pub mod tga;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -389,12 +390,59 @@ fn guid_in(text: &str) -> Option<String> {
     })
 }
 
+/// `path` without Windows' verbatim prefix (`\\?\C:\…`, `\\?\UNC\server\…`), which
+/// [`std::fs::canonicalize`] gives: the path as the rest of the system (a file watcher, the
+/// editor) names it. Other paths are as they are.
+pub fn plain_path(path: &Path) -> PathBuf {
+    let Some(s) = path.to_str() else {
+        return path.to_owned();
+    };
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    match s.strip_prefix(r"\\?\") {
+        // A drive's path (`C:\…`), not a volume's GUID or a device's.
+        Some(rest) if rest.len() >= 2 && rest.as_bytes()[1] == b':' => PathBuf::from(rest),
+        _ => path.to_owned(),
+    }
+}
+
 /// The `.meta` file that goes with `path`.
 pub fn meta_path(path: &Path) -> PathBuf {
     let mut s = path.as_os_str().to_owned();
     s.push(".");
     s.push(META_EXT);
     PathBuf::from(s)
+}
+
+/// Writes `contents` to `path` whole or not at all: into a hidden file beside it, then put in
+/// its place. A crash or a full disk midway leaves the old file as it was, and what watches
+/// the folder never reads it half written.
+pub fn write_atomic(path: &Path, contents: impl AsRef<[u8]>) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = path.with_file_name(format!(
+        ".{name}.{}-{}.tmp",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    if let Err(e) = std::fs::write(&tmp, contents.as_ref()) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    match std::fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        // Some file systems won't put one file over another (or it's held open): written
+        // in place then.
+        Err(_) => {
+            let _ = std::fs::remove_file(&tmp);
+            std::fs::write(path, contents)
+        }
+    }
 }
 
 fn new_guid() -> String {
@@ -407,7 +455,7 @@ pub fn write_new_asset(path: &Path, contents: impl AsRef<[u8]>) -> Result<String
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
-    std::fs::write(path, contents).map_err(|e| format!("{}: {e}", path.display()))?;
+    write_atomic(path, contents).map_err(|e| format!("{}: {e}", path.display()))?;
     let guid = new_guid();
     let meta = toml::to_string(&Meta {
         guid: guid.clone(),
@@ -417,7 +465,7 @@ pub fn write_new_asset(path: &Path, contents: impl AsRef<[u8]>) -> Result<String
     })
     .map_err(|e| e.to_string())?;
     let mp = meta_path(path);
-    std::fs::write(&mp, meta).map_err(|e| format!("{}: {e}", mp.display()))?;
+    write_atomic(&mp, meta).map_err(|e| format!("{}: {e}", mp.display()))?;
     Ok(guid)
 }
 
@@ -478,6 +526,17 @@ impl AssetDb {
         let mut files = Vec::new();
         let mut metas = Vec::new();
         walk(&self.root, &mut files, &mut metas);
+        // Where two files carry one GUID (a file copied with its .meta), the first looked at
+        // keeps it: so those already known come first, then the shorter path (a copy's name
+        // is mostly its original's and more: "Rock - Copy.png", "Rock (1).png"), then by name.
+        // The directory's own order (which differs between systems) never decides.
+        files.sort_by_cached_key(|p| {
+            (
+                !self.by_path.contains_key(p),
+                p.as_os_str().len(),
+                p.clone(),
+            )
+        });
         let old: HashMap<String, Option<SystemTime>> = self
             .assets
             .iter()
@@ -550,16 +609,23 @@ impl AssetDb {
                 Some(m) if !m.guid.is_empty() && !seen.contains_key(&m.guid) => m.guid,
                 // Not rewritten while it's unreadable (the owner fixes it).
                 Some(_) if unreadable.contains(&path) => new_guid(),
-                _ => {
+                read => {
                     let guid = new_guid();
-                    let text = toml::to_string(&Meta {
-                        guid: guid.clone(),
+                    // A copy keeps the import settings it was copied with.
+                    let read = read.unwrap_or(Meta {
+                        guid: String::new(),
                         texture: None,
                         model: None,
                         audio: None,
+                    });
+                    let text = toml::to_string(&Meta {
+                        guid: guid.clone(),
+                        texture: read.texture,
+                        model: read.model,
+                        audio: read.audio,
                     })
                     .unwrap_or_default();
-                    if let Err(e) = std::fs::write(&meta, text) {
+                    if let Err(e) = write_atomic(&meta, text) {
                         out.errors.push(format!("{}: {e}", meta.display()));
                     }
                     guid
@@ -670,7 +736,7 @@ impl AssetDb {
             .then_some(a.audio),
         })
         .map_err(|e| e.to_string())?;
-        std::fs::write(&meta, text).map_err(|e| format!("{}: {e}", meta.display()))
+        write_atomic(&meta, text).map_err(|e| format!("{}: {e}", meta.display()))
     }
 
     pub fn get(&self, guid: &str) -> Option<&AssetInfo> {
@@ -811,6 +877,9 @@ pub struct AssetCache {
     generation: u64,
     /// Models' import warnings, to be told.
     warnings: Vec<String>,
+    /// The generated assets read while [`AssetCache::watch_generated`] watches.
+    generated_read: Vec<String>,
+    watching: u32,
 }
 
 impl AssetCache {
@@ -841,6 +910,40 @@ impl AssetCache {
     pub fn generation(&self) -> u64 {
         // Generated assets (made by scripts, or along splines) count too.
         self.generation.wrapping_add(generated::revision())
+    }
+
+    /// As [`AssetCache::generation`], without generated assets: what was made from files
+    /// only holds while it stays the same. What was made from generated assets too also
+    /// needs [`generated::stamp`] of those it read ([`AssetCache::watch_generated`]).
+    pub fn file_generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Starts noting the generated assets read: what's read until [`AssetCache::watched`]
+    /// with the number this gives. Watches nest.
+    pub fn watch_generated(&mut self) -> usize {
+        self.watching += 1;
+        self.generated_read.len()
+    }
+
+    /// The generated assets read since `from` ([`AssetCache::watch_generated`]), each once.
+    pub fn watched(&mut self, from: usize) -> Vec<String> {
+        let mut read: Vec<String> = self.generated_read.get(from..).unwrap_or_default().to_vec();
+        read.sort_unstable();
+        read.dedup();
+        self.watching = self.watching.saturating_sub(1);
+        if self.watching == 0 {
+            self.generated_read.clear();
+        }
+        read
+    }
+
+    /// Notes generated asset `r` as read (by what reads it from a cache of its own: what
+    /// watches sees it all the same).
+    pub fn read_generated(&mut self, r: &str) {
+        if self.watching > 0 {
+            self.generated_read.push(r.to_owned());
+        }
     }
 
     /// An audio clip's file bytes.
@@ -1086,7 +1189,9 @@ impl AssetCache {
     pub fn mesh(&mut self, src: &dyn AssetSource, r: &str) -> Option<Arc<MeshData>> {
         if generated::is_generated(r) {
             // Made while running: as it is (no levels of detail).
-            return generated::mesh(r.split('@').next().unwrap_or(r));
+            let r = r.split('@').next().unwrap_or(r);
+            self.read_generated(r);
+            return generated::mesh(r);
         }
         if let Some((base, level)) = r.rsplit_once('@') {
             let level: u32 = level.parse().ok()?;
@@ -1113,6 +1218,7 @@ impl AssetCache {
             return None;
         }
         if generated::is_generated(r) {
+            self.read_generated(r);
             return generated::image(r).map(|(i, _)| i);
         }
         // A sprite sheet's frame: the sheet's image (its part is the frame's rectangle).
@@ -1150,6 +1256,7 @@ impl AssetCache {
         r: &str,
     ) -> Option<(Arc<ImageData>, TextureImport)> {
         if generated::is_generated(r) {
+            self.read_generated(r);
             return generated::image(r);
         }
         let img = self.image(src, r)?;
@@ -1199,6 +1306,7 @@ impl AssetCache {
             return None;
         }
         if generated::is_generated(r) {
+            self.read_generated(r);
             return generated::material(r);
         }
         if let Some((guid, part)) = r.split_once('#') {
@@ -1280,6 +1388,57 @@ mod tests {
                 "Removed b.luau.meta: its file is gone (deleted, or the .meta was committed without it)"
             ]
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Of a file copied with its .meta, the original keeps the GUID, whatever the copy is
+    /// called and whatever order the folder lists them in; the copy's new .meta keeps the
+    /// import settings it was copied with.
+    #[test]
+    fn copies_get_a_new_guid_and_keep_their_import_settings() {
+        let dir = std::env::temp_dir().join(format!("umbara-copies-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let rock = dir.join("rock.png");
+        let _ = std::fs::write(&rock, b"not read");
+        let (mut db, _) = AssetDb::open(&dir);
+        let Some(guid) = db.guid(&rock).map(str::to_owned) else {
+            unreachable!("the texture is found");
+        };
+        let settings = TextureImport {
+            kind: TextureKind::NormalMap,
+            max_size: 512,
+            ..TextureImport::default()
+        };
+        let Ok(()) = db.set_texture_import(&guid, settings) else {
+            unreachable!("the .meta is written");
+        };
+        // "rock - Copy.png" lists before "rock.png"; "a.png" too, and is as long.
+        let copy = dir.join("rock - Copy.png");
+        let other = dir.join("a.png");
+        for c in [&copy, &other] {
+            let _ = std::fs::copy(&rock, c);
+            let _ = std::fs::copy(meta_path(&rock), meta_path(c));
+        }
+        // The database open: the file it knows keeps its GUID.
+        let r = db.refresh();
+        assert_eq!(db.guid(&rock), Some(guid.as_str()), "{:?}", r.warnings);
+        assert_ne!(db.guid(&copy), Some(guid.as_str()));
+        assert_ne!(db.guid(&other), Some(guid.as_str()));
+        assert_eq!(r.warnings.len(), 2, "{:?}", r.warnings);
+        // The copies' settings are written with their new GUID: read again, still there.
+        let (db, _) = AssetDb::open(&dir);
+        for c in [&copy, &other] {
+            let a = db.guid(c).and_then(|g| db.get(g));
+            assert_eq!(a.map(|a| a.texture), Some(settings), "{}", c.display());
+        }
+        // Opened afresh with a copy whose name is longer: the original keeps its GUID.
+        let _ = std::fs::remove_file(&other);
+        let _ = std::fs::remove_file(meta_path(&other));
+        let _ = std::fs::copy(meta_path(&rock), meta_path(&copy));
+        let (db, _) = AssetDb::open(&dir);
+        assert_eq!(db.guid(&rock), Some(guid.as_str()));
+        assert_ne!(db.guid(&copy), Some(guid.as_str()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1367,6 +1526,7 @@ mod tests {
             }],
             remap: Default::default(),
             bake_scale: true,
+            root_at_origin: false,
         };
         assert_eq!(db.set_model_import(&g, settings.clone()), Ok(()));
         let (db, _) = AssetDb::open(&dir);
@@ -1626,6 +1786,25 @@ Connections:  {
         };
         assert_eq!(model.meshes.len(), 1);
         assert_eq!(model.meshes[0].color, [1.0, 0.0, 0.0, 1.0]);
+        assert_eq!(model.meshes[0].material.surface, SurfaceMode::Opaque);
+        // A 3ds Max glass: its transparency (a factor and a colour), not a PBR opacity.
+        let glass = dir.join("glass.fbx");
+        let _ = std::fs::write(
+            &glass,
+            TRIANGLE_FBX.replace(
+                "P: \"DiffuseColor\", \"Color\", \"\", \"A\",1,0,0",
+                "P: \"DiffuseColor\", \"Color\", \"\", \"A\",1,0,0
+			P: \"TransparentColor\", \"Color\", \"\", \"A\",1,1,1
+			P: \"TransparencyFactor\", \"Number\", \"\", \"A\",0.47",
+            ),
+        );
+        let seen = import::load_model(&glass)
+            .map(|m| (m.meshes[0].material.surface, m.meshes[0].color[3]));
+        assert!(
+            seen.as_ref()
+                .is_ok_and(|(s, a)| *s == SurfaceMode::Transparent && (a - 0.53).abs() < 1e-3),
+            "{seen:?}"
+        );
         // Centimeters to meters: 100 → 1, and the node's 200 → 2.
         let max = model.meshes[0]
             .data
@@ -2040,6 +2219,100 @@ Connections:  {
         assert_eq!(ac.invalidate_sources(&[dir.join("tri.bin")]), ["g"]);
         assert!(ac.models.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Through the import cache, a model keeps its import's warnings; a texture it names that
+    /// isn't there yet is looked for again once it comes; the files it was read from are named
+    /// without Windows' `\\?\` prefix, as the editor names them when they change.
+    #[test]
+    fn cached_models_keep_their_warnings_and_wait_for_their_textures() {
+        let dir = std::env::temp_dir().join(format!("umbara-cachewarn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let cache = library::ImportCache::new(dir.join("Library"));
+        let default = ModelImport::default();
+        // An OBJ whose blue.png isn't there yet.
+        let _ = std::fs::write(dir.join("quad.obj"), QUAD_OBJ);
+        let _ = std::fs::write(dir.join("quad.mtl"), QUAD_MTL);
+        let images = |m: Result<ModelData, String>| m.map(|m| m.images.len()).ok();
+        assert_eq!(
+            images(cache.model("q", &dir.join("quad.obj"), &default)),
+            Some(0)
+        );
+        assert_eq!(
+            images(cache.model("q", &dir.join("quad.obj"), &default)),
+            Some(0)
+        );
+        let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([0, 0, 255, 255]));
+        let _ = img.save(dir.join("blue.png"));
+        assert_eq!(
+            images(cache.model("q", &dir.join("quad.obj"), &default)),
+            Some(1)
+        );
+        // A glTF whose image is missing: told the first time and the next.
+        let _ = std::fs::write(dir.join("tri.bin"), [0u8; 36]);
+        let gltf = r#"{"asset": {"version": "2.0"}, "scene": 0, "scenes": [{"nodes": [0]}],
+            "nodes": [{"mesh": 0}], "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+            "images": [{"uri": "gone.png"}],
+            "buffers": [{"byteLength": 36, "uri": "tri.bin"}],
+            "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 36}],
+            "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [0, 0, 0]}]}"#;
+        let _ = std::fs::write(dir.join("tri.gltf"), gltf);
+        // As a command line names it (canonical: `\\?\C:\…` on Windows).
+        let path = std::fs::canonicalize(dir.join("tri.gltf")).unwrap_or(dir.join("tri.gltf"));
+        let first = cache.model("t", &path, &default);
+        let Ok(first) = first else {
+            unreachable!("{:?}", first.err());
+        };
+        assert!(!first.warnings.is_empty());
+        let again = cache.model("t", &path, &default);
+        let Ok(again) = again else {
+            unreachable!("{:?}", again.err());
+        };
+        assert_eq!(again.warnings, first.warnings);
+        assert!(!again.sources.is_empty());
+        for s in &again.sources {
+            assert_eq!(*s, plain_path(s));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Files are put in place whole: written over, they hold the new text and nothing is
+    /// left beside them.
+    #[test]
+    fn files_are_written_whole() {
+        let dir = std::env::temp_dir().join(format!("umbara-atomic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let f = dir.join("a.uscene");
+        assert!(write_atomic(&f, "first").is_ok());
+        assert!(write_atomic(&f, "second").is_ok());
+        assert_eq!(std::fs::read_to_string(&f).ok().as_deref(), Some("second"));
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .map(|rd| rd.flatten().map(|e| e.file_name()).collect())
+            .unwrap_or_default();
+        assert_eq!(left, ["a.uscene"]);
+        // A folder that isn't there: an error, nothing made.
+        assert!(write_atomic(&dir.join("no/b.uscene"), "x").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verbatim_paths_are_made_plain() {
+        let plain = |s: &str| plain_path(std::path::Path::new(s));
+        assert_eq!(
+            plain(r"\\?\C:\Game\Assets"),
+            PathBuf::from(r"C:\Game\Assets")
+        );
+        assert_eq!(
+            plain(r"\\?\UNC\server\share\a"),
+            PathBuf::from(r"\\server\share\a")
+        );
+        assert_eq!(
+            plain(r"\\?\Volume{1234}\a"),
+            PathBuf::from(r"\\?\Volume{1234}\a")
+        );
+        assert_eq!(plain("/home/me/Game"), PathBuf::from("/home/me/Game"));
     }
 
     /// A refresh that finds nothing new leaves the revision as it was; a .meta is read again

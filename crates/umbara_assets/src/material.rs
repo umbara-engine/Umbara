@@ -42,7 +42,8 @@ pub enum BackFaces {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MaterialData {
-    /// [`shader::STANDARD`], [`shader::UNLIT`], or a `.ushader`'s GUID.
+    /// [`shader::STANDARD`], [`shader::UNLIT`], or a `.ushader`'s GUID. Left empty in a
+    /// file: the standard one.
     pub shader: String,
     pub surface: SurfaceMode,
     /// Alpha below which a cutout surface is a hole.
@@ -74,7 +75,11 @@ impl Default for MaterialData {
 
 impl MaterialData {
     pub fn from_ron(text: &str) -> Result<MaterialData, String> {
-        ron::from_str(text).map_err(|e| e.to_string())
+        let mut m: MaterialData = ron::from_str(text).map_err(|e| e.to_string())?;
+        if m.shader.trim().is_empty() {
+            m.shader = shader::STANDARD.to_owned();
+        }
+        Ok(m)
     }
 
     pub fn to_ron(&self) -> Result<String, String> {
@@ -313,6 +318,9 @@ mod tests {
         assert_eq!(m.float("smoothness", 0.5), 0.5, "unset: the default");
         let short = MaterialData::from_ron("(shader: \"builtin:unlit\")");
         assert!(short.is_ok_and(|o| o.shader == shader::UNLIT && o.properties.is_empty()));
+        // An empty shader is the standard one (lit, its emission shown), not none.
+        let empty = MaterialData::from_ron("(shader: \"\", properties: {})");
+        assert!(empty.is_ok_and(|o| o.shader == shader::STANDARD));
         assert!(TextureImport::default().srgb());
     }
 }

@@ -1470,6 +1470,17 @@ fn model_ui(ui: &mut Ui, guid: &str, ctx: &mut Context) -> Option<AssetAction> {
     );
     inspector::row(
         ui,
+        "Root At Origin",
+        false,
+        Some(
+            "Its top parts moved (with their animation) to the model's origin: a kit's piece saved away from it sits where it's placed.",
+        ),
+        |ui| {
+            widgets::checkbox(ui, &mut s.root_at_origin, 20.0);
+        },
+    );
+    inspector::row(
+        ui,
         "Import Materials",
         false,
         Some("The model's own materials and textures; off, the default material."),
@@ -1933,6 +1944,29 @@ pub fn new_post_profile_text() -> String {
     umbara_scene::components::PostProfile::default().to_ron()
 }
 
+/// Every effect a post-processing profile has, in the order the Inspector lists them: its
+/// title, icon and field. `$m!(title, icon, field)` for each (a test checks none is missing).
+macro_rules! post_effects {
+    ($m:ident) => {
+        $m!("Tonemapping", "sun", tonemapping);
+        $m!("Exposure", "lightbulb", exposure);
+        $m!("Local Exposure", "lightbulb", local_exposure);
+        $m!("Bloom", "sun", bloom);
+        $m!("Color Adjustments", "palette", color_adjustments);
+        $m!("Color Grading", "palette", color_grading);
+        $m!("Vignette", "scan", vignette);
+        $m!("Chromatic Aberration", "scan", chromatic_aberration);
+        $m!("Ambient Occlusion", "box", ambient_occlusion);
+        $m!("Global Illumination", "sun", global_illumination);
+        $m!("Screen Space Reflections", "image", reflections);
+        $m!("Depth of Field", "scan", depth_of_field);
+        $m!("Motion Blur", "move", motion_blur);
+        $m!("Sharpening (CAS)", "scan", sharpening);
+        $m!("Volumetric Fog", "sun", volumetric_fog);
+        $m!("God Rays", "sun", god_rays);
+    };
+}
+
 /// A post-processing profile as sections, one per effect it has: its title bar folds it and
 /// its checkbox turns it on or off (off: a volume using the profile turns it off; an effect
 /// that's off shows its values dimmed); Remove Effect takes it out of the profile (a volume
@@ -1997,21 +2031,7 @@ fn effects_ui(
             }
         }};
     }
-    effect!("Tonemapping", "sun", tonemapping);
-    effect!("Exposure", "lightbulb", exposure);
-    effect!("Bloom", "sun", bloom);
-    effect!("Color Adjustments", "palette", color_adjustments);
-    effect!("Color Grading", "palette", color_grading);
-    effect!("Vignette", "scan", vignette);
-    effect!("Chromatic Aberration", "scan", chromatic_aberration);
-    effect!("Ambient Occlusion", "box", ambient_occlusion);
-    effect!("Global Illumination", "sun", global_illumination);
-    effect!("Screen Space Reflections", "image", reflections);
-    effect!("Depth of Field", "scan", depth_of_field);
-    effect!("Motion Blur", "move", motion_blur);
-    effect!("Sharpening (CAS)", "scan", sharpening);
-    effect!("Volumetric Fog", "sun", volumetric_fog);
-    effect!("God Rays", "sun", god_rays);
+    post_effects!(effect);
     let mut custom_listed = !p.custom.is_empty() || listed.iter().any(|l| l == "custom");
     if custom_listed && custom_effects_ui(ui, p, id.with("custom"), ctx) {
         // Removed: every one of them goes, and the section with them.
@@ -2143,6 +2163,33 @@ fn custom_effects_ui(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The Inspector lists every effect a profile has (Add Effect offers the rest): a new
+    /// effect left out of `post_effects!` could never be added.
+    #[test]
+    fn every_post_effect_can_be_added() {
+        use bevy_reflect::structs::Struct;
+        let mut listed: Vec<&str> = Vec::new();
+        macro_rules! key {
+            ($title:expr, $icon:expr, $field:ident) => {
+                listed.push(stringify!($field));
+            };
+        }
+        post_effects!(key);
+        let p = umbara_scene::components::PostProfile::default();
+        let effects: Vec<&str> = (0..p.field_len())
+            .filter_map(|i| p.name_at(i))
+            .filter(|name| {
+                p.has_effect(name) || {
+                    let mut q = p.clone();
+                    q.set_effect_enabled(name, true);
+                    q.has_effect(name)
+                }
+            })
+            .collect();
+        assert!(effects.contains(&"local_exposure"), "{effects:?}");
+        assert_eq!(listed, effects);
+    }
 
     /// Create > Shader's template reads and compiles, and new materials use Standard.
     #[test]

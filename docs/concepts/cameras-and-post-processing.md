@@ -99,6 +99,15 @@ the image (a histogram of its brightness, the darkest and brightest tenths left 
 followed over time as eyes adapt, at *Adaptation Speed*, between *Auto Exposure Min* and
 *Max*. With automatic exposure, *Exposure* is added to what it measures.
 
+**Local Exposure** exposes each area of the image on its own, after the exposure: each is
+brought towards a mid grey, so the shade under a roof is lifted and a sunlit wall toned down,
+while the contrast within each area (its texture, its edges) is kept. *Strength* (0 to 1, 0.5
+by default) is how far: at 1, halfway in stops. *Limit* (0.5 to 4 stops, 2 by default) is the
+most an area is brightened or darkened. Its areas are an eighth of the image's size, smoothed
+among neighbours alike in brightness, and each pixel takes them by how near their brightness
+is to its own: a bright window doesn't darken the wall around it into a halo. Cheap: two
+passes at an eighth of the size.
+
 ### Bloom
 
 Light above *Bloom Threshold* glows into its surroundings: *Bloom Intensity* sets how much,
@@ -156,6 +165,11 @@ darkens **ambient** light (direct light already has shadows). Its *Mode* (the te
   neighbours by distance, by how close their depth is and by how alike their normals are, so
   creases and silhouettes stay sharp. It makes Low quality usable and High smooth.
 
+*Resolution* is Full (every pixel, the default) or Half: worked out on a quarter of the
+pixels, then brought back up to full by depth (each pixel from the four around it, those
+nearer in depth counting more), so its shade doesn't spill over an edge onto what's in front.
+Half costs about a quarter as much, and is softer: thin creases lose some of their shade.
+
 ### Depth of field
 
 What's nearer or farther than the focus blurs, as through a camera's lens. *Focus Distance*
@@ -193,8 +207,9 @@ off screen gives nothing. For a cheap start: *Resolution* Quarter, 2 rays, 6 ste
 
 - *Intensity* (0 to 4) and *Diffuse Reflectance* (0 to 1), multiplied: how much light comes
   back. 0 skips the passes.
-- *Resolution*: Half (a quarter of the pixels), Third or Quarter. Lower is cheaper, and loses
-  thin things and edges.
+- *Resolution*: Full (every pixel), Half (a quarter of the pixels, the default), Third or
+  Quarter. Lower is cheaper, and loses thin things and edges; Full is the sharpest, at four
+  times Half's cost.
 - *Rays* (1 to 8) a pixel and *Steps* (4 to 32) a ray: more rays, less noise; more steps,
   small things found farther away.
 - *Radius*: how far rays go (meters). *Thickness*: how far behind what's seen a hit may be
@@ -214,6 +229,11 @@ off screen gives nothing. For a cheap start: *Resolution* Quarter, 2 rays, 6 ste
   light taken out (estimated with a uniform reflectance) before the bounce goes in, from the
   light rays bring back and from the receiving surfaces. An estimate: it can take some direct
   or glowing light too.
+- *Keep Shadows* (0 to 1, 0.75 by default): how much shadows stay over the bounce. At 0 it's
+  added everywhere alike, and can light a shadow up as brightly as the sun; at 1 each colour
+  of a pixel is at most doubled, so a shadow keeps its darkness and takes the bounce's tint,
+  while lit surfaces get all of it (and a surface gets little of a colour it doesn't show).
+  Above 0 the image is read and written again: a full-screen pass more.
 - *Debug*: the bounce light alone, in place of the image.
 
 ### Screen-space reflections

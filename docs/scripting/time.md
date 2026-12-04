@@ -5,10 +5,10 @@
 | Property | Type | |
 |---|---|---|
 | `Time.dt` | `number` | Seconds since the last frame, scaled by `time_scale` (in `physics_update`, the fixed step). Also passed to `update(dt)`. |
-| `Time.time` | `number` | Game time since the scene started, scaled. |
-| `Time.frame` | `number` | Frames since the scene started. |
+| `Time.time` | `number` | Game time since the game started, scaled. |
+| `Time.frame` | `number` | Frames since the game started. |
 | `Time.unscaled_dt` | `number` | The last frame's real seconds, whatever `time_scale`. |
-| `Time.unscaled_time` | `number` | Real seconds since the scene started. |
+| `Time.unscaled_time` | `number` | Real seconds since the game started. |
 | `Time.time_scale` | `number` | How fast game time runs: 1 normal, 0.5 slow motion, 0 paused. Can be set. |
 | `Time.fixed_dt` | `number` | Seconds between fixed steps (physics). Can be set. |
 
@@ -34,3 +34,11 @@ end
 ```
 
 Physics and `physics_update` follow scaled time: at `time_scale` 0 they stop.
+
+Time goes on across scene changes (`Scene.load`): `Time.time` and `Time.frame` count from
+the game's start, not the scene's. To time something from a scene's start, keep
+`Time.time` in `start` and subtract it.
+
+`time_scale` and `fixed_dt` take finite numbers: NaN or infinity is refused (with a warning)
+and the value stays as it was. `time_scale` below 0 is 0, `fixed_dt` is kept between 0.001
+and 1.

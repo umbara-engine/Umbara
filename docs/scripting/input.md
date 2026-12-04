@@ -9,6 +9,17 @@ Project Settings > Input**), grouped in **maps** (*Gameplay*, *UI*) that can be 
 off. A new project's default actions are *Move*, *Look*, *Jump*, *Fire* and *Sprint* in
 *Gameplay*, and *Navigate*, *Submit* and *Cancel* in *UI*.
 
+### Dead zones
+
+A stick never rests exactly centred, and a trigger not always at 0 (some, like the ROG
+Ally's, rest well above it): read as they come, a car would drift, or brake at a stop and go
+into reverse. The input actions asset has the whole game's **dead zones**, in the window's
+*Gamepad* section: *Stick Dead Zone* (0.15 by default; how far a stick is pushed in any
+direction before it counts) and *Trigger Dead Zone* (0.1). They're applied to every gamepad
+before anything reads it, actions and `Input.gamepad_axis` alike, and past them the value is
+stretched to still reach 1. A binding's own *Dead Zone* processor adds to it, for one action
+that wants more.
+
 ## Reading actions
 
 | Function | Returns |
@@ -43,10 +54,12 @@ Instead of asking every frame, a script can be called when an action happens:
 
 | Function | |
 |---|---|
-| `Input.on(action, fn, phase?)` | Calls `fn(value, context)` when the action is performed (or `"started"`, `"canceled"`). |
-| `self:on_input(action, fn, phase?)` | The same, `fn(self, value, context)`, for as long as the entity exists. |
+| `Input.on(action, fn, phase?)` | Calls `fn(value, context)` when the action is performed (or `"started"`, `"canceled"`). Returns a listener: `:stop()` and it's called no more. |
+| `self:on_input(action, fn, phase?)` | The same, `fn(self, value, context)`, for as long as the script is there: it stops when its entity is destroyed, when the scene changes (unless the entity lives on), or when the script is removed. Also returns a listener. |
 
-`context` has `action` (its full name), `phase` and `player` (1, 2…).
+`value` is what `Input.read` gives: a number for a button or an axis, a vector for a 2D
+action (even when it lies along x). `context` has `action` (its full name), `phase` and
+`player` (1, 2…). An `Input.on` listener lasts until it's stopped, across scene changes too.
 
 ```lua
 function Gun:start()
@@ -125,13 +138,13 @@ For quick tests and debugging, devices can be read without actions:
 
 | Function | |
 |---|---|
-| `Input.key(name)`, `Input.key_pressed(name)`, `Input.key_released(name)` | Keys by name: `"w"`, `"space"`, `"left"`, `"f1"`, `"shift"`, `"ctrl"`, `"alt"`, `"escape"`. |
+| `Input.key(name)`, `Input.key_pressed(name)`, `Input.key_released(name)` | Keys by name: `"w"`, `"space"`, `"left"`, `"f1"`, `"shift"`, `"ctrl"`, `"alt"`, `"escape"`. A name that's no key (a typo) is never down: the log warns about it, once. |
 | `Input.mouse_button(button?)` | 0 left (the default), 1 right, 2 middle. |
 | `Input.mouse_position()` | `x, y` in pixels from the top left. |
 | `Input.mouse_delta()` | How far the mouse moved this frame: `x, y`. |
 | `Input.mouse_wheel()` | The wheel's scroll this frame. |
 | `Input.gamepad_button(name, pad?)`, `Input.gamepad_button_pressed(name, pad?)` | Buttons by position: `"south"` (A), `"east"` (B), `"west"`, `"north"`, `"start"`, `"select"`, `"left_shoulder"`, `"dpad_up"`… |
-| `Input.gamepad_axis(name, pad?)` | `"left_x"`, `"left_y"`, `"right_x"`, `"right_y"`, `"left_trigger"`, `"right_trigger"`. |
+| `Input.gamepad_axis(name, pad?)` | `"left_x"`, `"left_y"`, `"right_x"`, `"right_y"`, `"left_trigger"`, `"right_trigger"`; past the [dead zones](#dead-zones). |
 | `Input.gamepad_connected(pad?)` | Whether that gamepad (1 by default) is there. |
 
 Control paths in bindings name the same controls: `<Keyboard>/space`, `<Mouse>/leftButton`,

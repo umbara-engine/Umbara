@@ -118,7 +118,7 @@ fn input_at(
 }
 
 pub fn main(all: &[String], shot_only: bool) -> i32 {
-    let args = match Args::parse(all, &["dump", "quiet", "ui-only"]) {
+    let args = match Args::parse(all, &["dump", "quiet", "ui-only", "stats"]) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("umbara-cli: {e}");
@@ -270,7 +270,16 @@ fn play(s: &mut Session, args: &Args, shot_only: bool) -> Result<i32, String> {
             } else {
                 out.to_owned()
             };
-            capture(s, &scene, &graphics, size, &file, end, ui_only)?;
+            capture(
+                s,
+                &scene,
+                &graphics,
+                size,
+                &file,
+                end,
+                ui_only,
+                args.flag("stats"),
+            )?;
             println!("wrote {file}");
         }
     }
@@ -388,6 +397,7 @@ fn sized_name(out: &str, size: [u32; 2]) -> String {
 
 /// The game's view of `scene` (its cameras and interface, or only the interface over grey)
 /// as a PNG.
+#[allow(clippy::too_many_arguments)]
 fn capture(
     s: &mut Session,
     scene: &Scene,
@@ -396,6 +406,7 @@ fn capture(
     out: &str,
     time: f32,
     ui_only: bool,
+    stats: bool,
 ) -> Result<(), String> {
     use umbara_render::wgpu;
     let instance = wgpu::Instance::new(umbara_render::gpu::instance_descriptor());
@@ -416,7 +427,7 @@ fn capture(
             [0.18, 0.19, 0.21, 1.0],
         )
     } else {
-        umbara_runtime::capture::capture_at(
+        umbara_runtime::capture::capture_with_stats(
             &mut renderer,
             &device,
             &queue,
@@ -427,6 +438,18 @@ fn capture(
             size,
             time,
         )
+        .map(|(img, st)| {
+            if stats {
+                println!(
+                    "drawn: {} objects, {} triangles in view; occlusion culling left out {}; {} static batches of {} entities",
+                    st.objects, st.triangles, st.occlusion_culled, st.batches, st.batched
+                );
+                for (mesh, n, tris) in &st.heaviest {
+                    println!("  {tris:>9} triangles  {n:>4}×  {mesh}");
+                }
+            }
+            img
+        })
     }
     .ok_or("the GPU gave nothing back")?;
     let png = umbara_assets::pak::encode_png(&img)?;

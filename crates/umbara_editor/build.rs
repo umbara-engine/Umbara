@@ -1,7 +1,8 @@
 //! The documentation built into the editor (`docs.rs` in the build's folder: every file of the
 //! repository's `docs`, for Help > Documentation). On Windows, also the app icon and version
-//! info in `umbara.exe`, so Explorer and shortcuts show it; a missing resource compiler is only
-//! a warning.
+//! info in `umbara.exe`, so Explorer and shortcuts show it, and the package icon (resource 2:
+//! `umbara.exe,-2`, what the installer gives `.umbarapkg` files); a missing resource compiler
+//! is only a warning.
 
 use std::path::{Path, PathBuf};
 
@@ -47,11 +48,13 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     docs();
     println!("cargo:rerun-if-changed=assets/app-icon/umbara.ico");
+    println!("cargo:rerun-if-changed=assets/app-icon/umbara-package.ico");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
     let mut res = winresource::WindowsResource::new();
     res.set_icon("assets/app-icon/umbara.ico")
+        .set_icon_with_id("assets/app-icon/umbara-package.ico", "2")
         .set("ProductName", "Umbara")
         .set("FileDescription", "Umbara editor")
         .set("LegalCopyright", "MIT")

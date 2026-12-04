@@ -201,6 +201,8 @@ type EditFn = fn(&World, Entity, &mut dyn FnMut(&mut dyn Reflect));
 pub struct ComponentInfo {
     /// Shown as the inspector section's title and in "Add Component".
     pub name: &'static str,
+    /// Its type's name, as a scene's file writes it (`MeshRenderer`, `Scripts`).
+    pub type_name: &'static str,
     /// Transform is part of every entity; the rest can be removed.
     pub removable: bool,
     /// Kept by the editor itself (prefab links): not shown or added in the inspector.
@@ -220,8 +222,10 @@ impl ComponentInfo {
         removable: bool,
         save: fn(&World, Entity) -> Option<ComponentData>,
     ) -> Self {
+        let full = std::any::type_name::<T>();
         ComponentInfo {
             name,
+            type_name: full.rsplit("::").next().unwrap_or(full),
             removable,
             hidden: false,
             has: |world, e| world.satisfies::<&T>(e),
@@ -534,6 +538,23 @@ pub fn component(name: &str) -> Option<&'static ComponentInfo> {
     components().iter().find(|c| c.name == name)
 }
 
+/// A component by its name as shown (`Mesh Renderer`, `Script`) or as a scene's file writes
+/// it (`MeshRenderer`, `Scripts`), whatever the case: what the command line takes.
+pub fn component_named(name: &str) -> Option<&'static ComponentInfo> {
+    let plain = |s: &str| -> String {
+        s.chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect()
+    };
+    let want = plain(name);
+    component(name).or_else(|| {
+        components()
+            .iter()
+            .find(|c| plain(c.name) == want || plain(c.type_name) == want)
+    })
+}
+
 /// The paths of the leaf fields that differ between two values of a type (`position.x`),
 /// each after `prefix`: what an edit touched, or what a prefab instance overrides.
 pub fn changed_paths(
@@ -577,6 +598,27 @@ pub fn apply_paths(dst: &mut dyn Reflect, src: &dyn Reflect, paths: &[&str]) {
 mod order_tests {
     use super::*;
     use crate::Scene;
+
+    /// The command line names components as a scene's file writes them or as they're shown.
+    #[test]
+    fn components_are_found_by_either_name() {
+        for (name, shown) in [
+            ("Scripts", "Script"),
+            ("Script", "Script"),
+            ("MeshRenderer", "Mesh Renderer"),
+            ("mesh renderer", "Mesh Renderer"),
+            ("LodGroup", "LOD Group"),
+            ("AntiRollBar", "Anti-Roll Bar"),
+        ] {
+            assert_eq!(component_named(name).map(|c| c.name), Some(shown), "{name}");
+        }
+        assert!(component_named("Nothing").is_none());
+        assert_eq!(
+            component("Scripts").map(|c| c.name),
+            None,
+            "the shown name only"
+        );
+    }
 
     #[test]
     fn components_keep_the_order_they_are_given() {

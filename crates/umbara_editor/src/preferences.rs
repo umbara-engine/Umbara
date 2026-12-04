@@ -87,6 +87,8 @@ pub struct Preferences {
     pub scene_anti_aliasing: SceneAntiAliasing,
     /// How big the interface is drawn (1 = as designed); Ctrl + and Ctrl - change it too.
     pub ui_scale: f32,
+    /// Ask GitHub every 12 hours whether a newer Umbara is out (a pill on the play bar).
+    pub check_updates: bool,
 }
 
 /// The interface scales offered, as fractions of the designed size.
@@ -111,6 +113,7 @@ impl Default for Preferences {
             font: crate::theme::UiFont::default(),
             scene_anti_aliasing: SceneAntiAliasing::Smaa,
             ui_scale: 1.0,
+            check_updates: true,
         }
     }
 }
@@ -497,6 +500,15 @@ fn general_ui(
                 });
             ui.end_row();
         });
+    ui.add_space(12.0);
+    heading(ui, "Updates", t, "");
+    changed |= ui
+        .checkbox(
+            &mut prefs.check_updates,
+            "Check GitHub for a new version every 12 hours",
+        )
+        .on_hover_text("A newer release shows as a pill at the right of the play bar")
+        .changed();
     ui.add_space(12.0);
     heading(ui, "Layout", t, "");
     if ui

@@ -302,6 +302,39 @@ impl InputEditor {
         if self.data.maps.is_empty() {
             ui.label(RichText::new("No maps yet").color(t.text_faint));
         }
+        // The whole game's gamepad dead zones.
+        ui.add_space(16.0);
+        ui.label(RichText::new("Gamepad").font(theme::semibold(13.0)));
+        ui.separator();
+        let zones = &mut self.data.dead_zones;
+        egui::Grid::new("dead-zones").num_columns(2).show(ui, |ui| {
+            for (label, value, tip) in [
+                (
+                    "Stick Dead Zone",
+                    &mut zones.stick,
+                    "How far a stick moves before it counts (0 to 0.9): sticks never rest                      exactly centred. Past it, the push is stretched to reach 1.",
+                ),
+                (
+                    "Trigger Dead Zone",
+                    &mut zones.trigger,
+                    "How far a trigger is pressed before it counts (0 to 0.9): some rest                      above 0. Past it, the press is stretched to reach 1.",
+                ),
+            ] {
+                ui.label(label).on_hover_text(tip);
+                changed |= crate::number::number(
+                    ui,
+                    value,
+                    crate::number::NumberOpts {
+                        speed: 0.01,
+                        range: Some((0.0, 0.9)),
+                        width: Some(80.0),
+                        ..Default::default()
+                    },
+                )
+                .changed();
+                ui.end_row();
+            }
+        });
         changed
     }
 

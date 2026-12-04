@@ -113,8 +113,8 @@ pub struct BuildSettings {
     /// The GUID of the scene the game starts in. Empty: the first of `scenes`, or the open
     /// scene.
     pub main_scene: String,
-    /// Scenes In Build, in order: the first is where the game starts. Every scene of the
-    /// project goes in the build; this order is what `Scene.load` and the start follow.
+    /// Scenes In Build, in order: the first is where the game starts. Only these scenes (and
+    /// what they use) go in the build; none listed, every scene of the project does.
     pub scenes: Vec<String>,
     pub platform: Platform,
     pub window: WindowSettings,
@@ -204,6 +204,16 @@ pub fn file_name(name: &str) -> String {
 /// prefabs they hold refer to, through and through (models, textures, scripts, prefabs), plus
 /// the game's icon. The rest of the project stays out of the pak.
 pub fn used_assets(db: &AssetDb, roots: &[String]) -> std::collections::HashSet<String> {
+    used_assets_of(db, &[], roots)
+}
+
+/// [`used_assets`] from `scenes` (Scenes In Build) instead of every scene: the project's
+/// other scenes, and what only they use, stay out. Empty: every scene.
+pub fn used_assets_of(
+    db: &AssetDb,
+    scenes: &[String],
+    roots: &[String],
+) -> std::collections::HashSet<String> {
     let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
     let all: Vec<(String, AssetKind, PathBuf)> = db
         .all()
@@ -231,7 +241,7 @@ pub fn used_assets(db: &AssetDb, roots: &[String]) -> std::collections::HashSet<
         .collect();
     let mut todo: Vec<String> = all
         .iter()
-        .filter(|(_, k, _)| *k == AssetKind::Scene)
+        .filter(|(g, k, _)| *k == AssetKind::Scene && (scenes.is_empty() || scenes.contains(g)))
         .map(|(g, _, _)| g.clone())
         .collect();
     todo.extend(roots.iter().filter(|r| !r.is_empty()).cloned());
@@ -386,7 +396,8 @@ pub fn make_pak(db: &AssetDb, manifest: GameManifest) -> Result<PakWriter, Strin
     make_pak_with(db, manifest, &Progress::default())
 }
 
-/// The project's assets the game uses ([`used_assets`]) as a pak: scenes as they are (checked
+/// The project's assets the game uses ([`used_assets_of`] its Scenes In Build, or every scene
+/// when it lists none) as a pak: scenes as they are (checked
 /// to load), scripts compiled to bytecode, models cooked (their images block-compressed),
 /// textures block-compressed for the GPU with their mips (or as their files when their size
 /// doesn't allow it). Assets are cooked on every core; textures and models through the
@@ -412,9 +423,9 @@ pub fn make_pak_with(
                 || manifest.physics.contains(a.guid.as_str())
         })
         .map(|a| a.guid.clone())
-        .chain(std::iter::once(manifest.icon.clone()))
+        .chain([manifest.icon.clone(), manifest.main_scene.clone()])
         .collect();
-    let used = used_assets(db, &roots);
+    let used = used_assets_of(db, &manifest.scenes, &roots);
     let assets: Vec<&umbara_assets::AssetInfo> =
         db.all().iter().filter(|a| used.contains(&a.guid)).collect();
     progress.total.store(assets.len(), Ordering::Relaxed);
@@ -877,7 +888,14 @@ pub fn export_with(
         }
     }
     if platform == Platform::Web {
-        copy_web_player(template, out, &manifest_name(&packed_manifest, &name))?;
+        let title = manifest_name(&packed_manifest, &name);
+        copy_web_player(template, out, &title)?;
+        // The project's own page files (Web/ beside Assets/): over the player's.
+        if let Some(web) = db.root().parent().map(|p| p.join(WEB_FOLDER))
+            && web.is_dir()
+        {
+            copy_page_files(&web, out, &title)?;
+        }
     } else {
         std::fs::copy(template, &exe).map_err(io(template))?;
         make_executable(&exe)?;
@@ -962,6 +980,33 @@ fn copy_web_player(template: &Path, out: &Path, title: &str) -> Result<(), Strin
                 .map_err(|e| format!("{}: {e}", dst.display()))?;
         } else {
             std::fs::copy(&src, out.join(file)).map_err(missing)?;
+        }
+    }
+    Ok(())
+}
+
+/// The project's folder (beside `Assets/`) whose files a web build carries beside the player:
+/// its own `index.html` in place of the player's, scripts and pictures it uses.
+pub const WEB_FOLDER: &str = "Web";
+
+/// Copies `from`'s files (and folders) into `out`: `.html` files with the game's title.
+fn copy_page_files(from: &Path, out: &Path, title: &str) -> Result<(), String> {
+    let entries = std::fs::read_dir(from).map_err(|e| format!("{}: {e}", from.display()))?;
+    for e in entries.flatten() {
+        let src = e.path();
+        let dst = out.join(e.file_name());
+        let failed = |e: std::io::Error| format!("{}: {e}", src.display());
+        if src.is_dir() {
+            std::fs::create_dir_all(&dst).map_err(failed)?;
+            copy_page_files(&src, &dst, title)?;
+        } else if src
+            .extension()
+            .is_some_and(|x| x.eq_ignore_ascii_case("html"))
+        {
+            let page = std::fs::read_to_string(&src).map_err(failed)?;
+            std::fs::write(&dst, web_page(&page, title)).map_err(failed)?;
+        } else {
+            std::fs::copy(&src, &dst).map_err(failed)?;
         }
     }
     Ok(())

@@ -133,6 +133,31 @@ pub fn new(all: &[String]) -> i32 {
 
 /// What an asset holds, with the references to its parts: a model's meshes, images,
 /// materials, skeletons and animations; a texture's size and frames; a clip's length.
+/// Where a mesh's vertices are, in its own space: ", centre (x, y, z), size (w, h, d)".
+fn bounds(positions: &[[f32; 3]]) -> String {
+    let Some(first) = positions.first() else {
+        return String::new();
+    };
+    let (mut lo, mut hi) = (*first, *first);
+    for p in positions {
+        for k in 0..3 {
+            lo[k] = lo[k].min(p[k]);
+            hi[k] = hi[k].max(p[k]);
+        }
+    }
+    let c = |k: usize| (lo[k] + hi[k]) / 2.0;
+    let s = |k: usize| hi[k] - lo[k];
+    format!(
+        ", centre ({:.3}, {:.3}, {:.3}), size ({:.3}, {:.3}, {:.3})",
+        c(0),
+        c(1),
+        c(2),
+        s(0),
+        s(1),
+        s(2)
+    )
+}
+
 pub fn info(all: &[String]) -> i32 {
     let Ok(args) = Args::parse(all, &[]) else {
         return 2;
@@ -158,7 +183,7 @@ pub fn info(all: &[String]) -> i32 {
                 for (i, mesh) in m.meshes.iter().enumerate() {
                     let d = &mesh.data;
                     println!(
-                        "  mesh {guid}#m{i} {:?}: {} vertices, {} triangles{}{}",
+                        "  mesh {guid}#m{i} {:?}: {} vertices, {} triangles{}{}{}",
                         mesh.name,
                         d.positions.len(),
                         d.indices.len() / 3,
@@ -167,7 +192,8 @@ pub fn info(all: &[String]) -> i32 {
                             format!(", {} morph targets", d.morphs.len())
                         } else {
                             String::new()
-                        }
+                        },
+                        bounds(&d.positions)
                     );
                 }
                 for (i, mesh) in m.meshes.iter().enumerate() {
@@ -245,30 +271,76 @@ pub fn info(all: &[String]) -> i32 {
     0
 }
 
+/// `path` with its `.` and `..` worked out, if that's inside `dir` (compared as the system
+/// names them: an absolute path written with other capitals or through a link counts).
+fn under(dir: &std::path::Path, path: &std::path::Path) -> Option<std::path::PathBuf> {
+    use std::path::{Component, PathBuf};
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    return None;
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    if out.starts_with(dir) && out != dir {
+        return Some(out);
+    }
+    // As the system names it: its nearest folder that's there, canonical, then the rest.
+    let canonical = |p: &std::path::Path| {
+        std::fs::canonicalize(p)
+            .ok()
+            .map(|c| umbara_assets::plain_path(&c))
+    };
+    let dir = canonical(dir)?;
+    let mut rest = Vec::new();
+    let mut at = out.as_path();
+    loop {
+        if let Some(c) = canonical(at) {
+            let mut full = c;
+            full.extend(rest.iter().rev());
+            return (full.starts_with(&dir) && full != dir).then_some(full);
+        }
+        rest.push(at.file_name()?.to_owned());
+        at = at.parent()?;
+    }
+}
+
 /// A new scene as the editor makes one (a camera, a sun, the ground, a cube and the
-/// post-processing volume, its profile the project's first), at a path under `Assets/`.
+/// post-processing volume, its profile the project's first), at a path under `Assets/`;
+/// with `--empty`, without the ground and the cube. It says what it holds.
 pub fn new_scene(all: &[String]) -> i32 {
-    let Ok(args) = Args::parse(all, &["force"]) else {
+    const USAGE: &str = "new-scene <project> <path.uscene> [--empty] [--force]";
+    let Ok(args) = Args::parse(all, &["force", "empty"]) else {
         return 2;
     };
-    let Ok(s) = open_first(&args, "new-scene <project> <path.uscene> [--force]") else {
+    let Ok(s) = open_first(&args, USAGE) else {
         return 2;
     };
     let Some(name) = args.positional.get(1) else {
-        eprintln!("usage: umbara-cli new-scene <project> <path.uscene> [--force]");
+        eprintln!("usage: umbara-cli {USAGE}");
         return 2;
     };
-    let name = if name.ends_with(".uscene") {
+    let name = if name.to_lowercase().ends_with(".uscene") {
         name.clone()
     } else {
         format!("{name}.uscene")
     };
-    let path = if std::path::Path::new(&name).is_absolute() {
+    let given = if std::path::Path::new(&name).is_absolute() {
         std::path::PathBuf::from(&name)
     } else if name.starts_with("Assets/") || name.starts_with("Assets\\") {
         s.root().join(&name)
     } else {
         s.project.assets().join(&name)
+    };
+    // Under Assets/, or it isn't an asset of the project.
+    let Some(path) = under(&s.project.assets(), &given) else {
+        eprintln!("umbara-cli: {name} isn't under the project's Assets/");
+        return 1;
     };
     if path.exists() && !args.flag("force") {
         eprintln!(
@@ -281,6 +353,13 @@ pub fn new_scene(all: &[String]) -> i32 {
         .file_stem()
         .map_or_else(|| "Scene".to_owned(), |n| n.to_string_lossy().into_owned());
     let mut scene = umbara_scene::Scene::default_3d(&stem);
+    if args.flag("empty") {
+        for name in ["Ground", "Cube"] {
+            if let Some(e) = scene.find(name) {
+                scene.despawn(e);
+            }
+        }
+    }
     if let (Some(v), Some(profile)) = (
         scene.find("Post Process Volume"),
         s.db.of_kind(AssetKind::PostProfile).next(),
@@ -302,13 +381,14 @@ pub fn new_scene(all: &[String]) -> i32 {
     };
     // Over an existing scene: its .meta (its GUID) stays, so what names it still does.
     let written = if path.exists() {
-        std::fs::write(&path, &text).map_err(|e| format!("{}: {e}", s.rel(&path)))
+        umbara_assets::write_atomic(&path, &text).map_err(|e| format!("{}: {e}", s.rel(&path)))
     } else {
         umbara_assets::write_new_asset(&path, &text).map(|_| ())
     };
     match written {
         Ok(()) => {
-            println!("{}", s.rel(&path));
+            let names: Vec<String> = scene.roots().iter().map(|&e| scene.name(e)).collect();
+            println!("{}: {}", s.rel(&path), names.join(", "));
             0
         }
         Err(e) => {

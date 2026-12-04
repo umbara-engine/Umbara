@@ -91,6 +91,49 @@ mod tests {
 
     /// The names scripts use in the README and the starter script.
     #[test]
+    fn keys_are_named_as_scripts_know_them() {
+        use KeyCode as K;
+        let codes = [
+            K::KeyA,
+            K::KeyZ,
+            K::Digit0,
+            K::Numpad9,
+            K::ArrowLeft,
+            K::Space,
+            K::NumpadEnter,
+            K::Escape,
+            K::Tab,
+            K::Backspace,
+            K::Delete,
+            K::Insert,
+            K::Home,
+            K::End,
+            K::PageUp,
+            K::PageDown,
+            K::Minus,
+            K::Equal,
+            K::NumpadAdd,
+            K::Comma,
+            K::Period,
+            K::Slash,
+            K::Backslash,
+            K::Semicolon,
+            K::Quote,
+            K::Backquote,
+            K::BracketLeft,
+            K::BracketRight,
+            K::F1,
+            K::F12,
+        ];
+        for c in codes {
+            let Some(n) = name(c) else {
+                unreachable!("{c:?} is named");
+            };
+            assert!(umbara_script::input::is_key_name(n), "{n}");
+        }
+    }
+
+    #[test]
     fn keys_are_named_as_in_the_editor() {
         assert_eq!(name(KeyCode::KeyW), Some("w"));
         assert_eq!(name(KeyCode::Space), Some("space"));

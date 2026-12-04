@@ -23,7 +23,9 @@ const PER_PASS: u32 = 8;
 impl Renderer {
     /// Bakes `targets`' lightmaps into one image `size` texels big: the scene as `template`
     /// lights it (its sky and lights), `items` all that light bounces off. Each texel: linear
-    /// RGB, alpha 1 where a triangle covered it. `None` if the GPU couldn't read it back.
+    /// RGB, alpha 1 where a triangle covered it. `None` if the GPU couldn't read it back, or
+    /// can't hold an image that big (a side beyond its textures', or texels beyond what it
+    /// binds: 128 MB, 2896 a side, on the least of them).
     #[allow(clippy::too_many_arguments)]
     pub fn bake_lightmap(
         &mut self,
@@ -37,6 +39,13 @@ impl Renderer {
     ) -> Option<Vec<[f32; 4]>> {
         let device = self.device.clone();
         let queue = self.queue.clone();
+        let side = device.limits().max_texture_dimension_2d;
+        if size.contains(&0)
+            || size.iter().any(|&s| s > side)
+            || !crate::pathtrace::accum_fits(&device, size)
+        {
+            return None;
+        }
         // The template drawn once: its sky's maps made.
         let mut sky = Target::new(&device, [16, 16]);
         self.render(&mut sky, template, &[]);
@@ -231,9 +240,7 @@ impl Renderer {
             mapped_at_creation: false,
         });
         let params = util::uniform(&device, "lightmap bake", 48);
-        let Some(bvh) = &self.scene_bvh else {
-            return None;
-        };
+        let bvh = self.scene_bvh.as_ref().filter(|b| b.fits)?;
         let g1 = bvh.group(&device, &layout1);
         let g0 = util::bind_at(
             &device,

@@ -215,7 +215,7 @@ impl ImageData {
             algorithm: texpresso::Algorithm::RangeFit,
             ..Default::default()
         };
-        for level in std::iter::once(self).chain(self.mips().iter()) {
+        for level in std::iter::once(self).chain(self.mips_for(kind).iter()) {
             let (w, h) = (level.width as usize, level.height as usize);
             let out = match bc.texpresso() {
                 Some(format) => {
@@ -323,10 +323,26 @@ impl ImageData {
     /// The mip chain below this image: each level half the one before (rounded down, at
     /// least 1), down to 1×1. Pixels are averaged in linear light, so colours don't darken.
     pub fn mips(&self) -> Vec<ImageData> {
+        self.mip_chain(false)
+    }
+
+    /// The mip chain of an image whose numbers aren't sRGB colours (normal maps, masks,
+    /// heights): its values averaged as they are.
+    pub fn mips_linear(&self) -> Vec<ImageData> {
+        self.mip_chain(true)
+    }
+
+    /// The mip chain of an image holding `kind`: [`Self::mips`] for colours,
+    /// [`Self::mips_linear`] for the rest.
+    pub fn mips_for(&self, kind: crate::material::TextureKind) -> Vec<ImageData> {
+        self.mip_chain(kind != crate::material::TextureKind::Color)
+    }
+
+    fn mip_chain(&self, linear: bool) -> Vec<ImageData> {
         let mut out: Vec<ImageData> = Vec::new();
         let mut prev = self;
         while prev.width > 1 || prev.height > 1 {
-            let next = prev.half();
+            let next = prev.half(linear);
             out.push(next);
             prev = out.last().unwrap_or(self);
             if out.len() > 16 {
@@ -341,8 +357,9 @@ impl ImageData {
         32 - self.width.max(self.height).max(1).leading_zeros()
     }
 
-    /// This image at half the size, each pixel the average of the 2×2 it covers.
-    fn half(&self) -> ImageData {
+    /// This image at half the size, each pixel the average of the 2×2 it covers: in linear
+    /// light (its bytes sRGB), or (`linear`) of its bytes as they are.
+    fn half(&self, linear: bool) -> ImageData {
         let (w, h) = (self.width.max(1), self.height.max(1));
         let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
         let lut = srgb_to_linear_table();
@@ -368,6 +385,11 @@ impl ImageData {
                 ];
                 let o = ((y * nw + x) * 4) as usize;
                 for c in 0..3 {
+                    if linear {
+                        let sum: u32 = corners.iter().map(|&i| u32::from(self.rgba[i + c])).sum();
+                        rgba[o + c] = ((sum + 2) / 4) as u8;
+                        continue;
+                    }
                     let sum: f32 = corners
                         .iter()
                         .map(|&i| lut[self.rgba[i + c] as usize])
@@ -433,14 +455,18 @@ impl MeshData {
         };
         // The error allowed grows with the level: far away, more can go.
         let error = 0.01 * level as f32;
-        let indices = meshopt::simplify(
-            &self.indices,
-            &adapter,
-            target,
-            error,
-            meshopt::SimplifyOptions::LockBorder,
-            None,
-        );
+        let simplify =
+            |options| meshopt::simplify(&self.indices, &adapter, target, error, options, None);
+        // Open edges kept where they are (meshes side by side stay joined)…
+        let mut indices = simplify(meshopt::SimplifyOptions::LockBorder);
+        // …unless that stays well above the target: a mesh of many small open pieces (leaves,
+        // grass, cards) is nearly all edges. Then they go too.
+        if indices.len() > target + target / 4 {
+            let free = simplify(meshopt::SimplifyOptions::None);
+            if free.len() >= 3 && free.len() < indices.len() {
+                indices = free;
+            }
+        }
         if indices.len() < 3 {
             return self.clone();
         }
@@ -1294,6 +1320,60 @@ mod tests {
         assert_eq!(sphere.lod(0).indices, sphere.indices);
     }
 
+    /// A grid of `n` by `n` quads, `size` across, at `at` (flat, facing up).
+    fn grid(n: u32, size: f32, at: [f32; 3]) -> (Vec<[f32; 3]>, Vec<u32>) {
+        let mut p = Vec::new();
+        let mut idx = Vec::new();
+        for z in 0..=n {
+            for x in 0..=n {
+                let f = |i: u32| i as f32 / n as f32 * size;
+                p.push([at[0] + f(x), at[1], at[2] + f(z)]);
+            }
+        }
+        for z in 0..n {
+            for x in 0..n {
+                let a = z * (n + 1) + x;
+                idx.extend_from_slice(&[a, a + n + 1, a + 1, a + 1, a + n + 1, a + n + 2]);
+            }
+        }
+        (p, idx)
+    }
+
+    /// Meshes of many small open pieces (leaves, grass cards: nearly all edges) are
+    /// simplified too, while a mesh with few edges keeps them where they are (so meshes side
+    /// by side stay joined).
+    #[test]
+    fn levels_of_detail_thin_out_leaves_and_keep_edges() {
+        let (mut positions, mut indices) = (Vec::new(), Vec::new());
+        for i in 0..400u32 {
+            let at = [
+                (i % 20) as f32 * 0.5,
+                (i / 20) as f32 * 0.37,
+                (i % 7) as f32 * 0.3,
+            ];
+            let (p, idx) = grid(2, 0.15, at);
+            let base = positions.len() as u32;
+            positions.extend(p);
+            indices.extend(idx.iter().map(|k| k + base));
+        }
+        let leaves = MeshData::new(positions, None, None, indices);
+        let lod = leaves.lod(1);
+        assert!(
+            lod.indices.len() * 10 < leaves.indices.len() * 7,
+            "{} of {} triangles",
+            lod.indices.len() / 3,
+            leaves.indices.len() / 3
+        );
+        let (p, idx) = grid(24, 4.0, [0.0; 3]);
+        let plane = MeshData::new(p, None, None, idx);
+        let lod = plane.lod(2);
+        assert!(lod.indices.len() * 2 < plane.indices.len());
+        // Its corners and the middle of its sides are still used: the edge is where it was.
+        for corner in [0, 12, 24, 24 * 25, 25 * 25 - 1] {
+            assert!(lod.indices.contains(&corner), "vertex {corner} of the edge");
+        }
+    }
+
     #[test]
     fn images_compress_for_the_gpu_and_decode_back() {
         let mut rgba = Vec::new();
@@ -1403,6 +1483,98 @@ mod tests {
             .mips()
             .is_empty()
         );
+    }
+
+    /// The mips as they were made before linear textures had their own: colours averaged in
+    /// linear light, alpha as it is.
+    fn srgb_half_as_before(img: &ImageData) -> ImageData {
+        let (w, h) = (img.width.max(1), img.height.max(1));
+        let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
+        let lut = srgb_to_linear_table();
+        let px = |x: u32, y: u32| -> usize { ((y.min(h - 1) * w + x.min(w - 1)) * 4) as usize };
+        let mut rgba = vec![0u8; (nw * nh * 4) as usize];
+        for y in 0..nh {
+            for x in 0..nw {
+                let (sx, sy) = (x * w / nw, y * h / nh);
+                let corners = [
+                    px(sx, sy),
+                    px(sx + 1, sy),
+                    px(sx, sy + 1),
+                    px(sx + 1, sy + 1),
+                ];
+                let o = ((y * nw + x) * 4) as usize;
+                for c in 0..3 {
+                    let sum: f32 = corners.iter().map(|&i| lut[img.rgba[i + c] as usize]).sum();
+                    rgba[o + c] = linear_to_srgb(sum / 4.0);
+                }
+                let a: u32 = corners.iter().map(|&i| u32::from(img.rgba[i + 3])).sum();
+                rgba[o + 3] = ((a + 2) / 4) as u8;
+            }
+        }
+        ImageData {
+            width: nw,
+            height: nh,
+            rgba,
+            bc: None,
+            hdr: Vec::new(),
+        }
+    }
+
+    /// Colour textures' mips are byte for byte what they were; normal maps and other numbers
+    /// are averaged as they are (a flat normal stays flat, a 0/255 mask gives 128).
+    #[test]
+    fn linear_textures_mip_without_the_srgb_curve() {
+        use crate::material::TextureKind;
+        let mut seed = 0x1234_5678u32;
+        let rgba: Vec<u8> = (0..37 * 23 * 4)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 24) as u8
+            })
+            .collect();
+        let img = ImageData {
+            width: 37,
+            height: 23,
+            rgba,
+            bc: None,
+            hdr: Vec::new(),
+        };
+        let mut before = Vec::new();
+        let mut prev = img.clone();
+        while prev.width > 1 || prev.height > 1 {
+            prev = srgb_half_as_before(&prev);
+            before.push(prev.clone());
+        }
+        let same = |a: &[ImageData], b: &[ImageData]| {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b)
+                    .all(|(a, b)| (a.width, a.height, &a.rgba) == (b.width, b.height, &b.rgba))
+        };
+        assert!(same(&img.mips(), &before));
+        assert!(same(&img.mips_for(TextureKind::Color), &before));
+        // A mask of black and white columns: mid grey, not the brighter sRGB average.
+        let mask = ImageData {
+            width: 4,
+            height: 1,
+            rgba: [0u8, 0, 0, 255, 255, 255, 255, 255].repeat(2),
+            bc: None,
+            hdr: Vec::new(),
+        };
+        for m in [mask.mips_linear(), mask.mips_for(TextureKind::Data)] {
+            assert_eq!(m[0].rgba, [128, 128, 128, 255, 128, 128, 128, 255]);
+        }
+        assert_eq!(mask.mips()[0].rgba[0], 188);
+        // A normal map's mips, compressed: the flat normal (128, 128) stays where it was.
+        let flat = ImageData {
+            width: 8,
+            height: 8,
+            rgba: [128u8, 128, 255, 255, 120, 136, 255, 255].repeat(32),
+            bc: None,
+            hdr: Vec::new(),
+        };
+        let m = flat.mips_for(TextureKind::NormalMap);
+        assert_eq!(&m[m.len() - 1].rgba[..2], [124, 132]);
     }
 
     /// Counter-clockwise triangles (seen from outside) have normals pointing away from the centre.

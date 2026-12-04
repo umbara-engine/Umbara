@@ -18,6 +18,8 @@ pub const MAX_SAMPLES: u32 = 4096;
 /// Each pipeline tracing rays binds them in its own group 1.
 pub(crate) struct GpuBvh {
     pub signature: u64,
+    /// Whether it fitted the GPU's buffers (if not: nothing in it, nothing met).
+    pub fits: bool,
     pub nodes: u32,
     /// The box round all of it.
     pub bounds: (glam::Vec3, glam::Vec3),
@@ -25,6 +27,13 @@ pub(crate) struct GpuBvh {
 }
 
 impl GpuBvh {
+    fn unfit(self) -> GpuBvh {
+        GpuBvh {
+            fits: false,
+            ..self
+        }
+    }
+
     /// Its buffers bound for a pipeline's group 1 (`layout`).
     pub fn group(&self, device: &wgpu::Device, layout: &wgpu::BindGroupLayout) -> wgpu::BindGroup {
         util::bind(
@@ -50,6 +59,13 @@ pub(crate) struct PathTracer {
     /// What the paths so far were traced for, and how many there are.
     key: u64,
     pub samples: u32,
+}
+
+/// Whether an image of `size` pixels, four floats each, fits in one of `device`'s buffers.
+pub(crate) fn accum_fits(device: &wgpu::Device, size: [u32; 2]) -> bool {
+    let l = device.limits();
+    let most = l.max_storage_buffer_binding_size.min(l.max_buffer_size);
+    u64::from(size[0]) * u64::from(size[1]) * 16 <= most
 }
 
 impl PathTracer {
@@ -97,6 +113,11 @@ impl PathTracer {
             return;
         };
         let pixels = u64::from(size[0]) * u64::from(size[1]);
+        // An image bigger than the GPU's buffers hold (4K on a GPU of default limits): left
+        // as it's lit, untraced, as a hierarchy too big is.
+        if !accum_fits(device, size) {
+            return;
+        }
         if self.accum.as_ref().is_none_or(|a| a.1 != size) {
             self.accum = Some((
                 util::storage_buffer(device, "path tracer image", pixels * 16),
@@ -183,8 +204,31 @@ impl PathTracer {
     }
 }
 
-/// The hierarchy written to the GPU.
+/// The hierarchy written to the GPU; empty (not [`GpuBvh::fits`]) if a buffer of it would be
+/// bigger than the GPU binds, rather than failing.
 pub(crate) fn upload_bvh(device: &wgpu::Device, queue: &wgpu::Queue, bvh: &SceneBvh) -> GpuBvh {
+    let limits = device.limits();
+    let most = limits
+        .max_storage_buffer_binding_size
+        .min(limits.max_buffer_size);
+    let fits = [
+        bvh.nodes.len() * 8,
+        bvh.triangles.len() * 12,
+        bvh.materials.len() * 8,
+    ]
+    .into_iter()
+    .all(|floats| (floats as u64) * 4 <= most);
+    if !fits {
+        return upload_bvh(
+            device,
+            queue,
+            &SceneBvh {
+                signature: bvh.signature,
+                ..SceneBvh::default()
+            },
+        )
+        .unfit();
+    }
     let buffer = |label: &str, mut data: Vec<f32>, width: usize| {
         if data.is_empty() {
             data = vec![0.0; width];
@@ -204,6 +248,7 @@ pub(crate) fn upload_bvh(device: &wgpu::Device, queue: &wgpu::Queue, bvh: &Scene
         });
     GpuBvh {
         signature: bvh.signature,
+        fits: true,
         nodes: bvh.nodes.len() as u32,
         bounds,
         buffers: [
@@ -223,5 +268,44 @@ pub(crate) fn upload_bvh(device: &wgpu::Device, queue: &wgpu::Queue, bvh: &Scene
                 8,
             ),
         ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A hierarchy too big for what the GPU binds is left empty (nothing met, the path
+    /// traced view not traced), not a failed buffer that ends the program.
+    #[test]
+    fn hierarchies_too_big_for_the_gpu_are_left_out() {
+        let _gpu = crate::tests::gpu_lock();
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+            return;
+        };
+        let small = wgpu::DeviceDescriptor {
+            required_limits: wgpu::Limits {
+                max_storage_buffer_binding_size: 16 * 1024,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let Ok((device, queue)) = pollster::block_on(adapter.request_device(&small)) else {
+            return;
+        };
+        let upload = |items: &[crate::types::DrawItem]| {
+            upload_bvh(&device, &queue, &crate::bvh::build(items))
+        };
+        let few = upload(&crate::bvh::tests::cubes(4));
+        assert!(few.fits && few.nodes > 0);
+        // 600 cubes' 7200 triangles: 345 KB. Kept by what it was built from, so it isn't
+        // built again each frame.
+        let cubes = crate::bvh::tests::cubes(600);
+        let many = upload(&cubes);
+        assert!(!many.fits && many.nodes == 0);
+        assert_eq!(many.signature, crate::bvh::signature(&cubes)); // Its image too: 32 x 32 pixels' 16 KB fit, 64 x 64's don't.
+        assert!(accum_fits(&device, [32, 32]));
+        assert!(!accum_fits(&device, [64, 64]));
     }
 }

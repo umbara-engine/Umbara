@@ -41,6 +41,32 @@ Physics.raycast_all(origin: vector, direction: vector, max_distance: number?, ma
 
 Everything a ray meets, nearest first.
 
+### Physics.raycast_batch
+
+```lua
+Physics.raycast_batch(origins: { vector }, directions: { vector }, max_distance: number?, mask: number?, hit_triggers: boolean?): { RaycastHit | false }
+```
+
+Many rays at once, the `i`th from `origins[i]` along `directions[i]`: for each, what
+`Physics.raycast` would answer, in the same order, with `false` for a ray that meets nothing.
+Lots of rays (a fan of sensors, a crowd's feet) are cast on the CPU's worker threads at once,
+and cost one call instead of one each.
+
+```lua
+-- A fan of 32 feelers ahead: how far is the nearest wall each way?
+local t = self.transform
+local origins, directions = {}, {}
+for i = 1, 32 do
+    origins[i] = t.world_position
+    directions[i] = Quat.angle_axis((i - 16.5) * 4, vector.create(0, 1, 0)) * t.forward
+end
+for i, hit in Physics.raycast_batch(origins, directions, 30) do
+    if hit then
+        Debug.draw_line(origins[i], hit.point, vector.create(1, 0, 0))
+    end
+end
+```
+
 ### Physics.spherecast
 
 ```lua
@@ -163,7 +189,10 @@ Physics.gravity = vector.create(0, -1.6, 0)     -- the Moon
 
 ## RigidBody
 
-`self.rigidbody` (or `entity.rigidbody`) is the entity's rigid body in the physics world.
+`self.rigidbody` (or `entity.rigidbody`, or `get_component("RigidBody")`) is the entity's
+rigid body in the physics world. Its Rigid Body's fields are there too, read and set by name:
+`body_type`, `gravity_scale`, `linear_damping`, `angular_damping`, `continuous`,
+`interpolate`, `freeze_position_x`… (`self.rigidbody.gravity_scale = 0`: it floats).
 
 | Property | Type | |
 |---|---|---|
@@ -219,7 +248,9 @@ end
 
 ## CharacterController
 
-`self.character` moves an entity with a Character Controller.
+`self.character` (or `get_component("CharacterController")`) moves an entity with a Character
+Controller. Its fields are there too: `height`, `radius`, `center`, `step_offset`,
+`slope_limit`, `skin_width`, `snap_to_ground`.
 
 | Property | Type | |
 |---|---|---|

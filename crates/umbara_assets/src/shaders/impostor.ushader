@@ -7,7 +7,8 @@ shader "Impostor" {
 // it captured from the nearest directions (an atlas of latitudes by longitudes). The card is a
 // unit quad (corners at -1 and 1) whose object is scaled to the model's radius and placed at
 // its centre: the Impostor Generator makes it, with this material and its atlases. Captured
-// round the horizon only (one latitude), it stays upright and turns about the vertical.
+// round the horizon only (one latitude), it stays upright and turns about the vertical. Its
+// shadow is the model seen from the light.
 
 properties {
     /// The views' colours.
@@ -56,6 +57,12 @@ fn vertex(in: VertexInput) -> Vertex {
     let up = card_up(d, right);
     var v = vertex_of(in);
     v.position = in.position.x * right + in.position.y * up;
+    // Casting its shadow, the card faces the light and shows the view from it. It's moved
+    // back along the light's rays (where it shades the same ground) towards the far side of
+    // the model, so the card facing the camera isn't darkened by its own shadow.
+    if (in.shadow && dot(in.eye, in.eye) > 1.0e-6) {
+        v.position = v.position - normalize(in.eye) * 0.7;
+    }
     v.normal = d;
     v.tangent = vec4<f32>(right, 1.0);
     return v;

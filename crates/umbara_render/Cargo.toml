@@ -18,6 +18,11 @@ wgpu = { version = "30", default-features = false, features = ["std", "wgsl", "v
 # Checks project shaders before the GPU sees them (the version wgpu uses).
 naga = { version = "30", features = ["wgsl-in"] }
 
+# A worker thread for making commands while others are recorded (not in the browser, which
+# runs it all on one).
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rayon = "1.12"
+
 # In the browser: WebGPU.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wgpu = { version = "30", default-features = false, features = ["std", "wgsl", "webgpu"] }

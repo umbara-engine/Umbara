@@ -315,14 +315,13 @@ impl Animations {
         Some((c, &mut entry.1))
     }
 
-    /// `id`'s Animator: layer `layer` (a name or number; the base one when empty) fades
-    /// into state `state` over `duration` seconds. False without the animator, layer or
-    /// state.
-    /// Forgets the playheads and runs of entities `keep` says are gone.
+    /// Forgets the playheads, runs and what goes with them of entities `keep` says are gone.
     pub fn retain(&mut self, keep: impl Fn(EntityId) -> bool) {
         self.heads.retain(|id, _| keep(*id));
         self.runs.retain(|id, _| keep(*id));
         self.bindings.retain(|id, _| keep(*id));
+        self.motion.retain(|id, _| keep(*id));
+        self.maps.retain(|id, _| keep(*id));
     }
 
     /// Where an Animator's layer is in its state.
@@ -340,6 +339,9 @@ impl Animations {
         run.state_info(c, layer, &|g| clips.get(g))
     }
 
+    /// `id`'s Animator: layer `layer` (a name or number; the base one when empty) fades
+    /// into state `state` over `duration` seconds. False without the animator, layer or
+    /// state.
     pub fn animator_crossfade(
         &mut self,
         scene: &Scene,

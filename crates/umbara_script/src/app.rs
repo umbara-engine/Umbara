@@ -110,9 +110,13 @@ impl Default for AppState {
 
 pub(crate) type Shared = Rc<RefCell<AppState>>;
 
-/// The platform's name as scripts see it: "windows", "linux", "macos".
+/// The platform's name as scripts see it: "windows", "linux", "macos", or "web" in a browser.
 pub fn platform() -> &'static str {
-    std::env::consts::OS
+    if cfg!(target_arch = "wasm32") {
+        "web"
+    } else {
+        std::env::consts::OS
+    }
 }
 
 fn resolution_table(lua: &Lua, r: Resolution) -> mlua::Result<Table> {

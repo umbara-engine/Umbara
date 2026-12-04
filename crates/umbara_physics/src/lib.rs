@@ -18,7 +18,7 @@ use rapier3d::control::{CharacterAutostep, CharacterLength, KinematicCharacterCo
 use rapier3d::math::{Pose as RPose, Rotation as RRot, Vector as RVec};
 use rapier3d::parry::bounding_volume::BoundingVolume;
 use rapier3d::parry::query::ShapeCastOptions;
-use rapier3d::pipeline::{PairFilterContext, PhysicsHooks};
+use rapier3d::pipeline::{ContactModificationContext, PairFilterContext, PhysicsHooks};
 use rapier3d::prelude::{
     ActiveCollisionTypes, ActiveEvents, ActiveHooks, CoefficientCombineRule, ColliderBuilder,
     ColliderHandle, ColliderSet, CollisionEvent, ContactPair, EventHandler, FixedJointBuilder,
@@ -62,7 +62,34 @@ fn pose(p: Vec3, q: Quat) -> RPose {
 /// An entity's global position, rotation and scale.
 fn global(scene: &Scene, e: Entity) -> (Vec3, Quat, Vec3) {
     let (s, r, t) = scene.global_matrix(e).to_scale_rotation_translation();
-    (t, r.normalize(), s)
+    if r.is_finite() {
+        return (t, r.normalize(), s);
+    }
+    // A scale of zero (its own or above it) leaves no turn in the matrix to read: the turns
+    // of it and its parents, one after another, instead.
+    let r = scene
+        .ancestors_and_self(e)
+        .fold(Quat::IDENTITY, |turn, a| scene.transform(a).rotation * turn);
+    let r = if r.is_finite() && r.length_squared() > 1e-12 {
+        r.normalize()
+    } else {
+        Quat::IDENTITY
+    };
+    (t, r, Vec3::new(fin(s.x), fin(s.y), fin(s.z)))
+}
+
+/// A number, or 0 where it isn't one.
+fn fin(x: f32) -> f32 {
+    if x.is_finite() { x } else { 0.0 }
+}
+
+/// A scale with each axis at least a little way from zero, its sign kept (a mirrored
+/// collider stays mirrored).
+fn signed_scale(s: Vec3) -> Vec3 {
+    let away = |x: f32| {
+        if x < 0.0 { x.min(-1e-4) } else { x.max(1e-4) }
+    };
+    Vec3::new(away(s.x), away(s.y), away(s.z))
 }
 
 /// How far to move `shape` at `at` to be out of every collider it's inside of, `gap` clear of
@@ -335,6 +362,106 @@ impl QueryShape {
 /// through each other.
 const HOOKS: ActiveHooks =
     ActiveHooks::FILTER_CONTACT_PAIRS.union(ActiveHooks::FILTER_INTERSECTION_PAIR);
+/// Mesh colliders' contacts are looked at too (`smooth_seams`).
+const MESH_HOOKS: ActiveHooks = HOOKS.union(ActiveHooks::MODIFY_SOLVER_CONTACTS);
+
+/// How far below a mesh's face (through an edge ahead) a body may be and still roll onto it:
+/// it's level with what the body's on (a seam between two tiles), not a step it runs into.
+/// A rolling body sinks a few millimetres into what it rolls on, between contact updates.
+const SEAM_STEP: f32 = 0.01;
+
+/// Seams between static mesh colliders laid side by side (a course of tiles, a road's pieces).
+/// Each collider is a mesh of its own, so the next one's edge has no neighbour to say it's
+/// level with the floor: a body rolling across meets it ahead, leaning back against it, and
+/// the edge, held where it touched, turns down into the floor with the body until it seems
+/// to sink and is kicked up. An edge (or corner) ahead whose face there is level with the
+/// body's underside is taken as that face, under the body: it rolls on. A face standing
+/// higher is a step, and stops it; an edge behind it (rolling off) is left as it is.
+fn smooth_seams(c: &mut ContactModificationContext) {
+    use rapier3d::parry::bounding_volume::Aabb;
+    use rapier3d::parry::query::PointQuery;
+    let (colliders, bodies) = (c.colliders, c.bodies);
+    let fixed =
+        |h: Option<RigidBodyHandle>| h.and_then(|h| bodies.get(h)).is_none_or(|b| b.is_fixed());
+    let (Some(c1), Some(c2)) = (colliders.get(c.collider1), colliders.get(c.collider2)) else {
+        return;
+    };
+    let (mesh, at, shape, other, first) = match (c1.shape().as_trimesh(), c2.shape().as_trimesh()) {
+        (Some(m), _) if fixed(c.rigid_body1) => (m, *c1.position(), c2, c.rigid_body2, true),
+        (_, Some(m)) if fixed(c.rigid_body2) => (m, *c2.position(), c1, c.rigid_body1, false),
+        _ => return,
+    };
+    let Some(other) = other.and_then(|h| bodies.get(h)).filter(|b| b.is_dynamic()) else {
+        return;
+    };
+    let Some(support) = shape.shape().as_support_map() else {
+        return;
+    };
+    let Some(m) = c.rigid_mut() else {
+        return;
+    };
+    // From the mesh to the body.
+    let n = if first { *m.normal } else { -*m.normal };
+    let Some(contact) = m.solver_contacts.first() else {
+        return;
+    };
+    let point = if first {
+        contact.anchor1
+    } else {
+        contact.anchor2
+    };
+    let local = at.inverse_transform_point(point);
+    // The faces there (two-sided: each facing the body), the one it leans least from.
+    let r = 1e-3;
+    let around = Aabb::new(local - RVec::splat(r), local + RVec::splat(r));
+    let mut best: Option<(f32, RVec)> = None;
+    for i in mesh.bvh().intersect_aabb(&around) {
+        let tri = mesh.triangle(i);
+        if tri.distance_to_local_point(local, true) > r {
+            continue;
+        }
+        let Some(face) = tri.normal() else {
+            continue;
+        };
+        let mut face = at.rotation * face;
+        if face.dot(n) < 0.0 {
+            face = -face;
+        }
+        let d = face.dot(n);
+        if best.is_none_or(|(b, _)| d > b) {
+            best = Some((d, face));
+        }
+    }
+    let Some((d, face)) = best else {
+        return;
+    };
+    let lean = n - face * d;
+    // On the face already.
+    if lean.length() < 1e-3 {
+        return;
+    }
+    // Only an edge ahead, pushing back against the way the body goes (its centre: where a
+    // rolling body touches, it stands still).
+    if lean.dot(other.linvel()) >= 0.0 {
+        return;
+    }
+    // The body's underside, against that face, and how far above it it is.
+    let under = support.support_point(shape.position(), -face);
+    let gap = (under - point).dot(face);
+    if gap < -SEAM_STEP {
+        return;
+    }
+    *m.normal = if first { face } else { -face };
+    // One point under it, as on a face.
+    m.solver_contacts.truncate(1);
+    for contact in m.solver_contacts.iter_mut() {
+        let on = under - face * gap;
+        let (a1, a2) = if first { (on, under) } else { (under, on) };
+        contact.anchor1 = a1;
+        contact.anchor2 = a2;
+        contact.dist = gap;
+    }
+}
 
 /// The pairs of entities (by their bits, the smaller first) that don't touch.
 struct Ignore<'a>(&'a HashSet<(u64, u64)>);
@@ -370,6 +497,10 @@ impl Ignore<'_> {
 impl PhysicsHooks for Ignore<'_> {
     fn filter_contact_pair(&self, c: &PairFilterContext) -> Option<SolverFlags> {
         (!self.ignored(c)).then_some(SolverFlags::COMPUTE_RIGID_IMPULSES)
+    }
+
+    fn modify_solver_contacts(&self, c: &mut ContactModificationContext) {
+        smooth_seams(c);
     }
 
     fn filter_intersection_pair(&self, c: &PairFilterContext) -> bool {
@@ -439,6 +570,10 @@ pub struct Physics {
     joints: HashMap<Entity, JointEntry>,
     meshes: HashMap<String, Arc<MeshData>>,
     wanted: HashSet<String>,
+    /// Colliders that can't be made as they ask (a mesh shape with no mesh on its entity),
+    /// for the host to tell; and the entities told about already.
+    problems: Vec<String>,
+    told: HashSet<Entity>,
     /// Physics materials by reference, as the host provided them.
     materials: HashMap<String, PhysicsMaterial>,
     wanted_materials: HashSet<String>,
@@ -485,6 +620,8 @@ impl Physics {
             joints: HashMap::new(),
             meshes: HashMap::new(),
             wanted: HashSet::new(),
+            problems: Vec::new(),
+            told: HashSet::new(),
             materials: HashMap::new(),
             wanted_materials: HashSet::new(),
             collector: Collector::default(),
@@ -620,6 +757,12 @@ impl Physics {
                 let _ = self.meshes_for(scene, e, &c);
             }
         }
+    }
+
+    /// What's wrong with colliders since the last call (each said once): a mesh shape on an
+    /// entity with no mesh collides with nothing.
+    pub fn take_problems(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.problems)
     }
 
     /// The physics materials colliders name that weren't provided yet.
@@ -782,6 +925,27 @@ impl Physics {
         for (e, c, b) in colliders {
             let material = self.material_of(&c);
             let mesh = self.meshes_for(scene, e, &c);
+            if matches!(mesh, MeshFor::None)
+                && matches!(
+                    c.shape,
+                    ColliderShape::ConvexHull
+                        | ColliderShape::ConvexDecomposition
+                        | ColliderShape::Mesh
+                        | ColliderShape::Optimized
+                )
+                && self.told.insert(e)
+            {
+                let below = if c.shape == ColliderShape::Optimized || scene.children(e).is_empty() {
+                    ""
+                } else {
+                    " (a placed model's meshes are on the entities under it: put the collider on those)"
+                };
+                self.problems.push(format!(
+                    "{}: its Collider ({:?}) has no mesh to be made from{below}: it collides with nothing",
+                    scene.name(e),
+                    c.shape
+                ));
+            }
             let mesh_key = mesh.key();
             let Some(body) = self.bodies.get(&b) else {
                 continue;
@@ -816,6 +980,11 @@ impl Physics {
             let Some(shape) = Self::shape(&c, s, mesh) else {
                 continue;
             };
+            let hooks = if shape.as_trimesh().is_some() {
+                MESH_HOOKS
+            } else {
+                HOOKS
+            };
             let mut builder = ColliderBuilder::new(shape)
                 .position(pose(rel_p, rel_r))
                 .sensor(c.is_trigger)
@@ -825,7 +994,7 @@ impl Physics {
                 .restitution_combine_rule(combine(material.bounce_combine))
                 .collision_groups(self.groups(scene.layer(e)))
                 .active_events(ActiveEvents::COLLISION_EVENTS)
-                .active_hooks(HOOKS)
+                .active_hooks(hooks)
                 .active_collision_types(collision_types(c.is_trigger))
                 .user_data(u128::from(e.to_bits().get()));
             if let Some(m) = mass {
@@ -864,9 +1033,13 @@ impl Physics {
     /// Bodies with a centre of mass or inertia of their own: what their colliders would give
     /// them (their mass shared among them), with those put in its place, on the body; the
     /// colliders weigh nothing then. Bodies back to their colliders' have their weight back.
+    ///
+    /// The others' colliders weigh their share of its mass, kept up as the mass changes
+    /// while playing (a collider is set again only when its share is another).
     fn sync_mass(&mut self) {
         let mut entities: Vec<Entity> = self.bodies.keys().copied().collect();
         entities.sort_by_key(|e| e.to_bits());
+        let mut on_body = self.attached_colliders();
         for e in entities {
             let Some(body) = self.bodies.get(&e) else {
                 continue;
@@ -879,21 +1052,16 @@ impl Physics {
             };
             let own = !rb.auto_center_of_mass || !rb.auto_inertia;
             let handle = body.handle;
-            let mut attached: Vec<ColliderHandle> = self
-                .colliders
-                .values()
-                .filter(|c| c.body == e)
-                .map(|c| c.handle)
-                .collect();
-            attached.sort_by_key(|h| h.into_raw_parts());
+            let attached = on_body.remove(&e).unwrap_or_default();
             let each = rb.mass.max(1e-3) / attached.len().max(1) as f32;
             if !own {
-                if body.mass_set.is_some() {
-                    for h in &attached {
-                        if let Some(co) = self.world.colliders.get_mut(*h) {
-                            co.set_mass(each);
-                        }
+                // Setting the same mass again changes nothing (Rapier sees it's the same).
+                for h in &attached {
+                    if let Some(co) = self.world.colliders.get_mut(*h) {
+                        co.set_mass(each);
                     }
+                }
+                if body.mass_set.is_some() {
                     if let Some(b) = self.world.bodies.get_mut(handle) {
                         b.set_additional_mass_properties(MassProperties::default(), true);
                     }
@@ -949,6 +1117,19 @@ impl Physics {
                 }
             }
         }
+    }
+
+    /// Each body's colliders (not a character's capsule), in the order of their handles.
+    /// Gathered once for all the bodies, not looked for among all the colliders body by body.
+    fn attached_colliders(&self) -> umbara_scene::EntityMap<Vec<ColliderHandle>> {
+        let mut out: umbara_scene::EntityMap<Vec<ColliderHandle>> = Default::default();
+        for c in self.colliders.values() {
+            out.entry(c.body).or_default().push(c.handle);
+        }
+        for v in out.values_mut() {
+            v.sort_by_key(|h| h.into_raw_parts());
+        }
+        out
     }
 
     /// A character's capsule, made again when its controller, scale or layer changed.
@@ -1056,6 +1237,9 @@ impl Physics {
 
     /// The shape a collider has, scaled; `None` when the mesh it needs isn't there yet.
     fn shape(c: &Collider, s: Vec3, mesh: MeshFor) -> Option<SharedShape> {
+        // Meshes are scaled with their signs (a negative scale mirrors them); the other
+        // shapes are the same either way round.
+        let mirror = signed_scale(s);
         let s = s.abs().max(Vec3::splat(1e-4));
         if c.shape == ColliderShape::Optimized {
             let parts = match mesh {
@@ -1063,7 +1247,7 @@ impl Physics {
                 MeshFor::Here(m) => vec![(m, Mat4::IDENTITY)],
                 _ => return None,
             };
-            let (points, tris) = merged(&parts, s);
+            let (points, tris) = merged(&parts, mirror);
             return optimized::shape(&points, &tris, c.parts, c.faces);
         }
         let mesh = match mesh {
@@ -1079,15 +1263,24 @@ impl Physics {
             let points: Vec<RVec> = m
                 .positions
                 .iter()
-                .map(|p| rv(Vec3::from_array(*p) * s))
+                .map(|p| rv(Vec3::from_array(*p) * mirror))
                 .collect();
-            let tris: Vec<[u32; 3]> = m.indices.as_chunks::<3>().0.to_vec();
+            let tris = facing_out(m.indices.as_chunks::<3>().0.to_vec(), mirror);
             return match c.shape {
                 ColliderShape::ConvexHull => SharedShape::convex_hull(&points),
                 ColliderShape::ConvexDecomposition => {
                     Some(SharedShape::convex_decomposition(&points, &tris))
                 }
-                _ => SharedShape::trimesh(points, tris).ok(),
+                // Contacts at the edges between its triangles take their neighbours'
+                // normals into account: a ball rolled across a flat floor of many triangles
+                // isn't kicked up at each edge. Both sides: a mesh's faces may point either way.
+                _ => SharedShape::trimesh_with_flags(
+                    points.clone(),
+                    tris.clone(),
+                    rapier3d::parry::shape::TriMeshFlags::FIX_INTERNAL_EDGES_TWO_SIDED,
+                )
+                .or_else(|_| SharedShape::trimesh(points, tris))
+                .ok(),
             };
         }
         // Box, sphere, capsule, cylinder: their sizes, or the mesh's bounds.
@@ -1127,7 +1320,7 @@ impl Physics {
         };
         if fit && offset.length_squared() > 1e-10 {
             return Some(SharedShape::compound(vec![(
-                pose(offset * s, Quat::IDENTITY),
+                pose(offset * mirror, Quat::IDENTITY),
                 shape,
             )]));
         }
@@ -1306,15 +1499,23 @@ impl Physics {
                 .filter(|o| self.bodies.contains_key(o));
             seen.insert(e);
             let made = (j, other);
-            if self.joints.get(&e).is_some_and(|x| x.made == made) {
+            // Kept while it's as it was made and still in the world (a body made again, of
+            // another kind, takes its joints with it).
+            if self.joints.get(&e).is_some_and(|x| {
+                x.made == made && self.world.impulse_joints.get(x.handle).is_some()
+            }) {
                 continue;
             }
             self.remove_joint(e);
+            // The anchors are in each entity's space, scaled with it, as its colliders are.
+            let (p, r, s) = global(scene, e);
             // Connected to the world: a fixed body where the joint is now.
             let (anchor_body, body2, anchor2) = match other.and_then(|o| self.bodies.get(&o)) {
-                Some(b) => (None, b.handle, j.connected_anchor),
+                Some(b) => {
+                    let (_, _, s2) = global(scene, other.unwrap_or(e));
+                    (None, b.handle, j.connected_anchor * s2)
+                }
                 None => {
-                    let (p, r, s) = global(scene, e);
                     let at = p + r * (j.anchor * s);
                     let h = self
                         .world
@@ -1322,7 +1523,16 @@ impl Physics {
                     (Some(h), h, Vec3::ZERO)
                 }
             };
-            let (a1, a2) = (rv(j.anchor), rv(anchor2));
+            // The bodies keep the way they're turned to each other now: the joint's frame on
+            // the second is the first's, turned by the difference.
+            let turn = |h: RigidBodyHandle| {
+                self.world
+                    .bodies
+                    .get(h)
+                    .map_or(Quat::IDENTITY, |b| gq(b.position().rotation))
+            };
+            let between = rq((turn(body2).inverse() * turn(own)).normalize());
+            let (a1, a2) = (rv(j.anchor * s), rv(anchor2));
             let axis = rv(j.axis.normalize_or(Vec3::X));
             let limits = [j.min_limit.min(j.max_limit), j.max_limit.max(j.min_limit)];
             let mut joint: GenericJoint = match j.kind {
@@ -1361,6 +1571,7 @@ impl Physics {
                 .local_anchor2(a2)
                 .into(),
             };
+            joint.local_frame2.rotation = between * joint.local_frame2.rotation;
             joint.set_contacts_enabled(j.collide_connected);
             let handle = self.world.insert_impulse_joint(own, body2, joint);
             self.joints.insert(
@@ -1420,7 +1631,7 @@ impl Physics {
             }
         }
         // Where the moving bodies are now.
-        let moved: Vec<(Entity, (Vec3, Quat))> = self
+        let mut moved: Vec<(Entity, (Vec3, Quat))> = self
             .bodies
             .iter()
             .filter(|(_, b)| matches!(b.kind, BodyKind::Rigid(_)))
@@ -1433,6 +1644,7 @@ impl Physics {
                 Some((*e, (gv(p.translation), gq(p.rotation))))
             })
             .collect();
+        parents_first(scene, &mut moved);
         for (e, at) in moved {
             if let Some(b) = self.bodies.get_mut(&e) {
                 b.prev = b.curr;
@@ -1549,7 +1761,12 @@ impl Physics {
                 relative_velocity: -closing,
             });
         }
-        let live: HashSet<Entity> = self.owners.values().copied().collect();
+        // (Nothing touching, nothing to end: the entities with colliders aren't gathered.)
+        let live: HashSet<Entity> = if self.touching.is_empty() {
+            HashSet::new()
+        } else {
+            self.owners.values().copied().collect()
+        };
         // In a set order (not the sets'), so scripts hear them the same way every time.
         let pair = |k: &(Entity, Entity, bool)| (k.0.to_bits(), k.1.to_bits(), k.2);
         let mut gone: Vec<(Entity, Entity, bool)> = self
@@ -1645,10 +1862,12 @@ impl Physics {
     /// The entity of the body collider `h` is part of.
     fn body_entity(&self, h: ColliderHandle) -> Option<Entity> {
         let parent = self.world.colliders.get(h)?.parent()?;
+        // The body's entity is in its user data (none for a joint's anchor or a terrain's).
+        let e = Entity::from_bits(self.world.bodies.get(parent)?.user_data as u64)?;
         self.bodies
-            .iter()
-            .find(|(_, b)| b.handle == parent)
-            .map(|(e, _)| *e)
+            .get(&e)
+            .filter(|b| b.handle == parent)
+            .map(|_| e)
     }
 
     /// How fast collider `h`'s body moved at `p` before the step (still for fixed ones).
@@ -1695,14 +1914,22 @@ impl Physics {
     }
 
     /// Between steps: bodies that interpolate are drawn `alpha` (0 to 1) of the way from
-    /// the last step's pose to this one's.
+    /// the last step's pose to this one's. One moved by something else since it was last
+    /// drawn (a script, in a frame with no step) keeps that move: the next step takes it there.
     pub fn interpolate(&mut self, scene: &mut Scene, alpha: f32) {
         let alpha = alpha.clamp(0.0, 1.0);
-        let list: Vec<(Entity, (Vec3, Quat))> = self
+        let mut list: Vec<(Entity, (Vec3, Quat))> = self
             .bodies
             .iter()
             .filter(|(_, b)| {
                 matches!(b.kind, BodyKind::Rigid(rb) if rb.interpolate && rb.body_type == BodyType::Dynamic)
+            })
+            .filter(|(e, b)| {
+                if !scene.contains(**e) {
+                    return false;
+                }
+                let (p, r, _) = global(scene, **e);
+                close(b.written, (p, r))
             })
             .map(|(e, b)| {
                 (
@@ -1711,6 +1938,7 @@ impl Physics {
                 )
             })
             .collect();
+        parents_first(scene, &mut list);
         for (e, at) in list {
             if let Some(b) = self.bodies.get_mut(&e) {
                 b.written = at;
@@ -1736,7 +1964,7 @@ impl Physics {
                 list.push((*e, b.curr));
             }
         }
-        list.sort_by_key(|(e, _)| e.to_bits());
+        parents_first(scene, &mut list);
         for (e, at) in list {
             if let Some(b) = self.bodies.get_mut(&e) {
                 b.written = at;
@@ -1885,12 +2113,24 @@ impl Physics {
 
     /// Kinematic bodies: where to be at the next step (they push what's in the way). Others
     /// are put there at once.
-    pub fn move_to(&mut self, e: Entity, p: Vec3, r: Quat) {
+    /// Moves a body to `p`, turned to `r` (either left as it is when not given): a kinematic
+    /// one at the next step (pushing what's in the way), another at once. A kinematic body
+    /// moved and turned in the same step (`move_position`, then `move_rotation`) does both.
+    pub fn move_to(&mut self, e: Entity, p: Option<Vec3>, r: Option<Quat>) {
         if let Some(rb) = self.body_mut(e) {
-            if rb.is_kinematic() {
-                rb.set_next_kinematic_position(pose(p, r));
+            // What's not given: where it's going this step already, or where it is.
+            let (at, turn) = if rb.is_kinematic() {
+                let next = rb.next_position();
+                (gv(next.translation), gq(next.rotation))
             } else {
-                rb.set_position(pose(p, r), true);
+                let now = rb.position();
+                (gv(now.translation), gq(now.rotation))
+            };
+            let to = pose(p.unwrap_or(at), r.unwrap_or(turn));
+            if rb.is_kinematic() {
+                rb.set_next_kinematic_position(to);
+            } else {
+                rb.set_position(to, true);
             }
         }
     }
@@ -1957,8 +2197,19 @@ impl Physics {
                 .then_some(CharacterLength::Absolute(c.snap_to_ground)),
             ..Default::default()
         };
-        let not_ignored =
-            |_: ColliderHandle, c: &rapier3d::prelude::Collider| !self.ignored_by(e, c);
+        // What's under it (a held torch's collider, a sword's) moves with it: never in its way.
+        let own: HashSet<u64> = if scene.has_children(e) {
+            scene
+                .subtree(e)
+                .into_iter()
+                .map(|d| d.to_bits().get())
+                .collect()
+        } else {
+            HashSet::new()
+        };
+        let not_ignored = |_: ColliderHandle, c: &rapier3d::prelude::Collider| {
+            !own.contains(&(c.user_data as u64)) && !self.ignored_by(e, c)
+        };
         let filter = QueryFilter::new()
             .exclude_rigid_body(handle)
             .exclude_sensors()
@@ -2053,12 +2304,13 @@ impl Physics {
 
     // ---- Queries ----
 
-    fn filter(&self, mask: u32, triggers: bool) -> QueryFilter<'static> {
-        let f = QueryFilter::new().groups(InteractionGroups::new(
-            Group::ALL,
-            Group::from_bits_truncate(mask),
-            InteractionTestMode::And,
-        ));
+    /// A query's filter: colliders on the layers in `mask` (by their layer alone: one whose
+    /// layer collides with nothing is still found), triggers too if `triggers`.
+    fn filter(
+        layers: &impl Fn(ColliderHandle, &rapier3d::prelude::Collider) -> bool,
+        triggers: bool,
+    ) -> QueryFilter<'_> {
+        let f = QueryFilter::new().predicate(layers);
         if triggers { f } else { f.exclude_sensors() }
     }
 
@@ -2077,9 +2329,10 @@ impl Physics {
             return None;
         }
         let ray = Ray::new(rv(origin), rv(dir));
+        let layers = in_mask(mask);
         let q = self
             .world
-            .query_pipeline_with_filter(self.filter(mask, triggers));
+            .query_pipeline_with_filter(Self::filter(&layers, triggers));
         let (h, hit) = q.cast_ray_and_get_normal(&ray, max.max(0.0), true)?;
         let t = hit.time_of_impact;
         Some(Hit {
@@ -2087,6 +2340,20 @@ impl Physics {
             point: origin + dir * t,
             normal: gv(hit.normal),
             distance: t,
+        })
+    }
+
+    /// Many rays at once, each as [`Physics::raycast`] casts it (`origin`, direction, max
+    /// distance): their hits in the same order, worked out on the worker threads when there
+    /// are many. The world is only read, so the answers are those of one ray at a time.
+    pub fn raycast_many(
+        &self,
+        rays: &[(Vec3, Vec3, f32)],
+        mask: u32,
+        triggers: bool,
+    ) -> Vec<Option<Hit>> {
+        umbara_scene::par::map(rays, 64, |&(origin, dir, max)| {
+            self.raycast(origin, dir, max, mask, triggers)
         })
     }
 
@@ -2104,9 +2371,10 @@ impl Physics {
             return Vec::new();
         }
         let ray = Ray::new(rv(origin), rv(dir));
+        let layers = in_mask(mask);
         let q = self
             .world
-            .query_pipeline_with_filter(self.filter(mask, triggers));
+            .query_pipeline_with_filter(Self::filter(&layers, triggers));
         let mut out: Vec<Hit> = q
             .intersect_ray(ray, max.max(0.0), true)
             .filter_map(|(h, _, hit)| {
@@ -2166,9 +2434,10 @@ impl Physics {
             return None;
         }
         let (shape, at, rot) = shape.placed(at, rot);
+        let layers = in_mask(mask);
         let q = self
             .world
-            .query_pipeline_with_filter(self.filter(mask, triggers));
+            .query_pipeline_with_filter(Self::filter(&layers, triggers));
         let options = ShapeCastOptions {
             max_time_of_impact: max.max(0.0),
             stop_at_penetration: true,
@@ -2201,9 +2470,10 @@ impl Physics {
     /// Whether anything overlaps a shape.
     pub fn check(&self, shape: QueryShape, at: Vec3, rot: Quat, mask: u32, triggers: bool) -> bool {
         let (shape, at, rot) = shape.placed(at, rot);
+        let layers = in_mask(mask);
         let q = self
             .world
-            .query_pipeline_with_filter(self.filter(mask, triggers));
+            .query_pipeline_with_filter(Self::filter(&layers, triggers));
         q.intersect_shape(pose(at, rot), &*shape)
             .any(|(h, _)| self.owners.contains_key(&h))
     }
@@ -2235,9 +2505,10 @@ impl Physics {
     }
 
     fn overlap(&self, shape: &SharedShape, at: RPose, mask: u32, triggers: bool) -> Vec<Entity> {
+        let layers = in_mask(mask);
         let q = self
             .world
-            .query_pipeline_with_filter(self.filter(mask, triggers));
+            .query_pipeline_with_filter(Self::filter(&layers, triggers));
         let mut out: Vec<Entity> = q
             .intersect_shape(at, &**shape)
             .filter_map(|(h, _)| self.owner(h))
@@ -2246,6 +2517,11 @@ impl Physics {
         out.dedup();
         out
     }
+}
+
+/// Whether a collider's layer is among a query's.
+fn in_mask(mask: u32) -> impl Fn(ColliderHandle, &rapier3d::prelude::Collider) -> bool {
+    move |_, c| c.collision_groups().memberships.bits() & mask != 0
 }
 
 /// What an Optimized collider on `e` wraps: `e` and the active entities under it on the
@@ -2269,10 +2545,12 @@ pub fn tree_parts(scene: &Scene, e: Entity, layers: u32) -> Vec<Entity> {
     out
 }
 
-/// Meshes placed in one space (and scaled): their points and triangles, as one.
+/// Meshes placed in one space (and scaled): their points and triangles, as one. A part
+/// placed mirrored, or a mirroring scale, keeps its triangles facing out.
 fn merged(parts: &[(Arc<MeshData>, Mat4)], s: Vec3) -> (Vec<Vec3>, Vec<[u32; 3]>) {
     let mut points = Vec::new();
     let mut tris = Vec::new();
+    let mirrored = s.x * s.y * s.z < 0.0;
     for (m, at) in parts {
         let base = points.len() as u32;
         points.extend(
@@ -2280,15 +2558,27 @@ fn merged(parts: &[(Arc<MeshData>, Mat4)], s: Vec3) -> (Vec<Vec3>, Vec<[u32; 3]>
                 .iter()
                 .map(|p| at.transform_point3(Vec3::from_array(*p)) * s),
         );
-        tris.extend(
-            m.indices
-                .as_chunks::<3>()
-                .0
-                .iter()
-                .map(|t| [t[0] + base, t[1] + base, t[2] + base]),
-        );
+        let flip = mirrored != (at.determinant() < 0.0);
+        tris.extend(m.indices.as_chunks::<3>().0.iter().map(|t| {
+            if flip {
+                [t[0] + base, t[2] + base, t[1] + base]
+            } else {
+                [t[0] + base, t[1] + base, t[2] + base]
+            }
+        }));
     }
     (points, tris)
+}
+
+/// A mesh's triangles, wound the other way when a scale mirrors it (an odd number of its
+/// axes negative), so they still face out.
+fn facing_out(mut tris: Vec<[u32; 3]>, s: Vec3) -> Vec<[u32; 3]> {
+    if s.x * s.y * s.z < 0.0 {
+        for t in &mut tris {
+            t.swap(1, 2);
+        }
+    }
+    tris
 }
 
 /// An Optimized collider's edges, for drawing it: its pieces around the meshes (each placed in
@@ -2413,7 +2703,22 @@ fn apply_rigid(b: &mut rapier3d::prelude::RigidBody, rb: &RigidBody) {
     b.set_locked_axes(locks(rb), true);
 }
 
-/// Puts an entity at a global pose, its scale kept, under whatever parent it has.
+/// Poses to write to bodies' entities, parents before their children (then by entity, for
+/// a set order): a parent put in place after its child would carry the child off with it.
+fn parents_first(scene: &Scene, list: &mut [(Entity, (Vec3, Quat))]) {
+    if list.len() < 2 {
+        return;
+    }
+    list.sort_by_key(|(e, _)| e.to_bits());
+    let mut order: Vec<Entity> = list.iter().map(|(e, _)| *e).collect();
+    scene.sort_in_hierarchy_order(&mut order);
+    let place: umbara_scene::EntityMap<usize> =
+        order.into_iter().enumerate().map(|(i, e)| (e, i)).collect();
+    list.sort_by_key(|(e, _)| place.get(e).copied().unwrap_or(usize::MAX));
+}
+
+/// Puts an entity at a global pose, its scale kept, under whatever parent it has (left
+/// where it is under a parent scaled to nothing, which no pose of its own can undo).
 fn write_global(scene: &mut Scene, e: Entity, (p, r): (Vec3, Quat)) {
     let t = scene.transform(e);
     let parent = scene
@@ -2422,6 +2727,9 @@ fn write_global(scene: &mut Scene, e: Entity, (p, r): (Vec3, Quat)) {
     let global = Mat4::from_rotation_translation(r, p);
     let local = parent.inverse() * global;
     let (_, lr, lp) = local.to_scale_rotation_translation();
+    if !lr.is_finite() || !lp.is_finite() {
+        return;
+    }
     scene.set_transform(
         e,
         Transform {

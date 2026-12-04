@@ -23,9 +23,12 @@ them takes what it touches, and Ctrl+A every file in the folder; right-click one
 - **Name**, **Author**, **Version** (`1.0.0` to start with) and **Description**.
 - **Icon…**: a picture for it (PNG, JPEG, WebP…), made 256 pixels at most a side, its shape
   kept, and stored as PNG.
+- **With the project's settings**, for a whole game: its tags, layer names, input actions,
+  graphics and physics settings and Build Settings (but the platform and output folder) go
+  with it, for the project it's imported into to take (see below).
 
 **Export…** asks where to write it (`<Name> <Version>.umbarapkg`). The author is
-remembered for next time.
+remembered for next time. The package also notes the Umbara version it was made with.
 
 ## Importing
 
@@ -38,11 +41,32 @@ and description, and what each of its files will do:
 | New | Not in the project: added. |
 | Same | Already there, the same: nothing to do. |
 | Replaces | There, different: replaced. When the same asset (its GUID) was moved in the project, it's replaced where it is now. |
-| Conflict | Another asset has its path: left alone. |
+| Conflict | Another asset has its path: left alone, unless ticked: then replaced, and what used the other asset (the project's scenes, materials, settings) uses this one. |
 
-Untick the files you don't want. If the same package was imported before, the window says
-whether this is an update (a newer version), the same one or an older one. **Import** writes
+Untick the files you don't want. A package with the project's settings shows a **Project
+settings** row too: ticked, its tags are added, its layer names fill the project's unnamed
+layers (a layer named otherwise here is kept, and the console says so), its input actions and
+graphics and physics settings are used, and its Scenes In Build added (a project with none
+takes its whole Build Settings).
+
+**A whole game in a new project.** A project that still holds only what a new one starts with
+(its Main scene, the Rotator script and its settings assets) and no packages takes a game's
+package whole: its conflicts (the game's own Main scene and settings, at the same paths) and
+its project settings start ticked, so the game replaces them and plays as it was made. The
+open scene, written over, opens again as the package has it. In a project under way they
+start unticked. If the same package was imported before, the window says
+whether this is an update (a newer version), the same one or an older one. It also shows the
+Umbara version the package was made with: a newer one than yours gets a yellow warning, since
+its assets may use what your version can't read yet (update Umbara before importing it). The
+PKG Manager shows the same for the packages imported. **Import** writes
 the files, and the PKG Manager tab opens on the package.
+
+A `.umbarapkg` also opens this window when you double-click it in the Project panel, or open
+the editor with it (`umbara Thing.umbarapkg`). On Windows the installer makes `.umbarapkg`
+files open in Umbara and gives them the package icon (its "Open Umbara packages" task, on by
+default), so a double-click in Explorer works too. With no project open yet, the window waits:
+the home screen asks you to open or create the project to import it into. Linux and macOS
+don't have the file association yet.
 
 ## The PKG Manager
 

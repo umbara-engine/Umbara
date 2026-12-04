@@ -36,13 +36,22 @@ pub mod scenes;
 pub mod ui;
 pub use debug::DebugLine;
 pub use scenes::{LoadOp, SceneRequest};
+#[cfg(test)]
+mod api_tests;
+#[cfg(test)]
+mod contract;
 pub mod data;
+#[cfg(test)]
+mod docs_examples;
 pub mod input;
 pub mod maths;
 pub mod modules;
 pub mod net;
+pub mod page;
 mod procedural;
 mod quat;
+#[cfg(test)]
+mod runtime_tests;
 pub mod save;
 pub mod wasm;
 
@@ -62,7 +71,7 @@ use umbara_scene::settings::{GraphicsSettings, ShadowFiltering, ShadowQuality, U
 use umbara_scene::{Entity, Scene, SceneData};
 
 pub use actions::{
-    ActionKind, ActionMap, ActionsState, Binding, EventPhase, InputAction, InputActions,
+    ActionKind, ActionMap, ActionsState, Binding, DeadZones, EventPhase, InputAction, InputActions,
     InputEvent, Interaction, Processor, Source,
 };
 pub use input::{GamepadState, Input, Phase, Rumble, display_name};
@@ -272,6 +281,94 @@ impl FieldKind {
 
 /// Luau source compiled to bytecode, for a build: syntax errors show when building rather than
 /// in the game, and the game loads scripts without parsing them.
+/// The engine's own globals (`Field`, `Input`, `GameScript`…), as its definitions declare them.
+pub fn engine_globals() -> Vec<&'static str> {
+    DEFINITIONS
+        .lines()
+        .filter_map(|l| l.strip_prefix("declare "))
+        .filter(|l| !l.starts_with("extern ") && !l.starts_with("class "))
+        .map(|l| l.strip_prefix("function ").unwrap_or(l))
+        .filter_map(|l| {
+            let end = l
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(l.len());
+            (end > 0).then(|| &l[..end])
+        })
+        .collect()
+}
+
+/// The locals a script declares with an engine global's name (`local Field = GameScript()`):
+/// in it, that name is no longer the engine's (`Field(3)` calls the class). Each with its
+/// line (from 1). Comments and strings aren't read as code.
+pub fn shadowed_globals(source: &str) -> Vec<(usize, String)> {
+    let globals = engine_globals();
+    let mut out = Vec::new();
+    let mut block_comment = false;
+    for (i, raw) in source.lines().enumerate() {
+        // Its strings blanked ("local Field" in a message isn't a local).
+        let mut quote = None;
+        let plain: String = raw
+            .chars()
+            .map(|c| match quote {
+                Some(q) => {
+                    if c == q {
+                        quote = None;
+                    }
+                    ' '
+                }
+                None if c == '"' || c == '\'' || c == '`' => {
+                    quote = Some(c);
+                    ' '
+                }
+                None => c,
+            })
+            .collect();
+        let mut line = plain.as_str();
+        if block_comment {
+            match line.find("]]") {
+                Some(k) => {
+                    line = &line[k + 2..];
+                    block_comment = false;
+                }
+                None => continue,
+            }
+        }
+        if let Some(k) = line.find("--") {
+            block_comment = line[k..].starts_with("--[[") && !line[k..].contains("]]");
+            line = &line[..k];
+        }
+        let words: Vec<&str> = line
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == ','))
+            .filter(|w| !w.is_empty())
+            .collect();
+        let mut k = 0;
+        while k < words.len() {
+            if words[k] != "local" {
+                k += 1;
+                continue;
+            }
+            k += 1;
+            if words.get(k) == Some(&"function") {
+                k += 1;
+            }
+            // `local a, b, c`: the names up to the first that isn't followed by a comma.
+            while let Some(w) = words.get(k) {
+                let more = w.ends_with(',') || words.get(k + 1) == Some(&",");
+                for name in w.split(',').filter(|n| !n.is_empty()) {
+                    if globals.contains(&name) && !out.iter().any(|(_, n)| n == name) {
+                        out.push((i + 1, name.to_owned()));
+                    }
+                }
+                k += 1;
+                if !more {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
 pub fn compile(source: &[u8], name: &str) -> Result<Vec<u8>, String> {
     // A WebAssembly module: checked, and carried as it is.
     if wasm::is_module(source) {
@@ -324,6 +421,8 @@ struct Instance {
     slot: usize,
     guid: String,
     table: Table,
+    /// Its class (the table its metatable reads), when known: callbacks are looked up there.
+    class: Option<Table>,
     /// `init` ran.
     awoken: bool,
     /// `on_enable` ran, and `on_disable` hasn't since.
@@ -370,6 +469,8 @@ pub struct Runtime {
     audio: RefCell<AudioState>,
     /// Gamepads' vibrations scripts asked for, for the host.
     rumbles: RefCell<Vec<Rumble>>,
+    /// The mistakes said once already (an action or key by a name there's none of).
+    warned: RefCell<std::collections::HashSet<String>>,
     /// The project's post-processing profiles, for volumes' effects.
     post: PostProfiles,
     /// What happened to UI elements since the last frame: their scripts hear it in the next
@@ -381,6 +482,8 @@ pub struct Runtime {
     saves: Rc<RefCell<save::Saves>>,
     /// `Http` and `Net`: requests and connections, and where they go.
     net: net::Shared,
+    /// `Page`: messages to and from the web page the game runs in (none elsewhere).
+    page: page::Shared,
     /// Meshes and textures scripts made (`Mesh.create`, `Texture.create`).
     made: procedural::Shared,
     /// `App` and the window: what scripts asked of the host, what it told them.
@@ -862,6 +965,7 @@ fn new_state() -> mlua::Result<(Lua, Table, Table, ModuleSet)> {
         "UI",
         "Http",
         "Net",
+        "Page",
     ] {
         globals.set(name, api.get::<Value>(name)?)?;
     }
@@ -1024,8 +1128,11 @@ impl Runtime {
             .collect();
         let deadline = Rc::new(RefCell::new(Instant::now() + BUDGET));
         let d = deadline.clone();
+        // Asked often (at calls and loops), so the clock is read one time in 256.
+        let ticks = std::cell::Cell::new(0u8);
         lua.set_interrupt(move |_| {
-            if Instant::now() > *d.borrow() {
+            ticks.set(ticks.get().wrapping_add(1));
+            if ticks.get() == 0 && Instant::now() > *d.borrow() {
                 Err(mlua::Error::runtime(
                     "the script ran too long (an endless loop?)",
                 ))
@@ -1033,6 +1140,16 @@ impl Runtime {
                 Ok(VmState::Continue)
             }
         });
+        // Each callback the prelude runs in a loop (Input.on's, the page's, the network's)
+        // has the whole budget too.
+        let d = deadline.clone();
+        let rearm = lua
+            .create_function(move |_, ()| {
+                *d.borrow_mut() = Instant::now() + BUDGET;
+                Ok(())
+            })
+            .map_err(|e| e.to_string())?;
+        engine.set("rearm", rearm).map_err(|e| e.to_string())?;
         let logs = Rc::new(RefCell::new(Vec::new()));
         let mut rt = Runtime {
             wasm: wasm::Modules::new(logs.clone()),
@@ -1059,11 +1176,15 @@ impl Runtime {
             graphics_base: GraphicsSettings::default(),
             audio: RefCell::new(AudioState::default()),
             rumbles: RefCell::new(Vec::new()),
+            warned: RefCell::default(),
             post: PostProfiles::default(),
             ui_events: Vec::new(),
             anims: RefCell::new(animation::Animations::default()),
             saves: Rc::new(RefCell::new(save::Saves::in_memory())),
             net: Rc::new(RefCell::new(net::NetState::new(net::default_host()))),
+            page: Rc::new(RefCell::new(page::PageState::new(Box::new(
+                page::NoPage::default(),
+            )))),
             made: procedural::Shared::default(),
             app: app::Shared::default(),
             app_events: Vec::new(),
@@ -1073,6 +1194,7 @@ impl Runtime {
         };
         save::register(&rt.lua, &rt.engine, &rt.saves, &rt.logs).map_err(|e| e.to_string())?;
         net::register(&rt.lua, &rt.engine, rt.net.clone()).map_err(|e| e.to_string())?;
+        page::register(&rt.lua, &rt.engine, rt.page.clone()).map_err(|e| e.to_string())?;
         procedural::register(&rt.lua, &rt.engine, rt.made.clone()).map_err(|e| e.to_string())?;
         app::register(&rt.lua, &rt.engine, rt.app.clone()).map_err(|e| e.to_string())?;
         debug::register(&rt.lua, &rt.engine, rt.debug.clone()).map_err(|e| e.to_string())?;
@@ -1150,9 +1272,7 @@ impl Runtime {
                 self.log(Level::Error, err);
             }
         }
-        for &e in entities {
-            self.add_instances(scene, e);
-        }
+        self.add_instances(scene, entities.iter().copied());
     }
 
     /// Another scene takes over: the scripts of what doesn't live on (`Scene.dont_destroy`)
@@ -1189,11 +1309,18 @@ impl Runtime {
             .collect();
         self.wasm.destroyed(scene, &gone);
         self.wasm.retain(|id| kept.contains(&id));
+        // Everything that goes, scripted or not (an element UI.button made keeps its
+        // `on_click` by its id).
         if let Ok(forget) = self.api.get::<Function>("forget") {
-            for id in &leaving {
+            for id in leaving
+                .iter()
+                .chain(gone.iter().filter(|id| !leaving.contains(id)))
+            {
                 let _ = forget.call::<()>(id.0 as f64);
             }
         }
+        // The same scene again has the same ids: one of the next scene's that's also one of
+        // what lives on gets a new id as it moves in, so both are there.
         scene.move_into(&keep, &mut next);
         next.shader_globals = std::mem::take(&mut scene.shader_globals);
         *scene = next;
@@ -1201,12 +1328,12 @@ impl Runtime {
         let settings = self.physics.borrow().settings().clone();
         *self.physics.borrow_mut() = umbara_physics::Physics::new(settings);
         self.physics.borrow_mut().ask_meshes(scene);
-        self.anims
-            .borrow_mut()
-            .retain(|id| scene.entity(id).is_some());
+        // Only what lived on keeps its playheads and its pending destroys: the next scene's
+        // entities may have the ids of the last one's (the same scene loaded again).
+        self.anims.borrow_mut().retain(|id| kept.contains(&id));
         self.destroy
             .borrow_mut()
-            .retain(|(id, _)| scene.entity(*id).is_some());
+            .retain(|(id, _)| kept.contains(id));
         self.ui_events.clear();
         let fresh: Vec<Entity> = scene
             .walk()
@@ -1263,29 +1390,41 @@ impl Runtime {
 
     /// An asynchronous load ended: its scene took over (or `error` says why it couldn't).
     pub fn finish_load(&mut self, op: u64, error: Option<String>) {
-        if let Some(o) = self.scenes.borrow_mut().ops.get_mut(&op) {
+        let mut scenes = self.scenes.borrow_mut();
+        if let Some(o) = scenes.ops.get_mut(&op) {
             o.done = true;
             if error.is_none() {
                 o.progress = 1.0;
             }
             o.error = error;
         }
+        scenes.prune();
     }
 
-    /// Instances for the scripts on `e`, from the classes loaded already.
-    fn add_instances(&mut self, scene: &Scene, e: Entity) {
+    /// Instances for the scripts on `entities`, from the classes loaded already.
+    fn add_instances(&mut self, scene: &Scene, entities: impl IntoIterator<Item = Entity>) {
+        // Those there already, found once (not by going through them for every slot).
+        let mut made: std::collections::HashSet<(EntityId, usize)> =
+            self.instances.iter().map(|i| (i.entity, i.slot)).collect();
+        for e in entities {
+            self.add_entity_instances(scene, e, &mut made);
+        }
+    }
+
+    /// Instances for the scripts on `e`, but those in `made` (which they join).
+    fn add_entity_instances(
+        &mut self,
+        scene: &Scene,
+        e: Entity,
+        made: &mut std::collections::HashSet<(EntityId, usize)>,
+    ) {
         let Some(scripts) = scene.get::<Scripts>(e) else {
             return;
         };
         let id = scene.id(e);
         for (index, slot) in scripts.slots.iter().enumerate() {
             // Made already (by Scene.instantiate, the same frame).
-            if slot.script.is_none()
-                || self
-                    .instances
-                    .iter()
-                    .any(|i| i.entity == id && i.slot == index)
-            {
+            if slot.script.is_none() || made.contains(&(id, index)) {
                 continue;
             }
             let guid = slot.script.guid().to_owned();
@@ -1300,7 +1439,8 @@ impl Runtime {
             };
             let name = class_name(&class.name);
             let class = class.table.clone();
-            let made = (|| -> mlua::Result<Table> {
+            let class_table = class.clone();
+            let made_now = (|| -> mlua::Result<Table> {
                 let fields = self.lua.create_table()?;
                 for f in &slot.fields {
                     fields.set(
@@ -1311,17 +1451,21 @@ impl Runtime {
                 let make: Function = self.api.get("instance")?;
                 make.call((class, scene.id(e).0 as f64, fields, index, name))
             })();
-            match made {
-                Ok(table) => self.instances.push(Instance {
-                    entity: scene.id(e),
-                    slot: index,
-                    guid,
-                    table,
-                    awoken: false,
-                    enabled: false,
-                    started: false,
-                    failed: false,
-                }),
+            match made_now {
+                Ok(table) => {
+                    made.insert((id, index));
+                    self.instances.push(Instance {
+                        entity: scene.id(e),
+                        slot: index,
+                        guid,
+                        table,
+                        class: Some(class_table),
+                        awoken: false,
+                        enabled: false,
+                        started: false,
+                        failed: false,
+                    });
+                }
                 Err(err) => self.log(Level::Error, err.to_string()),
             }
         }
@@ -1619,8 +1763,16 @@ impl Runtime {
         let Ok(lazy) = self.api.get::<Function>("set_lazy_class") else {
             return;
         };
+        let know: Option<Function> = self.api.get("know_name").ok();
         for (guid, code) in source.scripts() {
-            if self.classes.contains_key(&guid) || wasm::is_module(&code.code) {
+            if wasm::is_module(&code.code) {
+                // Known by name (get_component finds them), run by the WebAssembly side.
+                if let Some(k) = &know {
+                    let _ = k.call::<()>(class_name(&code.name));
+                }
+                continue;
+            }
+            if self.classes.contains_key(&guid) {
                 continue;
             }
             if let Ok(f) = compile_class(&self.lua, &self.api, &code.code, &code.name) {
@@ -1640,6 +1792,7 @@ impl Runtime {
         if let Some(c) = self.classes.get(guid) {
             return c.as_ref().map(|c| c.table.clone()).map_err(Clone::clone);
         }
+        self.arm();
         let loaded = source.script(guid).and_then(|code| {
             load_class(&self.lua, &self.api, &code.code, &code.name).map(|table| Class {
                 table,
@@ -1663,6 +1816,11 @@ impl Runtime {
         }
         self.classes.insert(guid.to_owned(), loaded);
         result
+    }
+
+    /// A fresh budget for the script code about to run (each call has the whole of it).
+    fn arm(&self) {
+        *self.deadline.borrow_mut() = Instant::now() + BUDGET;
     }
 
     fn log(&self, level: Level, text: impl Into<String>) {
@@ -1765,6 +1923,11 @@ impl Runtime {
         self.net.borrow_mut().set_host(host);
     }
 
+    /// The web page the game runs in, for `Page` (none unless given one: the web player's).
+    pub fn set_page_host(&mut self, host: Box<dyn page::PageHost>) {
+        self.page.borrow_mut().set_host(host);
+    }
+
     pub fn set_saves(&mut self, mut saves: save::Saves) {
         for text in saves.take_problems() {
             self.log(Level::Warning, text);
@@ -1804,6 +1967,7 @@ impl Runtime {
             }
             let name = class.name.clone();
             let code = std::fs::read(&path).unwrap_or_default();
+            self.arm();
             match load_class(&self.lua, &self.api, &code, &name) {
                 Ok(table) => {
                     self.register_class(&guid, &name, &table);
@@ -1815,6 +1979,7 @@ impl Runtime {
                         if let Some(f) = &rebind {
                             let _ = f.call::<()>((inst.table.clone(), table.clone()));
                         }
+                        inst.class = Some(table.clone());
                         inst.failed = false;
                     }
                     self.classes.insert(
@@ -1844,6 +2009,16 @@ impl Runtime {
     /// frame is run as the fixed steps it holds, each a whole frame of the game of the fixed
     /// length (none when it's shorter than one: its input waits for the next).
     pub fn update(&mut self, scene: &mut Scene, dt: f32, input: &Input) {
+        // Gamepads inside the project's dead zones at rest, for actions and scripts alike.
+        let zoned;
+        let input = if input.gamepads.is_empty() {
+            input
+        } else {
+            let mut i = input.clone();
+            self.actions.borrow().asset().dead_zones.apply(&mut i);
+            zoned = i;
+            &zoned
+        };
         let clock = *self.clock.borrow();
         // Paused (time scale 0), there's nothing to step: the frame runs as it is.
         if !self.lockstep() || clock.time_scale <= 0.0 {
@@ -1924,11 +2099,18 @@ impl Runtime {
         } else {
             1.0
         };
-        *self.deadline.borrow_mut() = Instant::now() + BUDGET;
-        self.actions
-            .borrow_mut()
-            .update(input, dt_unscaled_f32(unscaled));
-        let input_events = self.actions.borrow().events().to_vec();
+        // The engine's own Luau before the first script call has a budget too.
+        self.arm();
+        // Leaving a scene, the actions stay as they are: what's held is still held in the next
+        // scene (not let go and pressed again).
+        let input_events = if self.leaving.is_some() {
+            Vec::new()
+        } else {
+            self.actions
+                .borrow_mut()
+                .update(input, dt_unscaled_f32(unscaled));
+            self.actions.borrow().events().to_vec()
+        };
         self.wasm
             .begin_frame(self.time, self.frame, input, &self.actions.borrow());
         let wasm = &mut self.wasm;
@@ -1946,10 +2128,12 @@ impl Runtime {
             physics: &self.physics,
             audio: &self.audio,
             rumbles: &self.rumbles,
+            warned: &self.warned,
             post: &self.post,
             anims: &self.anims,
             dt: std::cell::Cell::new(dt as f32),
             api: &self.api,
+            removed: RefCell::new(Vec::new()),
         };
         let engine = &self.engine;
         let api = &self.api;
@@ -1961,6 +2145,10 @@ impl Runtime {
         let quitting = self.quitting;
         let leaving = self.leaving.clone();
         let lua_state = &self.lua;
+        // Every call into a script has the whole budget: one that runs away is stopped, not
+        // the ones after it.
+        let deadline = self.deadline.clone();
+        let arm = move || *deadline.borrow_mut() = Instant::now() + BUDGET;
         let result = self.lua.scope(|scope| {
             bindings::register(scope, engine, &frame)?;
             engine.set("dt", dt)?;
@@ -1983,7 +2171,8 @@ impl Runtime {
                     return;
                 }
                 let run = || -> mlua::Result<()> {
-                    if let Value::Function(f) = inst.table.get::<Value>(name)? {
+                    if let Some(f) = callback(inst, name)? {
+                        arm();
                         match arg {
                             Some(a) => f.call::<()>((inst.table.clone(), a))?,
                             None => f.call::<()>(inst.table.clone())?,
@@ -2056,6 +2245,7 @@ impl Runtime {
                             phase,
                             player,
                             value,
+                            kind,
                         } => {
                             t.set("action", action.as_str())?;
                             t.set(
@@ -2069,6 +2259,14 @@ impl Runtime {
                             t.set("player", *player + 1)?;
                             t.set("x", value.x)?;
                             t.set("y", value.y)?;
+                            t.set(
+                                "kind",
+                                match kind {
+                                    ActionKind::Button => "button",
+                                    ActionKind::Axis => "axis",
+                                    ActionKind::Vector2 => "vector",
+                                },
+                            )?;
                         }
                         InputEvent::Rebound { action, path } => {
                             t.set("action", action.as_str())?;
@@ -2078,12 +2276,20 @@ impl Runtime {
                     }
                     list.set(i + 1, t)?;
                 }
+                arm();
                 api.get::<Function>("dispatch_input")?.call::<()>(list)?;
             }
             // What the network did: answers, messages, connections opened and closed.
             {
                 let _s = profile::scope("Scripts: Network");
+                arm();
                 api.get::<Function>("dispatch_net")?.call::<()>(())?;
+            }
+            // What the page sent, and its answers to calls.
+            {
+                let _s = profile::scope("Scripts: Page");
+                arm();
+                api.get::<Function>("dispatch_page")?.call::<()>(())?;
             }
             engine.set("dt", clock.fixed_dt)?;
             frame.dt.set(clock.fixed_dt as f32);
@@ -2116,6 +2322,12 @@ impl Runtime {
                     {
                         let _s = profile::scope("Physics: Sync");
                         p.sync(&s);
+                    }
+                    for text in p.take_problems() {
+                        frame.logs.borrow_mut().push(LogLine {
+                            level: Level::Warning,
+                            text,
+                        });
                     }
                     let contacts = {
                         let _s = profile::scope("Physics: Step");
@@ -2150,7 +2362,7 @@ impl Runtime {
                             continue;
                         };
                         let run = || -> mlua::Result<()> {
-                            if let Value::Function(func) = inst.table.get::<Value>(name)? {
+                            if let Some(func) = callback(inst, name)? {
                                 let arg: Value = if c.trigger {
                                     entity_ref.call(other.0 as f64)?
                                 } else {
@@ -2162,6 +2374,7 @@ impl Runtime {
                                         to_lua_vec(c.relative_velocity),
                                     ))?
                                 };
+                                arm();
                                 func.call::<()>((inst.table.clone(), arg))?;
                             }
                             Ok(())
@@ -2188,7 +2401,8 @@ impl Runtime {
             for (name, arg) in app_calls.chain(quit_call) {
                 for inst in instances.iter_mut().filter(|i| i.enabled && !i.failed) {
                     let run = || -> mlua::Result<()> {
-                        if let Value::Function(f) = inst.table.get::<Value>(name)? {
+                        if let Some(f) = callback(inst, name)? {
+                            arm();
                             match arg {
                                 Some(b) => f.call::<()>((inst.table.clone(), b))?,
                                 None => f.call::<()>(inst.table.clone())?,
@@ -2214,7 +2428,7 @@ impl Runtime {
                             i.entity == id
                                 && i.enabled
                                 && !i.failed
-                                && matches!(i.table.get::<Value>(*name), Ok(Value::Function(_)))
+                                && matches!(callback(i, name), Ok(Some(_)))
                         })
                     };
                     let s = frame.scene.borrow();
@@ -2246,7 +2460,8 @@ impl Runtime {
                     .filter(|i| i.enabled && !i.failed && i.entity == id)
                 {
                     let run = || -> mlua::Result<()> {
-                        if let Value::Function(f) = inst.table.get::<Value>(*name)? {
+                        if let Some(f) = callback(inst, name)? {
+                            arm();
                             f.call::<()>((inst.table.clone(), to_value(arg)?))?;
                         }
                         Ok(())
@@ -2287,6 +2502,7 @@ impl Runtime {
                                     Value::String(lua_state.create_string(&call.text_value)?)
                                 }
                             };
+                            arm();
                             f.call::<()>((inst.table.clone(), v))
                         };
                         if let Err(e) = run() {
@@ -2296,6 +2512,7 @@ impl Runtime {
                 }
                 // Then the function given when a script made the element (UI.button's
                 // `on_click`…).
+                arm();
                 if let Ok(handler) = api.get::<Function>("ui_handler")
                     && let Err(e) = handler.call::<()>((id.0 as f64, *name, to_value(arg)?))
                 {
@@ -2316,6 +2533,7 @@ impl Runtime {
                 .extend(wasm.take_destroys().into_iter().map(|id| (id, frame.time)));
             let step: Function = api.get("step_coroutines")?;
             for inst in instances.iter_mut().filter(|i| i.enabled && !i.failed) {
+                arm();
                 if let Err(e) = step.call::<()>(inst.table.clone()) {
                     fail(inst, e);
                 }
@@ -2400,7 +2618,8 @@ impl Runtime {
                     .filter(|i| i.enabled && !i.failed && i.entity == id)
                 {
                     let run = || -> mlua::Result<()> {
-                        if let Value::Function(f) = inst.table.get::<Value>(name)? {
+                        if let Some(f) = callback(inst, name)? {
+                            arm();
                             f.call::<()>((inst.table.clone(), a.clone(), b.clone()))?;
                         }
                         Ok(())
@@ -2451,16 +2670,36 @@ impl Runtime {
                     forget.call::<()>(x.0 as f64)?;
                 }
             }
+            // Scripts remove_component took off: they hear it, and go.
+            let removed = frame.removed.borrow().clone();
+            for (id, slot) in removed {
+                for inst in instances
+                    .iter_mut()
+                    .filter(|i| i.entity == id && i.slot == slot)
+                {
+                    if inst.enabled {
+                        inst.enabled = false;
+                        call(inst, "on_disable", None);
+                    }
+                    if inst.awoken {
+                        call(inst, "on_destroy", None);
+                    }
+                    inst.failed = true;
+                }
+            }
             Ok(())
         });
         if let Err(e) = result {
             self.log(Level::Error, e.to_string());
         }
         let spawned = frame.spawned.into_inner();
+        let removed = frame.removed.into_inner();
         let scene = frame.scene.into_inner();
-        // Gone, or destroyed: no more calls.
-        self.instances.retain(|i| scene.entity(i.entity).is_some());
+        // Gone, destroyed, or their script removed: no more calls.
+        self.instances
+            .retain(|i| scene.entity(i.entity).is_some() && !removed.contains(&(i.entity, i.slot)));
         self.wasm.retain(|id| scene.entity(id).is_some());
+        self.arm();
         // Scripts add_component made: they run from the next frame.
         if let Ok(take) = self.api.get::<Function>("take_added")
             && let Ok(added) = take.call::<Table>(())
@@ -2474,11 +2713,16 @@ impl Runtime {
                 ) else {
                     continue;
                 };
+                // Removed again the frame it was added.
+                if table.raw_get::<bool>("__gone").unwrap_or(false) {
+                    continue;
+                }
                 self.instances.push(Instance {
                     entity: EntityId(id as u64),
                     slot,
                     guid,
                     table,
+                    class: entry.get::<Table>("class").ok(),
                     awoken: false,
                     enabled: false,
                     started: false,
@@ -2487,12 +2731,13 @@ impl Runtime {
             }
         }
         // What Scene.instantiate made gets its scripts, which start next frame.
-        for id in spawned {
-            if let Some(root) = scene.entity(id) {
-                for e in scene.subtree(root) {
-                    self.add_instances(scene, e);
-                }
-            }
+        let spawned: Vec<Entity> = spawned
+            .into_iter()
+            .filter_map(|id| scene.entity(id))
+            .flat_map(|root| scene.subtree(root))
+            .collect();
+        if !spawned.is_empty() {
+            self.add_instances(scene, spawned);
         }
     }
 
@@ -2559,8 +2804,29 @@ impl Runtime {
     }
 }
 
+/// The function `inst` has for one of the engine's callbacks (`update`,
+/// `on_collision_enter`…), as `inst[name]` finds it, but without running its metatable's
+/// `__index` for the many names a class doesn't have: its own value, else its class's. (The
+/// callbacks aren't among what every script can do, which `__index` looks at last.) A class
+/// value that isn't a function goes the whole way, as a field's default does.
+fn callback(inst: &Instance, name: &str) -> mlua::Result<Option<Function>> {
+    let found = match (inst.table.raw_get::<Value>(name)?, &inst.class) {
+        (Value::Nil, Some(class)) => match class.get::<Value>(name)? {
+            Value::Nil => return Ok(None),
+            Value::Function(f) => Value::Function(f),
+            _ => inst.table.get::<Value>(name)?,
+        },
+        (Value::Nil, None) => inst.table.get::<Value>(name)?,
+        (own, _) => own,
+    };
+    Ok(match found {
+        Value::Function(f) => Some(f),
+        _ => None,
+    })
+}
+
 /// Whether the entity's script in `slot` is enabled (it runs while its entity is active too).
-fn slot_enabled(s: &Scene, e: Entity, slot: usize) -> bool {
+pub(crate) fn slot_enabled(s: &Scene, e: Entity, slot: usize) -> bool {
     s.world()
         .get::<&Scripts>(e)
         .is_ok_and(|sc| sc.slots.get(slot).is_some_and(|x| x.enabled))
@@ -4510,6 +4776,60 @@ return Launcher
         assert!(p.x > 3.0 && p.y < -0.5, "thrown along +X, falling: {p}");
     }
 
+    /// A body's handle (`entity.rigidbody`, or `get_component("RigidBody")`) has its Rigid
+    /// Body's fields too, and a character's its Character Controller's.
+    #[test]
+    fn body_handles_have_their_components_fields() {
+        let dir = temp("bodyfields");
+        let path = write(
+            &dir,
+            "floater.luau",
+            r#"--!strict
+local Floater = GameScript()
+function Floater:start()
+    local ball = Scene.spawn("Ball", "sphere")
+    ball:add_component("RigidBody")
+    ball:add_component("Collider")
+    local body = ball:get_component("RigidBody")
+    body.gravity_scale = 0
+    ball.rigidbody.linear_damping = 0.5
+    print(ball.rigidbody.gravity_scale, body.linear_damping, body.mass)
+    print(body.body_type)
+    local walker = Scene.spawn("Walker")
+    walker.transform.position = vector.create(5, 0, 0)
+    walker:add_component("CharacterController")
+    local controller = walker:get_component("CharacterController")
+    controller.slope_limit = 30
+    print(walker.character.slope_limit, controller.is_grounded)
+end
+return Floater
+"#,
+        );
+        let mut scene = Scene::new("t");
+        let e = scene.spawn("Floater", None);
+        scene.insert(
+            e,
+            Scripts {
+                slots: vec![ScriptSlot::new(ScriptRef::new("f"))],
+            },
+        );
+        let source = |_: &str| ScriptCode::read(&path, &dir);
+        let rt = Runtime::new(&scene, &source);
+        let Ok(mut rt) = rt else {
+            unreachable!("{:?}", rt.err());
+        };
+        for _ in 0..30 {
+            rt.update(&mut scene, 1.0 / 60.0, &Input::default());
+        }
+        let texts: Vec<String> = rt.take_logs().into_iter().map(|l| l.text).collect();
+        assert_eq!(texts, ["0  0.5  1", "Dynamic", "30  false"]);
+        let Some(ball) = scene.find("Ball") else {
+            unreachable!("spawned");
+        };
+        let p = transform_of(&scene, ball).position;
+        assert!(p.y.abs() < 1e-3, "no gravity: {p}");
+    }
+
     /// A road that is a mesh collider is there for a ray cast in the very first
     /// `physics_update`: the runtime asks for its mesh when it's made, and the host gives it
     /// before the first frame (as the players and the editor do each frame).
@@ -5291,7 +5611,8 @@ return P
         );
     }
 
-    /// A script gives its body a low centre of mass and its own inertia, and reads them back.
+    /// A script gives its body a low centre of mass, its own inertia and its mass, and reads
+    /// them back.
     #[test]
     fn scripts_set_a_bodys_centre_of_mass_and_inertia() {
         use umbara_scene::components::{Collider, RigidBody};
@@ -5307,6 +5628,9 @@ function Car:start()
     rb.center_of_mass = vector.create(0, -0.25, 0.5)
     rb.inertia = vector.create(2, 3, 4)
     Log.info("own", rb.center_of_mass.y, rb.center_of_mass.z, rb.inertia.z, math.round(rb.world_center_of_mass.y * 100) / 100)
+    rb.mass = 1300
+    local ok = pcall(function() rb.mass = -1 end)
+    Log.info("mass", rb.mass, ok)
 end
 return Car
 "#,
@@ -5335,8 +5659,13 @@ return Car
         };
         rt.update(&mut scene, 0.0, &Input::default());
         let texts: Vec<String> = rt.take_logs().into_iter().map(|l| l.text).collect();
-        assert_eq!(texts, ["auto  0", "own  -0.25  0.5  4  4.75"], "{texts:?}");
+        assert_eq!(
+            texts,
+            ["auto  0", "own  -0.25  0.5  4  4.75", "mass  1300  false"],
+            "{texts:?}"
+        );
         let rb = scene.get::<RigidBody>(e).unwrap_or_default();
+        assert_eq!(rb.mass, 1300.0);
         assert!(!rb.auto_center_of_mass && !rb.auto_inertia);
         assert_eq!(rb.center_of_mass, Vec3::new(0.0, -0.25, 0.5));
         let _ = std::fs::remove_dir_all(&dir);
@@ -6111,6 +6440,57 @@ return G
                 "found  3  2  2",
             ]
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Scene.find_objects and find_object: the scripts on active entities, in hierarchy order
+    /// (not in the order they were made), none under a switched-off parent.
+    #[test]
+    fn scripts_are_found_in_hierarchy_order() {
+        let dir = temp("find_objects");
+        write(
+            &dir,
+            "Probe.luau",
+            r#"local P = GameScript()
+function P:update()
+    local names = {}
+    for _, t in Scene.find_objects("Tag") do
+        table.insert(names, t.entity.name)
+    end
+    Log.info(table.concat(names, " "), Scene.find_object("Tag").entity.name, Scene.find_object("Probe") == self, Scene.find_object("None"))
+end
+return P
+"#,
+        );
+        write(&dir, "Tag.luau", "local T = GameScript()\nreturn T\n");
+        let source = {
+            let dir = dir.clone();
+            move |guid: &str| ScriptCode::read(&dir.join(format!("{guid}.luau")), &dir)
+        };
+        let script = |name: &str| Scripts {
+            slots: vec![ScriptSlot::new(ScriptRef::new(name))],
+        };
+        let mut scene = Scene::new("t");
+        let second = scene.spawn("Second", None);
+        scene.insert(second, script("Tag"));
+        let off = scene.spawn("Off", None);
+        let hidden = scene.spawn("Hidden", Some(off));
+        scene.insert(hidden, script("Tag"));
+        scene.set_active(off, false);
+        let parent = scene.spawn("Parent", None);
+        let third = scene.spawn("Third", Some(parent));
+        scene.insert(third, script("Tag"));
+        let first = scene.spawn("First", None);
+        scene.insert(first, script("Tag"));
+        assert!(scene.set_parent(first, None, Some(0)));
+        let probe = scene.spawn("Probe", None);
+        scene.insert(probe, script("Probe"));
+        let rt = Runtime::new(&scene, &source);
+        let Ok(mut rt) = rt else {
+            unreachable!("{:?}", rt.err());
+        };
+        rt.update(&mut scene, 0.1, &Input::default());
+        assert_eq!(texts(&mut rt), ["First Second Third  First  true  nil"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -7073,6 +7453,35 @@ return P
         assert_eq!(logs[1], "0.125  0.25");
     }
 
+    /// A script's local named as an engine global is found (with its line), whatever the
+    /// form of its declaration; comments, strings and other names aren't.
+    #[test]
+    fn locals_hiding_engine_globals_are_found() {
+        let src = r#"--!strict
+local Field = GameScript()
+Field.speed = Field(3)
+local a, Input = 1, 2
+local function Color() end
+-- local Time = 1
+print("local Scene")
+--[[
+local Audio = 1
+]]
+local Fields, Inputs = 1, 2
+return Field
+"#;
+        let found = shadowed_globals(src);
+        assert_eq!(
+            found,
+            [
+                (2, "Field".to_owned()),
+                (4, "Input".to_owned()),
+                (5, "Color".to_owned())
+            ]
+        );
+        assert!(engine_globals().contains(&"GameScript"));
+    }
+
     #[test]
     fn entities_and_components_through_the_api() {
         let (mut scene, e, mut rt) = probe(
@@ -7085,6 +7494,9 @@ function P:start()
     print(#self.entity.children, child.parent.name)
     local mr = child:get_component("MeshRenderer")
     mr.color = vector.create(1, 0, 0)
+    -- The same as child.renderer: its material's properties too, by either name.
+    mr:set_color("emission", vector.create(0, 1, 0))
+    print(child:get_component("Mesh Renderer"):get_property("emission") == vector.create(0, 1, 0), child:get_component("RigidBody"))
     local light = child:add_component("Light")
     light.intensity = 2.5
     print(light.intensity, light.kind)
@@ -7104,6 +7516,7 @@ return P
             logs,
             [
                 "1  Box",
+                "true  nil",
                 "2.5  Directional",
                 "3  true",
                 "true  nil  true  nil"
@@ -7132,12 +7545,16 @@ function P:start()
     local fx = self.entity:add_component("UiEffects")
     fx.shadow_alpha = 0.75
     print(img.alpha, img.color.x, fx.shadow_alpha)
+    -- A line's fill: its colour's opacity by either name.
+    local line = self.entity:add_component("UiLine")
+    line.fill_color_alpha = 0.5
+    print(line.fill_alpha, line.fill_color_alpha)
 end
 return P
 "#,
         );
         rt.update(&mut scene, 0.1, &Input::default());
-        assert_eq!(texts(&mut rt), ["0.25  1  0.75"]);
+        assert_eq!(texts(&mut rt), ["0.25  1  0.75", "0.5  0.5"]);
         let c = scene
             .get::<umbara_scene::components::UiImage>(e)
             .map(|i| i.color);
@@ -7338,6 +7755,56 @@ return D
             "{logs:?}"
         );
         assert_eq!(rt.instance_count(), 0);
+    }
+
+    /// A script stuck in a loop is stopped once its budget runs out (the clock read only now
+    /// and then), with an error, and the other scripts go on.
+    #[test]
+    fn endless_scripts_stop() {
+        let dir = temp("endless");
+        write(
+            &dir,
+            "Spin.luau",
+            "local S = GameScript()\nfunction S:update()\n    local n = 0\n    while true do\n        n += 1\n    end\nend\nreturn S\n",
+        );
+        write(
+            &dir,
+            "Tick.luau",
+            "local T = GameScript()\nfunction T:update()\n    Log.info(\"tick\", Time.frame)\nend\nreturn T\n",
+        );
+        let source = {
+            let dir = dir.clone();
+            move |guid: &str| ScriptCode::read(&dir.join(format!("{guid}.luau")), &dir)
+        };
+        let mut scene = Scene::new("t");
+        for name in ["Spin", "Tick"] {
+            let e = scene.spawn(name, None);
+            scene.insert(
+                e,
+                Scripts {
+                    slots: vec![ScriptSlot::new(ScriptRef::new(name))],
+                },
+            );
+        }
+        let rt = Runtime::new(&scene, &source);
+        let Ok(mut rt) = rt else {
+            unreachable!("{:?}", rt.err());
+        };
+        let started = Instant::now();
+        rt.update(&mut scene, 0.1, &Input::default());
+        rt.update(&mut scene, 0.1, &Input::default());
+        assert!(started.elapsed() < BUDGET * 2, "stopped in its budget");
+        let logs = rt.take_logs();
+        let errors: Vec<&str> = logs
+            .iter()
+            .filter(|l| l.level == Level::Error)
+            .map(|l| l.text.as_str())
+            .collect();
+        assert_eq!(errors.len(), 1, "reported once: {errors:?}");
+        assert!(errors[0].contains("ran too long"), "{errors:?}");
+        let ticks = logs.iter().filter(|l| l.text.starts_with("tick")).count();
+        assert_eq!(ticks, 2, "the others go on");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A module that never ends a call is stopped, with an error, and the game goes on; one
@@ -7962,7 +8429,7 @@ return Walker
 mod luau_lsp {
     use std::path::PathBuf;
 
-    fn analyzer() -> Option<PathBuf> {
+    pub(crate) fn analyzer() -> Option<PathBuf> {
         let exe = if cfg!(windows) {
             "luau-lsp.exe"
         } else {
@@ -8032,6 +8499,9 @@ return Player
 local P = GameScript()
 P.jump = Curve({ { 0, 0 }, { 1, 1 } })
 P.tint = Gradient()
+-- Keys of a time, a colour and an opacity: mixed values, in strict mode too.
+P.fade = Gradient({ { 0, vector.create(1, 1, 1), 1 }, { 1, vector.create(1, 0, 0), 0 } })
+local _glow = Maths.gradient({ { 0.5, vector.one } })
 P.mask = LayerMask(Layers.mask("Default"))
 P.skin = Material()
 function P:update(dt: number)

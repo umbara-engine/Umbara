@@ -37,16 +37,17 @@ properties {
     height_blend: Range(0, 1) = 0.2,
 }
 
-// A layer's picture: by the mesh's texture coordinates, or laid in the world (from above,
+// A layer's picture, with its sampler (so it repeats as its import says, while the splat
+// map stays clamped): by the mesh's texture coordinates, or laid in the world (from above,
 // and on steep slopes from the side).
-fn layer(t: texture_2d<f32>, in: SurfaceInput, tiling: f32) -> vec4<f32> {
+fn layer(t: texture_2d<f32>, s: sampler, in: SurfaceInput, tiling: f32) -> vec4<f32> {
     if (props.projection != PROJECTION_WORLD) {
-        return sample(t, in.uv * tiling);
+        return textureSample(t, s, in.uv * tiling);
     }
     let w = in.world / max(tiling, 0.001);
-    let top = sample(t, w.xz);
-    let side_x = sample(t, w.zy);
-    let side_z = sample(t, w.xy);
+    let top = textureSample(t, s, w.xz);
+    let side_x = textureSample(t, s, w.zy);
+    let side_z = textureSample(t, s, w.xy);
     var b = pow(abs(in.normal), vec3<f32>(4.0));
     b = b / max(b.x + b.y + b.z, 1.0e-5);
     let tri = side_x * b.x + top * b.y + side_z * b.z;
@@ -66,10 +67,10 @@ fn surface(in: SurfaceInput) -> Surface {
     } else {
         w = w / total;
     }
-    let c1 = layer(layer1_map, in, props.tiling.x);
-    let c2 = layer(layer2_map, in, props.tiling.y);
-    let c3 = layer(layer3_map, in, props.tiling.z);
-    let c4 = layer(layer4_map, in, props.tiling.w);
+    let c1 = layer(layer1_map, layer1_map_sampler, in, props.tiling.x);
+    let c2 = layer(layer2_map, layer2_map_sampler, in, props.tiling.y);
+    let c3 = layer(layer3_map, layer3_map_sampler, in, props.tiling.z);
+    let c4 = layer(layer4_map, layer4_map_sampler, in, props.tiling.w);
     // Height blending: the share plus the picture's height, kept near the highest.
     if (props.height_blend > 0.0) {
         let h = w + vec4<f32>(c1.a, c2.a, c3.a, c4.a) * props.height_blend;

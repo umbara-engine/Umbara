@@ -73,13 +73,29 @@ const NOW: Tween = Tween {
     easing: Easing::Linear,
 };
 
-/// A change over `seconds`.
+/// What's heard changing "at once" (stopping, pausing, a new volume): over a few
+/// milliseconds, as a jump in the wave clicks.
+const QUICK: Tween = Tween {
+    start_time: kira::StartTime::Immediate,
+    duration: std::time::Duration::from_millis(10),
+    easing: Easing::Linear,
+};
+
+/// The longest a script's change may take (a day): longer can't be a duration.
+const LONGEST: f32 = 86_400.0;
+
+/// A change over `seconds` (none for what isn't a number).
 fn over(seconds: f32) -> Tween {
     Tween {
         start_time: kira::StartTime::Immediate,
-        duration: std::time::Duration::from_secs_f32(seconds.max(0.0)),
+        duration: std::time::Duration::from_secs_f32(finite(seconds, 0.0).clamp(0.0, LONGEST)),
         easing: Easing::Linear,
     }
+}
+
+/// `v`, or `or` where it isn't a number (NaN or infinite): kira takes no such values.
+fn finite(v: f32, or: f32) -> f32 {
+    if v.is_finite() { v } else { or }
 }
 
 /// A clip's bytes, shared, as a stream reads them.
@@ -116,7 +132,7 @@ impl Playing {
     }
 
     fn stop(&mut self) {
-        self.stop_over(NOW);
+        self.stop_over(QUICK);
     }
 
     fn stop_over(&mut self, tween: Tween) {
@@ -158,12 +174,12 @@ impl Playing {
 
     fn pause(&mut self, pause: bool) {
         match (self, pause) {
-            (Playing::Static(h), true) => h.pause(NOW),
-            (Playing::Static(h), false) => h.resume(NOW),
+            (Playing::Static(h), true) => h.pause(QUICK),
+            (Playing::Static(h), false) => h.resume(QUICK),
             #[cfg(not(target_arch = "wasm32"))]
-            (Playing::Stream(h), true) => h.pause(NOW),
+            (Playing::Stream(h), true) => h.pause(QUICK),
             #[cfg(not(target_arch = "wasm32"))]
-            (Playing::Stream(h), false) => h.resume(NOW),
+            (Playing::Stream(h), false) => h.resume(QUICK),
             (Playing::Synth(h), pause) => h.pause(pause),
         }
     }
@@ -179,7 +195,7 @@ impl Playing {
     fn apply(&mut self, a: &Applied, fade: f32, looping_changed: bool) {
         match self {
             Playing::Static(h) => {
-                h.set_volume(decibels(a.volume * fade), NOW);
+                h.set_volume(decibels(a.volume * fade), QUICK);
                 h.set_playback_rate(f64::from(a.pitch), NOW);
                 if looping_changed {
                     if a.looping {
@@ -191,7 +207,7 @@ impl Playing {
             }
             #[cfg(not(target_arch = "wasm32"))]
             Playing::Stream(h) => {
-                h.set_volume(decibels(a.volume * fade), NOW);
+                h.set_volume(decibels(a.volume * fade), QUICK);
                 h.set_playback_rate(f64::from(a.pitch), NOW);
                 if looping_changed {
                     if a.looping {
@@ -202,7 +218,7 @@ impl Playing {
                 }
             }
             Playing::Synth(h) => {
-                h.set_volume(a.volume * fade, 0.0);
+                h.set_volume(a.volume * fade, QUICK.duration.as_secs_f32());
                 h.set_pitch(a.pitch);
                 h.set_looping(a.looping);
             }
@@ -265,9 +281,9 @@ impl Applied {
             volume: if s.mute {
                 0.0
             } else {
-                s.volume.clamp(0.0, 1.0)
+                finite(s.volume, 0.0).clamp(0.0, 1.0)
             },
-            pitch: s.pitch.clamp(0.05, 8.0),
+            pitch: finite(s.pitch, 1.0).clamp(0.05, 8.0),
             looping: s.looping,
             spatial: s.spatial,
             distances: distances(s),
@@ -278,8 +294,8 @@ impl Applied {
 }
 
 fn distances(s: &AudioSource) -> (f32, f32) {
-    let min = s.min_distance.max(0.01);
-    (min, s.max_distance.max(min + 0.01))
+    let min = finite(s.min_distance, 1.0).max(0.01);
+    (min, finite(s.max_distance, 50.0).max(min + 0.01))
 }
 
 /// An Audio Source the engine follows.
@@ -309,6 +325,9 @@ struct Bus {
     reverb: ReverbHandle,
 }
 
+/// How many spatial sources (and placed one-shots) each bus has room for.
+const SPATIAL_TRACKS: usize = 1024;
+
 /// A sound playing once, over the rest, with its own track when placed.
 type OneShot = (Option<SpatialTrackHandle>, Playing);
 
@@ -326,6 +345,9 @@ pub struct Audio<B: Backend = DefaultBackend> {
     one_shots: Vec<OneShot>,
     /// Decoded clips and read synths by GUID (`None`: it couldn't be read).
     clips: HashMap<String, Option<Clip>>,
+    /// The clips asked for since the last scene began: on another, the others are let go
+    /// (those of the scene before last), so the cache holds about two scenes' worth.
+    clips_used: HashSet<String>,
     error: Option<String>,
     /// Problems to show once each (a clip that can't be read…).
     warnings: Vec<String>,
@@ -363,6 +385,7 @@ where
             sources: HashMap::new(),
             one_shots: Vec::new(),
             clips: HashMap::new(),
+            clips_used: HashSet::new(),
             error: None,
             warnings: Vec::new(),
             told: HashSet::new(),
@@ -371,12 +394,20 @@ where
         match AudioManager::<B>::new(settings) {
             Ok(mut m) => {
                 audio.group = m
-                    .add_sub_track(TrackBuilder::new().sound_capacity(1024))
+                    .add_sub_track(
+                        TrackBuilder::new()
+                            .sound_capacity(1024)
+                            .sub_track_capacity(SPATIAL_TRACKS),
+                    )
                     .ok();
                 if let Some(g) = audio.group.as_mut() {
                     for bus in AudioBus::ALL {
                         // Its effects, all the way dry (as if they weren't there) at first.
-                        let mut b = TrackBuilder::new().sound_capacity(1024);
+                        // Room for a track per spatial source on it (kira's 128 by default:
+                        // those past it would play unplaced).
+                        let mut b = TrackBuilder::new()
+                            .sound_capacity(1024)
+                            .sub_track_capacity(SPATIAL_TRACKS);
                         let low_pass = b.add_effect(
                             FilterBuilder::new()
                                 .mode(FilterMode::LowPass)
@@ -439,6 +470,9 @@ where
     fn clip(&mut self, guid: &str, source: &mut ClipSource) -> Option<Clip> {
         if guid.is_empty() {
             return None;
+        }
+        if !self.clips_used.contains(guid) {
+            self.clips_used.insert(guid.to_owned());
         }
         if let Some(c) = self.clips.get(guid) {
             return c.clone();
@@ -503,8 +537,13 @@ where
             .find(|&e| scene.get::<AudioListener>(e).is_some_and(|l| l.enabled));
         if let (Some(e), Some(l)) = (listener, self.listener.as_mut()) {
             let (_, r, p) = scene.global_matrix(e).to_scale_rotation_translation();
-            l.set_position(mint(p), NOW);
-            l.set_orientation(mint_q(r), NOW);
+            // (Not where it isn't a number: scaled to nothing, it has no turn.)
+            if p.is_finite() {
+                l.set_position(mint(p), NOW);
+            }
+            if r.is_finite() {
+                l.set_orientation(mint_q(r), NOW);
+            }
         }
         // Sources: new ones, changed ones, and those gone.
         let mut seen: HashSet<Entity> = HashSet::new();
@@ -526,6 +565,22 @@ where
                     || x.applied.streaming != applied.streaming
                     || x.applied.bus != applied.bus
             });
+            // Its clip the same (a new bus, other distances): it goes on from where it was,
+            // on its new track, paused if it was.
+            let carry_on = remake
+                .then(|| self.sources.get(&e))
+                .flatten()
+                .filter(|x| x.clip == s.clip.0)
+                .and_then(|x| {
+                    let h = x.sound.as_ref()?;
+                    match h.state() {
+                        PlaybackState::Stopped | PlaybackState::Stopping => None,
+                        PlaybackState::Paused | PlaybackState::Pausing => {
+                            Some((h.position(), true))
+                        }
+                        _ => Some((h.position(), false)),
+                    }
+                });
             if remake {
                 self.stop_source(e);
             }
@@ -542,7 +597,11 @@ where
                         track,
                         sound: None,
                         applied: applied.clone(),
-                        fade: 1.0,
+                        // Going on, at the volume a script faded it to.
+                        fade: match carry_on {
+                            Some(_) => self.sources.get(&e).map_or(1.0, |s| s.fade),
+                            None => 1.0,
+                        },
                         length: 0.0,
                         // A script's settings outlast a change of clip.
                         params: self
@@ -558,11 +617,22 @@ where
                 if fresh && s.play_on_start {
                     self.play(e, clips);
                 }
+                if let Some((at, paused)) = carry_on {
+                    self.play_from(e, clips, QUICK.duration.as_secs_f32());
+                    if let Some(h) = self.sources.get_mut(&e).and_then(|s| s.sound.as_mut()) {
+                        h.seek_to(at);
+                        if paused {
+                            h.pause(true);
+                        }
+                    }
+                }
             }
             let Some(src) = self.sources.get_mut(&e) else {
                 continue;
             };
-            if let Some(t) = src.track.as_mut() {
+            if let Some(t) = src.track.as_mut()
+                && at.is_finite()
+            {
                 t.set_position(mint(at), NOW);
             }
             if src.applied != applied {
@@ -631,6 +701,7 @@ where
         bus: AudioBus,
     ) -> Option<SpatialTrackHandle> {
         let listener = self.listener.as_ref()?.id();
+        let at = if at.is_finite() { at } else { Vec3::ZERO };
         let group = match self.buses.get_mut(&bus) {
             Some(b) => &mut b.track,
             None => self.group.as_mut()?,
@@ -804,11 +875,11 @@ where
                     if stop {
                         h.stop_over(over(seconds));
                     } else {
-                        h.volume_over(volume * to.max(0.0), over(seconds));
+                        h.volume_over(volume * finite(to, 0.0).max(0.0), over(seconds));
                     }
                 }
                 // Stopped by a fade: the next play is at its volume again.
-                s.fade = if stop { 1.0 } else { to.max(0.0) };
+                s.fade = if stop { 1.0 } else { finite(to, 0.0).max(0.0) };
             }
             AudioCommand::Bus {
                 bus,
@@ -817,7 +888,7 @@ where
             } => {
                 if let Some(b) = self.buses.get_mut(&bus) {
                     b.track
-                        .set_volume(decibels(volume.clamp(0.0, 1.0)), over(seconds));
+                        .set_volume(decibels(finite(volume, 0.0).clamp(0.0, 1.0)), over(seconds));
                 }
             }
             AudioCommand::BusFilter {
@@ -829,8 +900,8 @@ where
             } => {
                 if let Some(b) = self.buses.get_mut(&bus) {
                     let t = over(seconds);
-                    let cutoff = f64::from(cutoff.clamp(10.0, 20_000.0));
-                    let resonance = f64::from(resonance.clamp(0.0, 1.0));
+                    let cutoff = f64::from(finite(cutoff, 20_000.0).clamp(10.0, 20_000.0));
+                    let resonance = f64::from(finite(resonance, 0.0).clamp(0.0, 1.0));
                     let (on, off) = match filter {
                         BusFilter::Off => {
                             b.low_pass.set_mix(Mix::DRY, t);
@@ -855,9 +926,11 @@ where
             } => {
                 if let Some(b) = self.buses.get_mut(&bus) {
                     let t = over(seconds);
-                    b.reverb.set_mix(Mix(mix.clamp(0.0, 1.0)), t);
-                    b.reverb.set_feedback(f64::from(room.clamp(0.0, 0.98)), t);
-                    b.reverb.set_damping(f64::from(damping.clamp(0.0, 1.0)), t);
+                    b.reverb.set_mix(Mix(finite(mix, 0.0).clamp(0.0, 1.0)), t);
+                    b.reverb
+                        .set_feedback(f64::from(finite(room, 0.0).clamp(0.0, 0.98)), t);
+                    b.reverb
+                        .set_damping(f64::from(finite(damping, 0.0).clamp(0.0, 1.0)), t);
                 }
             }
             AudioCommand::Seek(id, seconds) => {
@@ -865,7 +938,7 @@ where
                     .and_then(|e| self.sources.get_mut(&e))
                     .and_then(|s| s.sound.as_mut())
                 {
-                    h.seek_to(f64::from(seconds.max(0.0)));
+                    h.seek_to(f64::from(finite(seconds, 0.0).max(0.0)));
                 }
             }
             AudioCommand::Pause(id) | AudioCommand::Resume(id) => {
@@ -933,8 +1006,9 @@ where
                     |(_, s)| Applied::of(s),
                 );
                 applied.looping = false;
-                applied.volume *= volume.clamp(0.0, 1.0);
-                applied.pitch *= pitch.clamp(0.05, 8.0);
+                applied.volume *= finite(volume, 0.0).clamp(0.0, 1.0);
+                applied.pitch =
+                    (applied.pitch * finite(pitch, 1.0).clamp(0.05, 8.0)).clamp(0.05, 8.0);
                 let place = at.or_else(|| {
                     source
                         .as_ref()
@@ -1036,9 +1110,9 @@ where
         self.paused = paused;
         if let Some(g) = self.group.as_mut() {
             if paused {
-                g.pause(NOW);
+                g.pause(QUICK);
             } else {
-                g.resume(NOW);
+                g.resume(QUICK);
             }
         }
     }
@@ -1054,9 +1128,9 @@ where
         for (bus, b) in &mut self.buses {
             if bus.follows_time() {
                 if frozen {
-                    b.track.pause(NOW);
+                    b.track.pause(QUICK);
                 } else {
-                    b.track.resume(NOW);
+                    b.track.resume(QUICK);
                 }
             }
         }
@@ -1070,12 +1144,15 @@ where
     /// The game's overall volume, 0 to 1.
     pub fn set_volume(&mut self, v: f32) {
         if let Some(g) = self.group.as_mut() {
-            g.set_volume(decibels(v.clamp(0.0, 1.0)), NOW);
+            g.set_volume(decibels(finite(v, 0.0).clamp(0.0, 1.0)), QUICK);
         }
     }
 
-    /// Stops every sound and forgets the scene's sources: for another scene.
+    /// Stops every sound and forgets the scene's sources: for another scene. Clips the last
+    /// scene didn't play are let go.
     pub fn reset(&mut self) {
+        let used = std::mem::take(&mut self.clips_used);
+        self.clips.retain(|guid, _| used.contains(guid));
         for s in self.sources.values_mut() {
             if let Some(h) = s.sound.as_mut() {
                 h.stop();

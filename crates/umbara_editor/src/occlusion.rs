@@ -14,12 +14,21 @@ pub enum Action {
     Clear,
 }
 
-#[derive(Default)]
 pub struct OcclusionPanel {
-    /// The Scene view culled as a camera where it is would be (while the tab is open).
+    /// The Scene view culled as a camera would be while the tab is open: the selected camera,
+    /// or one where the Scene view is. On from the start (opening the tab is asking for it).
     pub visualize: bool,
     /// What the last bake said.
     pub last: Option<Result<String, String>>,
+}
+
+impl Default for OcclusionPanel {
+    fn default() -> Self {
+        OcclusionPanel {
+            visualize: true,
+            last: None,
+        }
+    }
 }
 
 /// What a scene has for occlusion culling: occluders, occludees and Occlusion Areas.
@@ -49,6 +58,7 @@ impl OcclusionPanel {
         scene: &mut Scene,
         baked: Option<&str>,
         culled: Option<usize>,
+        camera: Option<&str>,
     ) -> Option<Action> {
         let t = crate::theme::Tokens::get(ui.ctx());
         let mut action = None;
@@ -140,14 +150,18 @@ impl OcclusionPanel {
                     ui.add_space(6.0);
                     ui.checkbox(&mut self.visualize, "Visualize in the Scene view")
                         .on_hover_text(
-                            "The Scene view leaves out what a camera where it is wouldn't see",
+                            "The Scene view leaves out what the selected camera wouldn't draw                              (outside its view, or hidden from its cell), or, with no camera                              selected, what a camera where the Scene view is wouldn't see",
                         );
                     if self.visualize
                         && let Some(n) = culled
                     {
+                        let from = camera.map_or_else(
+                            || "from where the Scene view is".to_owned(),
+                            |c| format!("as {c} sees it"),
+                        );
                         ui.label(
                             RichText::new(format!(
-                                "Left out from where the Scene view is: {n} object{}",
+                                "Left out {from}: {n} object{}",
                                 if n == 1 { "" } else { "s" }
                             ))
                             .size(11.5)

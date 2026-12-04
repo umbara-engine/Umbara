@@ -20,12 +20,19 @@ pub struct Session {
     pub refresh: Refresh,
     /// Prefabs (and models as prefabs) read so far.
     prefabs: HashMap<String, Rc<Prefab>>,
+    /// The files an edit wrote besides its scene (a prefab, a terrain's data), each with what
+    /// it held before (none: it's new): put back if the edit fails ([`Session::undo_writes`]).
+    written: Vec<(PathBuf, Option<Vec<u8>>)>,
 }
 
 impl Session {
     /// The project at `path`, or the one `path` is inside of.
     pub fn open(path: &str) -> Result<Session, String> {
-        let start = std::fs::canonicalize(path).map_err(|e| format!("{path}: {e}"))?;
+        // Canonical, without Windows' `\\?\` prefix: paths as the editor and the system name
+        // them (in the import cache's list of a model's files, in packages' names).
+        let start = std::fs::canonicalize(path)
+            .map(|p| umbara_assets::plain_path(&p))
+            .map_err(|e| format!("{path}: {e}"))?;
         let root = start
             .ancestors()
             .find(|d| d.join(umbara_editor::project::PROJECT_FILE).is_file())
@@ -49,7 +56,44 @@ impl Session {
             cache: AssetCache::default(),
             refresh,
             prefabs: HashMap::new(),
+            written: Vec::new(),
         })
+    }
+
+    /// Writes a file of the edit under way (whole or not at all), noting what it held.
+    pub fn write(&mut self, path: &Path, contents: impl AsRef<[u8]>) -> Result<(), String> {
+        self.note(path);
+        umbara_assets::write_atomic(path, contents).map_err(|e| format!("{}: {e}", self.rel(path)))
+    }
+
+    /// A new asset of the edit under way, with its `.meta` (see
+    /// [`umbara_assets::write_new_asset`]): its GUID.
+    pub fn write_new_asset(
+        &mut self,
+        path: &Path,
+        contents: impl AsRef<[u8]>,
+    ) -> Result<String, String> {
+        self.note(path);
+        self.note(&umbara_assets::meta_path(path));
+        umbara_assets::write_new_asset(path, contents)
+    }
+
+    fn note(&mut self, path: &Path) {
+        if !self.written.iter().any(|(p, _)| p == path) {
+            self.written
+                .push((path.to_owned(), std::fs::read(path).ok()));
+        }
+    }
+
+    /// Puts back the files the failed edit wrote: as they were, or gone if they're new.
+    pub fn undo_writes(&mut self) {
+        for (path, before) in self.written.drain(..).rev() {
+            let _ = match before {
+                Some(bytes) => umbara_assets::write_atomic(&path, bytes),
+                None => std::fs::remove_file(&path),
+            };
+        }
+        self.db.refresh();
     }
 
     pub fn root(&self) -> &Path {
@@ -75,6 +119,7 @@ impl Session {
         .into_iter()
         .find(|p| p.is_file())
         .and_then(|p| std::fs::canonicalize(p).ok())
+        .map(|p| umbara_assets::plain_path(&p))
     }
 
     /// The asset a name stands for: a GUID, or a path.

@@ -41,6 +41,8 @@ pub(crate) struct Frame<'s, 'a> {
     pub audio: &'a RefCell<crate::AudioState>,
     /// Gamepads' vibrations asked for.
     pub rumbles: &'a RefCell<Vec<crate::Rumble>>,
+    /// The mistakes said once already.
+    pub warned: &'a RefCell<std::collections::HashSet<String>>,
     /// The project's post-processing profiles (volumes' effects read them).
     pub post: &'a crate::PostProfiles,
     /// Animation components' playheads.
@@ -50,6 +52,31 @@ pub(crate) struct Frame<'s, 'a> {
     pub dt: std::cell::Cell<f32>,
     /// The prelude's API (to make entity and asset references for script fields).
     pub api: &'a Table,
+    /// Script slots `remove_component` emptied: their instances go at the frame's end.
+    pub removed: RefCell<Vec<(EntityId, usize)>>,
+}
+
+impl Frame<'_, '_> {
+    /// A warning in the console, the first time only: a mistake made every frame is said
+    /// once.
+    pub fn warn_once(&self, text: String) {
+        if self.warned.borrow_mut().insert(text.clone()) {
+            self.logs.borrow_mut().push(LogLine {
+                level: Level::Warning,
+                text,
+            });
+        }
+    }
+
+    /// An action by a name the project's input actions don't have: said once.
+    fn check_action(&self, name: &str) {
+        if self.actions.borrow().asset().find(name).is_none() {
+            self.warn_once(format!(
+                "Input: there's no action \"{name}\" in the project's input actions (Project \
+                 Settings > Input): it's never pressed"
+            ));
+        }
+    }
 }
 
 /// The entity a script refers to by number.
@@ -58,11 +85,12 @@ pub(crate) fn entity_of(s: &Scene, id: f64) -> Option<Entity> {
 }
 
 /// A registered component by the name a script uses: "Light", "MeshRenderer" or
-/// "Mesh Renderer", any case.
+/// "Mesh Renderer", any case; or its type's, as a scene's file writes it ("Text3D" for the
+/// "3D Text").
 fn component_named(name: &str) -> Option<&'static ComponentInfo> {
-    registry::components()
-        .iter()
-        .find(|c| !c.hidden && c.name != "Script" && same_name(c.name, name))
+    registry::components().iter().find(|c| {
+        !c.hidden && c.name != "Script" && (same_name(c.name, name) || same_name(c.type_name, name))
+    })
 }
 
 /// The same name, but for spaces and case ("UI Text", "uitext"), compared as they are (no
@@ -81,12 +109,17 @@ fn same_name(a: &str, b: &str) -> bool {
 
 /// A component's field as a Lua value: numbers, booleans, vectors, colours and rotations
 /// (as vectors), enums and asset references (as strings).
-/// A colour's opacity by name: `alpha` is `color`'s, `shadow_alpha` is `shadow_color`'s.
+/// A colour's opacity by name: `alpha` is `color`'s, `shadow_alpha` is `shadow_color`'s
+/// (`shadow_color_alpha` too, spelt out).
 fn alpha_path(key: &str) -> Option<String> {
-    if key == "alpha" {
+    if key == "alpha" || key == "color_alpha" {
         return Some("color.a".to_owned());
     }
-    key.strip_suffix("_alpha").map(|k| format!("{k}_color.a"))
+    let k = key.strip_suffix("_alpha")?;
+    Some(match k.strip_suffix("_color") {
+        Some(name) => format!("{name}_color.a"),
+        None => format!("{k}_color.a"),
+    })
 }
 
 fn field_to_lua(lua: &Lua, f: &dyn PartialReflect) -> mlua::Result<Value> {
@@ -145,6 +178,13 @@ fn field_to_lua(lua: &Lua, f: &dyn PartialReflect) -> mlua::Result<Value> {
         return Ok(Value::String(lua.create_string(&t.0)?));
     }
     if let ReflectRef::Enum(e) = f.reflect_ref() {
+        // Something or nothing: the thing, or nil.
+        if is_option(f) {
+            return match e.field_at(0) {
+                Some(inner) => field_to_lua(lua, inner),
+                None => Ok(Value::Nil),
+            };
+        }
         return Ok(Value::String(lua.create_string(e.variant_name())?));
     }
     // Text (a UI Text's), 2D sizes and places (a UI Rect's, as vectors with z 0), whole
@@ -205,7 +245,137 @@ fn field_to_lua(lua: &Lua, f: &dyn PartialReflect) -> mlua::Result<Value> {
             lua.create_userdata(crate::curves::LuaGradient(g.clone()))?,
         ));
     }
-    Ok(Value::Nil)
+    match f.reflect_ref() {
+        // A reference by name (an asset's: an animator controller, a skin, a style sheet…):
+        // what's in it.
+        ReflectRef::TupleStruct(t) if t.field_len() == 1 => match t.field(0) {
+            Some(inner) => field_to_lua(lua, inner),
+            None => Ok(Value::Nil),
+        },
+        // Settings of their own (a particle system's noise, a wheel's friction): a table of
+        // them (a copy; `component_get` hands out a live one).
+        ReflectRef::Struct(s) => {
+            let t = lua.create_table()?;
+            for i in 0..s.field_len() {
+                if let (Some(name), Some(field)) = (s.name_at(i), s.field_at(i)) {
+                    t.set(name, field_to_lua(lua, field)?)?;
+                }
+            }
+            Ok(Value::Table(t))
+        }
+        // Lists (bursts, a spline's points, a button's calls), arrays and pairs: a copy, set
+        // again as a whole.
+        ReflectRef::List(l) => sequence_to_lua(lua, l.iter()),
+        ReflectRef::Array(a) => sequence_to_lua(lua, a.iter()),
+        ReflectRef::Tuple(t) => sequence_to_lua(lua, t.iter_fields()),
+        _ => Ok(Value::Nil),
+    }
+}
+
+fn sequence_to_lua<'a>(
+    lua: &Lua,
+    items: impl Iterator<Item = &'a dyn PartialReflect>,
+) -> mlua::Result<Value> {
+    let t = lua.create_table()?;
+    for (i, item) in items.enumerate() {
+        t.set(i + 1, field_to_lua(lua, item)?)?;
+    }
+    Ok(Value::Table(t))
+}
+
+/// Whether a field is an `Option`.
+fn is_option(f: &dyn PartialReflect) -> bool {
+    f.reflect_type_path().starts_with("core::option::Option")
+}
+
+/// Whether a field is settings of their own (not a value such as a vector or a colour, which
+/// are structs too): `component_get` hands it out live, its own fields read and set by name.
+pub(crate) fn is_nested(f: &dyn PartialReflect) -> bool {
+    matches!(f.reflect_ref(), ReflectRef::Struct(_))
+        && f.try_downcast_ref::<Vec3>().is_none()
+        && f.try_downcast_ref::<glam::Vec2>().is_none()
+        && f.try_downcast_ref::<Color>().is_none()
+        && f.try_downcast_ref::<umbara_scene::components::Rgba>()
+            .is_none()
+        && f.try_downcast_ref::<Quat>().is_none()
+        && f.try_downcast_ref::<umbara_scene::curves::Curve>()
+            .is_none()
+        && f.try_downcast_ref::<umbara_scene::curves::Gradient>()
+            .is_none()
+}
+
+/// Sets each of a struct's fields that `t` names (the others stay as they are). False when
+/// one isn't there or doesn't take its value.
+fn struct_from_lua(f: &mut dyn PartialReflect, t: &Table) -> bool {
+    let bevy_reflect::ReflectMut::Struct(s) = f.reflect_mut() else {
+        return false;
+    };
+    let mut ok = true;
+    for pair in t.clone().pairs::<String, Value>() {
+        let Ok((k, v)) = pair else {
+            return false;
+        };
+        ok &= s
+            .field_mut(&k)
+            .is_some_and(|field| field_from_lua(field, &v));
+    }
+    ok
+}
+
+/// Sets a list from a Lua list: each item made like the one it replaces (or the last there
+/// is), with what the Lua item names set on it. False for an item that doesn't fit, or a
+/// new item in a list that has none to make it like.
+fn list_from_lua(f: &mut dyn PartialReflect, t: &Table) -> bool {
+    let bevy_reflect::ReflectMut::List(l) = f.reflect_mut() else {
+        return false;
+    };
+    let mut items = Vec::new();
+    for (i, v) in t.clone().sequence_values::<Value>().enumerate() {
+        let Ok(v) = v else {
+            return false;
+        };
+        let Some(like) = l.get(i).or_else(|| l.get(l.len().wrapping_sub(1))) else {
+            return false;
+        };
+        let Ok(mut item) = like.reflect_clone() else {
+            return false;
+        };
+        let fits = match &v {
+            Value::Table(t) if is_nested(item.as_partial_reflect()) => {
+                struct_from_lua(item.as_partial_reflect_mut(), t)
+            }
+            _ => field_from_lua(item.as_partial_reflect_mut(), &v),
+        };
+        if !fits {
+            return false;
+        }
+        items.push(item);
+    }
+    l.drain();
+    for item in items {
+        l.push(item.into_partial_reflect());
+    }
+    true
+}
+
+/// Sets an array's (or a pair's) items from a Lua list of as many.
+fn fixed_from_lua(f: &mut dyn PartialReflect, t: &Table) -> bool {
+    let values: Vec<Value> = t
+        .clone()
+        .sequence_values::<Value>()
+        .filter_map(Result::ok)
+        .collect();
+    match f.reflect_mut() {
+        bevy_reflect::ReflectMut::Array(a) if a.len() == values.len() => values
+            .iter()
+            .enumerate()
+            .all(|(i, v)| a.get_mut(i).is_some_and(|item| field_from_lua(item, v))),
+        bevy_reflect::ReflectMut::Tuple(p) if p.field_len() == values.len() => values
+            .iter()
+            .enumerate()
+            .all(|(i, v)| p.field_mut(i).is_some_and(|item| field_from_lua(item, v))),
+        _ => false,
+    }
 }
 
 /// Sets a component's field from a Lua value. False when the value doesn't fit.
@@ -358,7 +528,7 @@ fn field_from_lua(f: &mut dyn PartialReflect, v: &Value) -> bool {
     if let Some(x) = f.try_downcast_mut::<MeshRef>() {
         return text
             .map(|t| {
-                *x = if t.contains(':') || t.contains('#') {
+                *x = if t.is_empty() || t.contains(':') || t.contains('#') {
                     MeshRef::new(t)
                 } else {
                     MeshRef::new(format!("builtin:{t}"))
@@ -391,6 +561,20 @@ fn field_from_lua(f: &mut dyn PartialReflect, v: &Value) -> bool {
             .map(|t| *x = umbara_scene::components::AnimationClipRef::new(t))
             .is_some();
     }
+    // Something or nothing: nil empties it; a value goes in what's there.
+    if is_option(f) {
+        if matches!(v, Value::Nil) {
+            return f
+                .try_apply(&DynamicEnum::new("None", DynamicVariant::Unit))
+                .is_ok();
+        }
+        return match f.reflect_mut() {
+            bevy_reflect::ReflectMut::Enum(e) => e
+                .field_at_mut(0)
+                .is_some_and(|inner| field_from_lua(inner, v)),
+            _ => false,
+        };
+    }
     if matches!(f.reflect_ref(), ReflectRef::Enum(_))
         && let Some(t) = text
     {
@@ -398,7 +582,30 @@ fn field_from_lua(f: &mut dyn PartialReflect, v: &Value) -> bool {
             .try_apply(&DynamicEnum::new(t, DynamicVariant::Unit))
             .is_ok();
     }
-    false
+    match v {
+        Value::Table(t) => {
+            if is_nested(f) {
+                return struct_from_lua(f, t);
+            }
+            match f.reflect_ref() {
+                ReflectRef::List(_) => list_from_lua(f, t),
+                ReflectRef::Array(_) | ReflectRef::Tuple(_) => fixed_from_lua(f, t),
+                _ => false,
+            }
+        }
+        // A reference by name: what goes in it.
+        _ => match f.reflect_mut() {
+            bevy_reflect::ReflectMut::TupleStruct(t) if t.field_len() == 1 => {
+                t.field_mut(0).is_some_and(|inner| field_from_lua(inner, v))
+            }
+            _ => false,
+        },
+    }
+}
+
+/// What's said (once) when a script gives `what` a value that isn't a finite number.
+fn not_finite(what: &str) -> String {
+    format!("{what}: not a finite number (NaN or infinite), so it's left as it was")
 }
 
 pub(crate) fn register<'scope, 'env: 'scope>(
@@ -468,6 +675,10 @@ pub(crate) fn register<'scope, 'env: 'scope>(
                         "transform.{key} needs a Quat"
                     )));
                 };
+                if !q.is_finite() {
+                    f.warn_once(not_finite(&format!("transform.{key}")));
+                    return Ok(());
+                }
                 let q = if key == "quaternion" {
                     q
                 } else {
@@ -483,6 +694,10 @@ pub(crate) fn register<'scope, 'env: 'scope>(
                     "transform.{key} needs a vector (vector.create(x, y, z))"
                 )));
             };
+            if !v.is_finite() {
+                f.warn_once(not_finite(&format!("transform.{key}")));
+                return Ok(());
+            }
             let mut t = s.transform(e);
             match &*key {
                 "world_rotation" => {
@@ -531,6 +746,10 @@ pub(crate) fn register<'scope, 'env: 'scope>(
         scope.create_function(|_, (id, v): (f64, Value)| {
             let mut s = scene.borrow_mut();
             if let (Some(e), Some(v)) = (entity_of(&s, id), vec3(&v)) {
+                if !v.is_finite() {
+                    f.warn_once(not_finite("transform:translate"));
+                    return Ok(());
+                }
                 let mut t = s.transform(e);
                 t.position += v;
                 s.set_transform(e, t);
@@ -543,6 +762,10 @@ pub(crate) fn register<'scope, 'env: 'scope>(
         scope.create_function(|_, (id, v): (f64, Value)| {
             let mut s = scene.borrow_mut();
             if let (Some(e), Some(v)) = (entity_of(&s, id), vec3(&v)) {
+                if !v.is_finite() {
+                    f.warn_once(not_finite("transform:rotate"));
+                    return Ok(());
+                }
                 let mut t = s.transform(e);
                 t.rotation = (t.rotation * from_euler_degrees(v)).normalize();
                 s.set_transform(e, t);
@@ -555,6 +778,10 @@ pub(crate) fn register<'scope, 'env: 'scope>(
         scope.create_function(|_, (id, target): (f64, Value)| {
             let mut s = scene.borrow_mut();
             if let (Some(e), Some(target)) = (entity_of(&s, id), vec3(&target)) {
+                if !target.is_finite() {
+                    f.warn_once(not_finite("transform:look_at"));
+                    return Ok(());
+                }
                 let pos = s.global_matrix(e).transform_point3(Vec3::ZERO);
                 if let Some(world_rot) = look_rotation(target - pos) {
                     let parent_rot = s
@@ -709,7 +936,7 @@ pub(crate) fn register<'scope, 'env: 'scope>(
             let s = scene.borrow();
             Ok(s.walk()
                 .into_iter()
-                .filter(|&e| s.name(e) == name)
+                .filter(|&e| s.has_name(e, &name))
                 .map(|e| s.id(e).0 as f64)
                 .collect::<Vec<f64>>())
         })?,
@@ -805,9 +1032,26 @@ pub(crate) fn register<'scope, 'env: 'scope>(
         "walk_ids",
         scope.create_function(|_, ()| {
             let s = scene.borrow();
-            Ok(s.walk()
+            Ok(s.walk_active()
                 .into_iter()
+                .map(|e| s.id(e).0 as f64)
+                .collect::<Vec<f64>>())
+        })?,
+    )?;
+    // The ids given that are of entities active in the hierarchy, in hierarchy order: the
+    // few with a script, without walking every entity.
+    engine.set(
+        "order_active",
+        scope.create_function(|_, ids: Vec<f64>| {
+            let s = scene.borrow();
+            let mut found: Vec<_> = ids
+                .into_iter()
+                .filter_map(|id| s.entity(EntityId(id as u64)))
                 .filter(|&e| s.active_in_hierarchy(e))
+                .collect();
+            s.sort_in_hierarchy_order(&mut found);
+            Ok(found
+                .into_iter()
                 .map(|e| s.id(e).0 as f64)
                 .collect::<Vec<f64>>())
         })?,
@@ -971,6 +1215,10 @@ pub(crate) fn register<'scope, 'env: 'scope>(
     )?;
     // Components.
     engine.set(
+        "component_known",
+        scope.create_function(|_, name: String| Ok(component_named(&name).is_some()))?,
+    )?;
+    engine.set(
         "has_component",
         scope.create_function(|_, (id, name): (f64, String)| {
             let s = scene.borrow();
@@ -980,23 +1228,34 @@ pub(crate) fn register<'scope, 'env: 'scope>(
             })
         })?,
     )?;
+    let nested = engine.clone();
     engine.set(
         "component_get",
-        scope.create_function(|lua, (id, name, key): (f64, String, String)| {
+        scope.create_function(move |lua, (id, name, key): (f64, String, String)| {
             let s = scene.borrow();
             let (Some(e), Some(info)) = (entity_of(&s, id), component_named(&name)) else {
                 return Ok(Value::Nil);
             };
             let mut out = Ok(Value::Nil);
+            let mut live = false;
             info.edit(s.world(), e, &mut |c| {
                 let field = c
                     .reflect_path(key.as_str())
                     .ok()
                     .or_else(|| c.reflect_path(alpha_path(&key)?.as_str()).ok());
                 if let Some(field) = field {
-                    out = field_to_lua(lua, field);
+                    live = is_nested(field);
+                    if !live {
+                        out = field_to_lua(lua, field);
+                    }
                 }
             });
+            drop(s);
+            // Settings of its own: live, read and set through the component.
+            if live {
+                let make: mlua::Function = nested.get("nested")?;
+                return make.call((id, name, key));
+            }
             out
         })?,
     )?;
@@ -1108,8 +1367,10 @@ pub(crate) fn register<'scope, 'env: 'scope>(
             let (Some(e), Some(info)) = (entity_of(&s, id), component_named(&name)) else {
                 return Ok(());
             };
-            let mut ok = false;
+            // Whether it has the component, the component the field, and the field took it.
+            let (mut found, mut field_found, mut ok) = (false, false, false);
             info.edit(s.world(), e, &mut |c| {
+                found = true;
                 let path = if c.reflect_path(key.as_str()).is_ok() {
                     Some(key.clone())
                 } else {
@@ -1118,15 +1379,20 @@ pub(crate) fn register<'scope, 'env: 'scope>(
                 if let Some(path) = path
                     && let Ok(field) = c.reflect_path_mut(path.as_str())
                 {
+                    field_found = true;
                     ok = field_from_lua(field, &v);
                 }
             });
-            if ok {
-                Ok(())
-            } else {
-                Err(mlua::Error::runtime(format!(
+            let entity = s.name(e);
+            match (found, field_found, ok) {
+                (_, _, true) => Ok(()),
+                (false, _, _) => Err(mlua::Error::runtime(format!(
+                    "{entity} has no {name} to set {key} on (add_component(\"{name}\") first)"
+                ))),
+                (true, false, _) => Err(mlua::Error::runtime(format!("{name} has no field {key}"))),
+                (true, true, false) => Err(mlua::Error::runtime(format!(
                     "{name}.{key} can't be set to that value"
-                )))
+                ))),
             }
         })?,
     )?;
@@ -1226,13 +1492,32 @@ pub(crate) fn register<'scope, 'env: 'scope>(
         })?,
     )?;
     engine.set(
+        "remove_script_slot",
+        scope.create_function(|_, (id, slot): (f64, usize)| {
+            let mut s = scene.borrow_mut();
+            let Some(e) = entity_of(&s, id) else {
+                return Ok(());
+            };
+            let entity = s.id(e);
+            // Emptied, not taken out: the slots after it keep their places (their instances
+            // know them by them).
+            if let Ok(mut sc) = s.world_mut().get::<&mut Scripts>(e)
+                && let Some(x) = sc.slots.get_mut(slot)
+            {
+                *x = ScriptSlot {
+                    enabled: false,
+                    ..ScriptSlot::new(ScriptRef::default())
+                };
+                f.removed.borrow_mut().push((entity, slot));
+            }
+            Ok(())
+        })?,
+    )?;
+    engine.set(
         "slot_enabled",
         scope.create_function(|_, (id, slot): (f64, usize)| {
             let s = scene.borrow();
-            Ok(entity_of(&s, id)
-                .and_then(|e| s.get::<Scripts>(e))
-                .and_then(|sc| sc.slots.get(slot).map(|x| x.enabled))
-                .unwrap_or(false))
+            Ok(entity_of(&s, id).is_some_and(|e| crate::slot_enabled(&s, e, slot)))
         })?,
     )?;
     engine.set(
@@ -1253,15 +1538,25 @@ pub(crate) fn register<'scope, 'env: 'scope>(
     engine.set(
         "set_time_scale",
         scope.create_function(|_, v: f64| {
-            f.clock.borrow_mut().time_scale = v.max(0.0);
-            Ok(())
+            let mut clock = f.clock.borrow_mut();
+            if v.is_finite() {
+                clock.time_scale = v.max(0.0);
+            } else {
+                f.warn_once(not_finite("Time.time_scale"));
+            }
+            Ok(clock.time_scale)
         })?,
     )?;
     engine.set(
         "set_fixed_dt",
         scope.create_function(|_, v: f64| {
-            f.clock.borrow_mut().fixed_dt = v.clamp(0.001, 1.0);
-            Ok(())
+            let mut clock = f.clock.borrow_mut();
+            if v.is_finite() {
+                clock.fixed_dt = v.clamp(0.001, 1.0);
+            } else {
+                f.warn_once(not_finite("Time.fixed_dt"));
+            }
+            Ok(clock.fixed_dt)
         })?,
     )?;
     // Input.
@@ -1273,6 +1568,12 @@ pub(crate) fn register<'scope, 'env: 'scope>(
     engine.set(
         "key",
         scope.create_function(move |_, (name, p): (String, Option<String>)| {
+            if !crate::input::is_key_name(&name) {
+                f.warn_once(format!(
+                    "Input.key: there's no key \"{name}\" (keys are named \"w\", \"space\", \
+                     \"left\", \"shift\", \"f1\", \"mouse0\"…): it's never pressed"
+                ));
+            }
             Ok(input.key(&name, phase(p)))
         })?,
     )?;
@@ -1280,6 +1581,7 @@ pub(crate) fn register<'scope, 'env: 'scope>(
     engine.set(
         "input_read",
         scope.create_function(|_, (name, player): (String, usize)| {
+            f.check_action(&name);
             let (v, kind) = actions.borrow().value(player.saturating_sub(1), &name);
             let kind = match kind {
                 ActionKind::Button => "button",
@@ -1292,6 +1594,7 @@ pub(crate) fn register<'scope, 'env: 'scope>(
     engine.set(
         "input_state",
         scope.create_function(|_, (name, player, which): (String, usize, String)| {
+            f.check_action(&name);
             let a = actions.borrow();
             let p = player.saturating_sub(1);
             Ok(match which.as_str() {
@@ -1528,7 +1831,8 @@ type ShapeQuery = (
 
 /// A hit as a table (`id` for the Lua side to turn into an entity).
 fn hit_table(lua: &Lua, s: &Scene, h: &umbara_physics::Hit) -> mlua::Result<Value> {
-    let t = lua.create_table()?;
+    // Room for the `entity` the prelude adds too: it isn't grown (and rehashed) then.
+    let t = lua.create_table_with_capacity(0, 5)?;
     t.set("id", s.id(h.entity).0 as f64)?;
     t.set("point", to_lua_vec(h.point))?;
     t.set("normal", to_lua_vec(h.normal))?;
@@ -2250,6 +2554,49 @@ fn register_physics<'scope, 'env: 'scope>(
         )?,
     )?;
     engine.set(
+        "physics_raycast_batch",
+        scope.create_function(
+            move |lua,
+                  (origins, dirs, max, mask, triggers): (
+                Table,
+                Table,
+                Option<f32>,
+                Option<f64>,
+                Option<bool>,
+            )| {
+                let n = origins.raw_len();
+                if dirs.raw_len() != n {
+                    return Err(mlua::Error::runtime(format!(
+                        "Physics.raycast_batch: {n} origins but {} directions (one each)",
+                        dirs.raw_len()
+                    )));
+                }
+                let max = max.unwrap_or(f32::MAX);
+                let mut rays = Vec::with_capacity(n);
+                for i in 1..=n {
+                    let o = need_vec(&origins.raw_get(i)?, "Physics.raycast_batch's origins")?;
+                    let d = need_vec(&dirs.raw_get(i)?, "Physics.raycast_batch's directions")?;
+                    rays.push((o, d, max));
+                }
+                let s = scene.borrow();
+                physics.borrow_mut().ready_queries(&s);
+                let hits =
+                    physics
+                        .borrow()
+                        .raycast_many(&rays, mask_of(mask), triggers.unwrap_or(false));
+                let list = lua.create_table_with_capacity(n, 0)?;
+                for (i, h) in hits.iter().enumerate() {
+                    let v = match h {
+                        Some(h) => hit_table(lua, &s, h)?,
+                        None => Value::Boolean(false),
+                    };
+                    list.raw_set(i + 1, v)?;
+                }
+                Ok(list)
+            },
+        )?,
+    )?;
+    engine.set(
         "physics_spherecast",
         scope.create_function(
             move |lua,
@@ -2545,6 +2892,34 @@ fn register_physics<'scope, 'env: 'scope>(
     engine.set(
         "rb_set",
         scope.create_function(move |_, (id, key, v): (f64, String, Value)| {
+            // Its mass: on its Rigid Body, and in the world at once.
+            if key == "mass" {
+                let m = match v {
+                    Value::Number(n) => n,
+                    Value::Integer(n) => n as f64,
+                    _ => {
+                        return Err(mlua::Error::runtime(
+                            "rigidbody.mass needs a number (kilograms)",
+                        ));
+                    }
+                };
+                if !(m.is_finite() && m > 0.0) {
+                    return Err(mlua::Error::runtime(format!(
+                        "rigidbody.mass must be more than 0 (not {m})"
+                    )));
+                }
+                let mut s = scene.borrow_mut();
+                let Some(e) = entity_of(&s, id) else {
+                    return Ok(());
+                };
+                let Some(mut rb) = s.get::<umbara_scene::components::RigidBody>(e) else {
+                    return Ok(());
+                };
+                rb.mass = m as f32;
+                s.insert(e, rb);
+                physics.borrow_mut().sync(&s);
+                return Ok(());
+            }
             let v = need_vec(&v, &format!("rigidbody.{key}"))?;
             // Its own centre of mass or inertia: on its Rigid Body, and in the world at once.
             if key == "center_of_mass" || key == "inertia" {
@@ -2580,7 +2955,7 @@ fn register_physics<'scope, 'env: 'scope>(
                 "angular_velocity" => p.set_angular_velocity(e, v),
                 other => {
                     return Err(mlua::Error::runtime(format!(
-                        "rigidbody.{other} can't be set (velocity, angular_velocity,                          center_of_mass, inertia)"
+                        "rigidbody.{other} can't be set (velocity, angular_velocity, mass,                          center_of_mass, inertia)"
                     )));
                 }
             }
@@ -2616,10 +2991,14 @@ fn register_physics<'scope, 'env: 'scope>(
                 let Some(e) = entity_of(&s, id) else {
                     return Ok(());
                 };
-                let (_, r0, p0) = s.global_matrix(e).to_scale_rotation_translation();
-                let p = pos.as_ref().and_then(vec3).unwrap_or(p0);
-                let r = rot.as_ref().and_then(vec3).map_or(r0, from_euler_degrees);
-                physics.borrow_mut().move_to(e, p, r);
+                let mut physics = physics.borrow_mut();
+                // Made this frame: into the world first.
+                if !physics.has_body(e) {
+                    physics.sync(&s);
+                }
+                let p = pos.as_ref().and_then(vec3);
+                let r = rot.as_ref().and_then(vec3).map(from_euler_degrees);
+                physics.move_to(e, p, r);
                 Ok(())
             },
         )?,
@@ -2707,6 +3086,9 @@ mod name_tests {
         for name in ["UI Text", "uitext", "MeshRenderer", "mesh renderer"] {
             assert!(component_named(name).is_some(), "{name}");
         }
+        // By the type's name too, where the shown one isn't it.
+        assert_eq!(component_named("Text3D").map(|c| c.name), Some("3D Text"));
+        assert_eq!(component_named("3D Text").map(|c| c.name), Some("3D Text"));
         assert_eq!(component_named("ui text").map(|c| c.name), Some("UI Text"));
         assert!(
             component_named("Script").is_none(),

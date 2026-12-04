@@ -14,13 +14,21 @@ pub fn options() -> WgpuConfiguration {
     // No validation unless asked (WGPU_VALIDATION=1): a debug build's would slow every frame.
     setup.instance_descriptor.flags = umbara_render::gpu::instance_flags();
     setup.native_adapter_selector = Some(Arc::new(pick_adapter));
-    // Timestamps, where the GPU has them: the Game view's Stats show its time.
+    // Timestamps, where the GPU has them: the Game view's Stats show its time. Buffers as big
+    // as it takes: a big scene's hierarchy for rays (the path traced view, the lightmap bake)
+    // is past the default 128 MB.
     let base = setup.device_descriptor.clone();
     setup.device_descriptor = Arc::new(move |adapter| {
         let mut d = base(adapter);
         d.required_features |= adapter.features()
             & (umbara_render::wgpu::Features::TIMESTAMP_QUERY
                 | umbara_render::wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
+        let most = adapter.limits();
+        let l = &mut d.required_limits;
+        l.max_storage_buffer_binding_size = l
+            .max_storage_buffer_binding_size
+            .max(most.max_storage_buffer_binding_size);
+        l.max_buffer_size = l.max_buffer_size.max(most.max_buffer_size);
         d
     });
     WgpuConfiguration {

@@ -18,7 +18,7 @@ use crate::mesh::ImageData;
 use crate::pak::{decode_model, encode_model};
 
 /// Bumped when an importer changes what it produces: what was cached before is imported again.
-pub const IMPORTER_VERSION: u32 = 6;
+pub const IMPORTER_VERSION: u32 = 8;
 
 const MAGIC: &[u8; 4] = b"UIA1";
 
@@ -47,11 +47,13 @@ impl ImportCache {
     ) -> Result<ModelData, String> {
         let file = self.dir.join(format!("{guid}.model"));
         let print = format!("{}:{settings:?}", fingerprint(path));
-        // The header: the model's print, then a line per file it was read from, with its own.
-        if let Some((sources, bytes)) = read_with_sources(&file, &print)
+        // The header: the model's print, then a line per file it was read from, with its own,
+        // then a line per warning its import gave (after a tab, where a file's name would be).
+        if let Some((sources, warnings, bytes)) = read_with_sources(&file, &print)
             && let Ok(mut m) = decode_model(&bytes)
         {
             m.sources = sources;
+            m.warnings = warnings;
             return Ok(m);
         }
         let model = import::load_model(path)?.with_import(settings);
@@ -59,6 +61,9 @@ impl ImportCache {
             let mut header = print;
             for s in &model.sources {
                 header.push_str(&format!("\n{}\t{}", s.display(), fingerprint(s)));
+            }
+            for w in &model.warnings {
+                header.push_str(&format!("\n\t{}", escape_line(w)));
             }
             write(&file, &header, &bytes);
         }
@@ -134,9 +139,35 @@ pub fn fingerprint(path: &Path) -> String {
     format!("{IMPORTER_VERSION}:{len}:{modified}")
 }
 
-/// A cached model's sources and bytes, if its own print matches and none of the files it was
-/// read from changed since (or went).
-fn read_with_sources(file: &Path, print: &str) -> Option<(Vec<PathBuf>, Vec<u8>)> {
+/// `text` on one line: its backslashes and line breaks escaped.
+fn escape_line(text: &str) -> String {
+    text.replace('\\', "\\\\").replace('\n', "\\n")
+}
+
+/// [`escape_line`] undone.
+fn unescape_line(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some(x) => out.push(x),
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+/// A cached model's sources, warnings and bytes.
+type Cached = (Vec<PathBuf>, Vec<String>, Vec<u8>);
+
+/// A cached model, if its own print matches and none of the files it was read from changed
+/// since (or went, or came).
+fn read_with_sources(file: &Path, print: &str) -> Option<Cached> {
     let bytes = std::fs::read(file).ok()?;
     let rest = bytes.strip_prefix(MAGIC.as_slice())?;
     let (len, rest) = rest.split_first_chunk::<4>()?;
@@ -148,15 +179,22 @@ fn read_with_sources(file: &Path, print: &str) -> Option<(Vec<PathBuf>, Vec<u8>)
         return None;
     }
     let mut sources = Vec::new();
+    let mut warnings = Vec::new();
     for line in lines {
         let (p, fp) = line.split_once('\t')?;
-        let p = PathBuf::from(p);
+        if p.is_empty() {
+            warnings.push(unescape_line(fp));
+            continue;
+        }
+        // Without Windows' `\\?\` prefix (a command line's canonical paths gave it): as the
+        // editor names the files when they change.
+        let p = crate::plain_path(Path::new(p));
         if fingerprint(&p) != fp {
             return None;
         }
         sources.push(p);
     }
-    Some((sources, zstd::decode_all(payload).ok()?))
+    Some((sources, warnings, zstd::decode_all(payload).ok()?))
 }
 
 /// An imported asset's bytes, if the file is there and its fingerprint matches.

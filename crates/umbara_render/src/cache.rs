@@ -13,11 +13,22 @@ use crate::util;
 /// Unused this many frames: dropped.
 const KEEP: u64 = 600;
 
+/// What a mesh's triangles are told apart by.
+fn triangles_hash(indices: &[u32]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    indices.hash(&mut h);
+    h.finish()
+}
+
 pub(crate) struct GpuMesh {
     source: Same<MeshData>,
     /// The mesh's revision uploaded (skinned meshes change in place).
     revision: u64,
     vertex_count: usize,
+    /// Its triangles as uploaded (a hash): a mesh changed in place with as many vertices and
+    /// indices may join them differently.
+    triangles: u64,
     pub vertices: wgpu::Buffer,
     pub indices: wgpu::Buffer,
     pub count: u32,
@@ -234,6 +245,14 @@ impl Caches {
                 && !mesh.positions.is_empty()
             {
                 queue.write_buffer(&m.vertices, 0, &pack_vertices(mesh));
+                let triangles = triangles_hash(&mesh.indices);
+                if triangles != m.triangles {
+                    let mut padded = bytemuck::cast_slice::<u32, u8>(&mesh.indices).to_vec();
+                    padded.resize(padded.len().next_multiple_of(4), 0);
+                    queue.write_buffer(&m.indices, 0, &padded);
+                    m.triangles = triangles;
+                    m.edges = None;
+                }
                 m.source = Same::of(mesh);
                 m.revision = mesh.revision;
                 m.last_used = frame;
@@ -259,6 +278,7 @@ impl Caches {
                 source: Same::of(mesh),
                 revision: mesh.revision,
                 vertex_count: mesh.positions.len(),
+                triangles: triangles_hash(&mesh.indices),
                 vertices: buffer("vertices", &v, wgpu::BufferUsages::VERTEX),
                 indices: buffer(
                     "indices",
@@ -562,6 +582,21 @@ impl Caches {
             binding: 2 + views.len() as u32,
             resource: wgpu::BindingResource::Sampler(&sampler),
         });
+        // Each texture's own sampler, as its import says (a default's: the default import).
+        let own: Vec<wgpu::Sampler> = c
+            .textures
+            .iter()
+            .map(|t| {
+                let import = t.as_ref().map(|t| t.import).unwrap_or_default();
+                self.sampler(device, &import)
+            })
+            .collect();
+        for (i, s) in own.iter().enumerate() {
+            entries.push(wgpu::BindGroupEntry {
+                binding: 3 + (views.len() + i) as u32,
+                resource: wgpu::BindingResource::Sampler(s),
+            });
+        }
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("custom material"),
             layout,
@@ -666,7 +701,8 @@ pub(crate) fn upload(
     }
     let ok = image.rgba.len() as u64 == u64::from(w) * u64::from(h) * 4;
     let mips = if ok && import.mipmaps {
-        image.mips()
+        // A colour picture's averaged as the eye sees it; data (normals, masks) as it is.
+        image.mips_for(import.kind)
     } else {
         Vec::new()
     };
@@ -825,7 +861,75 @@ pub(crate) fn edge_lines(indices: &[u32]) -> Vec<u32> {
 
 #[cfg(test)]
 mod tests {
+    /// A normal map's or mask's smaller levels average its values as they are, a colour
+    /// picture's as the eye sees them (through the sRGB curve), as the texture's format reads
+    /// them.
+    #[test]
+    fn data_textures_mip_as_they_are_read() {
+        use umbara_assets::material::TextureKind;
+        let Some((device, queue, _gpu)) = crate::tests::device() else {
+            return;
+        };
+        // Half black, half white: its last level is their mean.
+        let image = ImageData {
+            width: 2,
+            height: 1,
+            rgba: vec![0, 0, 0, 255, 255, 255, 255, 255],
+            ..Default::default()
+        };
+        let last = |kind: TextureKind| {
+            let import = TextureImport {
+                kind,
+                ..Default::default()
+            };
+            let view = upload(&device, &queue, &image, &import);
+            let texture = view.texture();
+            assert_eq!(texture.mip_level_count(), 2);
+            let mut levels = image.mips_for(kind);
+            let Some(l) = levels.pop() else {
+                unreachable!("a level below")
+            };
+            l.rgba[0]
+        };
+        let (color, data) = (last(TextureKind::Color), last(TextureKind::Data));
+        assert_eq!(data, 128, "the mean of 0 and 255");
+        assert!(color > 180, "brighter as the eye's mean: {color}");
+        assert_eq!(
+            image.mips_for(TextureKind::Color)[0].rgba,
+            image.mips()[0].rgba
+        );
+    }
+
     use super::*;
+
+    /// A mesh changed in place with as many vertices and indices but joined otherwise (a
+    /// reimport, an edited procedural mesh) is drawn with its new triangles.
+    #[test]
+    fn meshes_changed_in_place_take_their_new_triangles() {
+        let Some((device, queue, _gpu)) = crate::tests::device() else {
+            return;
+        };
+        let mut caches = Caches::new(&device, &queue);
+        let quad = |indices: Vec<u32>| {
+            Arc::new(MeshData::new(
+                vec![[0.0; 3], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]],
+                None,
+                None,
+                indices,
+            ))
+        };
+        let a = quad(vec![0, 1, 2, 0, 2, 3]);
+        caches.mesh(&device, &queue, "quad", &a);
+        let b = quad(vec![0, 1, 3, 1, 2, 3]);
+        caches.mesh(&device, &queue, "quad", &b);
+        let m = &caches.meshes["quad"];
+        assert_eq!(
+            m.triangles,
+            triangles_hash(&b.indices),
+            "its indices written too"
+        );
+        assert!(m.edges.is_none());
+    }
 
     /// A compressed texture without mips (pixel art, an interface's) is uploaded without
     /// them, as it is uncompressed in the editor.

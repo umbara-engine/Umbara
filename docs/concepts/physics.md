@@ -44,7 +44,7 @@ it is static.
 
 **Fit To Mesh** sizes the box, sphere, capsule or cylinder to the entity's mesh; turn it off to
 set **Size**, **Radius** and **Height** yourself. **Center** moves the shape from the entity's
-origin. The entity's scale scales its collider.
+origin. The entity's scale scales its collider; a negative scale mirrors a mesh-made one.
 
 An **Optimized** collider covers its meshes, never cutting into them: each of its pieces has
 a face along each of a set of directions, touching the meshes there (along the axes always, so
@@ -85,7 +85,8 @@ Each entity's [layer](scenes-and-entities.md#tags-and-layers) decides what its c
 **Edit > Project Settings > Physics** (the physics settings asset,
 `Assets/Settings/Physics.uphysics` in a new project) has the **layer collision matrix**: untick a pair and
 those layers pass through each other (player bullets through the player, debris through
-pickups). Rays and overlap queries take a mask of layers too.
+pickups). Rays and overlap queries take a mask of layers too: they find the colliders on those
+layers, whatever the matrix says the layers meet.
 
 ## Steps and interpolation
 
@@ -143,6 +144,7 @@ Scripts move it ([`self.character:move`](../scripting/physics.md#charactercontro
 
 Its shape is a capsule: **Height**, **Radius** and **Center**. It doesn't fall by itself: add
 gravity to the motion you give it each frame (see the example in the scripting reference).
+Colliders on its children (a shield it carries) move with it and never stand in its way.
 
 ## Joints
 
@@ -158,7 +160,9 @@ empty.
 | Spring | Pulled towards **Rest Length**, with **Stiffness** and **Damping**. | Suspensions, bouncy attachments. |
 
 **Anchor** and **Connected Anchor** are where the joint is on each body (from each entity's
-origin). **Collide Connected** lets the two bodies still collide with each other.
+origin, scaled with it). The bodies keep the way they are turned to each other when the joint
+is made: a hinge on a turned door turns about the door's own axis. **Collide Connected** lets
+the two bodies still collide with each other.
 
 ## Stats
 

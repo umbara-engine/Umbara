@@ -6,7 +6,7 @@ mod common;
 use std::path::{Path, PathBuf};
 
 use common::*;
-use egui::{Key, vec2};
+use egui::{Key, Modifiers, vec2};
 use egui_kittest::kittest::Queryable;
 
 /// Somewhere empty in the panel's file area (below the folders a new project has).
@@ -308,6 +308,131 @@ fn scenes_open_with_a_double_click() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Ctrl+C as the window sends it: a Copy event (no key press). What it copied is also text
+/// on the system's clipboard.
+fn copy_event(h: &mut H) -> String {
+    hold(h, Modifiers::COMMAND);
+    h.event(egui::Event::Copy);
+    step(h);
+    hold(h, Modifiers::NONE);
+    let copied = h
+        .output()
+        .platform_output
+        .commands
+        .iter()
+        .find_map(|c| match c {
+            egui::OutputCommand::CopyText(t) => Some(t.clone()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    frames(h, 1);
+    copied
+}
+
+/// Ctrl+V as the window sends it: a Paste event with the system's clipboard's text.
+fn paste_event(h: &mut H, text: &str) {
+    hold(h, Modifiers::COMMAND);
+    h.event(egui::Event::Paste(text.to_owned()));
+    step(h);
+    hold(h, Modifiers::NONE);
+    frames(h, 1);
+}
+
+fn cubes(h: &H) -> usize {
+    let s = h.state().scene();
+    s.walk()
+        .into_iter()
+        .filter(|&e| s.name(e) == "Cube")
+        .count()
+}
+
+/// What's copied in one scene pastes into another opened after it, and into another editor
+/// (through the system's clipboard), with the keys as the window sends them.
+#[test]
+fn entities_copied_in_one_scene_paste_into_another() {
+    let (mut h, dir) = editor("paste-across");
+    assert!(h.state_mut().select("Cube"));
+    frames(&mut h, 1);
+    let copied = copy_event(&mut h);
+    assert!(copied.starts_with("// Umbara entities"), "{copied}");
+    create(&mut h, &["Scene"]);
+    ctrl(&mut h, Key::R);
+    let pos = file(&h, "New Scene.uscene");
+    double_click(&mut h, pos);
+    for _ in 0..600 {
+        if h.state().scene_title() == "New Scene" {
+            break;
+        }
+        frames(&mut h, 1);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert_eq!(h.state().scene_title(), "New Scene");
+    // A new scene has a cube of its own.
+    let before = cubes(&h);
+    // The system's clipboard holding something else now: the entities copied still paste.
+    paste_event(&mut h, "some text from elsewhere");
+    assert_eq!(cubes(&h), before + 1, "pasted into the other scene");
+    assert_eq!(h.state().selected_name().as_deref(), Some("Cube"));
+    let _ = std::fs::remove_dir_all(dir);
+    // Another editor, which copied nothing: it pastes what the clipboard's text holds.
+    let (mut other, dir) = editor("paste-other");
+    let before = cubes(&other);
+    paste_event(&mut other, "not entities");
+    assert_eq!(cubes(&other), before, "nothing copied, nothing pasted");
+    paste_event(&mut other, &copied.replace('\n', "\r\n"));
+    assert_eq!(cubes(&other), before + 1, "pasted from the text");
+    assert_eq!(last_label(&other).as_deref(), Some("Paste Cube"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A package opens for importing as the editor opened with it (`umbara Thing.umbarapkg`, a
+/// double-click in the system's file browser) and double-clicked in the Project panel.
+#[test]
+fn packages_open_from_the_command_line_and_with_a_double_click() {
+    use umbara_editor::app::package_argument;
+    // What the editor is opened with: the package among its arguments, whatever the case.
+    let args = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    assert_eq!(
+        package_argument(&args(&["umbara", "C:/Downloads/Moss.UMBARAPKG"])),
+        Some(PathBuf::from("C:/Downloads/Moss.UMBARAPKG"))
+    );
+    assert_eq!(package_argument(&args(&["umbara", "merge"])), None);
+    let (mut h, dir) = editor("open-package");
+    let other = dir.join("Other/Assets");
+    let mat = umbara_assets::MaterialData::default()
+        .to_ron()
+        .unwrap_or_default();
+    assert!(umbara_assets::write_new_asset(&other.join("Materials/Moss.umat"), mat).is_ok());
+    // In the project's Assets, as if downloaded there.
+    let file_path = root(&dir).join("Assets/Moss.umbarapkg");
+    let r = umbara_assets::package::export(
+        &other,
+        &["Materials/Moss.umat".to_owned()],
+        &umbara_assets::package::Manifest {
+            name: "Moss".into(),
+            ..Default::default()
+        },
+        None,
+        &file_path,
+    );
+    assert!(r.is_ok(), "{r:?}");
+    // As the editor opened with it: shown at once (a project is open).
+    h.state_mut().open_package_file(&file_path);
+    frames(&mut h, 2);
+    assert!(h.state().importing_package());
+    assert!(h.state().pending_package().is_none());
+    click_label(&mut h, "Cancel");
+    frames(&mut h, 2);
+    assert!(!h.state().importing_package());
+    // Double-clicked in the Project panel.
+    ctrl(&mut h, Key::R);
+    let pos = file(&h, "Moss.umbarapkg");
+    double_click(&mut h, pos);
+    frames(&mut h, 2);
+    assert!(h.state().importing_package(), "double-clicked, it's shown");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// An entity dragged from the Hierarchy onto a folder becomes a prefab in that folder (the
 /// panel's empty space, under the folders, doesn't take it first).
 #[test]
@@ -320,5 +445,56 @@ fn entities_dropped_on_folders_become_prefabs_there() {
     let prefab = root(&dir).join("Assets/Materials/Cube.uprefab");
     assert!(prefab.is_file(), "made in the folder");
     assert!(!root(&dir).join("Assets/Cube.uprefab").exists());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The open scene renamed (F2): still open, from its new file (Save writes there); moved to
+/// the trash: left without a file, and unsaved.
+#[test]
+fn the_open_scene_follows_its_file() {
+    let (mut h, dir) = editor("scene-file");
+    let scenes = root(&dir).join("Assets/Scenes");
+    assert_eq!(h.state().scene_title(), "Main");
+    h.state_mut().set_project_filter("Main");
+    frames(&mut h, 3);
+    let p = file(&h, "Main.uscene");
+    click(&mut h, p);
+    press(&mut h, Key::F2);
+    keys(&mut h, Modifiers::COMMAND, Key::A);
+    type_text(&mut h, "Level");
+    press(&mut h, Key::Enter);
+    assert!(scenes.join("Level.uscene").is_file(), "renamed");
+    assert_eq!(h.state().scene_title(), "Level");
+    assert!(!h.state().has_unsaved_changes());
+    // Deleted: no file, unsaved.
+    h.state_mut().request_delete(&scenes.join("Level.uscene"));
+    frames(&mut h, 2);
+    assert!(!scenes.join("Level.uscene").exists(), "deleted");
+    assert_eq!(h.state().scene_title(), "", "no file");
+    assert!(h.state().has_unsaved_changes());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// With the Project panel holding the keys, the scene's selection isn't cut (Ctrl+X),
+/// hidden (H) or all selected (Ctrl+A, which selects the panel's files).
+#[test]
+fn scene_shortcuts_wait_while_the_project_panel_has_the_keys() {
+    let (mut h, dir) = editor("project-keys");
+    create(&mut h, &["Material"]);
+    ctrl(&mut h, Key::R);
+    let p = file(&h, "New Material.umat");
+    click(&mut h, p);
+    assert!(h.state_mut().select("Cube"));
+    frames(&mut h, 2);
+    hold(&mut h, Modifiers::COMMAND);
+    h.event(egui::Event::Cut);
+    step(&mut h);
+    hold(&mut h, Modifiers::NONE);
+    frames(&mut h, 2);
+    assert_eq!(cubes(&h), 1, "not cut");
+    press(&mut h, Key::H);
+    assert!(!h.state().is_hidden_in_scene_view("Cube"), "not hidden");
+    ctrl(&mut h, Key::A);
+    assert_eq!(h.state().selected_names(), ["Cube"]);
     let _ = std::fs::remove_dir_all(dir);
 }

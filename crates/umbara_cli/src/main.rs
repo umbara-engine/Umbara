@@ -5,12 +5,13 @@
 //! ```text
 //! umbara-cli check <project> [--no-types] [--strict]
 //! umbara-cli dump <project> [scene] [--no-components]
+//! umbara-cli smoke <project>
 //! umbara-cli run <project> [scene] [--seconds S] [--input SPEC] [--watch NAME]… [--shot PNG] [--edit FILE]…
 //! umbara-cli shot <project> [scene] -o PNG [--size WxH[,WxH…]] [--edit FILE]… [--ui-only]
-//! umbara-cli place|spawn|set <project> <scene> …
+//! umbara-cli place|spawn|set|terrain <project> <scene> …
 //! umbara-cli sync <project> [scene]
 //! umbara-cli build <project> [--output DIR] [--platform P]
-//! umbara-cli impostor <project> <model|prefab> [--resolution N] [--latitudes N] …
+//! umbara-cli impostor <project> <model|prefab|entity> [--scene SCENE] [--resolution N] …
 //! umbara-cli guid <project> <path>      umbara-cli path <project> <guid>
 //! umbara-cli refs <project> <guid|path>
 //! umbara-cli package export|import|list <project> …
@@ -28,6 +29,7 @@ mod package;
 mod refs;
 mod run;
 mod session;
+mod smoke;
 
 const USAGE: &str = "\
 umbara-cli: Umbara projects without the editor.
@@ -43,7 +45,7 @@ umbara-cli: Umbara projects without the editor.
       A scene's entities as a tree, with their components (asset references named).
 
   run <project> [scene] [--seconds S] [--fps N] [--input SPEC] [--watch NAME]...
-                [--shot PNG] [--size WxH] [--dump]
+                [--shot PNG] [--size WxH] [--stats] [--dump]
       Plays the scene without a window for S seconds (3 by default) at a fixed step,
       printing what scripts log. --input plays input back, `;`-separated:
         KEY@T0-T1       a key or mouse button held (w, space, shift, mouse0, mouse1…)
@@ -51,10 +53,21 @@ umbara-cli: Umbara projects without the editor.
         look=DX,DY@T0-T1  the mouse moved this much a frame
         pointer=X,Y@T   the pointer at X,Y (points) from then on
       --watch prints where an entity is (each second and at the end); --shot captures
-      the game's view at the end; --dump prints the scene's tree at the end. Exits 1 if
+      the game's view at the end (--stats: what it drew, its triangles, what occlusion
+      culling left out, the heaviest meshes); --dump prints the scene's tree at the end. Exits 1 if
       a script failed. --edit FILE changes a copy of the scene first (see shot).
 
-  shot <project> [scene] -o PNG [--size WxH[,WxH…]] [--edit FILE]… [--ui-only]
+  smoke <project>
+      The project's own tests, from its smoke.txt: a command of this tool a line (check,
+      run, shot, dump, refs, build; the project left out), each passing when it exits 0;
+      `expect TEXT` under one: a line it printed has TEXT (the expects in that order);
+      `never TEXT`: none has it. Exits 1 if one fails:
+        check --no-types
+        run Main --seconds 4 --input \"space@1-1.2\"
+        expect Ball launched
+        never warning:
+
+  shot <project> [scene] -o PNG [--size WxH[,WxH…]] [--edit FILE]… [--ui-only] [--stats]
       The scene as the game shows it at its start: its first two frames played (scripts
       started, animation posed), its cameras and interface drawn. Several sizes: a PNG
       each (out-1920x1080.png…), to see the interface's anchors at work. --edit FILE:
@@ -84,6 +97,15 @@ umbara-cli: Umbara projects without the editor.
       Changes the scene's own settings: the lighting fields named (sky, hdri, ambient,
       fog…), the rest kept: --lighting '(sky: Hdri, hdri: \"path:Sky.hdr\", fog: true)'.
 
+  terrain <project> <scene> <entity> [--at X,Y,Z] [--size W,H,L] [--resolution N]
+          [--heightmap FILE] [--splat FILE] [--layers RON] [--height-blend B] [--cliffs C]
+      Ground on the entity (made, its corner at --at, if there's none of that name): its
+      Terrain's data made (Assets/Terrains/<entity>.uterrain) or changed. --size: meters
+      across x, high (a heightmap's white) and along z; --resolution: heights a side (a
+      power of two plus one); --heightmap: a picture (16-bit PNG, or RAW) of its heights;
+      --splat: a square picture of its layers' shares (red the first … alpha the fourth);
+      --layers '[(name: \"Grass\", texture: \"path:Textures/Grass.png\", tile_size: 8)]'.
+
   prefab <project> <scene> <entity> [--path Folder/Name.uprefab]
       Makes a prefab of the entity and what's under it (under Assets/, named after it
       without --path); the entity becomes its instance.
@@ -105,10 +127,17 @@ umbara-cli: Umbara projects without the editor.
 
   impostor <project> <model|prefab> [--output DIR] [--resolution N] [--latitudes N]
            [--longitudes N] [--lod H] [--cull H] [--normals S] [--cutoff A] [--smoothing S]
+           [--replace]
+  impostor <project> <entity> --scene SCENE [the same options]
       Captures a model or prefab from around it (latitudes by longitudes, 5 by 8 into a
       2048-pixel atlas by default) and makes \"<Name> Impostor.uprefab\" beside it (or in
       --output): a LOD Group with the original as LOD 0 and a card facing the camera as
-      LOD 1, below --lod of the screen's height (0.2), culled below --cull (0.01).
+      LOD 1, below --lod of the screen's height (0.2), culled below --cull (0.01). With
+      --scene, an entity of that scene (by name, Parent/Child path or id) and what's under
+      it, as placed there, beside the scene. One latitude: a card that only turns about
+      the vertical. Made again, it goes beside the last (\"<Name> Impostor 1\"); with
+      --replace, over it, keeping its GUIDs (what uses it shows the new one). The card's
+      shadow is the view from the light.
       The scenes are brought up to date first (as sync does).
 
   occlusion <project> <scene> [--cell M] [--resolution N] [--clear] [--plan]
@@ -120,10 +149,12 @@ umbara-cli: Umbara projects without the editor.
       only says what would be baked.
 
   import <project> <model> [--scale S] [--forward -Z|+Z|+X|-X] [--normals import|smooth|flat]
-         [--materials true|false] [--bake-scale true|false] [--hide PATH]... [--show PATH]...
+         [--materials true|false] [--bake-scale true|false] [--root-at-origin true|false]
+         [--hide PATH]... [--show PATH]...
          [--no-clips] [--clip NAME=SOURCE:START-END]... [--material NAME=MATERIAL]...
       Changes how a model is imported (its .meta): which way it looks, its parts' scales
-      put into their meshes (--bake-scale: meshes of their real size alone), the parts placed
+      put into their meshes (--bake-scale: meshes of their real size alone), its top nodes
+      moved to its origin (--root-at-origin: a kit's piece saved away from it), the parts placed
       switched off (by their path, as info lists them), clips cut from its animations, a
       project material in place of one of its own (by the name info shows; NAME= undoes it).
       Placed instances follow at the next sync.
@@ -141,7 +172,7 @@ umbara-cli: Umbara projects without the editor.
   package list <project>
       The packages imported into the project: name, version, author, files.
   info <project> <asset>    what an asset holds, with references to its parts (a model's
-                            meshes #mN, images #tN, materials #matN, skeletons #sN,
+                            meshes #mN with their centre and size, images #tN, materials #matN, skeletons #sN,
                             animations #aN; a sprite sheet's frames #fN)
   guid <project> <path>     the GUID of the asset at a path (under the project or Assets/)
   path <project> <guid>     where asset GUID is
@@ -150,8 +181,10 @@ umbara-cli: Umbara projects without the editor.
   new <folder> <name>
       Makes a new project, as the editor does, in <folder>/<name>.
 
-  new-scene <project> <path.uscene> [--force]
-      A new scene as the editor makes one, under Assets/ (--force: over an existing one).
+  new-scene <project> <path.uscene> [--empty] [--force]
+      A new scene as the editor makes one, under Assets/: a camera, a sun, the
+      post-processing volume, a ground plane and a cube (--empty: without the last two).
+      --force: over an existing one. It prints what the scene holds.
 
 A scene is its path, or its name (Main for Assets/Scenes/Main.uscene); without one, the
 scene the editor had open last.
@@ -167,11 +200,13 @@ fn main() {
         Some("check") => check::main(&all[1..]),
         Some("dump") => dump::main(&all[1..]),
         Some("run") => run::main(&all[1..], false),
+        Some("smoke") => smoke::main(&all[1..]),
         Some("shot") => run::main(&all[1..], true),
         Some("place") => edit::place_cmd(&all[1..]),
         Some("spawn") => edit::spawn_cmd(&all[1..]),
         Some("set") => edit::set_cmd(&all[1..]),
         Some("scene") => edit::scene_cmd(&all[1..]),
+        Some("terrain") => edit::terrain_cmd(&all[1..]),
         Some("prefab") => edit::prefab_cmd(&all[1..]),
         Some("batch") => edit::batch_cmd(&all[1..]),
         Some("sync") => edit::sync_cmd(&all[1..]),

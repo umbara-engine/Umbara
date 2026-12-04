@@ -28,6 +28,8 @@ struct CompositeParams {
     lift: vec4<f32>,
     gamma: vec4<f32>,
     gain: vec4<f32>,
+    // Local exposure: x strength (0: off), y the most it changes (stops).
+    local: vec4<f32>,
 };
 
 @group(0) @binding(0) var scene: texture_2d<f32>;
@@ -40,6 +42,31 @@ struct CompositeParams {
 @group(0) @binding(5) var curves: texture_2d<f32>;
 // The scene's own: smooth when stretched, or nearest for a pixelated look.
 @group(0) @binding(6) var scene_smp: sampler;
+// Local exposure: its areas' brightness (local_exposure.wgsl), an eighth of the scene's size.
+@group(0) @binding(7) var local_tex: texture_2d<f32>;
+
+// The brightness of the area a pixel of brightness `lp` at `uv` is in: its four nearest areas,
+// bilinearly, each by how many stops it is from the pixel (a much brighter or darker one
+// counts little: no halo along a bright edge), the pixel itself a little.
+fn area_luma(uv: vec2<f32>, lp: f32) -> f32 {
+    let dims = vec2<i32>(textureDimensions(local_tex));
+    let t = uv * vec2<f32>(dims) - 0.5;
+    let base = floor(t);
+    let f = t - base;
+    var sum = 0.05 * lp;
+    var weights = 0.05;
+    for (var k = 0; k < 4; k++) {
+        let o = vec2<i32>(k & 1, k >> 1);
+        let q = clamp(vec2<i32>(base) + o, vec2<i32>(0), dims - 1);
+        let la = textureLoad(local_tex, q, 0).r;
+        let b = mix(1.0 - f, f, vec2<f32>(o));
+        let st = log2(max(la, 1e-5) / max(lp, 1e-5));
+        let w = b.x * b.y * exp(-0.5 * st * st) + 1e-6;
+        sum = sum + la * w;
+        weights = weights + w;
+    }
+    return sum / weights;
+}
 
 fn curve_at(row: f32, x: f32) -> vec4<f32> {
     let w = f32(textureDimensions(curves).x);
@@ -170,6 +197,13 @@ fn fs_composite(v: FsOut) -> @location(0) vec4<f32> {
         stops = exposure[0];
     }
     c = c * exp2(stops);
+    if (params.local.x > 0.0) {
+        // Each area towards a mid grey, by the strength (in stops), within the limit.
+        let lp = max(dot(src.rgb, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0);
+        let area = area_luma(uv, lp) * exp2(stops);
+        let limit = exp2(params.local.y);
+        c = c * pow(clamp(0.18 / max(area, 1e-5), 1.0 / limit, limit), 0.5 * params.local.x);
+    }
     // White balance, then contrast around middle grey (in log), saturation and tints.
     c = c * params.balance.rgb;
     if (params.balance.w != 0.0) {

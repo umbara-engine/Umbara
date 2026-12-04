@@ -20,6 +20,23 @@ use crate::viewport::{Assets, Gpu};
 pub const HEIGHT: f32 = 250.0;
 const HEADER: f32 = 26.0;
 
+/// What a picture of an asset needs, made: done, waiting for imports, or never (why).
+pub enum Made<T> {
+    Done(T),
+    Waiting,
+    Never(&'static str),
+}
+
+impl<T> Made<T> {
+    /// What was made, if it's done.
+    pub fn done(self) -> Option<T> {
+        match self {
+            Made::Done(t) => Some(t),
+            _ => None,
+        }
+    }
+}
+
 /// Whether an asset of this kind has a preview.
 pub fn previewable(kind: AssetKind) -> bool {
     matches!(
@@ -39,6 +56,8 @@ pub fn previewable(kind: AssetKind) -> bool {
 #[derive(Default)]
 pub struct Preview {
     guid: String,
+    /// When the asset's file (or its import settings) last changed, as shown.
+    modified: Option<std::time::SystemTime>,
     /// Folded to its header.
     pub folded: bool,
     /// The orbit: degrees around and above, and how far (1: framed).
@@ -53,13 +72,22 @@ pub struct Preview {
 }
 
 impl Preview {
-    /// Forgets what it showed when another asset is selected (and stops a clip playing).
-    fn select(&mut self, guid: &str) {
+    /// Forgets what it showed when another asset is selected (and stops a clip playing), or
+    /// when the asset changed (`modified`: imported again, edited): it's read again.
+    fn select(&mut self, guid: &str, modified: Option<std::time::SystemTime>) {
+        if self.guid == guid && self.modified != modified {
+            self.modified = modified;
+            self.image = None;
+            self.wave = None;
+            self.text = None;
+            self.error = None;
+        }
         if self.guid != guid {
             let folded = self.folded;
             let player = self.player.take();
             *self = Preview {
                 guid: guid.to_owned(),
+                modified,
                 folded,
                 yaw: 35.0,
                 pitch: 20.0,
@@ -90,7 +118,7 @@ impl Preview {
         gpu: Option<&mut Gpu>,
         prefab: Option<&umbara_scene::prefab::Prefab>,
     ) {
-        self.select(guid);
+        self.select(guid, assets.db.get(guid).and_then(|a| a.modified));
         let t = Tokens::get(ui.ctx());
         let area = ui.available_rect_before_wrap();
         ui.painter().rect_filled(area, 0.0, t.panel);
@@ -139,11 +167,19 @@ impl Preview {
             AssetKind::Font => font_ui(ui, guid, assets),
             AssetKind::Model => {
                 let model = assets.cache.model_for_drawing(assets.db, guid);
+                // Read, and failed: it won't come.
+                let failed = model.is_none() && assets.cache.has_model(guid);
                 self.scene_ui(ui, assets, gpu, None, |scene| {
-                    let model = model?;
+                    let Some(model) = model else {
+                        return if failed {
+                            Made::Never("The model couldn't be imported")
+                        } else {
+                            Made::Waiting
+                        };
+                    };
                     let root = scene.spawn("Model", None);
                     spawn_model(scene, guid, &model, root, false);
-                    Some(())
+                    Made::Done(())
                 });
             }
             // The sphere alone, without the sky behind it.
@@ -158,10 +194,15 @@ impl Preview {
                         ..Default::default()
                     },
                 );
-                Some(())
+                Made::Done(())
             }),
             AssetKind::Prefab => self.scene_ui(ui, assets, gpu, None, |scene| {
-                umbara_scene::prefab::instantiate(scene, prefab?, None, None).map(|_| ())
+                let placed =
+                    prefab.and_then(|p| umbara_scene::prefab::instantiate(scene, p, None, None));
+                match placed {
+                    Some(_) => Made::Done(()),
+                    None => Made::Never("The prefab can't be read"),
+                }
             }),
             _ => {}
         }
@@ -320,7 +361,7 @@ impl Preview {
         assets: &mut Assets,
         gpu: Option<&mut Gpu>,
         sphere: Option<f32>,
-        fill: impl FnOnce(&mut Scene) -> Option<()>,
+        fill: impl FnOnce(&mut Scene) -> Made<()>,
     ) {
         let area = ui.max_rect();
         let resp = ui.interact(area, ui.id().with("preview-orbit"), Sense::drag());
@@ -336,13 +377,22 @@ impl Preview {
             }
         }
         let mut scene = Scene::new("Preview");
-        if fill(&mut scene).is_none() {
-            waiting(ui, area);
-            return;
-        }
-        let Some((center, radius)) = bounds(&scene, assets) else {
-            waiting(ui, area);
-            return;
+        let made = match fill(&mut scene) {
+            Made::Done(()) => bounds(&scene, assets),
+            Made::Waiting => Made::Waiting,
+            Made::Never(why) => Made::Never(why),
+        };
+        let (center, radius) = match made {
+            Made::Done(b) => b,
+            Made::Waiting => {
+                waiting(ui, area);
+                return;
+            }
+            // Nothing to wait for: no frames asked for.
+            Made::Never(why) => {
+                message(ui, area, why);
+                return;
+            }
         };
         // Lit from the camera's upper left, whichever way it turns.
         let turn = Quat::from_rotation_y(self.yaw.to_radians())
@@ -390,7 +440,11 @@ impl Preview {
             (area.height() * ppp).round().max(1.0) as u32,
         ];
         // Models and prefabs stand on a grey grid at 0; a material's sphere floats alone.
-        match gpu.and_then(|g| g.preview(&scene, assets, px, sphere.is_none())) {
+        let Some(gpu) = gpu else {
+            message(ui, area, "No GPU to draw it with");
+            return;
+        };
+        match gpu.preview(&scene, assets, px, sphere.is_none()) {
             Some(tex) => match sphere {
                 Some(r) => {
                     let on_screen = disc_fraction(r, distance, fov) * area.height() * 0.5;
@@ -405,7 +459,7 @@ impl Preview {
                     );
                 }
             },
-            None => waiting(ui, area),
+            None => message(ui, area, "It can't be drawn"),
         }
     }
 }
@@ -526,24 +580,41 @@ pub fn material_scene(material: &str) -> Scene {
 }
 
 /// A model or prefab file in a scene of its own, lit and framed from the upper front: what
-/// its thumbnail shows. `None` until it's imported.
-pub fn asset_scene(path: &Path, assets: &mut Assets) -> Option<Scene> {
-    let guid = assets.db.guid(path)?.to_owned();
+/// its thumbnail shows, once it's imported; never, if it has nothing to show (no mesh, an
+/// import that failed, a file that can't be read).
+pub fn asset_scene(path: &Path, assets: &mut Assets) -> Made<Scene> {
+    let Some(guid) = assets.db.guid(path).map(str::to_owned) else {
+        return Made::Never("Not an asset");
+    };
     let mut scene = Scene::new("Thumbnail");
     match AssetKind::of(path) {
         AssetKind::Model => {
-            let model = assets.cache.model_for_drawing(assets.db, &guid)?;
+            let Some(model) = assets.cache.model_for_drawing(assets.db, &guid) else {
+                return if assets.cache.has_model(&guid) {
+                    Made::Never("The model couldn't be imported")
+                } else {
+                    Made::Waiting
+                };
+            };
             let root = scene.spawn("Model", None);
             spawn_model(&mut scene, &guid, &model, root, false);
         }
         AssetKind::Prefab => {
-            let text = std::fs::read_to_string(path).ok()?;
-            let prefab = umbara_scene::prefab::Prefab::from_ron(&guid, &text).ok()?;
-            umbara_scene::prefab::instantiate(&mut scene, &prefab, None, None)?;
+            let placed = std::fs::read_to_string(path)
+                .ok()
+                .and_then(|text| umbara_scene::prefab::Prefab::from_ron(&guid, &text).ok())
+                .and_then(|p| umbara_scene::prefab::instantiate(&mut scene, &p, None, None));
+            if placed.is_none() {
+                return Made::Never("The prefab can't be read");
+            }
         }
-        _ => return None,
+        _ => return Made::Never("No picture of its kind"),
     }
-    let (center, radius) = bounds(&scene, assets)?;
+    let (center, radius) = match bounds(&scene, assets) {
+        Made::Done(b) => b,
+        Made::Waiting => return Made::Waiting,
+        Made::Never(why) => return Made::Never(why),
+    };
     let turn =
         Quat::from_rotation_y(35f32.to_radians()) * Quat::from_rotation_x(-20f32.to_radians());
     let sun = scene.spawn("Sun", None);
@@ -582,7 +653,7 @@ pub fn asset_scene(path: &Path, assets: &mut Assets) -> Option<Scene> {
             ..Default::default()
         },
     );
-    Some(scene)
+    Made::Done(scene)
 }
 
 /// A model as a prefab: what placing it makes (an entity per node, its skeleton, its lights,
@@ -781,8 +852,9 @@ pub fn model_camera(c: &umbara_assets::ModelCamera) -> Camera {
     }
 }
 
-/// The centre and radius of what the scene's meshes cover (`None` until they're imported).
-pub(crate) fn bounds(scene: &Scene, assets: &mut Assets) -> Option<(Vec3, f32)> {
+/// The centre and radius of what the scene's meshes cover: once they're imported; never
+/// when there are none (or none that will come: a model's that failed to import).
+pub(crate) fn bounds(scene: &Scene, assets: &mut Assets) -> Made<(Vec3, f32)> {
     let mut lo = Vec3::splat(f32::MAX);
     let mut hi = Vec3::splat(f32::MIN);
     let mut any = false;
@@ -790,7 +862,12 @@ pub(crate) fn bounds(scene: &Scene, assets: &mut Assets) -> Option<(Vec3, f32)> 
         let Some(mr) = scene.get::<MeshRenderer>(e) else {
             continue;
         };
-        let mesh = assets.cache.mesh(assets.db, &mr.mesh.0)?;
+        let Some(mesh) = assets.cache.mesh(assets.db, &mr.mesh.0) else {
+            if mesh_will_come(&mr.mesh.0, assets) {
+                return Made::Waiting;
+            }
+            continue;
+        };
         let m = scene.global_matrix(e);
         for x in [mesh.min.x, mesh.max.x] {
             for y in [mesh.min.y, mesh.max.y] {
@@ -803,7 +880,24 @@ pub(crate) fn bounds(scene: &Scene, assets: &mut Assets) -> Option<(Vec3, f32)> 
         }
         any = true;
     }
-    any.then(|| ((lo + hi) * 0.5, ((hi - lo).length() * 0.5).max(0.01)))
+    if any {
+        Made::Done(((lo + hi) * 0.5, ((hi - lo).length() * 0.5).max(0.01)))
+    } else {
+        Made::Never("Nothing to show")
+    }
+}
+
+/// Whether the mesh `r`, not there yet, can still come: not a built-in one (they're there
+/// or never), not one of a model already read (or that failed to be).
+fn mesh_will_come(r: &str, assets: &Assets) -> bool {
+    let r = r.split('@').next().unwrap_or(r);
+    if r.is_empty() || r.starts_with("builtin:") {
+        return false;
+    }
+    match r.split_once('#') {
+        Some((guid, _)) => !assets.cache.has_model(guid),
+        None => true,
+    }
 }
 
 fn color_image(img: &ImageData) -> egui::ColorImage {
@@ -1074,7 +1168,7 @@ mod tests {
             cache: &mut cache,
             graphics: &graphics,
         };
-        let Some(scene) = asset_scene(&path, &mut assets) else {
+        let Some(scene) = asset_scene(&path, &mut assets).done() else {
             unreachable!("the prefab is read");
         };
         assert!(scene.find("Box").is_some() && scene.find("Sun").is_some());
@@ -1088,6 +1182,65 @@ mod tests {
         assert!(t.position.length() > 1.5);
         assert!(crate::project_browser::has_thumbnail(AssetKind::Material));
         assert!(!crate::project_browser::has_thumbnail(AssetKind::Script));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A prefab with no mesh (or only one that will never come) has no picture to wait for:
+    /// its thumbnail is never made, and its preview says so without asking for frames.
+    #[test]
+    fn prefabs_with_nothing_to_show_are_not_waited_for() {
+        let dir = std::env::temp_dir().join(format!("umbara-empty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let mut prefab = Scene::new("Empty");
+        let e = prefab.spawn("Empty", None);
+        // A mesh of a built-in shape there isn't.
+        prefab.insert(
+            e,
+            MeshRenderer {
+                mesh: MeshRef::new("builtin:nothing"),
+                ..Default::default()
+            },
+        );
+        let path = dir.join("Empty.uprefab");
+        let _ = std::fs::write(&path, prefab.to_ron().unwrap_or_default());
+        let (db, _) = umbara_assets::AssetDb::open(&dir);
+        let mut cache = umbara_assets::AssetCache::default();
+        let graphics = Default::default();
+        let mut assets = Assets {
+            db: &db,
+            cache: &mut cache,
+            graphics: &graphics,
+        };
+        assert!(matches!(
+            asset_scene(&path, &mut assets),
+            Made::Never("Nothing to show")
+        ));
+        let guid = db.guid(&path).unwrap_or_default().to_owned();
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let Ok(p) = umbara_scene::prefab::Prefab::from_ron(&guid, &text) else {
+            unreachable!("read");
+        };
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx, crate::theme::UiFont::default());
+        let mut preview = Preview::default();
+        // The first frames of a new context ask for more on their own: the last one counts.
+        let mut delay = None;
+        for _ in 0..4 {
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                preview.ui(ui, &path, &guid, &mut assets, None, Some(&p));
+            });
+            out.textures_delta.clear();
+            delay = out
+                .viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .map(|v| v.repaint_delay);
+        }
+        assert!(
+            delay.is_some_and(|d| d > std::time::Duration::from_secs(1)),
+            "{delay:?} {:?}",
+            ctx.repaint_causes()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

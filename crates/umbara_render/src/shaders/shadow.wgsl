@@ -4,9 +4,21 @@ struct ShadowPass {
     view_proj: mat4x4<f32>,
     // x: seconds of game time.
     misc: vec4<f32>,
+    // Where the light is: xyz towards a directional light (w 1), or a spot or point light's
+    // position (w 0).
+    eye: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> pass_: ShadowPass;
+
+// The light as an eye for the object `o` (what faces the camera faces the light here):
+// far back towards a directional light, as an orthographic camera's eye is.
+fn light_eye(o: Object) -> vec3<f32> {
+    if (pass_.eye.w > 0.5) {
+        return o.model[3].xyz + pass_.eye.xyz * 1.0e4;
+    }
+    return pass_.eye.xyz;
+}
 
 struct ShadowOut {
     @builtin(position) clip: vec4<f32>,
@@ -31,13 +43,18 @@ fn vs_shadow(in: VsIn, @builtin(instance_index) inst: u32) -> ShadowOut {
     vi.color = in.color;
     vi.world = (o.model * vec4<f32>(sk.pos, 1.0)).xyz;
     vi.time = pass_.misc.x;
-    vi.eye = object_eye(o, o.model[3].xyz + vec3<f32>(0.0, 1.0e4, 0.0));
+    vi.eye = object_eye(o, light_eye(o));
+    vi.shadow = true;
     vi.origin = o.model[3].xyz;
     vi.to_object = transpose(o.normal);
     let world = o.model * vec4<f32>(material_vertex(vi).position, 1.0);
     var clip = pass_.view_proj * world;
-    // Casters behind the light's near plane (directional) still cast: pancaking.
-    clip.z = max(clip.z, 0.0);
+    // Casters behind a directional light's near plane still cast: pancaking. Not a spot or
+    // point light's: what's behind those is behind the light, and flattening a triangle that
+    // crosses the near plane bends the depth of the part that shows.
+    if (pass_.eye.w > 0.5) {
+        clip.z = max(clip.z, 0.0);
+    }
     out.clip = clip;
     out.uv = material_uv(in.uv);
     out.uv1 = in.uv1;
@@ -64,7 +81,7 @@ fn fs_shadow_cutout(in: ShadowOut) {
     si.time = pass_.misc.x;
     let o = objects[in.instance];
     si.tint = o.tint;
-    si.eye = object_eye(o, o.model[3].xyz + vec3<f32>(0.0, 1.0e4, 0.0));
+    si.eye = object_eye(o, light_eye(o));
     si.origin = o.model[3].xyz;
     si.to_object = transpose(o.normal);
     si.local = (si.to_object * vec4<f32>(in.world, 1.0)).xyz;

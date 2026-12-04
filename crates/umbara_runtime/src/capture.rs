@@ -41,6 +41,42 @@ pub fn capture_at(
     size: [u32; 2],
     time: f32,
 ) -> Option<ImageData> {
+    capture_with_stats(
+        renderer, device, queue, scene, src, cache, graphics, size, time,
+    )
+    .map(|(img, _)| img)
+}
+
+/// What a captured frame drew through its screen's cameras.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CaptureStats {
+    /// Objects in its cameras' views (their frustums), and their triangles.
+    pub objects: usize,
+    pub triangles: usize,
+    /// Objects baked occlusion culling left out (or drew only the shadow of).
+    pub occlusion_culled: usize,
+    /// Static batches, and the entities they hold.
+    pub batches: usize,
+    pub batched: usize,
+    /// The meshes with the most triangles in view: each mesh's key, how many times it's
+    /// drawn and its triangles all told, the most first (at most 10).
+    pub heaviest: Vec<(String, usize, usize)>,
+}
+
+/// [`capture_at`], and what the frame drew.
+#[allow(clippy::too_many_arguments)]
+pub fn capture_with_stats(
+    renderer: &mut Renderer,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    scene: &Scene,
+    src: &dyn AssetSource,
+    cache: &mut AssetCache,
+    graphics: &GraphicsSettings,
+    size: [u32; 2],
+    time: f32,
+) -> Option<(ImageData, CaptureStats)> {
+    let mut stats = CaptureStats::default();
     let size = [size[0].max(1), size[1].max(1)];
     let mut target = Target::new(device, size);
     // The particle systems' last moments first (the capture's views have never simulated
@@ -49,6 +85,8 @@ pub fn capture_at(
     let steps = (replay * 30.0).ceil() as u32;
     // The last of the frames drawn is at `time`.
     let mut state = FrameState::at((time - 8.0 / 60.0 - replay as f32).max(0.0));
+    // As the game draws: static batches made.
+    state.set_static_batching(true);
     for i in 0..steps {
         state.set_particles_back(replay * f64::from(steps - i) / f64::from(steps));
         let cams = frame::cameras(
@@ -66,7 +104,7 @@ pub fn capture_at(
         frame::draw(renderer, &mut target, &mut state, &cams);
     }
     state.set_particles_back(0.0);
-    for _ in 0..8 {
+    for k in 0..8 {
         let cams = frame::cameras(
             scene,
             src,
@@ -79,6 +117,9 @@ pub fn capture_at(
             },
             &|_| false,
         );
+        if k == 7 {
+            stats = frame_stats(&cams, &state);
+        }
         frame::draw(renderer, &mut target, &mut state, &cams);
     }
     let items = ui::layout(scene, [size[0] as f32, size[1] as f32], &UiState::default());
@@ -95,7 +136,37 @@ pub fn capture_at(
             Some(target.texture()),
         );
     }
-    renderer.read_pixels(&target)
+    renderer.read_pixels(&target).map(|img| (img, stats))
+}
+
+/// What the screen's cameras draw: the objects in their frustums and their triangles (not
+/// those drawn only for their shadow), and what culling and batching did.
+fn frame_stats(cams: &[frame::CameraDraw], state: &FrameState) -> CaptureStats {
+    let mut stats = CaptureStats::default();
+    let screen = || cams.iter().filter(|c| c.texture.is_none());
+    let seen = frame::view_stats(screen());
+    (stats.objects, stats.triangles) = (seen.draws, seen.triangles);
+    let mut meshes: std::collections::HashMap<&str, (usize, usize)> = Default::default();
+    for c in screen() {
+        let planes = frame::view_planes(c.view.proj * c.view.view);
+        for item in c.items.iter().filter(|i| !i.shadow_only) {
+            if frame::item_in_view(&planes, item) {
+                let m = meshes.entry(&item.mesh_key).or_default();
+                m.0 += 1;
+                m.1 += item.mesh.indices.len() / 3;
+            }
+        }
+    }
+    let mut heaviest: Vec<(String, usize, usize)> = meshes
+        .into_iter()
+        .map(|(k, (n, t))| (k.to_owned(), n, t))
+        .collect();
+    heaviest.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+    heaviest.truncate(10);
+    stats.heaviest = heaviest;
+    stats.occlusion_culled = state.occlusion_culled();
+    (stats.batches, stats.batched) = state.static_batches();
+    stats
 }
 
 /// The interface of `scene` alone, laid out on a `size` screen over a plain `background`

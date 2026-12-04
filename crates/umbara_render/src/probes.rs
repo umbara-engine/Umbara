@@ -50,6 +50,11 @@ impl ProbeImage {
         let size = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
         let mips = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
         let body = &bytes[12..];
+        // A damaged (or hand-made) file's numbers: within what a cubemap can be, before
+        // they're used to size anything.
+        if !(1..=8192).contains(&size) || mips == 0 || mips > 32 - size.leading_zeros() {
+            return Err("the probe's data is damaged".to_owned());
+        }
         if body.len() != Self::expected_len(size, mips) * 2 {
             return Err("the probe's data is damaged".to_owned());
         }
@@ -277,6 +282,34 @@ pub(crate) fn choose(probes: &[Probe], bounds: &[Bounds], enabled: bool) -> Vec<
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    /// A probe file read back as written; one with numbers no cubemap has is refused, not
+    /// used to size anything (no panic, no endless loop).
+    #[test]
+    fn damaged_probe_files_are_refused() {
+        let img = ProbeImage {
+            size: 4,
+            mips: 3,
+            data: vec![7; ProbeImage::expected_len(4, 3)],
+        };
+        let Ok(back) = ProbeImage::from_bytes(&img.to_bytes()) else {
+            unreachable!("read back")
+        };
+        assert_eq!((back.size, back.mips, back.data), (4, 3, img.data.clone()));
+        for (size, mips) in [
+            (4, 40),
+            (4, 4),
+            (0, 1),
+            (4, 0),
+            (u32::MAX, 1),
+            (4, u32::MAX),
+        ] {
+            let mut bytes = img.to_bytes();
+            bytes[4..8].copy_from_slice(&u32::to_le_bytes(size));
+            bytes[8..12].copy_from_slice(&u32::to_le_bytes(mips));
+            assert!(ProbeImage::from_bytes(&bytes).is_err(), "{size} {mips}");
+        }
+    }
 
     fn probe(center: Vec3, half: f32, importance: f32) -> Probe {
         Probe {

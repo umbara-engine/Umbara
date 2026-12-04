@@ -5,13 +5,18 @@ system) and to be worked on by several people at once.
 
 ## What to commit
 
-Commit `umbara.toml`, `.gitignore`, `.gitattributes` and everything in `Assets/`, **the
-`.meta` files included**: they hold each asset's GUID, which scenes, prefabs and materials
-point at. A file committed without its `.meta` gets a new GUID on other machines, and what
+Commit `umbara.toml`, `.gitignore`, `.gitattributes`, `AGENTS.md` and everything in
+`Assets/`, **the `.meta` files included**: they hold each asset's GUID, which scenes, prefabs
+and materials point at. A file committed without its `.meta` gets a new GUID on other machines, and what
 pointed at it there finds nothing.
 
 New projects come with a `.gitignore` that leaves out what each machine makes for itself:
 `Library/` (caches, script types, the editor's saves), `Builds/` and `Screenshots/`.
+
+They also come with an `AGENTS.md`, for coding agents working on the project: its layout,
+the rules about `.meta` files, where the scripting API is declared, the docs of the version
+that made it, and how to check their work with `umbara-cli` (`check`, `run`, `shot`). It's
+the project's own from then on: add your game's rules to it.
 
 ## Merging scenes and prefabs
 

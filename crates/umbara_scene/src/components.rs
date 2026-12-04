@@ -1628,6 +1628,12 @@ pub struct Camera {
     /// How it smooths the stairs along edges: its own (a camera's, not a place's, as TAA
     /// builds on its earlier frames), whatever volumes reach it.
     pub anti_aliasing: crate::settings::AntiAliasing,
+    /// TAA: how much of each frame is the earlier ones (0.5 to 0.97). More is smoother and
+    /// steadier; less leaves shorter trails behind what moves.
+    pub taa_history: f32,
+    /// TAA: how far the earlier frames may stray from what's around each pixel now (0.5 to
+    /// 2). Less cuts trails and ghosts sooner; more keeps fine detail steadier.
+    pub taa_clip: f32,
     /// Whether volumes finish its image (post-processing, ambient occlusion, screen-space
     /// reflections).
     pub post_processing: bool,
@@ -1656,6 +1662,8 @@ impl Default for Camera {
             culling_mask: u32::MAX,
             depth: 0.0,
             anti_aliasing: crate::settings::AntiAliasing::Smaa,
+            taa_history: 0.9,
+            taa_clip: 1.25,
             msaa: crate::settings::Msaa::Off,
             post_processing: true,
             occlusion_culling: true,
@@ -1838,6 +1846,8 @@ impl Default for Volume {
 pub struct PostProfile {
     pub tonemapping: TonemappingEffect,
     pub exposure: ExposureEffect,
+    /// Each area of the image brought towards a mid grey: shade lifted, glare tamed.
+    pub local_exposure: LocalExposureEffect,
     pub bloom: BloomEffect,
     pub color_adjustments: ColorAdjustments,
     /// Lift, gamma and gain, a channel mixer, a hue shift and curves.
@@ -2101,6 +2111,29 @@ impl Default for ExposureEffect {
     }
 }
 
+/// Local exposure: each area of the image exposed on its own, brought towards a mid grey (the
+/// shade lifted, the glare tamed), the contrast within each area kept. Its areas are an
+/// eighth of the screen's size, told apart by brightness (no halos along bright edges).
+#[derive(Clone, Copy, Debug, PartialEq, Reflect, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LocalExposureEffect {
+    pub enabled: bool,
+    /// How far each area goes towards mid grey (0 to 1): at 1, halfway in stops.
+    pub strength: f32,
+    /// The most an area is brightened or darkened (stops, 0.5 to 4).
+    pub limit: f32,
+}
+
+impl Default for LocalExposureEffect {
+    fn default() -> Self {
+        LocalExposureEffect {
+            enabled: false,
+            strength: 0.5,
+            limit: 2.0,
+        }
+    }
+}
+
 /// Bright light glowing into its surroundings.
 #[derive(Clone, Copy, Debug, PartialEq, Reflect, Serialize, Deserialize)]
 #[serde(default)]
@@ -2336,6 +2369,18 @@ pub struct AmbientOcclusionEffect {
     pub radius: f32,
     /// CORTAO: smooths its noise with a blur that keeps edges (two cheap passes).
     pub denoise: bool,
+    /// Full, or Half: a quarter of the pixels, brought back up by depth (cheaper, softer).
+    pub resolution: AoResolution,
+}
+
+/// At what resolution ambient occlusion is worked out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Reflect, Serialize, Deserialize)]
+pub enum AoResolution {
+    /// Every pixel.
+    #[default]
+    Full,
+    /// Half each way: a quarter of the pixels, brought back up by depth.
+    Half,
 }
 
 impl Default for AmbientOcclusionEffect {
@@ -2347,6 +2392,7 @@ impl Default for AmbientOcclusionEffect {
             intensity: 1.0,
             radius: 0.6,
             denoise: true,
+            resolution: AoResolution::Full,
         }
     }
 }
@@ -2354,6 +2400,8 @@ impl Default for AmbientOcclusionEffect {
 /// At what fraction of the resolution screen-space global illumination is traced.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Reflect, Serialize, Deserialize)]
 pub enum GiResolution {
+    /// Every pixel: the sharpest, and four times Half's cost.
+    Full,
     /// Half each way: a quarter of the pixels.
     #[default]
     Half,
@@ -2407,6 +2455,11 @@ pub struct GlobalIlluminationEffect {
     pub ambient_removal: f32,
     /// The reflectance the ambient light is estimated with (0 to 1).
     pub ambient_reflectance: f32,
+    /// How much shadows stay over the bounce (0 to 1): at 0 it's added everywhere alike and
+    /// can light a shadow up; at 1 it brings a pixel at most to twice what it was, so shadows
+    /// keep their darkness and only take its tint (lit surfaces get all of it; each colour
+    /// limited apart, a surface gets little of a colour it doesn't show).
+    pub keep_shadows: f32,
     /// The bounce light alone, in place of the image.
     pub debug: bool,
 }
@@ -2432,6 +2485,7 @@ impl Default for GlobalIlluminationEffect {
             ambient_override: false,
             ambient_removal: 0.75,
             ambient_reflectance: 0.5,
+            keep_shadows: 0.75,
             debug: false,
         }
     }
@@ -2514,6 +2568,7 @@ impl PostProfile {
     pub fn neutral(&self) -> PostProfile {
         let mut p = self.clone();
         p.exposure.compensation = 0.0;
+        p.local_exposure.strength = 0.0;
         p.bloom.intensity = 0.0;
         let c = &mut p.color_adjustments;
         c.temperature = 0.0;
@@ -3184,7 +3239,8 @@ impl Default for Joint {
 }
 
 /// Draws a mesh at the entity's transform with a material (the default one if none), tinted
-/// by `color`; `texture`, if set, replaces the material's base map.
+/// by `color` (white, the default: the material as it is); `texture`, if set, replaces the
+/// material's base map.
 #[derive(Clone, Debug, PartialEq, Reflect, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MeshRenderer {
@@ -3205,7 +3261,7 @@ impl Default for MeshRenderer {
             enabled: true,
             mesh: MeshRef::new("builtin:cube"),
             material: MaterialRef::default(),
-            color: Color::rgb(0.82, 0.82, 0.82),
+            color: Color::WHITE,
             texture: TextureRef::default(),
             cast_shadows: true,
             receive_shadows: true,
@@ -3215,9 +3271,19 @@ impl Default for MeshRenderer {
 }
 
 impl MeshRenderer {
+    /// The light grey built-in shapes are made in (so they aren't glaring white).
+    pub const SHAPE_GREY: Color = Color::rgb(0.82, 0.82, 0.82);
+
+    /// A renderer of `mesh`: a built-in shape (`builtin:…`) light grey, anything else (a
+    /// model's mesh) white, its material's colours as they are.
     pub fn with_mesh(mesh: &str) -> Self {
         MeshRenderer {
             mesh: MeshRef::new(mesh),
+            color: if mesh.starts_with("builtin:") {
+                Self::SHAPE_GREY
+            } else {
+                Color::WHITE
+            },
             ..Default::default()
         }
     }
@@ -3441,6 +3507,7 @@ pub fn field_applies(value: &dyn bevy_reflect::PartialReflect, field: &str) -> b
             "orthographic_size" => c.projection == Projection::Orthographic,
             "background" => c.clear_flags == ClearFlags::SolidColor,
             "volume_mask" => c.post_processing,
+            "taa_history" | "taa_clip" => c.anti_aliasing == crate::settings::AntiAliasing::Taa,
             _ => true,
         };
     }
@@ -3569,6 +3636,9 @@ mod field_tests {
         assert!(!field_applies(&cam, "field_of_view"));
         assert!(field_applies(&cam, "orthographic_size"));
         assert!(!field_applies(&cam, "background"), "the sky clears it");
+        assert!(!field_applies(&cam, "taa_history"), "SMAA");
+        cam.anti_aliasing = crate::settings::AntiAliasing::Taa;
+        assert!(field_applies(&cam, "taa_history") && field_applies(&cam, "taa_clip"));
 
         let mut light = Light::default();
         assert!(!field_applies(&light, "range"), "directional");
@@ -3633,6 +3703,21 @@ mod field_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Built-in shapes come light grey; a model's mesh, and a renderer added as it is, white
+    /// (so a model's materials show their own colours).
+    #[test]
+    fn shapes_are_grey_and_models_white() {
+        assert_eq!(MeshRenderer::default().color, Color::WHITE);
+        assert_eq!(
+            MeshRenderer::with_mesh("builtin:cube").color,
+            MeshRenderer::SHAPE_GREY
+        );
+        assert_eq!(
+            MeshRenderer::with_mesh("0123456789abcdef0123456789abcdef#m0").color,
+            Color::WHITE
+        );
+    }
 
     /// How much of the screen an object takes: a 2 m object 1 m away through a 90° view fills
     /// it; twice as far, half; orthographic, by the view's height alone.
@@ -3702,6 +3787,9 @@ mod tests {
         assert!(p.sharpening.enabled && p.vignette.enabled && p.chromatic_aberration.enabled);
         assert_eq!(p.neutral().sharpening.sharpness, 0.0);
         assert_eq!(p.neutral().chromatic_aberration.intensity, 0.0);
+        assert!(!p.local_exposure.enabled);
+        p.set_effect_enabled("local_exposure", true);
+        assert!(p.local_exposure.enabled && p.neutral().local_exposure.strength == 0.0);
         assert_eq!(PostProfile::from_ron(&p.to_ron()).ok(), Some(p));
     }
 

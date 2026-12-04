@@ -69,6 +69,7 @@ pub fn plan(
     let manifest = umbara_assets::pak::GameManifest {
         name: name.clone(),
         main_scene,
+        scenes: build.scenes.clone(),
         window: build.window.clone(),
         input: settings.input,
         layers: project.tags_and_layers.layers.clone(),

@@ -39,7 +39,7 @@ pub fn resolve_paths(s: &Session, text: &str) -> Result<String, String> {
 }
 
 /// An entity by name, by `Parent/Child` path, or by id.
-fn entity(scene: &Scene, name: &str) -> Result<Entity, String> {
+pub(crate) fn entity(scene: &Scene, name: &str) -> Result<Entity, String> {
     if let Ok(id) = name.parse::<u64>()
         && let Some(e) = scene.entity(umbara_scene::components::EntityId(id))
     {
@@ -119,7 +119,7 @@ fn apply(s: &Session, scene: &mut Scene, e: Entity, args: &Args) -> Result<(), S
         data.insert(scene.world_mut(), e);
     }
     for name in args.all("remove") {
-        let info = umbara_scene::registry::component(name)
+        let info = umbara_scene::registry::component_named(name)
             .ok_or_else(|| format!("no component {name:?}"))?;
         info.remove(scene.world_mut(), e);
     }
@@ -147,9 +147,10 @@ fn apply(s: &Session, scene: &mut Scene, e: Entity, args: &Args) -> Result<(), S
     Ok(())
 }
 
+/// Writes the scene's file (whole or not at all).
 fn save(s: &Session, scene: &Scene, path: &std::path::Path) -> Result<(), String> {
     let text = scene.to_ron()?;
-    std::fs::write(path, text).map_err(|e| format!("{}: {e}", s.rel(path)))
+    umbara_assets::write_atomic(path, text).map_err(|e| format!("{}: {e}", s.rel(path)))
 }
 
 /// `place <project> <scene> <model|prefab> [--name N] [--parent P] [--at X,Y,Z]
@@ -193,11 +194,27 @@ fn place_op(s: &mut Session, scene: &mut Scene, args: &Args) -> Result<String, S
     let t = place(args, scene.transform(root))?;
     scene.set_transform(root, t);
     apply(s, scene, root, args)?;
-    Ok(format!(
-        "placed {} (id {})",
-        scene.name(root),
-        scene.id(root).0
-    ))
+    let mut said = format!("placed {} (id {})", scene.name(root), scene.id(root).0);
+    // A model saved away from its origin is drawn away from where it's placed: say so.
+    if AssetKind::of(&path) == AssetKind::Model
+        && let Ok(m) = s.cache.model(&s.db, &guid)
+    {
+        let off = m.roots_offset();
+        let size = m
+            .meshes
+            .iter()
+            .map(|x| (x.data.max - x.data.min).length())
+            .fold(0.0_f32, f32::max);
+        if off.length() > size.max(1e-3) * 0.5 {
+            said.push_str(&format!(
+                "\nnote: its top node stands at ({:.2}, {:.2}, {:.2}) from its origin, more \
+                 than half its size: `import <project> {asset} --root-at-origin true` puts \
+                 it there",
+                off.x, off.y, off.z
+            ));
+        }
+    }
+    Ok(said)
 }
 
 /// `spawn <project> <scene> <name> [--parent P] [--at…] [--component RON]…`
@@ -257,6 +274,136 @@ fn set_op(s: &mut Session, scene: &mut Scene, args: &Args) -> Result<String, Str
     scene.set_transform(e, t);
     apply(s, scene, e, args)?;
     Ok(format!("changed {}", scene.name(e)))
+}
+
+/// `terrain <project> <scene> <entity> [--at X,Y,Z] [--size W,H,L] [--resolution N]
+/// [--heightmap FILE] [--splat FILE] [--layers RON] [--height-blend B] [--cliffs C]`
+pub fn terrain_cmd(all: &[String]) -> i32 {
+    run(all, TERRAIN_USAGE, terrain_op)
+}
+
+const TERRAIN_USAGE: &str = "terrain <project> <scene> <entity> [--at X,Y,Z] [--size W,H,L] \
+                             [--resolution N] [--heightmap FILE] [--splat FILE] [--layers RON]";
+
+/// A file named on the command line: as it is from here, or else under the project.
+fn given_file(s: &Session, name: &str) -> std::path::PathBuf {
+    let p = std::path::PathBuf::from(name);
+    if p.is_absolute() || p.exists() {
+        p
+    } else {
+        s.root().join(name)
+    }
+}
+
+/// Ground for the entity (made, at `--at`, if there's none of its name): its Terrain's data
+/// made (`Assets/Terrains/<name>.uterrain`) or changed: its size and resolution, its heights
+/// from a heightmap, its layers' shares from a splat map (red the first layer… alpha the
+/// fourth), its layers.
+fn terrain_op(s: &mut Session, scene: &mut Scene, args: &Args) -> Result<String, String> {
+    use umbara_scene::components::{Terrain, TerrainDataRef};
+    use umbara_scene::terrain::{MAX_LAYERS, TerrainData, TerrainLayer};
+    let Some(name) = args.positional.get(2) else {
+        return Err(format!("which entity? usage: umbara-cli {TERRAIN_USAGE}"));
+    };
+    let e = match entity(scene, name) {
+        Ok(e) => e,
+        Err(_) => scene.spawn(name, None),
+    };
+    let t = place(args, scene.transform(e))?;
+    scene.set_transform(e, t);
+    let mut terrain = scene.get::<Terrain>(e).unwrap_or_default();
+    // Its data as it is, or new ground.
+    let file = (!terrain.data.0.is_empty())
+        .then(|| s.db.path(&terrain.data.0).map(std::path::Path::to_owned))
+        .flatten();
+    let mut data = match &file {
+        Some(f) => {
+            let bytes = std::fs::read(f).map_err(|e| format!("{}: {e}", s.rel(f)))?;
+            TerrainData::from_bytes(&bytes)?
+        }
+        None => umbara_editor::terrain_tools::default_data(),
+    };
+    if let Some(r) = args.get("resolution") {
+        let r: u32 = r
+            .parse()
+            .map_err(|_| format!("--resolution: {r:?} isn't a number"))?;
+        if !(33..=4097).contains(&r) || !(r - 1).is_power_of_two() {
+            return Err(format!(
+                "--resolution {r}: a power of two plus one (129, 257, 513, 1025…)"
+            ));
+        }
+        data = data.resized(r);
+    }
+    if let Some(v) = args.get("size") {
+        let size = vec3(v).map_err(|e| format!("--size: {e}"))?;
+        if size.min_element() <= 0.0 {
+            return Err(format!("--size {v}: width, height and length above 0"));
+        }
+        data.size = size;
+    }
+    let mut said = Vec::new();
+    if let Some(h) = args.get("heightmap") {
+        let path = given_file(s, h);
+        let (pixels, w, hh) = umbara_editor::terrain_tools::read_heightmap(&path)?;
+        data.set_heightmap(&pixels, w, hh);
+        said.push(format!("heights from {h} ({w}x{hh})"));
+    }
+    if let Some(v) = args.get("splat") {
+        let path = given_file(s, v);
+        let img = umbara_assets::import::load_image(&path)?;
+        let (w, h) = (img.width as usize, img.height as usize);
+        if w != h || img.rgba.len() < w * h * 4 {
+            return Err(format!("--splat {v}: a square picture ({w}x{h})"));
+        }
+        data.splat_resolution = w as u32;
+        data.splat = img.rgba.as_chunks::<4>().0.to_vec();
+        said.push(format!("layers' shares from {v} ({w}x{h})"));
+    }
+    if let Some(text) = args.get("layers") {
+        let text = resolve_paths(s, text)?;
+        let layers: Vec<TerrainLayer> =
+            ron::from_str(&text).map_err(|e| format!("--layers: {e}"))?;
+        if layers.is_empty() || layers.len() > MAX_LAYERS {
+            return Err(format!("--layers: 1 to {MAX_LAYERS} layers"));
+        }
+        data.layers = layers;
+    }
+    if args.get("height-blend").is_some() {
+        data.height_blend = args.number("height-blend", 0.0)?.clamp(0.0, 1.0);
+    }
+    if args.get("cliffs").is_some() {
+        data.cliffs = args.number("cliffs", 0.0)?.clamp(0.0, 1.0);
+    }
+    // Written over its file (its GUID kept), or a new one named after the entity.
+    let (path, guid) = match file {
+        Some(f) => {
+            s.write(&f, data.to_bytes())?;
+            (f, terrain.data.0.clone())
+        }
+        None => {
+            let f = umbara_editor::terrain_tools::new_data_path(&s.project.assets(), name);
+            let guid = s.write_new_asset(&f, data.to_bytes())?;
+            (f, guid)
+        }
+    };
+    s.db.refresh();
+    terrain.data = TerrainDataRef::new(guid);
+    scene.insert(e, terrain);
+    let names: Vec<&str> = data.layers.iter().map(|l| l.name.as_str()).collect();
+    let mut out = format!(
+        "{name}: {} ({} x {} m, {} m high, {} heights a side, layers {})",
+        s.rel(&path),
+        data.size.x,
+        data.size.z,
+        data.size.y,
+        data.resolution,
+        names.join(", ")
+    );
+    for x in said {
+        out.push_str("; ");
+        out.push_str(&x);
+    }
+    Ok(out)
 }
 
 /// `scene <project> <scene> [--lighting RON]`: the scene's own settings, the fields named
@@ -331,12 +478,11 @@ fn prefab_op(s: &mut Session, scene: &mut Scene, args: &Args) -> Result<String, 
     }
     let (data, map) = umbara_scene::prefab::make(scene, root);
     let text = umbara_scene::data_to_ron(&data)?;
-    std::fs::write(&path, text).map_err(|e| format!("Assets/{rel}: {e}"))?;
+    let guid = s.write_new_asset(&path, text)?;
     s.db.refresh();
-    let guid =
-        s.db.guid(&path)
-            .map(str::to_owned)
-            .ok_or_else(|| format!("Assets/{rel} wasn't taken as an asset"))?;
+    if s.db.guid(&path) != Some(guid.as_str()) {
+        return Err(format!("Assets/{rel} wasn't taken as an asset"));
+    }
     umbara_scene::prefab::link(scene, &guid, root, &map);
     Ok(format!(
         "made Assets/{rel} ({guid}) of {}",
@@ -346,9 +492,9 @@ fn prefab_op(s: &mut Session, scene: &mut Scene, args: &Args) -> Result<String, 
 
 /// `batch <project> <scene> [FILE]`: many changes to one scene, read and saved once. Each
 /// line of FILE (or of the input, without one or with `-`) is a `place`, `spawn`, `set`,
-/// `scene` or `prefab` without its project and scene, quoted as a shell would ('…' as it is,
-/// "…" with \" and \\). Blank lines and `#` comments are skipped. If one fails, nothing is
-/// saved.
+/// `scene`, `terrain` or `prefab` without its project and scene, quoted as a shell would ('…'
+/// as it is, "…" with \" and \\). Blank lines and `#` comments are skipped. If one fails,
+/// nothing is saved, and the files lines before it wrote are put back.
 pub fn batch_cmd(all: &[String]) -> i32 {
     let args = match Args::parse(all, &[]) {
         Ok(a) => a,
@@ -391,25 +537,28 @@ fn batch(s: &mut Session, args: &Args) -> Result<Vec<String>, String> {
     };
     let path = s.scene_path(Some(scene_name))?;
     let mut scene = s.load_scene(&path)?;
-    let mut said = apply_lines(s, &mut scene, project, scene_name, &text, true)?;
-    s.record_overrides(&mut scene);
-    save(s, &scene, &path)?;
+    let done = apply_lines(s, &mut scene, project, scene_name, &text, true).and_then(|said| {
+        s.record_overrides(&mut scene);
+        save(s, &scene, &path)?;
+        Ok(said)
+    });
+    let mut said = done.inspect_err(|_| s.undo_writes())?;
     said.push(format!("saved {} ({} changes)", s.rel(&path), said.len()));
     Ok(said)
 }
 
 type Op = fn(&mut Session, &mut Scene, &Args) -> Result<String, String>;
 
-/// Batch lines (`place`, `spawn`, `set`, `scene`, and `prefab` when `prefabs`: it writes a
-/// file) applied to `scene` in memory: what each did. Blank lines and `#` comments are
-/// skipped.
+/// Batch lines (`place`, `spawn`, `set`, `scene`, and `prefab` and `terrain` when `files`:
+/// they write files of their own) applied to `scene` in memory: what each did. Blank lines and
+/// `#` comments are skipped.
 pub fn apply_lines(
     s: &mut Session,
     scene: &mut Scene,
     project: &str,
     scene_name: &str,
     text: &str,
-    prefabs: bool,
+    files: bool,
 ) -> Result<Vec<String>, String> {
     let mut said = Vec::new();
     for (n, line) in text.lines().enumerate() {
@@ -424,10 +573,17 @@ pub fn apply_lines(
             "spawn" => spawn_op,
             "set" => set_op,
             "scene" => scene_op,
-            "prefab" if prefabs => prefab_op,
+            "terrain" if files => terrain_op,
+            "prefab" if files => prefab_op,
+            "terrain" | "prefab" => {
+                return Err(at(format!(
+                    "{} writes a file of its own: not in a copy of the scene (use batch)",
+                    words[0]
+                )));
+            }
             other => {
-                let known = if prefabs {
-                    "place, spawn, set, scene or prefab"
+                let known = if files {
+                    "place, spawn, set, scene, terrain or prefab"
                 } else {
                     "place, spawn, set or scene"
                 };
@@ -443,7 +599,7 @@ pub fn apply_lines(
 }
 
 /// A line's words, quoted as a shell would: '…' as it is, "…" with \" and \\ inside.
-fn split_words(line: &str) -> Result<Vec<String>, String> {
+pub(crate) fn split_words(line: &str) -> Result<Vec<String>, String> {
     let mut words = Vec::new();
     let mut word = String::new();
     let mut started = false;
@@ -516,11 +672,14 @@ fn run(all: &[String], usage: &str, f: Op) -> i32 {
         .scene_path(args.positional.get(1).map(String::as_str))
         .and_then(|path| {
             let mut scene = s.load_scene(&path)?;
-            let said = f(&mut s, &mut scene, &args)?;
-            // What it changed in instances: kept when their prefab or model changes.
-            s.record_overrides(&mut scene);
-            save(&s, &scene, &path)?;
-            Ok(said)
+            let said = f(&mut s, &mut scene, &args).and_then(|said| {
+                // What it changed in instances: kept when their prefab or model changes.
+                s.record_overrides(&mut scene);
+                save(&s, &scene, &path)?;
+                Ok(said)
+            });
+            // Failed: the files it wrote besides the scene put back.
+            said.inspect_err(|_| s.undo_writes())
         });
     match result {
         Ok(said) => {
@@ -536,8 +695,12 @@ fn run(all: &[String], usage: &str, f: Op) -> i32 {
 
 /// Brings the scenes' prefab and model instances up to date with their files (keeping what
 /// they change) and saves the scenes that changed: `only` that one, or all of them. Says
-/// which.
-pub fn sync_scenes(s: &mut Session, only: Option<&str>) -> Result<Vec<String>, String> {
+/// which, and (all of them) why those that couldn't be were left as they are: one broken
+/// scene doesn't stop the others.
+pub fn sync_scenes(
+    s: &mut Session,
+    only: Option<&str>,
+) -> Result<(Vec<String>, Vec<String>), String> {
     let paths: Vec<std::path::PathBuf> = match only {
         Some(name) => vec![s.scene_path(Some(name))?],
         None => {
@@ -547,22 +710,30 @@ pub fn sync_scenes(s: &mut Session, only: Option<&str>) -> Result<Vec<String>, S
         }
     };
     let mut said = Vec::new();
+    let mut failed = Vec::new();
     for path in paths {
-        let before =
-            std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", s.rel(&path)))?;
-        let scene = s.load_scene(&path)?;
-        let after = scene.to_ron()?;
-        // Compared as data: the same scene written again isn't a change.
-        let same = Scene::from_ron("a", &before)
-            .ok()
-            .and_then(|b| b.to_ron().ok())
-            .is_some_and(|b| b == after);
-        if !same {
-            save(s, &scene, &path)?;
-            said.push(format!("updated {}", s.rel(&path)));
+        let synced = (|| {
+            let before =
+                std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", s.rel(&path)))?;
+            let scene = s.load_scene(&path)?;
+            let after = scene.to_ron()?;
+            // Compared as data: the same scene written again isn't a change.
+            let same = Scene::from_ron("a", &before)
+                .ok()
+                .and_then(|b| b.to_ron().ok())
+                .is_some_and(|b| b == after);
+            if !same {
+                save(s, &scene, &path)?;
+                said.push(format!("updated {}", s.rel(&path)));
+            }
+            Ok::<(), String>(())
+        })();
+        match synced {
+            Err(e) if only.is_none() => failed.push(e),
+            r => r?,
         }
     }
-    Ok(said)
+    Ok((said, failed))
 }
 
 /// `sync <project> [scene]`
@@ -579,14 +750,17 @@ pub fn sync_cmd(all: &[String]) -> i32 {
         Err(c) => return c,
     };
     match sync_scenes(&mut s, args.positional.get(1).map(String::as_str)) {
-        Ok(said) => {
-            if said.is_empty() {
+        Ok((said, failed)) => {
+            if said.is_empty() && failed.is_empty() {
                 println!("the scenes are up to date");
             }
             for line in said {
                 println!("{line}");
             }
-            0
+            for e in &failed {
+                eprintln!("umbara-cli: {e}");
+            }
+            i32::from(!failed.is_empty())
         }
         Err(e) => {
             eprintln!("umbara-cli: {e}");
@@ -639,7 +813,9 @@ fn import(s: &mut Session, args: &Args) -> Result<String, String> {
     if let Some(v) = args.get("scale") {
         m.scale = v
             .parse()
-            .map_err(|_| format!("--scale: {v:?} isn't a number"))?;
+            .ok()
+            .filter(|s: &f32| s.is_finite() && *s > 0.0)
+            .ok_or_else(|| format!("--scale: {v:?} isn't a number above 0"))?;
     }
     if let Some(v) = args.get("forward") {
         m.forward = match v {
@@ -658,11 +834,23 @@ fn import(s: &mut Session, args: &Args) -> Result<String, String> {
             _ => return Err(format!("--normals: {v:?} isn't import, smooth or flat")),
         };
     }
-    if let Some(v) = args.get("materials") {
-        m.materials = v == "true";
+    // Switches: true or false (anything else is a mistake, not false).
+    let switch = |name: &str| -> Result<Option<bool>, String> {
+        match args.get(name) {
+            None => Ok(None),
+            Some("true") => Ok(Some(true)),
+            Some("false") => Ok(Some(false)),
+            Some(v) => Err(format!("--{name}: {v:?} isn't true or false")),
+        }
+    };
+    if let Some(v) = switch("materials")? {
+        m.materials = v;
     }
-    if let Some(v) = args.get("bake-scale") {
-        m.bake_scale = v == "true";
+    if let Some(v) = switch("bake-scale")? {
+        m.bake_scale = v;
+    }
+    if let Some(v) = switch("root-at-origin")? {
+        m.root_at_origin = v;
     }
     for p in args.all("hide") {
         if !m.hidden.contains(p) {
@@ -702,17 +890,21 @@ fn import(s: &mut Session, args: &Args) -> Result<String, String> {
             start: a.parse().map_err(|_| bad())?,
             end: b.parse().map_err(|_| bad())?,
         };
+        if !(clip.start >= 0.0 && clip.end > clip.start) {
+            return Err(format!("--clip: {c:?} ends before it starts"));
+        }
         m.clips.retain(|x| x.name != clip.name);
         m.clips.push(clip);
     }
     s.db.set_model_import(&guid, m.clone())?;
     let mut out = format!(
-        "scale {}, forward {}, normals {:?}, materials {}, bake scale {}\n",
+        "scale {}, forward {}, normals {:?}, materials {}, bake scale {}, root at origin {}\n",
         m.scale,
         m.forward.label(),
         m.normals,
         m.materials,
-        m.bake_scale
+        m.bake_scale,
+        m.root_at_origin
     );
     for h in &m.hidden {
         out.push_str(&format!("hidden {h}\n"));

@@ -334,10 +334,10 @@ impl ViewTextures {
             history_valid: false,
             post: PostTextures::new(device, output, scene_size),
             frame_uniform: util::uniform(device, "frame", FRAME_SIZE),
-            taa_params: util::uniform(device, "taa", 16),
+            taa_params: util::uniform(device, "taa", 32),
             prev_view_proj: None,
             frames: 0,
-            ao: ao::AoTextures::new(device, internal),
+            ao: ao::AoTextures::new(device, internal, false),
             contact: None,
             fog: None,
             godrays: None,
@@ -433,6 +433,9 @@ pub struct Renderer {
     object_group: wgpu::BindGroup,
     clusters: Clusters,
     shadows: Shadows,
+    /// Views' work made into the GPU's commands piece by piece on worker threads (the
+    /// shadows, the prepass) while the rest is recorded: not in the browser, which has none.
+    encode_apart: bool,
     environment: environment::Environment,
     volumetric: volumetric::VolumetricPipelines,
     godrays: godrays::GodRaysPipelines,
@@ -442,7 +445,11 @@ pub struct Renderer {
     planar_view: Option<wgpu::TextureView>,
     /// The path traced view, made the first time it's shown.
     path: Option<pathtrace::PathTracer>,
-    /// The scene's hierarchy for rays (the path traced view, realtime light probes), built
+    /// The path traced view's hierarchy, its own: built again when what it shows changes, not
+    /// when another view (the Game view's realtime light probes) traces something else, which
+    /// would start its paths again.
+    path_bvh: Option<pathtrace::GpuBvh>,
+    /// The scene's hierarchy for rays (realtime light probes, the lightmap bake), built
     /// again when what it was built from changes.
     scene_bvh: Option<pathtrace::GpuBvh>,
     /// A hierarchy being built on another thread (realtime light probes'), and the frame
@@ -455,6 +462,9 @@ pub struct Renderer {
     /// without it bind (a grid with no probes).
     ddgi: Option<ddgi::Ddgi>,
     no_ddgi: (wgpu::Buffer, wgpu::Buffer),
+    /// The lights realtime global illumination traces: kept, made again only when they
+    /// outgrow it.
+    ddgi_lights: Option<wgpu::Buffer>,
     particles: particles::ParticlePipelines,
     decals: decal::DecalPipeline,
     post: PostPipelines,
@@ -466,9 +476,13 @@ pub struct Renderer {
     /// Realtime probes' captures, by key: when each was taken (its number) and the filtered
     /// cubemap; and the target they're drawn into.
     captured: std::collections::HashMap<String, (u64, wgpu::Texture)>,
+    /// The frame each realtime probe was last in a view: those gone a while are let go.
+    captured_seen: std::collections::HashMap<String, u64>,
     capture_target: Option<Target>,
     /// The realtime probes captured this frame (their array layers copied again).
     fresh_probes: std::collections::HashSet<String>,
+    /// The view being drawn is its target's first (`slot` 0): it clears the output.
+    first_view: bool,
     linear_clamp: wgpu::Sampler,
     shadow_cmp: wgpu::Sampler,
     white: wgpu::TextureView,
@@ -930,6 +944,7 @@ impl Renderer {
             object_group,
             clusters: Clusters::new(device),
             shadows: Shadows::new(device, 2048),
+            encode_apart: !cfg!(target_arch = "wasm32"),
             occlusion: occlusion::OcclusionPipeline::new(device),
             lens: lens::LensPipeline::new(device),
             occluded: 0,
@@ -940,6 +955,7 @@ impl Renderer {
             planar_target: None,
             planar_view: None,
             path: None,
+            path_bvh: None,
             scene_bvh: None,
             bvh_job: None,
             bvh_built: 0,
@@ -949,6 +965,7 @@ impl Renderer {
                 util::uniform(device, "no ddgi", 32),
                 util::storage_buffer(device, "no ddgi", 16),
             ),
+            ddgi_lights: None,
             particles,
             decals,
             post: PostPipelines::new(device, queue),
@@ -958,6 +975,8 @@ impl Renderer {
             ditto: dittosr::DittoPipelines::new(device, queue),
             probes: probes::ProbeArray::new(device),
             captured: std::collections::HashMap::new(),
+            captured_seen: std::collections::HashMap::new(),
+            first_view: true,
             capture_target: None,
             fresh_probes: std::collections::HashSet::new(),
             linear_clamp,
@@ -1109,12 +1128,26 @@ impl Renderer {
             v.far = far;
             v.probes.clear();
             v.grid = None;
+            // The scene as it's lit: not a debug view the template shows (a path traced
+            // one's paths would start again with each face).
+            v.debug = DebugView::Lit;
             v.quality.render_scale = 1.0;
             v.quality.upscaler = Upscaler::Bilinear;
             v.quality.anti_aliasing = AntiAliasing::None;
             v.quality.ssr = false;
             v.quality.bloom = false;
+            // Each probe's faces share the capture's slots: what one probe's face found
+            // hidden says nothing of another's.
+            v.quality.occlusion_culling = false;
             v.post.auto_exposure = false;
+            // Only the main view's: a mirror (drawn from the face, it'd take the shared
+            // mirror image), particles (stepped six times more), light probes traced again.
+            v.planar = None;
+            v.particles.clear();
+            v.gi.clear();
+            if let Some(g) = &mut v.realtime_gi {
+                g.update = false;
+            }
             self.render_camera(
                 &mut target,
                 f,
@@ -1301,15 +1334,7 @@ impl Renderer {
 
     /// The scene's hierarchy for rays, built (again) from `items` when they changed.
     fn ensure_bvh(&mut self, items: &[DrawItem]) {
-        let signature = bvh::signature(items);
-        if self
-            .scene_bvh
-            .as_ref()
-            .is_none_or(|b| b.signature != signature)
-        {
-            let built = bvh::build(items);
-            self.scene_bvh = Some(pathtrace::upload_bvh(&self.device, &self.queue, &built));
-        }
+        fresh_bvh(&self.device, &self.queue, &mut self.scene_bvh, items);
     }
 
     /// The scene's hierarchy for realtime light probes: built on another thread (in the
@@ -1642,6 +1667,10 @@ impl Renderer {
                 self.fresh_probes.insert(k);
             }
         }
+        for p in view.probes.iter().filter(|p| p.realtime.is_some()) {
+            self.captured_seen.insert(p.key.clone(), self.frame);
+        }
+        forget_unseen(&mut self.captured, &mut self.captured_seen, self.frame);
         self.frame += 1;
         self.caches.begin_frame(self.frame);
         let out_size = [viewport[2].max(1.0) as u32, viewport[3].max(1.0) as u32];
@@ -1668,6 +1697,7 @@ impl Renderer {
             return;
         };
         self.stage = Some(umbara_assets::profile::scope("Render: View"));
+        self.first_view = slot == 0;
         self.draw_view(
             &mut vt,
             view,
@@ -1880,6 +1910,10 @@ impl Renderer {
             &self.captured,
             &self.fresh_probes,
         );
+        // Its textures (made again when its resolution changes) before the lit pass binds them.
+        if ao_on && !vt.ao.fits(internal, view.post.ao_half) {
+            vt.ao = ao::AoTextures::new(&device, internal, view.post.ao_half);
+        }
         let ao_view = if ao_on {
             vt.ao.output().clone()
         } else {
@@ -1908,8 +1942,18 @@ impl Renderer {
                 if data.is_empty() {
                     data = vec![0.0; 20];
                 }
-                let lights = util::storage_buffer(&device, "ddgi lights", (data.len() * 4) as u64);
-                queue.write_buffer(&lights, 0, util::f32s(&data));
+                let bytes = (data.len() * 4) as u64;
+                if self.ddgi_lights.as_ref().is_none_or(|b| b.size() < bytes) {
+                    self.ddgi_lights = Some(util::storage_buffer(
+                        &device,
+                        "ddgi lights",
+                        bytes.max(1024),
+                    ));
+                }
+                let Some(lights) = &self.ddgi_lights else {
+                    unreachable!("just made")
+                };
+                queue.write_buffer(lights, 0, util::f32s(&data));
                 let d = self.ddgi.get_or_insert_with(|| ddgi::Ddgi::new(&device));
                 let mut encoder = device.create_command_encoder(&Default::default());
                 d.update(
@@ -1919,7 +1963,7 @@ impl Renderer {
                     &gi,
                     b,
                     b.bounds,
-                    (&lights, plan.count),
+                    (lights, plan.count),
                     (&self.environment.specular_view, &self.linear_clamp),
                 );
                 queue.submit([encoder.finish()]);
@@ -2008,6 +2052,16 @@ impl Renderer {
             }
             self.mark(&mut encoder, "Realtime Light Probes");
         }
+        // The view's work recorded so far, made into the GPU's commands on worker threads
+        // while the rest is recorded on this one (the shadows, then what's drawn before the
+        // opaque pass: most of the frame's draws), submitted in order after it. The GPU does
+        // the same work as from one encoder.
+        let mut made_apart: Vec<util::Job<Vec<wgpu::CommandBuffer>>> = Vec::new();
+        let fresh = || {
+            device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("umbara frame"),
+            })
+        };
         if q.shadow_resolution > 0 {
             for kind in [PassKind::Shadow, PassKind::ShadowCutout] {
                 for ds in [false, true] {
@@ -2087,7 +2141,8 @@ impl Renderer {
                 }
             };
             // What a caster looks like to a shadow map: its mesh (as posed: a skinned mesh
-            // changes in place, its revision goes up), material and place. A project shader
+            // changes in place, its revision goes up; one imported again under its key starts
+            // its revisions over, told by its size and bounds), material and place. A project shader
             // that moves vertices or reads the time changes with the time.
             let time = view.time;
             let raw_key = |i: usize| {
@@ -2096,6 +2151,10 @@ impl Renderer {
                 let mut h = std::collections::hash_map::DefaultHasher::new();
                 it.mesh_key.hash(&mut h);
                 it.mesh.revision.hash(&mut h);
+                (it.mesh.positions.len(), it.mesh.indices.len()).hash(&mut h);
+                [it.mesh.min.to_array(), it.mesh.max.to_array()]
+                    .map(|v| v.map(f32::to_bits))
+                    .hash(&mut h);
                 // A skinned mesh: as its bones pose it.
                 for m in it.skin.iter().flat_map(|s| &s.bones) {
                     for v in m.to_cols_array() {
@@ -2118,9 +2177,22 @@ impl Renderer {
                 .map(|_| std::cell::OnceCell::new())
                 .collect();
             let key = |i: usize| *memo[i].get_or_init(|| raw_key(i));
+            // An encoder of their own, made apart with what came before them.
+            let mut cast = self.encode_apart.then(|| {
+                device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("umbara shadows"),
+                })
+            });
+            let into = cast.as_mut().unwrap_or(&mut encoder);
             self.shadows
-                .render(&queue, &mut encoder, &plan, view.time, &mut draw, &key);
-            self.mark(&mut encoder, "Shadows");
+                .render(&queue, into, &plan, view.time, &mut draw, &key);
+            self.mark(into, "Shadows");
+            if let Some(cast) = cast {
+                let before = std::mem::replace(&mut encoder, fresh());
+                made_apart.push(util::Job::spawn(move || {
+                    vec![before.finish(), cast.finish()]
+                }));
+            }
         }
 
         let main_kind = if ssr_on {
@@ -2144,6 +2216,7 @@ impl Renderer {
         }
 
         // Prepass: depth, normals and roughness, motion.
+        self.environment.ensure_sky_motion(&device, self.samples);
         {
             // With MSAA: into the multisampled images, normals and motion resolved into the
             // view's as the pass ends.
@@ -2189,6 +2262,12 @@ impl Renderer {
                 &self.pipelines,
                 &self.caches,
             );
+            // Behind it all: the camera's turning.
+            if let Some(p) = self.environment.sky_motion(self.samples) {
+                pass.set_pipeline(p);
+                pass.set_bind_group(0, &view_group, &[]);
+                pass.draw(0..3, 0..1);
+            }
         }
         // Its depth, one sample a pixel, for what reads it after.
         if let Some(m) = &vt.msaa {
@@ -2297,6 +2376,11 @@ impl Renderer {
             self.mark(&mut encoder, "Particles: Simulation");
             Some(groups)
         };
+        // The prepass and what reads it, made apart.
+        if self.encode_apart {
+            let prepass = std::mem::replace(&mut encoder, fresh());
+            made_apart.push(util::Job::spawn(move || vec![prepass.finish()]));
+        }
         let overlay = matches!(view.clear, Clear::DepthOnly | Clear::Nothing);
         let clear_color = match view.clear {
             Clear::Color(c) => wgpu::Color {
@@ -2506,7 +2590,8 @@ impl Renderer {
             self.mark(&mut encoder, "Decals");
         }
         // What transparent shaders see behind them: the opaque scene as it is now.
-        let reads_scene = transparent_batches.iter().any(|b| {
+        // (those blended in any order too).
+        let reads_scene = transparent_batches.iter().chain(&oit_batches).any(|b| {
             b.shader
                 .as_ref()
                 .and_then(|m| m.custom.as_ref())
@@ -2606,11 +2691,12 @@ impl Renderer {
         }
         // The path traced view: drawn over all of it, as the paths found it.
         if view.debug == DebugView::PathTraced {
-            self.ensure_bvh(items);
+            fresh_bvh(&device, &queue, &mut self.path_bvh, items);
             let pt = self
                 .path
                 .get_or_insert_with(|| pathtrace::PathTracer::new(&device));
-            if let Some(b) = &self.scene_bvh {
+            // One too big for the GPU's buffers: the scene as it's lit, untraced.
+            if let Some(b) = self.path_bvh.as_ref().filter(|b| b.fits) {
                 pt.run(
                     &device,
                     &queue,
@@ -2700,6 +2786,7 @@ impl Renderer {
                 &vt.history[i],
                 internal,
                 first,
+                (q.taa_history, q.taa_clip),
             );
             vt.history_valid = true;
             vt.history_index = 1 - i;
@@ -2750,6 +2837,7 @@ impl Renderer {
             dt: view.dt,
             viewport,
             overlay,
+            first: self.first_view,
             point: q.upscaler == Upscaler::Point,
         };
         self.post.run(
@@ -2764,7 +2852,14 @@ impl Renderer {
         self.mark(&mut encoder, "Post-processing");
         {
             let _s = umbara_assets::profile::scope("Render: Queue Submit");
-            queue.submit([encoder.finish()]);
+            let after = encoder.finish();
+            let mut all: Vec<wgpu::CommandBuffer> = made_apart
+                .into_iter()
+                .filter_map(util::Job::join)
+                .flatten()
+                .collect();
+            all.push(after);
+            queue.submit(all);
         }
         vt.occlusion.after_submit();
         if let Some(g) = &mut self.gi {
@@ -2872,6 +2967,9 @@ impl Renderer {
             return scene;
         };
         let mut input = scene;
+        // The images drawn into take turns by effects drawn, not by place in the list: one
+        // left out mustn't make the next read and write the same image.
+        let mut drawn = 0;
         for (i, e) in effects.iter().enumerate() {
             let Some(c) = e.material.custom.as_ref() else {
                 continue;
@@ -2908,7 +3006,8 @@ impl Renderer {
                     wgpu::BindingResource::Sampler(&self.linear_clamp),
                 ],
             );
-            let out = &targets[i % 2];
+            let out = &targets[drawn % 2];
+            drawn += 1;
             util::draw_fullscreen(
                 encoder,
                 p,
@@ -3179,10 +3278,90 @@ impl Renderer {
     }
 }
 
+#[cfg(test)]
+impl Renderer {
+    /// The first view's motion in `target` (uv a frame, x then y), a pixel each, row by row.
+    fn read_motion(&self, target: &Target) -> Option<Vec<[f32; 2]>> {
+        let vt = target.views.first()?.as_ref()?;
+        let texture = vt.velocity.texture();
+        let [w, h] = [texture.width(), texture.height()];
+        let row = (w * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("motion readback"),
+            size: u64::from(row) * u64::from(h),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit([encoder.finish()]);
+        buffer.map_async(wgpu::MapMode::Read, .., |_| {});
+        self.device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: Some(std::time::Duration::from_secs(5)),
+            })
+            .ok()?;
+        let data = buffer.get_mapped_range(..).ok()?;
+        // Half floats.
+        let half = |b: &[u8]| {
+            let h = u16::from_le_bytes([b[0], b[1]]);
+            let (sign, exp, frac) = (h >> 15, (h >> 10) & 31, f32::from(h & 1023));
+            let v = match exp {
+                0 => frac * 2f32.powi(-24),
+                31 => f32::INFINITY,
+                e => (1.0 + frac / 1024.0) * 2f32.powi(i32::from(e) - 15),
+            };
+            if sign == 1 { -v } else { v }
+        };
+        let mut out = Vec::with_capacity((w * h) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * row + x * 4) as usize;
+                let px = data.get(i..i + 4)?;
+                out.push([half(&px[0..2]), half(&px[2..4])]);
+            }
+        }
+        Some(out)
+    }
+}
+
 /// What a material's pipelines are kept by besides the pass: its project shader and variant.
 fn pipeline_key(m: Option<&Material>) -> Option<u64> {
     m.and_then(|m| m.custom.as_ref()).map(|c| c.pipeline)
 }
+
+/// Realtime probes' captures no view has had for [`CAPTURES_KEPT`] frames (the probe deleted,
+/// its scene left) let go of.
+fn forget_unseen<V>(
+    captured: &mut std::collections::HashMap<String, V>,
+    seen: &mut std::collections::HashMap<String, u64>,
+    frame: u64,
+) {
+    if !frame.is_multiple_of(64) {
+        return;
+    }
+    seen.retain(|_, at| frame.saturating_sub(*at) < CAPTURES_KEPT);
+    captured.retain(|k, _| seen.contains_key(k));
+}
+
+/// See [`forget_unseen`]: views are drawn several times a frame (probes' faces, mirrors).
+const CAPTURES_KEPT: u64 = 4096;
 
 /// An item's slot in the objects' buffer (and its bones, if skinned, after `bones`' others).
 /// `probes`: the two reflection probes it's lit by and the blend between them.
@@ -3528,6 +3707,20 @@ fn read_probe(
     })
 }
 
+/// `have` made (again) from `items` when they changed since it was built.
+fn fresh_bvh(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    have: &mut Option<pathtrace::GpuBvh>,
+    items: &[DrawItem],
+) {
+    let signature = bvh::signature(items);
+    if have.as_ref().is_none_or(|b| b.signature != signature) {
+        let built = bvh::build(items);
+        *have = Some(pathtrace::upload_bvh(device, queue, &built));
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -3541,17 +3734,25 @@ pub(crate) mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// A device for a test, and the GPU to itself while the guard lives.
+    /// A device for a test, and the GPU to itself while the guard lives. One device serves
+    /// every test: making one per test took most of their time.
     pub(crate) fn device() -> Option<(
         wgpu::Device,
         wgpu::Queue,
         std::sync::MutexGuard<'static, ()>,
     )> {
+        static SHARED: std::sync::OnceLock<Option<(wgpu::Device, wgpu::Queue)>> =
+            std::sync::OnceLock::new();
         let gpu = gpu_lock();
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&Default::default())).ok()?;
+        let (device, queue) = SHARED
+            .get_or_init(|| {
+                let instance =
+                    wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+                let adapter =
+                    pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
+                pollster::block_on(adapter.request_device(&Default::default())).ok()
+            })
+            .clone()?;
         Some((device, queue, gpu))
     }
 
@@ -3889,6 +4090,177 @@ pub(crate) mod tests {
         assert!(off > 0, "smooth upscaling blends within blocks");
     }
 
+    /// TAA's settings: a cube sliding over a striped wall without motion vectors leaves less
+    /// of itself behind (red left of where it is now) with a short history and a tight clip
+    /// than with a long, loose one.
+    #[test]
+    fn taa_history_and_clip_set_how_much_trails() {
+        let Some((device, queue, _gpu)) = device() else {
+            return;
+        };
+        let (template, items) = red_cube_view();
+        let Some(plane) = umbara_assets::mesh::builtin("plane") else {
+            unreachable!()
+        };
+        // A wall of grey and white stripes behind it.
+        let mut wall = Vec::new();
+        for i in 0..16 {
+            let mut stripe = items[0].clone();
+            stripe.mesh_key = "builtin:plane".into();
+            stripe.mesh = plane.clone();
+            stripe.id = 10 + i;
+            stripe.material = Arc::new(Material {
+                key: format!("stripe{}", i % 2),
+                base_color: if i % 2 == 0 { [0.2; 4] } else { [0.9; 4] },
+                ..Default::default()
+            });
+            let x = -4.0 + i as f32 * 0.5 + 0.25;
+            stripe.model = Mat4::from_translation(Vec3::new(x, 0.0, -1.0))
+                * Mat4::from_rotation_x(std::f32::consts::FRAC_PI_2)
+                * Mat4::from_scale(Vec3::new(0.05, 1.0, 0.8));
+            stripe.prev_model = stripe.model;
+            wall.push(stripe);
+        }
+        let trail = |history: f32, clip: f32| {
+            let mut renderer = Renderer::new(&device, &queue);
+            let mut target = Target::new(&device, [96, 96]);
+            let mut cube = items[0].clone();
+            cube.model = Mat4::from_scale(Vec3::splat(0.5));
+            let at = |i: i32| {
+                Mat4::from_translation(Vec3::new(-1.0 + i as f32 * 0.08, 0.0, 0.0))
+                    * Mat4::from_scale(Vec3::splat(0.5))
+            };
+            let frame = |renderer: &mut Renderer, target: &mut Target, view: &View, i: i32| {
+                let mut c = cube.clone();
+                c.model = at(i);
+                // Its motion unknown (as for what moves without motion vectors): the
+                // history is all that keeps the trail back.
+                c.prev_model = c.model;
+                let mut all = wall.clone();
+                all.push(c);
+                renderer.render(target, view, &all);
+                renderer.read_pixels(target)
+            };
+            let mut view = template.clone();
+            view.quality.anti_aliasing = AntiAliasing::Taa;
+            view.quality.taa_history = history;
+            view.quality.taa_clip = clip;
+            let mut img = None;
+            for i in 0..20 {
+                img = frame(&mut renderer, &mut target, &view, i);
+            }
+            // Where the cube is now, drawn alone and sharp.
+            let mut plain = view.clone();
+            plain.quality.anti_aliasing = AntiAliasing::None;
+            let mut r2 = Renderer::new(&device, &queue);
+            let mut t2 = Target::new(&device, [96, 96]);
+            let (Some(img), Some(now)) = (img, frame(&mut r2, &mut t2, &plain, 19)) else {
+                unreachable!()
+            };
+            // Behind it: left of its left edge now (a jittered edge's pixel spared).
+            let reddish = |px: &[u8]| i64::from(px[0]) - i64::from(px[1]);
+            let at = |img: &[u8], x: usize, y: usize| reddish(&img[(y * 96 + x) * 4..][..4]);
+            let left = (0..96usize)
+                .find(|&x| (0..96).any(|y| at(&now.rgba, x, y) > 40))
+                .unwrap_or(0);
+            (0..96usize)
+                .flat_map(|y| (0..left.saturating_sub(2)).map(move |x| (x, y)))
+                .map(|(x, y)| at(&img.rgba, x, y).max(0))
+                .sum::<i64>()
+        };
+        let long = trail(0.97, 2.0);
+        let short = trail(0.5, 0.5);
+        eprintln!("taa trails: long {long}, short {short}");
+        assert!(short < long, "{short} vs {long}");
+    }
+
+    /// The background moves as the camera turns: its motion is written where nothing is
+    /// drawn (temporal passes took it for still, and what stood against the sky trailed over
+    /// it), about as the still cube in front moves.
+    #[test]
+    fn the_background_moves_as_the_camera_turns() {
+        let Some((device, queue, _gpu)) = device() else {
+            return;
+        };
+        let (mut view, items) = red_cube_view();
+        view.quality.anti_aliasing = AntiAliasing::Taa;
+        let mut renderer = Renderer::new(&device, &queue);
+        let mut target = Target::new(&device, [64, 64]);
+        for yaw in [0.0f32, 0.05] {
+            view.view =
+                Mat4::from_rotation_y(yaw) * Mat4::from_translation(Vec3::new(0.0, 0.0, -3.0));
+            renderer.render(&mut target, &view, &items);
+        }
+        let Some(motion) = renderer.read_motion(&target) else {
+            unreachable!()
+        };
+        let at = |x: usize, y: usize| motion[y * 64 + x];
+        let (cube, corner) = (at(32, 32), at(2, 2));
+        assert!(cube[0].abs() > 0.005, "the camera turned: {cube:?}");
+        assert!(
+            corner[0].signum() == cube[0].signum() && corner[0].abs() > cube[0].abs() * 0.5,
+            "the background moved as the cube did: {corner:?} vs {cube:?}"
+        );
+    }
+
+    /// Local exposure: a dimly lit cube comes up towards mid grey and a glaring one down, more
+    /// with more strength, never past the limit; off, nothing changes.
+    #[test]
+    fn local_exposure_brings_areas_towards_mid_grey() {
+        let Some((device, queue, _gpu)) = device() else {
+            return;
+        };
+        let mut renderer = Renderer::new(&device, &queue);
+        let mut target = Target::new(&device, [64, 64]);
+        let (template, items) = red_cube_view();
+        // The cube's red (summed) lit by `light`, at this strength and limit.
+        let mut red = |light: f32, strength: f32, limit: f32| {
+            let mut view = template.clone();
+            view.lights[0].color = Vec3::splat(light);
+            view.post.tonemapper = Tonemapper::Neutral;
+            view.post.local_exposure = strength;
+            view.post.local_exposure_limit = limit;
+            renderer.render(&mut target, &view, &items);
+            let Some(img) = renderer.read_pixels(&target) else {
+                unreachable!()
+            };
+            img.rgba.chunks(4).map(|p| i64::from(p[0])).sum::<i64>()
+        };
+        let dim = red(0.05, 0.0, 2.0);
+        let (lifted, more) = (red(0.05, 0.5, 2.0), red(0.05, 1.0, 2.0));
+        assert!(
+            dim < lifted && lifted < more,
+            "lifted: {dim} -> {lifted} -> {more}"
+        );
+        // A stop at most: under twice as bright.
+        let held = red(0.05, 1.0, 0.5);
+        assert!(
+            held < more && held < dim * 2,
+            "the limit: {dim} -> {held} ({more})"
+        );
+        assert_eq!(red(0.05, 0.0, 4.0), dim, "off: as it was");
+        // A white cube lit brightly: brought down.
+        let mut white = items.clone();
+        white[0].material = Arc::new(Material {
+            key: "white".into(),
+            base_color: [1.0; 4],
+            ..Default::default()
+        });
+        let mut glare = |strength: f32| {
+            let mut view = template.clone();
+            view.lights[0].color = Vec3::splat(1.5);
+            view.post.tonemapper = Tonemapper::Neutral;
+            view.post.local_exposure = strength;
+            renderer.render(&mut target, &view, &white);
+            let Some(img) = renderer.read_pixels(&target) else {
+                unreachable!()
+            };
+            img.rgba.chunks(4).map(|p| i64::from(p[1])).sum::<i64>()
+        };
+        let (bright, tamed) = (glare(0.0), glare(1.0));
+        assert!(tamed < bright, "the glare tamed: {bright} -> {tamed}");
+    }
+
     #[test]
     fn every_feature_renders() {
         let Some((device, queue, _gpu)) = device() else {
@@ -3983,6 +4355,63 @@ pub(crate) mod tests {
                 "variant {n}: the cube is red: {c:?}"
             );
         }
+    }
+
+    /// A floor reaching behind a spot light (past its near plane) doesn't shadow itself: what
+    /// it casts is where it is, not pulled up to the light.
+    #[test]
+    fn floors_past_a_spot_lights_near_plane_cast_where_they_are() {
+        let Some((device, queue, _gpu)) = device() else {
+            return;
+        };
+        let mut renderer = Renderer::new(&device, &queue);
+        let Some(plane) = umbara_assets::mesh::builtin("plane") else {
+            unreachable!()
+        };
+        let mut look = |casts: bool| {
+            let (mut view, mut items) = red_cube_view();
+            view.environment.ambient_color = Vec3::ZERO;
+            view.environment.sky = SkyMode::Color;
+            view.environment.sky_color = Vec3::ZERO;
+            view.environment.ambient_intensity = 0.0;
+            view.lights[0] = Light {
+                kind: LightKind::Spot,
+                position: Vec3::new(0.0, -0.2, 0.5),
+                direction: Vec3::new(0.0, -1.0, -1.2).normalize(),
+                color: Vec3::splat(4.0),
+                range: 12.0,
+                inner_cos: 0.6,
+                outer_cos: 0.4,
+                right: Vec3::X,
+                size: glam::Vec2::ZERO,
+                shadow: Some(LightShadow {
+                    contact: 0.0,
+                    filter: ShadowFilter::Hard,
+                    strength: 1.0,
+                    bias: 0.02,
+                    normal_bias: 0.2,
+                    size: 0.1,
+                }),
+            };
+            items[0].mesh = plane.clone();
+            items[0].mesh_key = "builtin:plane".into();
+            items[0].model = Mat4::from_translation(Vec3::new(0.0, -0.5, 0.0))
+                * Mat4::from_scale(Vec3::splat(20.0));
+            items[0].cast_shadows = casts;
+            let mut target = Target::new(&device, [64, 64]);
+            renderer.render(&mut target, &view, &items);
+            let Some(img) = renderer.read_pixels(&target) else {
+                unreachable!()
+            };
+            // The floor's lower half: what the light shows of it.
+            (36..64)
+                .flat_map(|y| (0..64).map(move |x| (y * 64 + x) * 4))
+                .map(|i| u32::from(img.rgba[i]))
+                .sum::<u32>()
+        };
+        let (open, casting) = (look(false), look(true));
+        assert!(open > 64 * 28 * 10, "lit: {open}");
+        assert!(casting * 10 > open * 9, "{casting} of {open}");
     }
 
     /// A cube drawn with a project shader: unlit, its colour is the property's; lit and cut
@@ -4172,14 +4601,14 @@ fn light(in: LightInput) -> vec3<f32> {
     }
 
     /// A transparent surface reading the scene behind it sees the opaque scene's colour (here
-    /// turned from red to blue) and how far it is (farther than itself).
+    /// turned from red to blue) and how far it is (farther than itself), blended in order or
+    /// with order-independent transparency.
     #[test]
     fn transparent_shaders_see_the_scene_behind() {
         let Some((device, queue, _gpu)) = device() else {
             return;
         };
-        let mut renderer = Renderer::new(&device, &queue);
-        let (view, mut items) = red_cube_view();
+        let (mut view, mut items) = red_cube_view();
         let glass = r#"shader "Glass" { lighting: unlit, surface: transparent }
 fn surface(in: SurfaceInput) -> Surface {
     var s = default_surface();
@@ -4196,16 +4625,20 @@ fn surface(in: SurfaceInput) -> Surface {
             * Mat4::from_scale(Vec3::new(2.0, 2.0, 0.05));
         front.id = 8;
         items.push(front);
-        let mut target = Target::new(&device, [64, 64]);
-        for _ in 0..2 {
-            renderer.render(&mut target, &view, &items);
+        for oit in [false, true] {
+            view.quality.oit = oit;
+            let mut renderer = Renderer::new(&device, &queue);
+            let mut target = Target::new(&device, [64, 64]);
+            for _ in 0..2 {
+                renderer.render(&mut target, &view, &items);
+            }
+            let c = center(&mut renderer, &target);
+            assert!(
+                c[2] > 100 && c[2] > c[0] + 100,
+                "oit {oit}: the red behind, as blue: {c:?}"
+            );
+            assert!(c[1] > 200, "oit {oit}: what's behind is farther: {c:?}");
         }
-        let c = center(&mut renderer, &target);
-        assert!(
-            c[2] > 100 && c[2] > c[0] + 100,
-            "the red behind, as blue: {c:?}"
-        );
-        assert!(c[1] > 200, "what's behind is farther: {c:?}");
     }
 
     /// Static properties pick a variant: the same shader draws differently by material.
@@ -4439,6 +4872,16 @@ fn surface(in: SurfaceInput) -> Surface { return default_surface(); }
     /// left in the image is the ambient occlusion. Returns the image and its noise: how far,
     /// on average, a floor pixel is from the mean of its 3×3 neighbourhood.
     fn cortao_floor(quality: u32, denoise: bool) -> Option<(umbara_assets::ImageData, f32)> {
+        ao_floor(AmbientOcclusion::Cortao, quality, denoise, false)
+    }
+
+    /// [`cortao_floor`] with either method, at full or half resolution.
+    fn ao_floor(
+        mode: AmbientOcclusion,
+        quality: u32,
+        denoise: bool,
+        half: bool,
+    ) -> Option<(umbara_assets::ImageData, f32)> {
         let (device, queue, _gpu) = device()?;
         let mut renderer = Renderer::new(&device, &queue);
         let eye = Vec3::new(2.2, 2.6, 3.2);
@@ -4451,11 +4894,12 @@ fn surface(in: SurfaceInput) -> Surface { return default_surface(); }
         view.quality.bloom = false;
         view.quality.ssr = false;
         view.quality.anti_aliasing = AntiAliasing::None;
-        view.quality.ambient_occlusion = AmbientOcclusion::Cortao;
+        view.quality.ambient_occlusion = mode;
         view.quality.ambient_occlusion_quality = quality;
         view.post.ao_intensity = 1.5;
         view.post.ao_radius = 1.0;
         view.post.ao_denoise = denoise;
+        view.post.ao_half = half;
         let white = Arc::new(Material {
             key: "white".into(),
             base_color: [1.0; 4],
@@ -4526,6 +4970,62 @@ fn surface(in: SurfaceInput) -> Surface { return default_surface(); }
                 }
             }
             assert!(after < before * 0.6, "quality {q}: {before} -> {after}");
+        }
+    }
+
+    /// At half resolution, ambient occlusion shades the floor around the cube as it does at
+    /// full, and its shade doesn't spill over the cube's edges onto the cube.
+    #[test]
+    fn half_resolution_ao_looks_like_full() {
+        for mode in [AmbientOcclusion::Cortao, AmbientOcclusion::Gtao] {
+            let (Some((full, _)), Some((half, _))) = (
+                ao_floor(mode, 1, true, false),
+                ao_floor(mode, 1, true, true),
+            ) else {
+                return;
+            };
+            if let Ok(dir) = std::env::var("UMBARA_AO_SHOT") {
+                for (name, i) in [("full", &full), ("half", &half)] {
+                    if let Ok(png) = umbara_assets::pak::encode_png(i) {
+                        let _ = std::fs::write(format!("{dir}/ao-{mode:?}-{name}.png"), png);
+                    }
+                }
+            }
+            let size = 192usize;
+            let lum = |img: &umbara_assets::ImageData, x: usize, y: usize| {
+                f32::from(img.rgba[(y * size + x) * 4 + 1])
+            };
+            // How much darker the floor is beside the cube than out in the open, and how far
+            // the two images are apart, pixel by pixel.
+            let shade = |img| {
+                let mean = |x0: usize, x1: usize, y0: usize, y1: usize| {
+                    let mut sum = 0.0;
+                    for y in y0..y1 {
+                        for x in x0..x1 {
+                            sum += lum(img, x, y);
+                        }
+                    }
+                    sum / ((x1 - x0) * (y1 - y0)) as f32
+                };
+                mean(4, 24, 170, 188) - mean(size / 2 - 10, size / 2 + 10, 124, 132)
+            };
+            let mut diff = 0.0;
+            let mut worst = 0.0f32;
+            for y in 0..size {
+                for x in 0..size {
+                    let d = (lum(&full, x, y) - lum(&half, x, y)).abs();
+                    diff += d;
+                    worst = worst.max(d);
+                }
+            }
+            let diff = diff / (size * size) as f32;
+            let (sf, sh) = (shade(&full), shade(&half));
+            eprintln!("{mode:?}: shade {sf:.1} / {sh:.1}, difference {diff:.2} (worst {worst})");
+            assert!(
+                sf > 8.0 && (sh - sf).abs() < sf * 0.5,
+                "{mode:?}: shade {sf} / {sh}"
+            );
+            assert!(diff < 3.0, "{mode:?}: {diff}");
         }
     }
 
@@ -4644,6 +5144,153 @@ fn surface(in: SurfaceInput) -> Surface { return default_surface(); }
         assert!(blind < 30, "the wall left out: {blind}");
     }
 
+    /// A realtime probe's faces don't draw the view's mirror (from their own place, into
+    /// the mirror image the view then shows), nor step its particles or light probes.
+    #[test]
+    fn probe_faces_leave_the_views_mirror_alone() {
+        let Some((device, queue, _gpu)) = device() else {
+            return;
+        };
+        let mut renderer = Renderer::new(&device, &queue);
+        let mut target = Target::new(&device, [64, 64]);
+        let (mut view, items) = red_cube_view();
+        view.planar = Some(Box::new(PlanarView {
+            view: view.mirrored(Vec3::new(0.0, -1.0, 0.0), Vec3::Y, 0.0),
+            mirror: 99,
+            intensity: 1.0,
+            scale: 1.0,
+        }));
+        view.probes = vec![Probe {
+            image: None,
+            realtime: Some(0),
+            blend: 1.0,
+            key: "realtime:mirror".into(),
+            center: Vec3::new(0.0, 0.0, 1.0),
+            half_size: Vec3::splat(5.0),
+            box_projection: false,
+            importance: 1.0,
+            intensity: 1.0,
+            culling_mask: u32::MAX,
+        }];
+        renderer.render(&mut target, &view, &items);
+        assert!(renderer.captured.contains_key("realtime:mirror"));
+        assert_eq!(
+            renderer.planar_target.as_ref().map(|t| t.size),
+            Some([64, 64]),
+            "the mirror image is the view's"
+        );
+    }
+
+    /// Fog seen through an orthographic camera thickens with depth, not with how far from the
+    /// image's middle: a wall facing it is as fogged at its corners as in its middle.
+    #[test]
+    fn orthographic_fog_follows_depth() {
+        let Some((device, queue, _gpu)) = device() else {
+            return;
+        };
+        let mut renderer = Renderer::new(&device, &queue);
+        let Some(plane) = umbara_assets::mesh::builtin("plane") else {
+            unreachable!()
+        };
+        let mut look = |orthographic: bool| {
+            let (_, mut items) = red_cube_view();
+            let eye = Vec3::new(0.0, 0.0, 3.0);
+            let proj = if orthographic {
+                glam::camera::rh::proj::directx::orthographic(-2.0, 2.0, -2.0, 2.0, 0.1, 100.0)
+            } else {
+                glam::camera::rh::proj::directx::perspective(1.2, 1.0, 0.1, 100.0)
+            };
+            let (mut view, _) = red_cube_view();
+            let lights = std::mem::take(&mut view.lights);
+            view = View::new(Mat4::from_translation(-eye), proj, orthographic, 0.1, 100.0);
+            view.lights = lights;
+            view.clear = Clear::Color(Vec3::ZERO);
+            view.quality.anti_aliasing = AntiAliasing::None;
+            view.environment.fog = Some(Fog {
+                mode: FogMode::Linear,
+                color: Vec3::new(1.0, 0.0, 0.0),
+                density: 0.0,
+                start: 2.0,
+                end: 4.0,
+            });
+            items[0].mesh = plane.clone();
+            items[0].mesh_key = "builtin:plane".into();
+            items[0].model = Mat4::from_rotation_x(std::f32::consts::FRAC_PI_2)
+                * Mat4::from_scale(Vec3::splat(20.0));
+            items[0].material = Arc::new(Material {
+                key: "grey".into(),
+                base_color: [0.0, 0.5, 0.5, 1.0],
+                ..Default::default()
+            });
+            let mut target = Target::new(&device, [32, 32]);
+            renderer.render(&mut target, &view, &items);
+            let Some(img) = renderer.read_pixels(&target) else {
+                unreachable!()
+            };
+            // Red: the fog's share, in the middle and a corner.
+            let red = |x: usize, y: usize| i32::from(img.rgba[(y * 32 + x) * 4]);
+            (red(16, 16), red(1, 1))
+        };
+        let (middle, corner) = look(true);
+        assert!(middle > 40 && middle < 230, "half fogged: {middle}");
+        assert!((middle - corner).abs() <= 6, "{middle} {corner}");
+        // A perspective camera's corners are farther: more fogged.
+        let (middle, corner) = look(false);
+        assert!(corner > middle + 20, "{middle} {corner}");
+    }
+
+    /// A sky's detail finer than the environment's texels (a thin bright line in a wide HDRI)
+    /// lights the scene the same however the sky is turned: not met by some turns, missed by
+    /// others.
+    #[test]
+    fn fine_hdri_detail_lights_the_same_turned() {
+        let Some((device, queue, _gpu)) = device() else {
+            return;
+        };
+        let mut renderer = Renderer::new(&device, &queue);
+        let (w, h) = (4096usize, 32usize);
+        let mut px = vec![0.0f32; w * h * 4];
+        for y in 0..h {
+            for x in [0, 1] {
+                let i = (y * w + x) * 4;
+                px[i..i + 4].copy_from_slice(&[60.0, 60.0, 60.0, 1.0]);
+            }
+        }
+        let image = Arc::new(ImageData::from_hdr(w as u32, h as u32, &px));
+        let mut target = Target::new(&device, [32, 32]);
+        let lit: Vec<u8> = (0..8)
+            .map(|k| {
+                let (mut view, mut items) = red_cube_view();
+                view.lights.clear();
+                view.quality.anti_aliasing = AntiAliasing::None;
+                view.post.tonemapper = Tonemapper::None;
+                view.environment.sky = SkyMode::Hdri;
+                view.environment.hdri = Some(Texture {
+                    key: "line".into(),
+                    image: image.clone(),
+                    import: Default::default(),
+                });
+                // Turned by an eighth of the environment's texel at a time.
+                view.environment.hdri_rotation = k as f32 * 0.0015;
+                items[0].material = Arc::new(Material {
+                    key: "white".into(),
+                    ..Default::default()
+                });
+                renderer.render(&mut target, &view, &items);
+                let Some(img) = renderer.read_pixels(&target) else {
+                    unreachable!()
+                };
+                img.rgba[(16 * 32 + 16) * 4]
+            })
+            .collect();
+        let (lo, hi) = (lit.iter().min(), lit.iter().max());
+        let (Some(&lo), Some(&hi)) = (lo, hi) else {
+            unreachable!()
+        };
+        assert!(hi > 20, "lit by the line: {lit:?}");
+        assert!(u32::from(lo) * 10 >= u32::from(hi) * 8, "{lit:?}");
+    }
+
     /// An HDR sky keeps values above 1: darkened by three stops, a sky of 4 still shows
     /// brighter than the brightest an 8-bit image can be.
     #[test]
@@ -4728,6 +5375,22 @@ fn surface(in: SurfaceInput) -> Surface { return default_surface(); }
         items[0].mesh = Arc::new(posed);
         renderer.render(&mut target, &view, &items);
         assert_eq!(renderer.shadows.redrawn, 1, "the mesh moved its vertices");
+        renderer.render(&mut target, &view, &items);
+        assert_eq!(renderer.shadows.redrawn, 0);
+        // Imported again under its key: another mesh, its revisions started over.
+        let Some(sphere) = umbara_assets::mesh::builtin("sphere") else {
+            unreachable!()
+        };
+        let mut again = (*sphere).clone();
+        again.revision = items[0].mesh.revision;
+        items[0].mesh = Arc::new(again);
+        renderer.render(&mut target, &view, &items);
+        assert_eq!(renderer.shadows.redrawn, 1, "another mesh of the same key");
+        let Some(cube) = umbara_assets::mesh::builtin("cube") else {
+            unreachable!()
+        };
+        items[0].mesh = cube;
+        renderer.render(&mut target, &view, &items);
         // Still drawn right: the red cube in the middle.
         let Some(img) = renderer.read_pixels(&target) else {
             unreachable!()
@@ -4972,6 +5635,88 @@ fn surface(in: SurfaceInput) -> Surface { return default_surface(); }
         assert_eq!(shade(0.0), without);
     }
 
+    /// Glass doesn't take the ambient occlusion of what's behind it: with AO on, a pane (as
+    /// opaque as its alpha 1 makes it, matte) in front of a box on a floor looks the same as
+    /// in front of the floor alone (the box's AO is behind it, hidden).
+    #[test]
+    fn transparent_surfaces_dont_take_the_ao_behind_them() {
+        let Some((device, queue, _gpu)) = device() else {
+            return;
+        };
+        let mut renderer = Renderer::new(&device, &queue);
+        let mut target = Target::new(&device, [96, 96]);
+        let (mut view, items) = red_cube_view();
+        let eye = Vec3::new(0.0, 1.2, 3.0);
+        let at = Vec3::new(0.0, -0.4, 0.0);
+        view.view = glam::camera::rh::view::look_at_mat4(eye, at, Vec3::Y);
+        view.eye = eye;
+        view.post.ao_intensity = 1.0;
+        // Ambient light everywhere (what AO darkens), and no sun to wash it out.
+        view.environment.ambient = AmbientMode::Color;
+        view.environment.ambient_color = Vec3::splat(1.0);
+        view.environment.ambient_intensity = 2.0;
+        view.lights.clear();
+        let mut floor = items[0].clone();
+        floor.model = Mat4::from_scale_rotation_translation(
+            Vec3::new(8.0, 0.1, 8.0),
+            glam::Quat::IDENTITY,
+            Vec3::new(0.0, -0.55, 0.0),
+        );
+        floor.id = 8;
+        let mut pane = items[0].clone();
+        pane.material = Arc::new(Material {
+            // Its own (materials are kept on the GPU by their key).
+            key: "test glass".into(),
+            surface: Surface::Transparent,
+            base_color: [0.8, 0.8, 0.8, 1.0],
+            smoothness: 0.0,
+            metallic: 0.0,
+            reflections: false,
+            specular_highlights: false,
+            ..(*items[0].material).clone()
+        });
+        // Across the camera's view, close: all it sees.
+        let dir = (at - eye).normalize();
+        pane.model = Mat4::from_scale_rotation_translation(
+            Vec3::new(4.0, 4.0, 0.02),
+            glam::Quat::from_rotation_arc(Vec3::Z, -dir),
+            eye + dir * 0.6,
+        );
+        pane.id = 9;
+        let mut shade = |ao: AmbientOcclusion, items: &[DrawItem]| -> Vec<u8> {
+            view.quality.ambient_occlusion = ao;
+            renderer.render(&mut target, &view, items);
+            let Some(img) = renderer.read_pixels(&target) else {
+                unreachable!()
+            };
+            img.rgba
+        };
+        let scene = [items[0].clone(), floor.clone(), pane.clone()];
+        let empty = [floor, pane];
+        // What the box does to the picture (what shows of it through the pane), with AO off
+        // and on: AO adds nothing to it over the pane.
+        let off = (
+            shade(AmbientOcclusion::Off, &scene),
+            shade(AmbientOcclusion::Off, &empty),
+        );
+        let on = (
+            shade(AmbientOcclusion::Gtao, &scene),
+            shade(AmbientOcclusion::Gtao, &empty),
+        );
+        let differ = (0..off.0.len())
+            .filter(|&i| i % 4 < 3)
+            .filter(|&i| {
+                let box_off = i32::from(off.0[i]) - i32::from(off.1[i]);
+                let box_on = i32::from(on.0[i]) - i32::from(on.1[i]);
+                (box_on - box_off).abs() > 3
+            })
+            .count();
+        assert_eq!(
+            differ, 0,
+            "the box's AO shows on the pane in {differ} channels"
+        );
+    }
+
     /// The project's shadow softness widens soft shadows' edges (more pixels between lit and
     /// shadowed), and soft shadows off makes them hard.
     #[test]
@@ -5027,6 +5772,94 @@ fn surface(in: SurfaceInput) -> Surface { return default_surface(); }
         assert!(edge > 0, "soft edges aren't hard ones");
         assert!(wide > edge + 10, "wider: {edge} → {wide} pixels");
         assert_eq!(shade(false, 3.0), hard, "off, the softness doesn't matter");
+    }
+
+    /// In the shadow passes a vertex function knows it (`in.shadow`) and `in.eye` is the
+    /// light: a caster flattened across the way to the light (a card turned to it, as an
+    /// impostor's is) casts on the floor the shadow it cast whole; one taken out of the
+    /// shadow pass casts none.
+    #[test]
+    fn shadow_passes_see_from_the_light() {
+        let Some((device, queue, _gpu)) = device() else {
+            return;
+        };
+        let mut renderer = Renderer::new(&device, &queue);
+        let mut target = Target::new(&device, [128, 128]);
+        let (mut view, items) = red_cube_view();
+        let eye = Vec3::new(0.0, 2.0, 3.5);
+        view.view = glam::camera::rh::view::look_at_mat4(eye, Vec3::ZERO, Vec3::Y);
+        view.eye = eye;
+        view.quality.shadow_resolution = 512;
+        view.quality.soft_shadows = false;
+        view.lights[0].direction = Vec3::new(-1.0, -0.6, -0.2).normalize();
+        view.lights[0].shadow = Some(LightShadow {
+            filter: ShadowFilter::Hard,
+            strength: 1.0,
+            bias: 0.02,
+            normal_bias: 0.02,
+            size: 0.0,
+            contact: 0.0,
+        });
+        let mut floor = items[0].clone();
+        floor.model = Mat4::from_scale_rotation_translation(
+            Vec3::new(8.0, 0.1, 8.0),
+            glam::Quat::IDENTITY,
+            Vec3::new(0.0, -0.55, 0.0),
+        );
+        floor.id = 8;
+        let caster = |key: &str, in_shadow: &str| {
+            let source = format!(
+                "shader \"Test/{key}\" {{ lighting: lit }}
+fn vertex(in: VertexInput) -> Vertex {{
+    var v = vertex_of(in);
+    let d = normalize(in.eye);
+    if (in.shadow) {{ {in_shadow} }}
+    return v;
+}}
+fn surface(in: SurfaceInput) -> Surface {{ return default_surface(); }}
+"
+            );
+            let mut cube = items[0].clone();
+            cube.material = custom_material(key, &source, Surface::Opaque);
+            cube
+        };
+        let mut shade = |items: &[DrawItem]| -> Vec<u8> {
+            renderer.render(&mut target, &view, items);
+            let Some(img) = renderer.read_pixels(&target) else {
+                unreachable!()
+            };
+            img.rgba
+        };
+        let whole = shade(&[caster("whole", ""), floor.clone()]);
+        let flat = shade(&[
+            caster("flat", "v.position = v.position - d * dot(v.position, d);"),
+            floor.clone(),
+        ]);
+        let gone = shade(&[
+            caster("gone", "v.position = vec3<f32>(0.0);"),
+            floor.clone(),
+        ]);
+        let bare = shade(&[floor]);
+        // The floor's pixels: where the cube, casting nothing, doesn't change the picture.
+        let floor_px: Vec<usize> = (0..bare.len() / 4)
+            .filter(|&i| (0..3).all(|c| gone[i * 4 + c].abs_diff(bare[i * 4 + c]) <= 2))
+            .collect();
+        let differ = |a: &[u8], b: &[u8]| {
+            floor_px
+                .iter()
+                .filter(|&&i| (0..3).any(|c| a[i * 4 + c].abs_diff(b[i * 4 + c]) > 12))
+                .count()
+        };
+        let shadow = differ(&whole, &gone);
+        assert!(
+            shadow > 200,
+            "the cube's shadow on the floor: {shadow} pixels"
+        );
+        let off = differ(&whole, &flat);
+        assert!(
+            off * 20 < shadow,
+            "flattened towards the light: {off} of {shadow} pixels"
+        );
     }
 
     /// A flat floor seen at a grazing angle, the sun and a point light low over it: contact
@@ -5098,6 +5931,83 @@ fn surface(in: SurfaceInput) -> Surface { return default_surface(); }
             .filter(|(x, y)| u32::from(**y) + 8 < u32::from(**x))
             .count();
         assert!(darker < 10, "{darker} pixels of open floor shadowed");
+    }
+
+    /// A view whose shadows and prepass are made into the GPU's commands on worker threads
+    /// looks the same, to the byte, as one made all on this thread, frame after frame (the
+    /// shadow atlas kept between them, ambient occlusion read from the prepass).
+    #[test]
+    fn views_made_apart_on_worker_threads_look_the_same() {
+        let Some((device, queue, _gpu)) = device() else {
+            return;
+        };
+        let (mut view, items) = red_cube_view();
+        let eye = Vec3::new(1.5, 2.0, 6.0);
+        view.view = glam::camera::rh::view::look_at_mat4(eye, Vec3::ZERO, Vec3::Y);
+        view.eye = eye;
+        view.proj = glam::camera::rh::proj::directx::perspective(1.0, 16.0 / 9.0, 0.1, 200.0);
+        view.quality.shadow_resolution = 512;
+        view.quality.ambient_occlusion = AmbientOcclusion::Gtao;
+        view.quality.anti_aliasing = AntiAliasing::None;
+        let shadow = Some(LightShadow {
+            filter: ShadowFilter::Soft,
+            strength: 1.0,
+            bias: 0.02,
+            normal_bias: 0.02,
+            size: 0.0,
+            contact: 0.0,
+        });
+        view.lights[0].direction = Vec3::new(0.6, -1.0, -0.4).normalize();
+        view.lights[0].shadow = shadow;
+        view.lights.push(Light {
+            kind: LightKind::Point,
+            position: Vec3::new(-1.5, 1.5, 1.0),
+            direction: Vec3::NEG_Y,
+            color: Vec3::splat(6.0),
+            range: 8.0,
+            inner_cos: 1.0,
+            outer_cos: 1.0,
+            right: Vec3::X,
+            size: glam::Vec2::ZERO,
+            shadow,
+        });
+        let mut floor = items[0].clone();
+        floor.model = Mat4::from_scale_rotation_translation(
+            Vec3::new(20.0, 0.1, 20.0),
+            glam::Quat::IDENTITY,
+            Vec3::new(0.0, -0.55, 0.0),
+        );
+        floor.id = 1;
+        let mut scene = vec![floor];
+        for (i, x) in [-1.5f32, 0.0, 1.5].into_iter().enumerate() {
+            let mut cube = items[0].clone();
+            cube.model = Mat4::from_translation(Vec3::new(x, 0.0, -x * 0.5));
+            cube.id = 2 + i as u32;
+            scene.push(cube);
+        }
+        let frames = |apart: bool| -> Vec<Vec<u8>> {
+            let mut renderer = Renderer::new(&device, &queue);
+            renderer.encode_apart = apart;
+            let mut target = Target::new(&device, [160, 90]);
+            (0..3)
+                .map(|_| {
+                    renderer.render(&mut target, &view, &scene);
+                    let Some(img) = renderer.read_pixels(&target) else {
+                        unreachable!()
+                    };
+                    img.rgba
+                })
+                .collect()
+        };
+        let apart = frames(true);
+        let together = frames(false);
+        for (i, (a, b)) in apart.iter().zip(&together).enumerate() {
+            let differ = a.iter().zip(b).filter(|(x, y)| x != y).count();
+            assert_eq!(differ, 0, "frame {i}: {differ} bytes differ");
+        }
+        // Something was drawn, and shadowed: not all one colour.
+        let first = &apart[0];
+        assert!(first.chunks(4).any(|p| p != &first[..4]));
     }
 
     /// A point light and the sun each get contact shadows of their own (a channel each),
@@ -5667,6 +6577,11 @@ fn surface(in: SurfaceInput) -> Surface { return default_surface(); }
         let on = floor_red(&view, 40);
         assert!(on > off + 40, "{off} -> {on}");
         assert!(renderer.ddgi.as_ref().is_some_and(|d| d.shape.2[0] >= 2));
+        // Its lights' buffer is kept from frame to frame, not made each time.
+        let kept = renderer.ddgi_lights.clone();
+        assert!(kept.is_some());
+        renderer.render(&mut target, &view, &all);
+        assert_eq!(renderer.ddgi_lights, kept);
     }
 
     /// Screen-space global illumination: a sunlit red wall's light bounces onto the grey
@@ -5753,12 +6668,14 @@ fn surface(in: SurfaceInput) -> Surface { return default_surface(); }
             radius: 3.0,
             rays: 8,
             steps: 16,
+            keep_shadows: 0.0,
             ..Default::default()
         };
         view.post.ssgi = Some(gi);
         let (on, _) = look(&view);
         assert!(on > off + 30, "the floor reddens: {off} -> {on}");
         for variant in [
+            Ssgi { divisor: 1, ..gi },
             Ssgi {
                 temporal: Some(0.85),
                 divisor: 3,
@@ -5778,6 +6695,33 @@ fn surface(in: SurfaceInput) -> Surface { return default_surface(); }
         view.post.ssgi = Some(Ssgi { debug: true, ..gi });
         let (_, bright) = look(&view);
         assert!(bright > 0, "the bounce shows alone");
+
+        // Shadows kept: with the sun grazing it the floor is dim (as in a shadow) beside a lit
+        // wall; it takes the bounce's tint, at most twice as bright as it was, where all of it
+        // lights it up.
+        view.lights[0].direction = Vec3::new(1.0, -0.03, 0.0).normalize();
+        view.post.ssgi = None;
+        let (_, before) = look(&view);
+        let strong = Ssgi {
+            intensity: 4.0,
+            ..gi
+        };
+        view.post.ssgi = Some(strong);
+        let (_, all_of_it) = look(&view);
+        view.post.ssgi = Some(Ssgi {
+            keep_shadows: 1.0,
+            ..strong
+        });
+        let (tint, kept) = look(&view);
+        eprintln!("shadows kept: {before} -> {all_of_it} all, {kept} kept (red {tint})");
+        view.post.ssgi = None;
+        let (dim_red, _) = look(&view);
+        assert!(tint > dim_red, "still tinted: {dim_red} -> {tint}");
+        assert!(kept < all_of_it, "less than all: {kept} vs {all_of_it}");
+        assert!(
+            kept <= before * 2 + before / 20,
+            "at most doubled: {before} -> {kept}"
+        );
     }
 
     /// A floor's lightmap, lit by the sky alone, is even without anything over it, and
@@ -5829,6 +6773,22 @@ fn surface(in: SurfaceInput) -> Surface { return default_surface(); }
         assert!(min > 0.0 && min / max > 0.8, "even: {min} {max}");
         let (min, max) = bake(&[floor.clone(), lid]);
         assert!(min / max < 0.6, "shaded under the box: {min} {max}");
+        // Bigger than the GPU holds (its texels beyond what it binds, a side beyond its
+        // textures'), or empty: none, not a failed buffer that ends the program.
+        let most = device
+            .limits()
+            .max_storage_buffer_binding_size
+            .min(device.limits().max_buffer_size);
+        let side = (((most / 16) as f64).sqrt() as u32 + 1).min(16384);
+        let wide = device.limits().max_texture_dimension_2d + 1;
+        for size in [[side, side], [wide, 1], [0, 24]] {
+            let target = lightmap::LightmapTarget {
+                item: floor.clone(),
+                rect: [1.0, 1.0, 0.0, 0.0],
+            };
+            let px = renderer.bake_lightmap(&template, &[], &[target], size, 1, 1, &mut |_| {});
+            assert!(px.is_none(), "{size:?}");
+        }
     }
 
     /// An object with a place in the view's lightmap takes its ambient light from it: a red
@@ -5917,6 +6877,51 @@ fn surface(in: SurfaceInput) -> Surface { return default_surface(); }
         );
     }
 
+    /// Two groups of realtime light probes of different sizes: each traced with its own
+    /// count (the smaller one's doesn't leave the bigger one's last probes dark).
+    #[test]
+    fn realtime_light_probe_groups_keep_their_own_counts() {
+        let Some((device, queue, _gpu)) = device() else {
+            return;
+        };
+        let mut renderer = Renderer::new(&device, &queue);
+        let mut target = Target::new(&device, [16, 16]);
+        let (mut view, items) = red_cube_view();
+        view.gi = vec![
+            GiProbes {
+                key: 7,
+                positions: Arc::new(vec![Vec3::new(0.0, 0.0, 1.2), Vec3::new(0.2, 0.0, 1.2)]),
+            },
+            GiProbes {
+                key: 8,
+                positions: Arc::new(vec![Vec3::new(0.0, 0.0, 1.5)]),
+            },
+        ];
+        let mut found = None;
+        for _ in 0..40 {
+            renderer.render(&mut target, &view, &items);
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            let gi = renderer.gi.as_ref();
+            if let Some(sh) = renderer.gi_results().get(&7)
+                && sh.len() == 54
+                && gi.is_some_and(|g| g.settled(7) && g.settled(8))
+            {
+                found = Some(sh.clone());
+                break;
+            }
+        }
+        let Some(sh) = found else {
+            unreachable!("read back")
+        };
+        let mut second = [0.0f32; light_probes::SH];
+        second.copy_from_slice(&sh[27..]);
+        let towards = light_probes::evaluate(&second, Vec3::NEG_Z);
+        assert!(
+            towards.x > 0.01,
+            "the bigger group's second probe is lit: {towards}"
+        );
+    }
+
     /// The path traced view lights the red cube red and keeps averaging paths while nothing
     /// changes; a change starts it again.
     #[test]
@@ -5949,6 +6954,194 @@ fn surface(in: SurfaceInput) -> Surface { return default_surface(); }
         assert!(last.0[0] > 60 && last.0[0] > last.0[1] * 3, "{:?}", last.0);
         items[0].model = Mat4::from_translation(Vec3::X * 0.1);
         assert_eq!(look(&view, &items).1, 1, "moved: started again");
+    }
+
+    /// Realtime probes' captures are let go once no view has had them for a while; those
+    /// still seen are kept.
+    #[test]
+    fn captures_of_probes_gone_are_let_go() {
+        use std::collections::HashMap;
+        let mut captured: HashMap<String, u32> = HashMap::new();
+        let mut seen: HashMap<String, u64> = HashMap::new();
+        for k in ["gone", "kept"] {
+            captured.insert(k.into(), 0);
+            seen.insert(k.into(), 64);
+        }
+        seen.insert("kept".into(), 64 * 69);
+        forget_unseen(&mut captured, &mut seen, 64 * 70 + 1);
+        assert_eq!(captured.len(), 2, "only now and then");
+        forget_unseen(&mut captured, &mut seen, 64 * 60);
+        assert_eq!(captured.len(), 2, "not long enough");
+        forget_unseen(&mut captured, &mut seen, 64 * 70);
+        let mut keys: Vec<&String> = captured.keys().collect();
+        keys.sort();
+        assert_eq!(keys, ["kept"]);
+    }
+
+    /// FXAA smooths the stair steps of a nearly level edge (and a nearly upright one): many
+    /// more pixels between the cube's red and the black behind it than without.
+    #[test]
+    fn fxaa_smooths_nearly_level_edges() {
+        let Some((device, queue, _gpu)) = device() else {
+            return;
+        };
+        let mut renderer = Renderer::new(&device, &queue);
+        let mut target = Target::new(&device, [96, 96]);
+        let (mut view, mut items) = red_cube_view();
+        view.post.tonemapper = Tonemapper::None;
+        view.quality.msaa = 1;
+        view.quality.render_scale = 1.0;
+        view.lights.clear();
+        view.environment.ambient_color = Vec3::ZERO;
+        items[0].material = Arc::new(Material {
+            key: "red glow".into(),
+            shading: Shading::Unlit,
+            base_color: [1.0, 0.0, 0.0, 1.0],
+            ..Default::default()
+        });
+        items[0].model = Mat4::from_rotation_z(0.06);
+        let mut between = |aa| {
+            view.quality.anti_aliasing = aa;
+            renderer.render(&mut target, &view, &items);
+            let Some(img) = renderer.read_pixels(&target) else {
+                unreachable!()
+            };
+            img.rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|p| (30..220).contains(&p[0]))
+                .count()
+        };
+        let plain = between(AntiAliasing::None);
+        let fxaa = between(AntiAliasing::Fxaa);
+        // Its edges taken for upright (as they were) smooth about 20 pixels; about 100 now.
+        assert!(fxaa > plain + 60, "plain {plain}, fxaa {fxaa}");
+    }
+
+    /// Two cameras side by side (split screen): the second draws into its half, the first's
+    /// half kept, with or without an anti-aliasing pass.
+    #[test]
+    fn split_screen_cameras_keep_each_others_part() {
+        let Some((device, queue, _gpu)) = device() else {
+            return;
+        };
+        let mut renderer = Renderer::new(&device, &queue);
+        let mut target = Target::new(&device, [64, 32]);
+        let (mut view, items) = red_cube_view();
+        view.post.tonemapper = Tonemapper::None;
+        for aa in [AntiAliasing::None, AntiAliasing::Fxaa] {
+            view.quality.anti_aliasing = aa;
+            renderer.render_camera(&mut target, 0, &view, &items, [0.0, 0.0, 32.0, 32.0]);
+            renderer.render_camera(&mut target, 1, &view, &items, [32.0, 0.0, 32.0, 32.0]);
+            let Some(img) = renderer.read_pixels(&target) else {
+                unreachable!()
+            };
+            let red = |x: usize| img.rgba[(16 * 64 + x) * 4];
+            assert!(
+                red(16) > 60,
+                "{aa:?}: the first camera's cube kept: {}",
+                red(16)
+            );
+            assert!(red(48) > 60, "{aa:?}: the second's drawn: {}", red(48));
+        }
+    }
+
+    /// The path traced view sees through what's cut out where its picture is see-through (a
+    /// card in front of the red cube), and keeps averaging its paths while a realtime probe
+    /// captures every frame and another view (with other items) traces realtime global
+    /// illumination: neither starts them again, nor builds its hierarchy again.
+    #[test]
+    fn the_path_traced_view_sees_through_cut_outs_and_keeps_its_paths() {
+        let Some((device, queue, _gpu)) = device() else {
+            return;
+        };
+        let mut renderer = Renderer::new(&device, &queue);
+        let mut target = Target::new(&device, [32, 32]);
+        let mut other_target = Target::new(&device, [32, 32]);
+        let (mut view, mut items) = red_cube_view();
+        view.quality.anti_aliasing = AntiAliasing::None;
+        view.post.tonemapper = Tonemapper::None;
+        view.debug = DebugView::PathTraced;
+        // A blue card between the eye and the cube, see-through all over.
+        let Some(plane) = umbara_assets::mesh::builtin("plane") else {
+            unreachable!()
+        };
+        let clear = umbara_assets::ImageData {
+            width: 2,
+            height: 2,
+            rgba: [0, 0, 255, 0].repeat(4),
+            bc: None,
+            hdr: Vec::new(),
+        };
+        let mut card = items[0].clone();
+        card.mesh_key = "builtin:plane".into();
+        card.mesh = plane;
+        card.id = 2;
+        card.model = Mat4::from_translation(Vec3::Z * 1.5)
+            * Mat4::from_rotation_x(std::f32::consts::FRAC_PI_2)
+            * Mat4::from_scale(Vec3::splat(0.2));
+        card.material = Arc::new(Material {
+            key: "clear card".into(),
+            surface: Surface::Cutout,
+            cutoff: 0.5,
+            base_color: [0.0, 0.0, 1.0, 1.0],
+            double_sided: true,
+            base_map: Some(Texture {
+                key: "clear".into(),
+                image: Arc::new(clear),
+                import: Default::default(),
+            }),
+            ..Default::default()
+        });
+        items.push(card);
+        // The other view: elsewhere, with a cube more, its realtime global illumination traced.
+        let mut other = view.clone();
+        other.debug = DebugView::Lit;
+        other.view = Mat4::from_translation(Vec3::new(1.0, 0.0, -4.0));
+        other.realtime_gi = Some(RealtimeGi {
+            spacing: 1.0,
+            intensity: 1.0,
+            keep: 0.9,
+            update: true,
+        });
+        let mut more = items.clone();
+        more[0].model = Mat4::from_translation(Vec3::new(0.0, -2.0, 0.0));
+        more.push(items[0].clone());
+        let frames = 80;
+        let mut center = [0u8; 3];
+        for n in 0..frames {
+            view.probes = vec![Probe {
+                image: None,
+                realtime: Some(n),
+                blend: 1.0,
+                key: "every frame".into(),
+                center: Vec3::new(0.0, 0.0, 2.0),
+                half_size: Vec3::splat(5.0),
+                box_projection: false,
+                importance: 1.0,
+                intensity: 1.0,
+                culling_mask: u32::MAX,
+            }];
+            renderer.render_camera(&mut other_target, 0, &other, &more, [0.0, 0.0, 32.0, 32.0]);
+            renderer.render(&mut target, &view, &items);
+            let Some(img) = renderer.read_pixels(&target) else {
+                unreachable!()
+            };
+            let c = (16 * 32 + 16) * 4;
+            center = [img.rgba[c], img.rgba[c + 1], img.rgba[c + 2]];
+        }
+        let samples = renderer.path.as_ref().map_or(0, |p| p.samples);
+        assert_eq!(u64::from(samples), frames, "never started again");
+        // Each its own hierarchy: the path traced view's isn't built again (all of it, at
+        // once) each time the other view's is.
+        let sig = |b: &Option<pathtrace::GpuBvh>| b.as_ref().map(|b| b.signature);
+        assert_eq!(sig(&renderer.path_bvh), Some(bvh::signature(&items)));
+        assert_eq!(sig(&renderer.scene_bvh), Some(bvh::signature(&more)));
+        assert!(
+            center[0] > 60 && center[0] > center[2] * 3,
+            "the cube through the card: {center:?}"
+        );
     }
 
     /// The Wireframe view draws the cube's edges over black; Overdraw adds up its layers (a
@@ -6042,6 +7235,55 @@ fn surface(in: SurfaceInput) -> Surface { return default_surface(); }
         view.lights = vec![area(2.0, 2.0, 1.0)];
         let away = look(&view);
         assert_eq!(away, unlit);
+    }
+
+    /// An area light above the cube, edge on to its front face, doesn't blow out a shader's
+    /// own half-Lambert light() there (its light isn't divided by nearly nothing).
+    #[test]
+    fn area_lights_stay_in_bounds_for_shaders_own_light() {
+        let Some((device, queue, _gpu)) = device() else {
+            return;
+        };
+        let mut renderer = Renderer::new(&device, &queue);
+        let mut target = Target::new(&device, [64, 64]);
+        let (mut view, mut items) = red_cube_view();
+        view.quality.anti_aliasing = AntiAliasing::None;
+        view.post.tonemapper = Tonemapper::None;
+        view.environment.ambient_color = Vec3::ZERO;
+        items[0].material = custom_material(
+            "half lambert",
+            r#"shader "H" { lighting: lit }
+fn surface(in: SurfaceInput) -> Surface {
+    var s = default_surface();
+    s.albedo = vec3<f32>(1.0, 0.0, 0.0);
+    return s;
+}
+fn light(in: LightInput) -> vec3<f32> {
+    return in.albedo * in.color * (dot(in.normal, in.direction) * 0.5 + 0.5);
+}
+fn ambient(in: AmbientInput) -> vec3<f32> {
+    return vec3<f32>(0.0);
+}"#,
+            Surface::Opaque,
+        );
+        view.lights = vec![Light {
+            kind: LightKind::Area,
+            position: Vec3::new(0.0, 3.0, 0.5),
+            direction: Vec3::NEG_Y,
+            color: Vec3::splat(2.0),
+            range: 10.0,
+            inner_cos: 1.0,
+            outer_cos: 1.0,
+            shadow: None,
+            right: Vec3::X,
+            size: glam::Vec2::splat(2.0),
+        }];
+        renderer.render(&mut target, &view, &items);
+        let Some(img) = renderer.read_pixels(&target) else {
+            unreachable!()
+        };
+        let red = img.rgba[(32 * 64 + 32) * 4];
+        assert!(red < 60, "edge on, barely lit: {red}");
     }
 
     /// A flat mirror under a red cube shows it: the floor's pixels turn red where the cube is

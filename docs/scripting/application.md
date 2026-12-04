@@ -6,7 +6,7 @@ What the game is and where it runs, quitting, and the frame rate.
 
 | | Type | |
 |---|---|---|
-| `App.platform` | `string` | `"windows"`, `"linux"` or `"macos"`. |
+| `App.platform` | `string` | `"windows"`, `"linux"`, `"macos"` or `"web"` (in a browser). |
 | `App.is_editor` | `boolean` | Playing in the editor, not a built game. |
 | `App.name`, `App.version` | `string` | As Build Settings has them. |
 | `App.language` | `string` | The system's language: `"es-ES"`, `"en-US"`… (to pick the game's texts). |

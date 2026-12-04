@@ -15,13 +15,17 @@ use umbara_scene::spline::{Sampled, Spline, SplineMesh, SplineShape, mesh_name};
 /// What each entity's spline mesh was last made from.
 #[derive(Default)]
 pub struct SplineMeshes {
-    made: HashMap<EntityId, u64>,
+    /// The spline and settings each was made from, and its source mesh's number (compared
+    /// as they are, not printed and hashed each frame: a track's spline has thousands of
+    /// points).
+    made: HashMap<EntityId, (Spline, SplineMesh, u64)>,
 }
 
 impl Drop for SplineMeshes {
     fn drop(&mut self) {
+        // Let go of (another view may still hold them).
         for id in self.made.keys() {
-            generated::remove(&mesh_name(*id));
+            generated::release(&mesh_name(*id));
         }
     }
 }
@@ -32,7 +36,8 @@ impl SplineMeshes {
     pub fn update(&mut self, scene: &Scene, src: &dyn AssetSource, cache: &mut AssetCache) {
         let mut seen = Vec::new();
         for e in scene.active_with::<SplineMesh>() {
-            let (Some(sm), Some(spline)) = (scene.get::<SplineMesh>(e), scene.get::<Spline>(e))
+            let (Some(sm), Some(spline)) =
+                (scene.get_ref::<SplineMesh>(e), scene.get_ref::<Spline>(e))
             else {
                 continue;
             };
@@ -46,7 +51,6 @@ impl SplineMeshes {
                 _ => None,
             };
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            format!("{spline:?}{sm:?}").hash(&mut h);
             if let Some(m) = &source {
                 (
                     m.positions.len(),
@@ -57,7 +61,11 @@ impl SplineMeshes {
                 (m.max.to_array().map(f32::to_bits), m.revision).hash(&mut h);
             }
             let key = h.finish();
-            if self.made.get(&id) == Some(&key) {
+            if self
+                .made
+                .get(&id)
+                .is_some_and(|(s, m, k)| *s == *spline && *m == *sm && *k == key)
+            {
                 continue;
             }
             // A mesh shape without its mesh yet: nothing to make (it may still be importing).
@@ -65,12 +73,18 @@ impl SplineMeshes {
                 continue;
             }
             generated::set_mesh(&mesh_name(id), build(&spline, &sm, source.as_deref()));
-            self.made.insert(id, key);
+            if self
+                .made
+                .insert(id, ((*spline).clone(), (*sm).clone(), key))
+                .is_none()
+            {
+                generated::hold(&mesh_name(id));
+            }
         }
         self.made.retain(|id, _| {
             let keep = seen.contains(id);
             if !keep {
-                generated::remove(&mesh_name(*id));
+                generated::release(&mesh_name(*id));
             }
             keep
         });
@@ -284,6 +298,15 @@ mod tests {
         scene.insert(e, straight(30.0));
         meshes.update(&scene, &None_, &mut cache);
         assert!(generated::mesh(&name).is_some_and(|m| (m.max.z - 30.0).abs() < 1e-3));
+        // Another view's (a capture's, a bake's) made and gone: this one's still drawn.
+        {
+            let mut other = SplineMeshes::default();
+            other.update(&scene, &None_, &mut cache);
+        }
+        assert!(
+            generated::mesh(&name).is_some(),
+            "kept while this view holds it"
+        );
         scene.despawn(e);
         meshes.update(&scene, &None_, &mut cache);
         assert!(generated::mesh(&name).is_none(), "gone with it");

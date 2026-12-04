@@ -110,6 +110,12 @@ fn a_built_game_plays_as_in_the_editor() {
     };
     assert_eq!(game.name(), "Spin Game");
     assert_eq!(game.script_count(), 1);
+    // Without the splash it starts as it is: no fade from black.
+    assert!(
+        game.ui_items([640, 360])
+            .iter()
+            .all(|i| i.entity != umbara_scene::Entity::DANGLING)
+    );
     for _ in 0..30 {
         game.update(1.0 / 60.0, &Input::default());
     }
@@ -144,8 +150,9 @@ fn a_built_game_plays_as_in_the_editor() {
 }
 
 /// Behind the splash: the game starts empty, its first scene loading a little at a time
-/// (its scripts not yet running); begun, it's in the scene as a plain start would be. Its
-/// first update begins it too, if nothing did.
+/// (its scripts not yet running); begun, it's in the scene as a plain start would be, coming
+/// in from black over a quarter of a second (black over the whole screen, of no entity).
+/// Its first update begins it too, if nothing did.
 #[test]
 fn the_first_scene_loads_behind_the_splash() {
     let dir = temp("behind");
@@ -172,6 +179,29 @@ fn the_first_scene_loads_behind_the_splash() {
     game.begin();
     assert!(game.scene.find("Cube").is_some(), "in the scene");
     assert_eq!(game.script_count(), 1);
+    // The fade from black: over everything, gone after SPLASH_FADE.
+    let black = |game: &mut Game| {
+        let items = game.ui_items([640, 360]);
+        items.last().and_then(|i| match &i.kind {
+            umbara_runtime::ui::UiKind::Image { color, blocks, .. }
+                if i.entity == umbara_scene::Entity::DANGLING =>
+            {
+                assert_eq!(i.rect.size(), egui::vec2(640.0, 360.0), "the whole screen");
+                assert!(!blocks, "clicks go through");
+                assert_eq!([color.r(), color.g(), color.b()], [0, 0, 0]);
+                Some(color.a())
+            }
+            _ => None,
+        })
+    };
+    assert_eq!(black(&mut game), Some(255), "black as the splash ended");
+    game.update(0.1, &Input::default());
+    let Some(half) = black(&mut game) else {
+        unreachable!("still fading")
+    };
+    assert!((140..=165).contains(&half), "{half}");
+    game.update(umbara_runtime::game::SPLASH_FADE, &Input::default());
+    assert_eq!(black(&mut game), None, "faded in");
     for _ in 0..30 {
         game.update(1.0 / 60.0, &Input::default());
     }
@@ -400,6 +430,45 @@ fn debug_editors_build_with_a_fresh_release_player() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A project's `Web/` folder goes into its web builds: its own page (with the game's title) in
+/// place of the player's, and what else it holds, folders too. Other platforms leave it out.
+#[test]
+fn web_builds_carry_the_projects_own_page() {
+    let dir = temp("web-page");
+    let (db, main) = project(&dir, SPINNER);
+    let web = dir.join("web_template");
+    let _ = std::fs::create_dir_all(&web);
+    let player = web.join(Platform::Web.player_file());
+    let _ = std::fs::write(&player, b" asm");
+    for file in export::WEB_FILES {
+        let _ = std::fs::write(web.join(file), "player's");
+    }
+    let own = dir.join(export::WEB_FOLDER);
+    let _ = std::fs::create_dir_all(own.join("js"));
+    let _ = std::fs::write(
+        own.join("index.html"),
+        "<h1>{{NAME}}</h1><script src=\"js/shop.js\"></script>",
+    );
+    let _ = std::fs::write(own.join("js/shop.js"), "umbara.on(\"buy\", () => {});");
+    let out = dir.join("out");
+    let built = export::export(&db, manifest(&main), Platform::Web, &player, &out);
+    assert!(built.is_ok(), "{:?}", built.err());
+    let read = |f: &str| std::fs::read_to_string(out.join(f)).unwrap_or_default();
+    assert_eq!(
+        read("index.html"),
+        "<h1>Spin Game</h1><script src=\"js/shop.js\"></script>"
+    );
+    assert_eq!(read("js/shop.js"), "umbara.on(\"buy\", () => {});");
+    assert_eq!(read("umbara.js"), "player's");
+    let template = dir.join("fake_player");
+    let _ = std::fs::write(&template, b"player");
+    let desktop = dir.join("desktop");
+    let built = export::export(&db, manifest(&main), Platform::Windows, &template, &desktop);
+    assert!(built.is_ok(), "{:?}", built.err());
+    assert!(!desktop.join("index.html").exists() && !desktop.join("js").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn web_builds_need_the_whole_web_player_and_run_here() {
     let dir = temp("web-template");
@@ -418,7 +487,23 @@ fn web_builds_need_the_whole_web_player_and_run_here() {
     let _ = std::fs::create_dir_all(&player);
     assert!(export::find_template(Platform::Web, &editor).is_none());
     let _ = std::fs::write(player.join(Platform::Web.player_file()), b"\0asm");
-    assert!(export::find_template(Platform::Web, &editor).is_some());
+    assert!(
+        export::find_template(Platform::Web, &editor).is_some(),
+        "the build script's player"
+    );
+    // Beside an installed editor (they come together).
+    let installed = dir.join("Umbara");
+    let _ = std::fs::create_dir_all(installed.join("templates/web"));
+    let _ = std::fs::write(
+        installed
+            .join("templates/web")
+            .join(Platform::Web.player_file()),
+        b"\0asm",
+    );
+    assert!(
+        export::find_template(Platform::Web, &installed).is_some(),
+        "the installed editor's player"
+    );
     // Played in the browser, wherever the editor is.
     assert!(Platform::Web.runs_here());
     assert_eq!(Platform::named("WEB"), Some(Platform::Web));
@@ -1058,6 +1143,56 @@ fn builds_reuse_what_they_cooked_and_can_be_cancelled() {
     let cancelled = export::make_pak_with(&db, manifest(&main), &progress);
     assert!(cancelled.is_err_and(|e| e.contains("cancelled")));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// With Scenes In Build listed, only those scenes (and the main one) go in the pak, and what
+/// only the others use stays out; with none listed, every scene does.
+#[test]
+fn builds_take_only_the_scenes_in_build() {
+    let dir = temp("scene-list");
+    let (db, main) = project(&dir, SPINNER);
+    let assets = dir.join("Assets");
+    // Another scene, as Main but with its own script.
+    let _ = std::fs::write(assets.join("Scripts/Other.luau"), SPINNER);
+    let (db2, _) = AssetDb::open(&assets);
+    let guid = |db: &AssetDb, p: &str| db.guid(&assets.join(p)).unwrap_or_default().to_owned();
+    let (spinner, other_script) = (
+        guid(&db2, "Scripts/Spinner.luau"),
+        guid(&db2, "Scripts/Other.luau"),
+    );
+    let text = std::fs::read_to_string(assets.join("Scenes/Main.uscene")).unwrap_or_default();
+    let _ = std::fs::write(
+        assets.join("Scenes/Other.uscene"),
+        text.replace(&spinner, &other_script),
+    );
+    drop(db);
+    let (db, _) = AssetDb::open(&assets);
+    let other = guid(&db, "Scenes/Other.uscene");
+    let all = export::used_assets(&db, &[]);
+    assert!(
+        all.contains(&other) && all.contains(&other_script),
+        "none listed: every scene"
+    );
+    let listed = export::used_assets_of(&db, std::slice::from_ref(&main), &[]);
+    assert!(listed.contains(&main) && listed.contains(&spinner));
+    assert!(!listed.contains(&other), "not in the list");
+    assert!(
+        !listed.contains(&other_script),
+        "only the other scene uses it"
+    );
+    // A build with the list: the main scene in it even when it isn't listed.
+    let mut m = manifest(&main);
+    m.scenes = vec![other.clone()];
+    let pak = export::make_pak(&db, m);
+    let _ = std::fs::remove_dir_all(&dir);
+    let Ok(pak) = pak else {
+        unreachable!("{:?}", pak.err());
+    };
+    assert!(
+        pak.get(&format!("scene/{main}")).is_some(),
+        "where it starts"
+    );
+    assert!(pak.get(&format!("scene/{other}")).is_some(), "listed");
 }
 
 /// A build takes the modules its scripts require (and theirs), and leaves out the scripts no

@@ -57,6 +57,33 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
     return vec4<f32>(sky_radiance(dir), 1.0);
 }
 
+// ---- Motion: what's behind everything (nothing drawn there) moves as the camera turns. ----
+
+struct SkyMotion {
+    @location(0) normal: vec4<f32>,
+    @location(1) velocity: vec2<f32>,
+};
+
+// Written in the prepass where nothing was drawn: the background's motion, as far away as can
+// be (only the camera's turning moves it), so temporal passes don't take it for still (the
+// edges of what stands against the sky trailed over it as the camera turned).
+@fragment
+fn fs_sky_motion(in: SkyOut) -> SkyMotion {
+    var out: SkyMotion;
+    out.normal = vec4<f32>(0.0, 0.0, 1.0, 1.0);
+    out.velocity = vec2<f32>(0.0);
+    if (frame.eye.w > 0.5) {
+        return out;
+    }
+    let dir = view_ray(in.ndc);
+    let c = frame.clean_view_proj * vec4<f32>(dir, 0.0);
+    let p = frame.prev_view_proj * vec4<f32>(dir, 0.0);
+    if (c.w > 1e-6 && p.w > 1e-6) {
+        out.velocity = (c.xy / c.w - p.xy / p.w) * vec2<f32>(0.5, -0.5);
+    }
+    return out;
+}
+
 // ---- Capture: the sky into the six faces of the environment cubemap. ----
 
 @group(2) @binding(0) var env_out: texture_storage_2d_array<rgba16float, write>;
@@ -79,12 +106,25 @@ fn cs_capture(@builtin(global_invocation_id) id: vec3<u32>) {
     if (id.x >= size || id.y >= size) {
         return;
     }
-    let uv = (vec2<f32>(id.xy) + 0.5) / f32(size);
-    let dir = cube_dir(id.z, uv);
-    var c = sky_radiance(dir);
     // The sun's disc is too bright and small for the cubemap's texels: its light comes from
     // the directional light itself.
-    c = min(c, vec3<f32>(64.0));
+    let most = vec3<f32>(64.0);
+    var c = vec3<f32>(0.0);
+    if (u32(frame.sky.x) == 2u) {
+        // A picture's detail is finer than the texels: 4 x 4 looks a texel, or what lights
+        // the scene would change as the sky turns (a thin line met at some turns, missed at
+        // others).
+        for (var j = 0u; j < 4u; j++) {
+            for (var i = 0u; i < 4u; i++) {
+                let at = vec2<f32>(id.xy) + (vec2<f32>(f32(i), f32(j)) + 0.5) / 4.0;
+                c += min(sky_radiance(cube_dir(id.z, at / f32(size))), most);
+            }
+        }
+        c /= 16.0;
+    } else {
+        let uv = (vec2<f32>(id.xy) + 0.5) / f32(size);
+        c = min(sky_radiance(cube_dir(id.z, uv)), most);
+    }
     textureStore(env_out, vec2<i32>(id.xy), i32(id.z), vec4<f32>(c, 1.0));
 }
 

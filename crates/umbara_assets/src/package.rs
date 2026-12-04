@@ -4,7 +4,8 @@
 //! A package is a zip archive:
 //!
 //! ```text
-//! package.toml          what it is (name, author, version…) and the files it holds
+//! package.toml          what it is (name, author, version…), the files it holds and,
+//!                       made from a whole game, the project's settings
 //! icon.png              its icon (optional)
 //! Assets/…              the files, as they were under the project's Assets folder,
 //! Assets/….meta         each with its .meta: GUIDs travel, so references keep working
@@ -44,6 +45,11 @@ pub struct Manifest {
     pub made_with: String,
     /// Its files, as paths under `Assets/` (with `/`).
     pub files: Vec<String>,
+    /// The project's settings it was made with, when it carries a whole game: `umbara.toml`'s
+    /// `build`, `input_system`, `tags_and_layers` and `settings` tables (the editor reads
+    /// and applies them).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<toml::Table>,
 }
 
 /// A package imported into a project: what it is, when, and where its files went.
@@ -60,6 +66,10 @@ pub struct Installed {
     /// Its folder under `Packages/` (not saved: where it was read from).
     #[serde(skip)]
     pub folder: PathBuf,
+    /// The project's own files that referred to an asset it replaced, and now refer to its
+    /// file instead (relative to the project, with `/`; not saved).
+    #[serde(skip)]
+    pub rewritten: Vec<String>,
 }
 
 impl Installed {
@@ -101,7 +111,8 @@ pub enum Status {
     Changed,
     /// There under another path (its GUID): replaced where it is now.
     Moved(String),
-    /// Another file (another GUID) is at its path: left alone.
+    /// Another file (another GUID) is at its path: left alone, unless chosen: then replaced,
+    /// what used the other asset using this one.
     Conflict,
 }
 
@@ -428,7 +439,8 @@ fn slug(name: &str) -> String {
 }
 
 /// Imports the files of `pkg` the plan says (`chosen`: by their paths in the package; the
-/// same and the conflicting are skipped) into the project at `project_root`, and notes the
+/// same are skipped, and a conflicting one replaces the other asset at its path, what
+/// referred to that one referring to it) into the project at `project_root`, and notes the
 /// package there. Returns where the files went (under `Assets/`).
 pub fn install(
     pkg: &Package,
@@ -438,6 +450,8 @@ pub fn install(
 ) -> Result<Installed, String> {
     let assets = project_root.join("Assets");
     let mut placed = Vec::new();
+    // The GUIDs of the assets replaced at their paths, and the package's in their place.
+    let mut swapped: Vec<(String, String)> = Vec::new();
     for p in planned {
         // The same file already there is the package's too.
         if p.status == Status::Same {
@@ -450,14 +464,20 @@ pub fn install(
         let Some(e) = pkg.entries.iter().find(|e| e.path == p.path) else {
             continue;
         };
-        if p.status == Status::Conflict {
-            continue;
-        }
         let target =
             clean(&p.target).ok_or_else(|| format!("{}: not a path in Assets", p.target))?;
         let path = assets.join(&target);
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        }
+        if p.status == Status::Conflict
+            && let Some(old) = std::fs::read(crate::meta_path(&path))
+                .ok()
+                .as_deref()
+                .and_then(meta_guid)
+            && let Some(new) = &e.guid
+        {
+            swapped.push((old, new.clone()));
         }
         std::fs::write(&path, &e.bytes).map_err(|e| format!("{}: {e}", path.display()))?;
         if let Some(meta) = &e.meta {
@@ -477,6 +497,7 @@ pub fn install(
             .map_or(0, |d| d.as_secs()),
         placed,
         folder: folder.clone(),
+        rewritten: refer_anew(project_root, &swapped)?,
     };
     let text = toml::to_string_pretty(&installed).map_err(|e| e.to_string())?;
     std::fs::write(folder.join(MANIFEST), text)
@@ -491,6 +512,52 @@ pub fn install(
         }
     }
     Ok(installed)
+}
+
+/// Makes the project's files (under `Assets/`, `.meta` files too, and `umbara.toml`) that
+/// mention one of `swapped`'s first GUIDs mention its second instead. Returns them, relative to
+/// the project.
+fn refer_anew(project_root: &Path, swapped: &[(String, String)]) -> Result<Vec<String>, String> {
+    if swapped.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut files = vec![project_root.join("umbara.toml")];
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                walk(&p, out);
+            } else {
+                out.push(p);
+            }
+        }
+    }
+    walk(&project_root.join("Assets"), &mut files);
+    let mut out = Vec::new();
+    for f in files {
+        // Pictures, sounds and meshes mention nothing (and aren't text).
+        if std::fs::metadata(&f).map_or(true, |m| m.len() > 64 << 20) {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&f) else {
+            continue;
+        };
+        let mut new = text.clone();
+        for (old, guid) in swapped {
+            new = new.replace(old.as_str(), guid);
+        }
+        if new != text {
+            std::fs::write(&f, new).map_err(|e| format!("{}: {e}", f.display()))?;
+            if let Some(r) = f.strip_prefix(project_root).ok().and_then(|r| r.to_str()) {
+                out.push(r.replace('\\', "/"));
+            }
+        }
+    }
+    out.sort();
+    Ok(out)
 }
 
 /// The packages imported into the project at `project_root`, by name.
@@ -517,6 +584,12 @@ pub fn installed(project_root: &Path) -> Vec<Installed> {
 pub fn forget(installed: &Installed) -> Result<(), String> {
     std::fs::remove_dir_all(&installed.folder)
         .map_err(|e| format!("{}: {e}", installed.folder.display()))
+}
+
+/// Whether a package was made with a newer editor than `running` (its `made_with`; an older
+/// package, saying nothing, wasn't): its assets may use what this one can't read.
+pub fn made_with_newer(made_with: &str, running: &str) -> bool {
+    !made_with.trim().is_empty() && compare_versions(made_with, running).is_gt()
 }
 
 /// Compares two versions by their numbers (`1.10.0` after `1.9.2`, a leading `v` left out);
@@ -632,6 +705,83 @@ mod tests {
         let _ = std::fs::remove_dir_all(&b);
     }
 
+    /// A whole game's package: the project's settings travel with it (and are kept with the
+    /// package where it's imported), and a scene another asset has the path of is left alone
+    /// unless chosen, then replaced, the package's GUID with it.
+    #[test]
+    fn conflicts_are_replaced_when_chosen_and_settings_travel() {
+        let a = project("game");
+        let assets = a.join("Assets");
+        let Ok(scene) = crate::write_new_asset(&assets.join("Scenes/Main.uscene"), "(game)") else {
+            unreachable!()
+        };
+        let mut settings = toml::Table::new();
+        let mut tags = toml::Table::new();
+        tags.insert("tags".into(), toml::Value::Array(vec!["Ball".into()]));
+        settings.insert("tags_and_layers".into(), toml::Value::Table(tags));
+        let manifest = Manifest {
+            name: "Game".into(),
+            version: "0.1.1".into(),
+            project: Some(settings.clone()),
+            ..Default::default()
+        };
+        let file = a.join("Game.umbarapkg");
+        let files = ["Scenes/Main.uscene".to_owned()];
+        let r = export(&assets, &files, &manifest, None, &file);
+        assert!(r.is_ok(), "{r:?}");
+        let Ok(pkg) = read(&file) else { unreachable!() };
+        assert_eq!(pkg.manifest.project.as_ref(), Some(&settings));
+
+        // A new project's own Main scene, another asset at the same path.
+        let b = project("fresh");
+        let Ok(theirs) =
+            crate::write_new_asset(&b.join("Assets/Scenes/Main.uscene"), "(new project)")
+        else {
+            unreachable!()
+        };
+        // And a scene of the project's that loads it.
+        let menu = b.join("Assets/Scenes/Menu.uscene");
+        let _ = std::fs::write(&menu, format!("(next: \"{theirs}\")"));
+        let (db_b, _) = crate::AssetDb::open(&b.join("Assets"));
+        let planned = plan(&pkg, &db_b);
+        assert_eq!(planned[0].status, Status::Conflict);
+        let none = HashSet::new();
+        assert!(install(&pkg, &planned, &none, &b).is_ok());
+        let main = b.join("Assets/Scenes/Main.uscene");
+        assert_eq!(
+            std::fs::read_to_string(&main).ok().as_deref(),
+            Some("(new project)")
+        );
+        let (db_b, _) = crate::AssetDb::open(&b.join("Assets"));
+        assert_eq!(db_b.guid(&main), Some(theirs.as_str()), "left alone");
+
+        let all: HashSet<String> = planned.iter().map(|p| p.path.clone()).collect();
+        let r = install(&pkg, &planned, &all, &b);
+        let Ok(done) = r else { unreachable!("{r:?}") };
+        assert_eq!(
+            std::fs::read_to_string(&main).ok().as_deref(),
+            Some("(game)")
+        );
+        // What loaded the replaced scene loads the package's.
+        assert_eq!(done.rewritten, ["Assets/Scenes/Menu.uscene"]);
+        assert_eq!(
+            std::fs::read_to_string(&menu).ok(),
+            Some(format!("(next: \"{scene}\")"))
+        );
+        let (db_b, _) = crate::AssetDb::open(&b.join("Assets"));
+        assert_eq!(
+            db_b.guid(&main),
+            Some(scene.as_str()),
+            "the package's asset now"
+        );
+        let list = installed(&b);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].manifest.project.as_ref(), Some(&settings));
+        assert_eq!(list[0].placed, ["Scenes/Main.uscene"]);
+        let _ = std::fs::remove_dir_all(&a);
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
     /// A package can't write out of the project's Assets.
     #[test]
     fn paths_out_of_assets_are_refused() {
@@ -686,5 +836,24 @@ mod tests {
         assert_eq!(compare_versions("v2", "2.0.0"), Equal);
         assert_eq!(compare_versions("0.3.1", "0.3.1-beta"), Greater);
         assert_eq!(compare_versions("1.0.0-alpha", "1.0.0-beta"), Less);
+    }
+
+    /// A package from a newer editor is told apart; the same, an older one or one that
+    /// doesn't say (made before packages noted it) isn't.
+    #[test]
+    fn packages_from_newer_editors_are_told_apart() {
+        assert!(made_with_newer("0.2.0", "0.1.0"));
+        assert!(made_with_newer("0.1.1", "0.1.0"));
+        assert!(!made_with_newer("0.1.0", "0.1.0"));
+        assert!(!made_with_newer("0.0.9", "0.1.0"));
+        assert!(!made_with_newer("", "0.1.0"));
+        // What an export writes, read back.
+        let m = Manifest {
+            made_with: "9.0.0".into(),
+            ..Default::default()
+        };
+        let text = toml::to_string_pretty(&m).unwrap_or_default();
+        let back: Manifest = toml::from_str(&text).unwrap_or_default();
+        assert_eq!(back.made_with, "9.0.0");
     }
 }

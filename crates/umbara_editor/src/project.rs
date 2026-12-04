@@ -70,6 +70,17 @@ pub fn default_projects_dir() -> PathBuf {
 /// Where a new project's settings assets go.
 pub const SETTINGS_DIR: &str = "Settings";
 
+/// The files a new project starts with, under `Assets/` (the settings assets once it's first
+/// opened): what [`Project::is_untouched`] looks for.
+pub const NEW_PROJECT_ASSETS: [&str; 6] = [
+    "Scenes/Main.uscene",
+    "Scripts/Rotator.luau",
+    "Settings/Input.uinput",
+    "Settings/Post Process.upost",
+    "Settings/Graphics.ugraphics",
+    "Settings/Physics.uphysics",
+];
+
 /// Which input actions asset the project uses (Edit > Project Settings > Input).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -136,6 +147,19 @@ pub struct Project {
     /// The graphics and physics settings assets it uses (Edit > Project Settings).
     pub settings: SettingsAssets,
     section: Section,
+}
+
+/// A new project's `AGENTS.md`, for the coding agents that work on it: its layout, the rules
+/// they'd otherwise break (the `.meta` files) and how to check their work with `umbara-cli`.
+pub const AGENTS_TEMPLATE: &str = include_str!("agents.md");
+
+/// The project `name`'s `AGENTS.md`, with this editor's version (and its docs). LF line ends
+/// whatever the template was checked out with.
+pub fn agents_md(name: &str) -> String {
+    AGENTS_TEMPLATE
+        .replace("\r\n", "\n")
+        .replace("{name}", name)
+        .replace("{version}", env!("CARGO_PKG_VERSION"))
 }
 
 const STARTER_SCRIPT: &str = r#"--!strict
@@ -266,6 +290,7 @@ impl Project {
         std::fs::write(root.join(PROJECT_FILE), text).map_err(io)?;
         std::fs::write(root.join(".gitignore"), "/Library\n/Builds\n/Screenshots\n").map_err(io)?;
         std::fs::write(root.join(".gitattributes"), crate::vcs::GITATTRIBUTES).map_err(io)?;
+        std::fs::write(root.join("AGENTS.md"), agents_md(name)).map_err(io)?;
         std::fs::write(root.join("Assets/Scripts/Rotator.luau"), STARTER_SCRIPT).map_err(io)?;
         // The default actions: Gameplay (Move, Look, Jump, Fire, Sprint) and UI.
         let actions = umbara_script::InputActions::default().to_ron()?;
@@ -387,6 +412,145 @@ impl Project {
         let text = toml::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
         let file = self.root.join(PROJECT_FILE);
         std::fs::write(&file, text).map_err(|e| format!("{}: {e}", file.display()))
+    }
+
+    /// Whether the project still holds only what a new one starts with (the files of
+    /// [`NEW_PROJECT_ASSETS`], their `.meta`, empty folders) and no packages: a whole game's
+    /// package imported into it replaces its scene and settings, and sets it up as the game.
+    pub fn is_untouched(&self) -> bool {
+        fn only_starters(dir: &Path, assets: &Path) -> bool {
+            let Ok(rd) = std::fs::read_dir(dir) else {
+                return true;
+            };
+            rd.flatten().all(|e| {
+                let p = e.path();
+                if p.is_dir() {
+                    return only_starters(&p, assets);
+                }
+                let rel = p
+                    .strip_prefix(assets)
+                    .map(|r| r.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_default();
+                let rel = rel
+                    .strip_suffix(&format!(".{}", umbara_assets::META_EXT))
+                    .unwrap_or(&rel);
+                NEW_PROJECT_ASSETS.contains(&rel)
+            })
+        }
+        umbara_assets::package::installed(&self.root).is_empty()
+            && only_starters(&self.assets(), &self.assets())
+    }
+
+    /// The settings a package of the whole game carries (`umbara.toml`'s `build`, without
+    /// its platform and output folder, `input_system`, `tags_and_layers` and `settings`).
+    pub fn package_settings(&self) -> toml::Table {
+        let mut out = toml::Table::new();
+        let mut put = |key: &str, value: Result<toml::Table, toml::ser::Error>| {
+            if let Ok(t) = value {
+                out.insert(key.to_owned(), toml::Value::Table(t));
+            }
+        };
+        let mut build = toml::Table::try_from(&self.build);
+        if let Ok(b) = &mut build {
+            b.remove("platform");
+            b.remove("output");
+        }
+        put("build", build);
+        put("input_system", toml::Table::try_from(&self.input_system));
+        put(
+            "tags_and_layers",
+            toml::Table::try_from(&self.tags_and_layers),
+        );
+        put("settings", toml::Table::try_from(&self.settings));
+        out
+    }
+
+    /// Takes the settings a package carries ([`Project::package_settings`]) into this
+    /// project, the assets they name being here (`exists`, by GUID), and saves them. Tags are
+    /// added; the package's layer names fill this project's unnamed layers; the input actions
+    /// and the graphics and physics settings become the package's; its Scenes In Build are
+    /// added, and a project with none takes its whole Build Settings (but the platform and
+    /// output folder). Returns what was left out.
+    pub fn apply_package_settings(
+        &mut self,
+        settings: &toml::Table,
+        exists: &dyn Fn(&str) -> bool,
+    ) -> Result<Vec<String>, String> {
+        fn section<T: serde::de::DeserializeOwned + Default>(t: &toml::Table, key: &str) -> T {
+            t.get(key)
+                .and_then(|v| v.clone().try_into().ok())
+                .unwrap_or_default()
+        }
+        let mut notes = Vec::new();
+        let tl: TagsAndLayers = section(settings, "tags_and_layers");
+        for tag in tl.tags {
+            if !tag.is_empty() && !self.tags_and_layers.tags.contains(&tag) {
+                self.tags_and_layers.tags.push(tag);
+            }
+        }
+        let first = umbara_scene::tags::FIRST_USER_LAYER;
+        for (i, name) in tl.layers.iter().enumerate().skip(first) {
+            let Some(ours) = self.tags_and_layers.layers.get_mut(i) else {
+                break;
+            };
+            if name.is_empty() || ours == name {
+                continue;
+            }
+            if ours.is_empty() {
+                *ours = name.clone();
+            } else {
+                notes.push(format!(
+                    "layer {i} is \"{ours}\" here: the package's \"{name}\" left out"
+                ));
+            }
+        }
+        let input: InputSystem = section(settings, "input_system");
+        if !input.actions.is_empty() && exists(&input.actions) {
+            self.input_system.actions = input.actions;
+        }
+        let assets: SettingsAssets = section(settings, "settings");
+        if !assets.graphics.is_empty() && exists(&assets.graphics) {
+            self.settings.graphics = assets.graphics;
+        }
+        if !assets.physics.is_empty() && exists(&assets.physics) {
+            self.settings.physics = assets.physics;
+        }
+        let build: BuildSettings = section(settings, "build");
+        let scenes: Vec<String> = build.scenes.iter().filter(|g| exists(g)).cloned().collect();
+        if self.build.scenes.is_empty() && self.build.main_scene.is_empty() {
+            let BuildSettings {
+                name,
+                main_scene,
+                window,
+                version,
+                company,
+                icon,
+                ..
+            } = build;
+            self.build = BuildSettings {
+                name,
+                main_scene: if exists(&main_scene) {
+                    main_scene
+                } else {
+                    String::new()
+                },
+                scenes,
+                window,
+                version,
+                company,
+                icon: if exists(&icon) { icon } else { String::new() },
+                ..std::mem::take(&mut self.build)
+            };
+        } else {
+            for g in scenes {
+                if !self.build.scenes.contains(&g) {
+                    self.build.scenes.push(g);
+                }
+            }
+        }
+        self.tags_and_layers = std::mem::take(&mut self.tags_and_layers).normalized();
+        self.save_build_settings()?;
+        Ok(notes)
     }
 
     pub fn assets(&self) -> PathBuf {
@@ -546,6 +710,61 @@ mod tests {
         let _ = std::fs::remove_dir_all(parent);
     }
 
+    /// A game's settings taken by a project already under way: its tags added, its layer
+    /// names only where the project's are unnamed (a named one told), its scenes added to
+    /// Scenes In Build, and the rest of the project's Build Settings kept; assets not here
+    /// aren't named. A new project, untouched until a file of its own is added.
+    #[test]
+    fn package_settings_merge_into_a_project_under_way() {
+        let parent = std::env::temp_dir().join(format!("umbara-pkgset-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&parent);
+        let _ = std::fs::create_dir_all(&parent);
+        let Ok(mut game) = Project::create(&parent, "Game") else {
+            unreachable!("made");
+        };
+        assert!(game.is_untouched(), "as made");
+        let _ = std::fs::write(game.assets().join("Scripts/Ball.luau"), "return {}");
+        assert!(!game.is_untouched(), "a file of its own");
+        game.tags_and_layers.tags = vec!["Ball".into()];
+        game.tags_and_layers.layers[8] = "Ball".into();
+        game.tags_and_layers.layers[9] = "Floor".into();
+        game.build.name = "Golf".into();
+        game.build.main_scene = "a".repeat(32);
+        game.build.scenes = vec!["a".repeat(32), "f".repeat(32)];
+        game.settings.physics = "b".repeat(32);
+        game.input_system.actions = "c".repeat(32);
+        let settings = game.package_settings();
+
+        let Ok(mut ours) = Project::create(&parent, "Ours") else {
+            unreachable!("made");
+        };
+        ours.tags_and_layers.tags = vec!["Enemy".into()];
+        ours.tags_and_layers.layers[8] = "Enemies".into();
+        ours.build.name = "Ours".into();
+        ours.build.scenes = vec!["d".repeat(32)];
+        // Here: the game's first scene and its physics settings, not its other scene or its
+        // input actions.
+        let here = ["a".repeat(32), "b".repeat(32)];
+        let exists = |g: &str| here.iter().any(|h| h == g);
+        let notes = ours.apply_package_settings(&settings, &exists);
+        let Ok(notes) = notes else {
+            unreachable!("{notes:?}")
+        };
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("\"Enemies\"") && notes[0].contains("\"Ball\""));
+        let Ok(saved) = Project::open(&ours.root) else {
+            unreachable!("opened");
+        };
+        assert_eq!(saved.tags_and_layers.tags, ["Enemy", "Ball"]);
+        assert_eq!(saved.tags_and_layers.layers[8], "Enemies");
+        assert_eq!(saved.tags_and_layers.layers[9], "Floor");
+        assert_eq!(saved.build.name, "Ours");
+        assert_eq!(saved.build.scenes, ["d".repeat(32), "a".repeat(32)]);
+        assert_eq!(saved.settings.physics, "b".repeat(32));
+        assert_eq!(saved.input_system.actions, "", "not here: left as it was");
+        let _ = std::fs::remove_dir_all(parent);
+    }
+
     /// A new project gets its settings assets in Assets/Settings.
     #[test]
     fn settings_become_assets() {
@@ -630,6 +849,20 @@ mod tests {
                 .join("Space Game/Assets/Settings/Input.uinput")
                 .is_file()
         );
+        // Its AGENTS.md names it and this version's docs; .gitignore leaves out what each
+        // machine makes.
+        let agents = std::fs::read_to_string(parent.join("Space Game/AGENTS.md"));
+        let version = env!("CARGO_PKG_VERSION");
+        assert!(
+            agents
+                .as_ref()
+                .is_ok_and(|a| a.starts_with("# Space Game\n")
+                    && a.contains(&format!("Umbara/tree/v{version}/docs"))
+                    && !a.contains('{')),
+            "{agents:?}"
+        );
+        let ignore = std::fs::read_to_string(parent.join("Space Game/.gitignore"));
+        assert!(ignore.is_ok_and(|i| i.lines().any(|l| l == "/Library")));
         // The default folders start with a capital.
         for dir in ["Materials", "Models", "Scenes", "Scripts", "Textures"] {
             let found = std::fs::read_dir(parent.join("Space Game/Assets"))

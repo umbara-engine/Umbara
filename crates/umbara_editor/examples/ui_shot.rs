@@ -4,7 +4,7 @@
 //! `cargo run -p umbara_editor --example ui_shot -- <project|new:folder|-> <out-prefix> [step]...`
 //!
 //! Steps (coordinates in points, window is 1600×940):
-//! `click:x,y`, `dclick:x,y`, `rclick:x,y`, `hover:x,y`, `drag:x1,y1,x2,y2`, `hold:x1,y1,x2,y2` (a drag not let go), `release:x,y`, `leave` (pointer off the window), `open:path` (a project folder), `close` (back to the start page), `key:Escape`, `ckey:P` (Ctrl/Cmd+key), `cskey:F` (Ctrl+Shift+key), `skey:F3` (Shift+key), `type:text`, `wait:ms`, `shot`.
+//! `click:x,y`, `dclick:x,y`, `rclick:x,y`, `hover:x,y`, `drag:x1,y1,x2,y2`, `hold:x1,y1,x2,y2` (a drag not let go), `release:x,y`, `leave` (pointer off the window), `open:path` (a project folder), `latest:0.2.0` (the latest release taken as that version), `close` (back to the start page), `key:Escape`, `ckey:P` (Ctrl/Cmd+key), `cskey:F` (Ctrl+Shift+key), `skey:F3` (Shift+key), `type:text`, `wait:ms`, `shot`.
 //! Each `shot` writes `<out-prefix>-<n>.png`.
 
 use std::time::{Duration, Instant};
@@ -108,6 +108,12 @@ fn main() {
             "open" => {
                 harness.state_mut().open_project(std::path::Path::new(arg));
                 settle(&mut harness, 600);
+            }
+            // `latest:0.2.0`: GitHub's latest release taken as that version (the play bar's pill).
+            "latest" => {
+                let page = format!("https://github.com/umbara-engine/Umbara/releases/tag/v{arg}");
+                harness.state_mut().learn_release(arg, &page);
+                settle(&mut harness, 200);
             }
             // `close`: back to the start page.
             "close" => {
