@@ -2562,3 +2562,54 @@ fn bodies_colliders_are_gathered_as_by_searching() {
         assert_eq!(physics.body_entity(h), searched);
     }
 }
+
+/// A cloth over the floor falls onto it and rests there; switched off, it's drawn as its
+/// mesh again.
+#[test]
+fn cloth_falls_onto_colliders() {
+    use umbara_scene::deform::{Cloth, ClothPins, ClothPose};
+    let (mut scene, _) = floor();
+    let sheet = scene.spawn("Sheet", None);
+    scene.set_transform(sheet, Transform::from_position(Vec3::new(0.0, 1.0, 0.0)));
+    scene.insert(
+        sheet,
+        MeshRenderer {
+            mesh: umbara_scene::components::MeshRef::new("builtin:plane"),
+            ..Default::default()
+        },
+    );
+    scene.insert(
+        sheet,
+        Cloth {
+            pins: ClothPins::None,
+            ..Default::default()
+        },
+    );
+    let mut physics = Physics::default();
+    run(&mut physics, &mut scene, 1);
+    assert_eq!(physics.cloths(), 0, "waiting for its mesh");
+    assert_eq!(physics.wanted_meshes(), ["builtin:plane"]);
+    let Some(plane) = umbara_assets::mesh::builtin("plane") else {
+        unreachable!()
+    };
+    physics.provide_mesh("builtin:plane", plane.clone());
+    run(&mut physics, &mut scene, 120);
+    assert_eq!(physics.cloths(), 1);
+    let Some(pose) = scene.get::<ClothPose>(sheet) else {
+        unreachable!("posed")
+    };
+    assert_eq!(pose.positions.len(), plane.positions.len());
+    // In its entity's space: a meter above the floor's top.
+    let lowest = pose.positions.iter().fold(f32::MAX, |m, p| m.min(p[1]));
+    let highest = pose.positions.iter().fold(f32::MIN, |m, p| m.max(p[1]));
+    assert!(
+        lowest > -1.0 && highest < -0.9,
+        "on the floor: {lowest} {highest}"
+    );
+    let mut c = scene.get::<Cloth>(sheet).unwrap_or_default();
+    c.enabled = false;
+    scene.insert(sheet, c);
+    run(&mut physics, &mut scene, 1);
+    assert_eq!(physics.cloths(), 0);
+    assert!(scene.get::<ClothPose>(sheet).is_none());
+}

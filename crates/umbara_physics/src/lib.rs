@@ -16,7 +16,7 @@ use web_time::Instant;
 use glam::{Mat4, Quat, Vec3};
 use rapier3d::control::{CharacterAutostep, CharacterLength, KinematicCharacterController};
 use rapier3d::math::{Pose as RPose, Rotation as RRot, Vector as RVec};
-use rapier3d::parry::bounding_volume::BoundingVolume;
+use rapier3d::parry::bounding_volume::{Aabb, BoundingVolume};
 use rapier3d::parry::query::ShapeCastOptions;
 use rapier3d::pipeline::{ContactModificationContext, PairFilterContext, PhysicsHooks};
 use rapier3d::prelude::{
@@ -30,12 +30,14 @@ use rapier3d::prelude::{
 pub use umbara_assets::MeshData;
 pub use vehicles::WheelState;
 
+pub mod cloth;
 mod optimized;
 mod vehicles;
 use umbara_scene::components::{
     BodyType, CharacterController, Collider, ColliderShape, CombineMode, EntityId, Joint,
     JointKind, MeshRenderer, PhysicsMaterial, RigidBody, Transform,
 };
+use umbara_scene::deform::{Cloth, ClothPins, ClothPose};
 use umbara_scene::settings::PhysicsSettings;
 use umbara_scene::{Entity, Scene};
 
@@ -561,6 +563,15 @@ struct TerrainEntry {
     made: (u64, [f32; 3], u8),
 }
 
+/// A cloth as physics moves it, what it was made from (its mesh, how it's held) and where
+/// its particles were the step before (drawn between the two).
+struct ClothEntry {
+    sim: cloth::ClothSim,
+    made: (usize, ClothPins, u32),
+    prev: Vec<Vec3>,
+    revision: u64,
+}
+
 pub struct Physics {
     world: rapier3d::pipeline::PhysicsWorld,
     settings: PhysicsSettings,
@@ -600,6 +611,8 @@ pub struct Physics {
     /// Terrains' ground: a static body and a heightfield each, and what it was made from (its
     /// data's change, where it is, its layer).
     terrains: HashMap<Entity, TerrainEntry>,
+    /// The scene's cloths, by entity.
+    cloths: HashMap<Entity, ClothEntry>,
     stats: PhysicsStats,
 }
 
@@ -634,6 +647,7 @@ impl Physics {
             before: HashMap::new(),
             forced: HashSet::new(),
             terrains: HashMap::new(),
+            cloths: HashMap::new(),
             stats: PhysicsStats::default(),
         }
     }
@@ -1653,6 +1667,7 @@ impl Physics {
             }
             write_global(scene, e, at);
         }
+        self.step_cloths(scene, dt.max(1e-4));
         let contacts = self.contacts();
         self.stats.step_time = started.elapsed();
         self.stale = false;
@@ -1945,6 +1960,7 @@ impl Physics {
             }
             write_global(scene, e, at);
         }
+        self.pose_cloths(scene, alpha);
     }
 
     /// Before fixed steps: bodies drawn between steps go back to where the physics has them,
@@ -1971,6 +1987,147 @@ impl Physics {
             }
             write_global(scene, e, at);
         }
+    }
+
+    // ---- Cloth ----
+
+    /// The scene's cloths a step on, after the bodies (they touch them where they are now);
+    /// those no longer there (or switched off) are drawn as their meshes again.
+    fn step_cloths(&mut self, scene: &mut Scene, dt: f32) {
+        let list = scene.active_with::<Cloth>();
+        if list.is_empty() && self.cloths.is_empty() {
+            return;
+        }
+        let mut seen = HashSet::new();
+        for e in list {
+            let Some(c) = scene.get::<Cloth>(e).filter(|c| c.enabled) else {
+                continue;
+            };
+            let MeshFor::Here(mesh) = self.mesh_of(scene, e) else {
+                continue;
+            };
+            let at = scene.global_matrix(e);
+            let made = (Arc::as_ptr(&mesh) as usize, c.pins, c.pin_band.to_bits());
+            if self.cloths.get(&e).is_none_or(|x| x.made != made) {
+                let sim = cloth::ClothSim::new(&mesh, at, c.pins, c.pin_band);
+                self.cloths.insert(
+                    e,
+                    ClothEntry {
+                        sim,
+                        made,
+                        prev: Vec::new(),
+                        revision: 0,
+                    },
+                );
+            }
+            seen.insert(e);
+            let thickness = c.thickness.max(0.0);
+            let gravity = self.settings.gravity * c.gravity_scale;
+            // What it may touch: the colliders near it on its layers (not its own).
+            let mut near = Vec::new();
+            if c.collide
+                && let Some(entry) = self.cloths.get(&e)
+            {
+                let (lo, hi) = entry.sim.bounds();
+                let reach = (entry.sim.top_speed() + gravity.length() * dt) * dt;
+                let aabb = Aabb::new(rv(lo), rv(hi)).loosened(thickness + reach + 0.05);
+                let layers = in_mask(c.collision_layers);
+                let q = self
+                    .world
+                    .query_pipeline_with_filter(Self::filter(&layers, false));
+                for (h, co) in q.intersect_aabb_conservative(aabb) {
+                    if self.owners.get(&h) == Some(&e) {
+                        continue;
+                    }
+                    let bb = co.compute_aabb().loosened(thickness + 1e-3);
+                    near.push((co.shared_shape().clone(), *co.position(), bb));
+                }
+            }
+            let mut collide = |p: Vec3| -> Option<(Vec3, Vec3)> {
+                let mut hit = None;
+                let mut p = p;
+                for (shape, pose, bb) in &near {
+                    if !bb.contains_local_point(rv(p)) {
+                        continue;
+                    }
+                    let proj = shape.project_point(pose, rv(p), false);
+                    let on = gv(proj.point);
+                    let d = p - on;
+                    let dist = d.length();
+                    if (!proj.is_inside && dist >= thickness) || dist < 1e-7 {
+                        continue;
+                    }
+                    let normal = if proj.is_inside { -d / dist } else { d / dist };
+                    p = on + normal * thickness;
+                    hit = Some((p, normal));
+                }
+                hit
+            };
+            let params = cloth::ClothParams {
+                stretch: c.stretch,
+                bend: c.bend,
+                damping: c.damping,
+                gravity,
+                wind: c.wind,
+                turbulence: c.turbulence,
+                drag: c.drag,
+                thickness,
+                friction: c.friction,
+                substeps: c.substeps,
+            };
+            if let Some(entry) = self.cloths.get_mut(&e) {
+                entry.prev.clone_from(&entry.sim.x);
+                entry.sim.step(dt, at, &params, &mut collide);
+            }
+        }
+        let gone: Vec<Entity> = self
+            .cloths
+            .keys()
+            .filter(|e| !seen.contains(*e))
+            .copied()
+            .collect();
+        for e in gone {
+            self.cloths.remove(&e);
+            if scene.contains(e) {
+                let _ = scene.world_mut().remove_one::<ClothPose>(e);
+            }
+        }
+        self.pose_cloths(scene, 1.0);
+    }
+
+    /// Each cloth's pose for drawing, `alpha` of the way from its last step to this one, in
+    /// its entity's space as it is now.
+    fn pose_cloths(&mut self, scene: &mut Scene, alpha: f32) {
+        for (e, entry) in &mut self.cloths {
+            if !scene.contains(*e) {
+                continue;
+            }
+            let x: Vec<Vec3> = if entry.prev.len() == entry.sim.x.len() {
+                entry
+                    .prev
+                    .iter()
+                    .zip(&entry.sim.x)
+                    .map(|(a, b)| a.lerp(*b, alpha))
+                    .collect()
+            } else {
+                entry.sim.x.clone()
+            };
+            let (positions, normals) = entry.sim.pose(&x, scene.global_matrix(*e).inverse());
+            entry.revision += 1;
+            scene.insert(
+                *e,
+                ClothPose {
+                    positions: Arc::new(positions),
+                    normals: Arc::new(normals),
+                    revision: entry.revision,
+                },
+            );
+        }
+    }
+
+    /// How many cloths physics moves.
+    pub fn cloths(&self) -> usize {
+        self.cloths.len()
     }
 
     // ---- Bodies, for scripts ----

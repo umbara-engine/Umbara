@@ -2507,6 +2507,48 @@ fn deformed_mesh(
             out = (m.clone(), Some("morph"));
         }
     }
+    // Cloth: drawn where physics has it.
+    if let Some(pose) = scene
+        .get_ref::<umbara_scene::deform::ClothPose>(e)
+        .filter(|p| p.positions.len() == out.0.positions.len())
+    {
+        let base = out.0;
+        let key: CacheKey = (Arc::as_ptr(&base) as usize, 0, 0, pose.revision as usize, 0);
+        if state.cached.get(&e).is_none_or(|(k, _)| *k != key) {
+            let mut posed = state
+                .cached
+                .remove(&e)
+                .map_or_else(MeshData::default, |(_, m)| {
+                    Arc::try_unwrap(m).unwrap_or_else(|m| (*m).clone())
+                });
+            if posed.positions.len() != base.positions.len()
+                || posed.indices.len() != base.indices.len()
+            {
+                let revision = posed.revision;
+                posed = (*base).clone();
+                posed.morphs.clear();
+                posed.revision = revision;
+            }
+            posed.positions.copy_from_slice(&pose.positions);
+            if posed.normals.len() == pose.normals.len() {
+                posed.normals.copy_from_slice(&pose.normals);
+            }
+            let (lo, hi) = posed.positions.iter().fold(
+                (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)),
+                |(lo, hi), p| (lo.min(Vec3::from(*p)), hi.max(Vec3::from(*p))),
+            );
+            if !posed.positions.is_empty() {
+                posed.min = lo;
+                posed.max = hi;
+            }
+            posed.revision += 1;
+            state.cached.insert(e, (key, Arc::new(posed)));
+        }
+        return match state.cached.get(&e) {
+            Some((_, m)) => (m.clone(), Some("cloth")),
+            None => (base, out.1),
+        };
+    }
     let Some(vc) = scene
         .get_ref::<umbara_scene::deform::VertexCache>(e)
         .filter(|v| v.enabled && !v.cache.is_none())
@@ -3736,6 +3778,43 @@ mod tests {
             "{}",
             rider_at(&pass)
         );
+    }
+
+    /// A cloth is drawn where physics last put its vertices (its pose), in place of its mesh.
+    #[test]
+    fn cloth_is_drawn_as_posed() {
+        let mut scene = Scene::default_3d("t");
+        let Some(ground) = scene.find("Ground") else {
+            unreachable!()
+        };
+        let Some(plane) = umbara_assets::mesh::builtin("plane") else {
+            unreachable!()
+        };
+        let lifted: Vec<[f32; 3]> = plane
+            .positions
+            .iter()
+            .map(|p| [p[0], p[1] + 2.0, p[2]])
+            .collect();
+        scene.insert(
+            ground,
+            umbara_scene::deform::ClothPose {
+                positions: Arc::new(lifted),
+                normals: Arc::new(plane.normals.clone()),
+                revision: 1,
+            },
+        );
+        let mut state = FrameState::default();
+        let cams = frame(&scene, &mut state);
+        let Some(item) = cams[0].items.iter().find(|i| i.mesh_key.contains("@cloth")) else {
+            unreachable!("drawn as cloth")
+        };
+        assert!(
+            item.mesh
+                .positions
+                .iter()
+                .all(|p| (p[1] - 2.0).abs() < 1e-5)
+        );
+        assert_eq!(item.mesh.max.y, 2.0);
     }
 
     /// Light layers reach the renderer: each renderer's and light's, and whether they're on.

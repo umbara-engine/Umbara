@@ -15,7 +15,7 @@ use crate::components::{
     UiInputField, UiLayout, UiLine, UiMask, UiRect, UiScroll, UiSlider, UiText, UiToggle, Volume,
 };
 use crate::decal::Decal;
-use crate::deform::{SurfaceAttachment, VertexCache};
+use crate::deform::{Cloth, SurfaceAttachment, VertexCache};
 use crate::lines::{LineRenderer, TrailRenderer};
 use crate::particles::ParticleSystem;
 use crate::rig::{LookAt, TwoBoneIk};
@@ -57,6 +57,7 @@ pub enum ComponentData {
     BlendShapes(BlendShapes),
     VertexCache(VertexCache),
     SurfaceAttachment(SurfaceAttachment),
+    Cloth(Box<Cloth>),
     Animator(Animator),
     UiToggle(UiToggle),
     UiSlider(UiSlider),
@@ -117,6 +118,7 @@ impl ComponentData {
             ComponentData::BlendShapes(c) => world.insert_one(e, c),
             ComponentData::VertexCache(c) => world.insert_one(e, c),
             ComponentData::SurfaceAttachment(c) => world.insert_one(e, c),
+            ComponentData::Cloth(c) => world.insert_one(e, *c),
             ComponentData::ParticleSystem(c) => world.insert_one(e, *c),
             ComponentData::Decal(c) => world.insert_one(e, c),
             ComponentData::LineRenderer(c) => world.insert_one(e, *c),
@@ -176,6 +178,7 @@ impl ComponentData {
             ComponentData::BlendShapes(_) => "Blend Shapes",
             ComponentData::VertexCache(_) => "Vertex Cache",
             ComponentData::SurfaceAttachment(_) => "Surface Attachment",
+            ComponentData::Cloth(_) => "Cloth",
             ComponentData::ParticleSystem(_) => "Particle System",
             ComponentData::Decal(_) => "Decal",
             ComponentData::LineRenderer(_) => "Line Renderer",
@@ -417,6 +420,9 @@ pub fn components() -> &'static [ComponentInfo] {
             }),
             ComponentInfo::of::<SurfaceAttachment>("Surface Attachment", true, |w, e| {
                 get(w, e).map(ComponentData::SurfaceAttachment)
+            }),
+            ComponentInfo::of::<Cloth>("Cloth", true, |w, e| {
+                get(w, e).map(|c| ComponentData::Cloth(Box::new(c)))
             }),
             ComponentInfo::of::<TwoBoneIk>("Two Bone IK", true, |w, e| {
                 get(w, e).map(ComponentData::TwoBoneIk)

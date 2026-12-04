@@ -2395,7 +2395,8 @@ fn component_category(name: &str) -> &'static str {
         | "Character Controller"
         | "Joint"
         | "Wheel Collider"
-        | "Anti-Roll Bar" => "Physics",
+        | "Anti-Roll Bar"
+        | "Cloth" => "Physics",
         "Audio Source" | "Audio Listener" => "Audio",
         "Canvas" | "UI Rect" | "UI Image" | "UI Text" | "UI Button" | "UI Toggle" | "UI Slider"
         | "UI Input Field" | "UI Layout" | "UI Scroll" | "UI Mask" | "UI Group" | "UI Dropdown"
@@ -3353,7 +3354,7 @@ fn range_for(name: &str) -> Option<std::ops::RangeInclusive<f32>> {
             Some(0.0..=f32::MAX)
         }
         "temperature" | "tint" | "contrast" | "saturation" => Some(-1.0..=1.0),
-        "scatter" => Some(0.0..=1.0),
+        "scatter" | "stretch" | "bend" | "turbulence" | "pin_band" => Some(0.0..=1.0),
         "threshold" | "radius" | "distance" => Some(0.0..=f32::MAX),
         "intensity"
         | "range"
@@ -3548,7 +3549,10 @@ fn field_ui(
             int_field(ui, v);
         }
     } else if let Some(v) = field.try_downcast_mut::<u32>() {
-        if matches!(name, "culling_mask" | "volume_mask" | "mesh_layers") {
+        if matches!(
+            name,
+            "culling_mask" | "volume_mask" | "mesh_layers" | "collision_layers"
+        ) {
             layer_mask_ui(ui, v, id, ctx);
         } else {
             crate::number::number(
