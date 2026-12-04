@@ -6779,6 +6779,93 @@ fn surface(in: SurfaceInput) -> Surface {{ return default_surface(); }}
         assert!(r > 40 && r > g * 2, "thin: red through ({r}, {g})");
     }
 
+    /// Subsurface softens a shadow's edge, not its middle: where a shadow lets a little light
+    /// leak (here a twentieth), skin stays dark, not lit red across its whole dark side.
+    #[test]
+    fn subsurface_keeps_deep_shadows_dark() {
+        let Some((device, queue, _gpu)) = device() else {
+            return;
+        };
+        let mut renderer = Renderer::new(&device, &queue);
+        let mut target = Target::new(&device, [96, 96]);
+        let (mut view, items) = red_cube_view();
+        let eye = Vec3::new(0.0, 2.0, 3.5);
+        view.view = glam::camera::rh::view::look_at_mat4(eye, Vec3::ZERO, Vec3::Y);
+        view.eye = eye;
+        view.quality.shadow_resolution = 512;
+        view.quality.soft_shadows = false;
+        view.environment.ambient_color = Vec3::ZERO;
+        view.post.tonemapper = Tonemapper::None;
+        view.lights[0].direction = Vec3::new(-1.0, -0.6, -0.2).normalize();
+        view.lights[0].shadow = Some(LightShadow {
+            filter: ShadowFilter::Hard,
+            strength: 0.95,
+            bias: 0.02,
+            normal_bias: 0.02,
+            size: 0.0,
+            contact: 0.0,
+        });
+        let floor = |subsurface: Option<Subsurface>| {
+            let mut f = items[0].clone();
+            f.model = Mat4::from_scale_rotation_translation(
+                Vec3::new(8.0, 0.1, 8.0),
+                glam::Quat::IDENTITY,
+                Vec3::new(0.0, -0.55, 0.0),
+            );
+            f.id = 8;
+            f.material = Arc::new(Material {
+                key: format!("floor {subsurface:?}"),
+                base_color: [1.0, 1.0, 1.0, 1.0],
+                specular_highlights: false,
+                reflections: false,
+                subsurface,
+                ..Default::default()
+            });
+            f
+        };
+        let mut shade = |subsurface: Option<Subsurface>| -> Vec<u8> {
+            renderer.render(&mut target, &view, &[items[0].clone(), floor(subsurface)]);
+            let Some(img) = renderer.read_pixels(&target) else {
+                unreachable!()
+            };
+            img.rgba
+        };
+        let plain = shade(None);
+        let skin = shade(Some(Subsurface {
+            color: [1.0, 0.1, 0.05],
+            spread: 1.0,
+            thickness: 1.0,
+        }));
+        // The floor (green: the cube is red), in full light and in the shadow.
+        let floor_px: Vec<usize> = (0..plain.len() / 4)
+            .filter(|i| plain[i * 4 + 1] > 0)
+            .collect();
+        let lit = floor_px
+            .iter()
+            .map(|i| plain[i * 4 + 1])
+            .max()
+            .unwrap_or_default();
+        let deep: Vec<usize> = floor_px
+            .iter()
+            .copied()
+            .filter(|i| u32::from(plain[i * 4 + 1]) * 2 < u32::from(lit))
+            .collect();
+        assert!(
+            lit > 100 && deep.len() > 20,
+            "a lit floor and a shadow ({lit}, {})",
+            deep.len()
+        );
+        // Red in the shadow: the cube's bounce on both; the skin's own scattering adds little.
+        let red = |img: &[u8]| {
+            deep.iter().map(|i| u32::from(img[i * 4])).sum::<u32>() / deep.len() as u32
+        };
+        let (plain_red, skin_red) = (red(&plain), red(&skin));
+        assert!(
+            skin_red <= plain_red + 12,
+            "skin in the shadow stays dark ({skin_red}, an ordinary surface {plain_red})"
+        );
+    }
+
     /// Screen-space subsurface: a narrow spot on skin spreads its light past the spot's
     /// edge, as far as light goes under skin (without it, nothing lights past the edge); an
     /// ordinary surface keeps its edge.

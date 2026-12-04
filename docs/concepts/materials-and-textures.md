@@ -62,8 +62,9 @@ sun). Turn on **Subsurface** for them:
   through (most of a body).
 
 Each light's diffuse part wraps round past where the surface turns away, further in the
-channels the colour holds, and the edges of shadows on it soften the same way; from behind,
-light comes through as it's thin, brightest along the light's own direction.
+channels the colour holds, and the edges of shadows on it (not their dark middles) soften the
+same way; from behind, light comes through as it's thin, brightest along the light's own
+direction.
 
 With **Subsurface Scattering** on in *Project Settings > Graphics* (the default), the diffuse
 light is spread across the screen as far as it would go under the surface, a channel at a

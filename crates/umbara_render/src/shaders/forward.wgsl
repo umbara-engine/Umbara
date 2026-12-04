@@ -424,8 +424,10 @@ fn subsurface_parts(s: Lit, l_dir: vec3<f32>, radiance: vec3<f32>, shadow: f32, 
     let nol = max(raw, 0.0);
     let w = s.subsurface.rgb * s.subsurface.w * wrap;
     let wrapped = saturate((vec3<f32>(raw) + w) / (1.0 + w));
-    // Light scattered under the shadow's edge: softer where it spreads more.
-    let soft = pow(vec3<f32>(shadow), 1.0 / (1.0 + 4.0 * w));
+    // Light scattered under the shadow's edge: softer where it spreads more. Only within the
+    // edge (where it's partly lit): a shadow's faint leaks, raised by a power, would light
+    // its whole dark side.
+    let soft = min(vec3<f32>(shadow) + shadow * (1.0 - shadow) * 2.0 * w, vec3<f32>(1.0));
     let h = normalize(l_dir + s.v);
     let nov = max(dot(s.n, s.v), 1e-4);
     let noh = max(dot(s.n, h), 0.0);

@@ -113,5 +113,7 @@ fn light(in: LightInput) -> vec3<f32> {
     spec = spec + in.albedo * strand_highlight(t2, h, e2) * props.secondary;
     // Through it from behind, towards the light.
     let through = in.albedo * pow(saturate(dot(v, -l)), 4.0) * props.translucency;
-    return in.color * in.shadow * (diffuse + spec * facing + through);
+    // A light's colour comes times π (as Standard's diffuse divides it back): the highlights
+    // and the light through it too.
+    return in.color * in.shadow * (diffuse + (spec * facing + through) / PI);
 }
