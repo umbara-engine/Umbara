@@ -3422,6 +3422,89 @@ pub fn bake_view(
     (view, items)
 }
 
+/// A light probe's light at a point, baked from what a view and its items show (as
+/// [`umbara_render::Renderer::bake_light_probe`]).
+pub type ProbeBake<'a> =
+    dyn FnMut(&View, &[DrawItem], Vec3) -> Option<[f32; umbara_render::light_probes::SH]> + 'a;
+
+/// The scene's light probe groups in `groups` baked (Lighting > Bake Light Probes) by
+/// `probe` (a probe's light at a point, as [`umbara_render::Renderer::bake_light_probe`]),
+/// from what `template` and `items` show ([`bake_view`]), as many times as the scene's light
+/// probe bounces: each time after the first, what's inside a group lit by the bake before,
+/// so light bounces once more. How many probes each bake baked, or the group a probe of
+/// couldn't be read back.
+pub fn bake_light_probes(
+    scene: &mut Scene,
+    groups: &[Entity],
+    template: &View,
+    items: &mut [DrawItem],
+    probe: &mut ProbeBake<'_>,
+) -> Result<usize, String> {
+    use umbara_scene::components::{LightProbeGroup, PROBE_SH};
+    let mut probes = 0;
+    for bounce in 0..scene.settings.light_probes.bounces.max(1) {
+        if bounce > 0 {
+            light_from_baked_probes(scene, items);
+        }
+        let mut baked = Vec::new();
+        probes = 0;
+        for &e in groups {
+            let Some(g) = scene.get_ref::<LightProbeGroup>(e) else {
+                continue;
+            };
+            let m = scene.global_matrix(e);
+            let grid = g.grid();
+            let n = grid.iter().product::<u32>() as usize;
+            let mut sh = Vec::with_capacity(n * PROBE_SH);
+            for i in 0..n {
+                let at = m.transform_point3(g.probe_position(i));
+                let light = probe(template, items, at)
+                    .ok_or_else(|| format!("{}: a probe couldn't be read back", scene.name(e)))?;
+                sh.extend_from_slice(&light);
+            }
+            probes += n;
+            baked.push((e, sh, grid));
+        }
+        // All at once: each group's bounce from the others' bake before, not this one's.
+        for (e, sh, grid) in baked {
+            if let Some(mut g) = scene.get::<LightProbeGroup>(e) {
+                g.baked = sh;
+                g.baked_grid = grid;
+                scene.insert(e, g);
+            }
+        }
+    }
+    for it in items.iter_mut() {
+        it.light = None;
+    }
+    Ok(probes)
+}
+
+/// Each of `items` inside a baked light probe group (enabled and active) lit by it, as a
+/// game draws it (the first group it's in, by its centre); the rest by the sky.
+fn light_from_baked_probes(scene: &Scene, items: &mut [DrawItem]) {
+    use umbara_scene::components::{LightProbeGroup, LightProbeMode};
+    let groups: Vec<(Mat4, _)> = scene
+        .walk()
+        .into_iter()
+        .filter(|&e| scene.active_in_hierarchy(e))
+        .filter_map(|e| {
+            let g = scene
+                .get_ref::<LightProbeGroup>(e)
+                .filter(|g| g.enabled && g.mode == LightProbeMode::Baked && g.is_baked())?;
+            Some((scene.global_matrix(e).inverse(), g))
+        })
+        .collect();
+    for it in items {
+        let (lo, hi) = it.bounds();
+        let center = it.model.transform_point3((lo + hi) * 0.5);
+        it.light = groups
+            .iter()
+            .find_map(|(inv, g)| g.sample(inv.transform_point3(center)))
+            .map(Arc::new);
+    }
+}
+
 /// What a free camera (the editor's Scene view) at `eye` sees: every layer, each LOD group's
 /// level chosen for it (vertical field of view `fov` radians, or orthographic with
 /// half-height `ortho`).

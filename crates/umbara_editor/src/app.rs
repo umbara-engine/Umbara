@@ -7032,6 +7032,7 @@ impl App {
         let lighting = &mut self.scene.settings.lighting;
         let lightmaps = &mut self.scene.settings.lightmaps;
         let realtime_gi = &mut self.scene.settings.realtime_gi;
+        let light_probes = &mut self.scene.settings.light_probes;
         inspector::tab_page(
             ui,
             "lighting-tab",
@@ -7133,6 +7134,13 @@ impl App {
                         )
                         .size(11.5)
                         .color(t.text_faint),
+                    );
+                    ui.add_space(4.0);
+                    inspector::settings_ui(
+                        ui,
+                        light_probes,
+                        egui::Id::new("scene-light-probes"),
+                        &mut ictx,
                     );
                     ui.add_space(6.0);
                     bake_light = ui
@@ -7586,34 +7594,23 @@ impl App {
             self.console.error("Baking needs the GPU");
             return;
         };
-        let mut probes = 0;
+        let (template, mut items) = (template, items);
         for &e in &groups {
-            let Some(mut g) = self.scene.get::<LightProbeGroup>(e) else {
-                continue;
-            };
-            let m = self.scene.global_matrix(e);
-            let grid = g.grid();
-            let n = grid.iter().product::<u32>() as usize;
-            let mut baked = Vec::with_capacity(n * umbara_scene::components::PROBE_SH);
-            for i in 0..n {
-                let at = m.transform_point3(g.probe_position(i));
-                match gpu.bake_light_probe(&template, &items, at) {
-                    Some(sh) => baked.extend_from_slice(&sh),
-                    None => {
-                        self.console.error(format!(
-                            "{}: a probe couldn't be read back",
-                            self.scene.name(e)
-                        ));
-                        return;
-                    }
-                }
-            }
-            probes += n;
             self.history.touch(&self.scene, e);
-            g.baked = baked;
-            g.baked_grid = grid;
-            self.scene.insert(e, g);
         }
+        let probes = match umbara_runtime::frame::bake_light_probes(
+            &mut self.scene,
+            &groups,
+            &template,
+            &mut items,
+            &mut |view, items, at| gpu.bake_light_probe(view, items, at),
+        ) {
+            Ok(n) => n,
+            Err(e) => {
+                self.console.error(e);
+                return;
+            }
+        };
         self.history.label("Bake Light Probes");
         self.console.info(format!(
             "Baked {probes} light probe{} in {:.1} s",

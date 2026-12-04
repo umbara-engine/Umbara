@@ -425,6 +425,117 @@ fn screenshots_show_realtime_gi() {
     );
 }
 
+/// Light probes baked with more bounces are brighter in a closed room of pale walls: each
+/// bounce after the first bakes them again, the walls lit by the probes' light before.
+#[test]
+fn light_probe_bounces_brighten_a_closed_room() {
+    let _gpu = gpu_lock();
+    use umbara_scene::components::LightProbeGroup;
+    let Some((device, queue)) = gpu() else {
+        return;
+    };
+    let bake = |bounces: u32| -> f32 {
+        let mut scene = Scene::default_3d("Room");
+        for e in scene.roots().to_vec() {
+            if matches!(
+                scene.name(e).as_str(),
+                "Cube" | "Ground" | "Directional Light"
+            ) {
+                scene.despawn(e);
+            }
+        }
+        scene.settings.lighting.ambient_intensity = 0.0;
+        scene.settings.light_probes.bounces = bounces;
+        // Six walls round the origin, 4 m apart.
+        let walls = [
+            (
+                glam::Vec3::new(0.0, -2.1, 0.0),
+                glam::Vec3::new(4.4, 0.2, 4.4),
+            ),
+            (
+                glam::Vec3::new(0.0, 2.1, 0.0),
+                glam::Vec3::new(4.4, 0.2, 4.4),
+            ),
+            (
+                glam::Vec3::new(-2.1, 0.0, 0.0),
+                glam::Vec3::new(0.2, 4.4, 4.4),
+            ),
+            (
+                glam::Vec3::new(2.1, 0.0, 0.0),
+                glam::Vec3::new(0.2, 4.4, 4.4),
+            ),
+            (
+                glam::Vec3::new(0.0, 0.0, -2.1),
+                glam::Vec3::new(4.4, 4.4, 0.2),
+            ),
+            (
+                glam::Vec3::new(0.0, 0.0, 2.1),
+                glam::Vec3::new(4.4, 4.4, 0.2),
+            ),
+        ];
+        for (at, size) in walls {
+            let wall = scene.spawn("Wall", None);
+            let mut t = Transform::from_position(at);
+            t.scale = size;
+            scene.set_transform(wall, t);
+            scene.insert(wall, MeshRenderer::with_mesh("builtin:cube"));
+        }
+        let lamp = scene.spawn("Lamp", None);
+        scene.set_transform(
+            lamp,
+            Transform::from_position(glam::Vec3::new(0.0, 1.0, 0.0)),
+        );
+        scene.insert(
+            lamp,
+            Light {
+                kind: LightKind::Point,
+                intensity: 4.0,
+                range: 10.0,
+                ..Default::default()
+            },
+        );
+        let group = scene.spawn("Probes", None);
+        scene.insert(
+            group,
+            // Over the walls (what's inside takes the bounce), a probe in the middle.
+            LightProbeGroup {
+                size: glam::Vec3::splat(4.4),
+                spacing: 2.2,
+                ..Default::default()
+            },
+        );
+        let mut renderer = Renderer::new(&device, &queue);
+        let mut cache = AssetCache::default();
+        let (template, mut items) =
+            frame::bake_view(&scene, &NoAssets, &mut cache, &GraphicsSettings::default());
+        let baked = frame::bake_light_probes(
+            &mut scene,
+            &[group],
+            &template,
+            &mut items,
+            &mut |view, items, at| renderer.bake_light_probe(view, items, at),
+        );
+        assert_eq!(baked, Ok(27), "3 × 3 × 3 probes");
+        assert!(
+            items.iter().all(|it| it.light.is_none()),
+            "the items as given"
+        );
+        let g: LightProbeGroup = scene.get(group).unwrap_or_default();
+        assert!(g.is_baked());
+        // The middle one's light's constant term, red, green and blue.
+        let middle = 13 * umbara_scene::components::PROBE_SH;
+        g.baked
+            .get(middle..middle + 3)
+            .map_or(0.0, |rgb| rgb.iter().sum())
+    };
+    let one = bake(1);
+    let three = bake(3);
+    assert!(
+        one > 0.0 && three > one * 1.3,
+        "one bounce {one}, three {three}"
+    );
+}
+
 /// A source whose one font, "mono", is a monospaced one (the editor's code font).
 struct MonoFont;
 

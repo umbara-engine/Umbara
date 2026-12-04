@@ -115,6 +115,23 @@ pub struct SceneSettings {
     pub occlusion: OcclusionSettings,
     pub lightmaps: LightmapSettings,
     pub realtime_gi: RealtimeGiSettings,
+    pub light_probes: LightProbeSettings,
+}
+
+/// How a scene's light probe groups are baked (Lighting > Bake Light Probes).
+#[derive(Clone, Debug, PartialEq, Reflect, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LightProbeSettings {
+    /// Times light bounces before it reaches a probe: 1, only off what lights light; each
+    /// more bakes the groups again, what's inside them lit by the bake before (brighter in a
+    /// room of pale walls, a bake longer).
+    pub bounces: u32,
+}
+
+impl Default for LightProbeSettings {
+    fn default() -> Self {
+        LightProbeSettings { bounces: 3 }
+    }
 }
 
 /// Global illumination in real time (Lighting > Realtime Global Illumination): a grid of

@@ -246,7 +246,11 @@ takes its colour.
    catch smaller changes in the light and take longer to bake.
 3. Press **Bake Light Probes** in **Window > Lighting**. Each probe sees the scene as a
    reflection probe at its place would (the sky, lights, what's lit), and keeps it in the
-   group: nothing is written next to the scene. Until then, or after its box or spacing
+   group: nothing is written next to the scene. **Bounces** (3 at first) bakes them again
+   that many times, what's inside the groups lit each time by the bake before: light that
+   bounced off one wall onto another, which a room of pale walls is full of (the probes'
+   light about doubles there); 1 keeps only what bounced once, off what lights light. Each
+   bounce is a bake more. Until then, or after its box or spacing
    change, a group lights nothing (the Lighting tab counts those not baked yet).
 4. Bake again when the scene changes.
 

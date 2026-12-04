@@ -131,34 +131,23 @@ fn run(s: &mut session::Session, args: &Args) -> Result<(), String> {
         println!("baked {} into {}", probes_count(written.len()), s.rel(&dir));
     }
     // Each group's probes, as the editor bakes them: what a reflection probe at each would
-    // see, as spherical harmonics, kept in the group.
-    let mut lit = 0;
-    for &e in &groups {
-        let Some(mut g) = scene.get::<LightProbeGroup>(e) else {
-            continue;
-        };
-        let m = scene.global_matrix(e);
-        let grid = g.grid();
-        let n = grid.iter().product::<u32>() as usize;
-        let mut baked = Vec::with_capacity(n * umbara_scene::components::PROBE_SH);
-        for i in 0..n {
-            let at = m.transform_point3(g.probe_position(i));
-            let sh = renderer
-                .bake_light_probe(&template, &items, at)
-                .ok_or_else(|| format!("{}: a probe couldn't be read back", scene.name(e)))?;
-            baked.extend_from_slice(&sh);
-        }
-        lit += n;
-        g.baked = baked;
-        g.baked_grid = grid;
-        scene.insert(e, g);
-    }
+    // see, as spherical harmonics, kept in the group; again for each bounce.
     if !groups.is_empty() {
+        let mut items = items;
+        let lit = umbara_runtime::frame::bake_light_probes(
+            &mut scene,
+            &groups,
+            &template,
+            &mut items,
+            &mut |view, items, at| renderer.bake_light_probe(view, items, at),
+        )?;
+        let bounces = scene.settings.light_probes.bounces.max(1);
         println!(
-            "baked {} light probe{} in {}",
+            "baked {} light probe{} in {} ({bounces} bounce{})",
             lit,
             if lit == 1 { "" } else { "s" },
-            groups_count(groups.len())
+            groups_count(groups.len()),
+            if bounces == 1 { "" } else { "s" }
         );
     }
     save(&scene)?;
