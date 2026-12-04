@@ -27,6 +27,7 @@ what the surface *is*, and it looks right under any light.
 | Occlusion | How strongly the mask map's occlusion darkens ambient light. |
 | Normal Map, Normal Scale | Small bumps and grooves, without more geometry. |
 | Emission, Emission Intensity, Emission Map | Light the surface gives off: screens, lamps, lava. Above 1 it glows with bloom. |
+| Subsurface, Subsurface Color, Subsurface Spread, Thickness | Light that goes in under the surface (skin, wax, marble, leaves); see below. Off by default. |
 | Tiling, Offset | How many times the textures repeat across the surface, and where they start. |
 | Specular Highlights | The lights' shiny spots. Off for matte surfaces, a little cheaper. |
 | Reflections | The sky's and probes' reflections. |
@@ -47,6 +48,23 @@ When the mask map is set, its channels multiply the Metallic and Smoothness valu
 to 1 to use the map as it is. glTF
 models' metallic-roughness and occlusion textures are converted to a mask map on import
 (roughness becomes smoothness).
+
+### Subsurface
+
+Skin, wax, marble, jade, milk and leaves let light in: it spreads under the surface and comes
+out softened and tinted, and through where they're thin (an ear's edge, a leaf against the
+sun). Turn on **Subsurface** for them:
+
+- **Subsurface Color**: the colour light takes under the surface. Skin's is red (blood): its
+  shading turns warm where light gives way to shadow, never grey.
+- **Subsurface Spread**: how far light goes under it, how softly it turns to shadow.
+- **Thickness**: how much light it stops coming through from behind: 0 thin as a leaf, 1 none
+  through (most of a body).
+
+Each light's diffuse part wraps round past where the surface turns away, further in the
+channels the colour holds, and the edges of shadows on it soften the same way; from behind,
+light comes through as it's thin, brightest along the light's own direction. It costs a little
+more to light than an ordinary surface, and nothing on materials without it.
 
 ### Unlit
 

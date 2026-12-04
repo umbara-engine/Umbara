@@ -12,8 +12,13 @@ struct MaterialParams {
     // xy tiling, zw offset.
     uv: vec4<f32>,
     // x: maps (1 base, 2 mask, 4 normal, 8 emission); y: flags (1 specular highlights,
-    // 2 reflections, 4 unlit, 8 cutout, 16 transparent, 32 fade, 64 two-channel normals).
+    // 2 reflections, 4 unlit, 8 cutout, 16 transparent, 32 fade, 64 two-channel normals,
+    // 128 additive, 256 no vertex colours, 512 subsurface).
     flags: vec4<u32>,
+    // Standard's subsurface: rgb its colour (linear), w how far it spreads.
+    subsurface: vec4<f32>,
+    // x: its thickness (how much it stops coming through from behind).
+    thickness: vec4<f32>,
 };
 
 @group(1) @binding(0) var<storage, read> objects: array<Object>;
@@ -177,6 +182,10 @@ struct MatSurface {
     smoothness: f32,
     // Linear light given off.
     emission: vec3<f32>,
+    // Subsurface: rgb the colour light takes under the surface, w how far it spreads (0:
+    // none, an ordinary surface); and how much it stops coming through from behind (0 to 1).
+    subsurface: vec4<f32>,
+    thickness: f32,
 };
 
 // A tangent-space normal in world space, around the surface's normal `n`.

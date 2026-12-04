@@ -349,6 +349,9 @@ struct Lit {
     roughness: f32,
     alpha: f32,
     occlusion: f32,
+    // Subsurface (w 0: none) and thickness, as the material gave them.
+    subsurface: vec4<f32>,
+    thickness: f32,
 };
 
 fn d_ggx(noh: f32, a: f32) -> f32 {
@@ -395,6 +398,42 @@ fn direct(s: Lit, l_dir: vec3<f32>, radiance: vec3<f32>, highlights: bool) -> ve
     }
     let diffuse = s.albedo * (vec3<f32>(1.0) - f) / PI;
     return (diffuse + spec) * radiance * nol;
+}
+
+// A light on a surface light goes in under (skin, wax, leaves): its diffuse light wraps past
+// where the surface turns away, wider in the channels its subsurface colour holds (skin
+// reddens towards its shadows, its lit side as it was: Green's wrapped lighting, a channel
+// each); its
+// shadow's edge softened the same way; and from behind, light through it where it's thin,
+// tinted and spread round the light's direction (translucency, after Barré-Brisebois).
+fn subsurface_direct(s: Lit, l_dir: vec3<f32>, radiance: vec3<f32>, shadow: f32, highlights: bool) -> vec3<f32> {
+    let raw = dot(s.n, l_dir);
+    let nol = max(raw, 0.0);
+    let w = s.subsurface.rgb * s.subsurface.w;
+    let wrapped = saturate((vec3<f32>(raw) + w) / (1.0 + w));
+    // Light scattered under the shadow's edge: softer where it spreads more.
+    let soft = pow(vec3<f32>(shadow), 1.0 / (1.0 + 4.0 * w));
+    let h = normalize(l_dir + s.v);
+    let nov = max(dot(s.n, s.v), 1e-4);
+    let noh = max(dot(s.n, h), 0.0);
+    let voh = max(dot(s.v, h), 0.0);
+    let f = f_schlick(s.f0, voh);
+    var spec = vec3<f32>(0.0);
+    if (highlights && nol > 0.0) {
+        spec = d_ggx(noh, s.alpha) * v_smith(nov, nol, s.alpha) * f * nol * shadow;
+    }
+    let diffuse = s.albedo * (vec3<f32>(1.0) - f) / PI * wrapped * soft;
+    // Through it, from behind: most along the light's way, bent by the surface's normal.
+    let through = 1.0 - saturate(s.thickness);
+    var back = vec3<f32>(0.0);
+    if (through > 0.0) {
+        let bent = normalize(l_dir + s.n * 0.4);
+        let along = pow(saturate(dot(s.v, -bent)), 4.0) * 0.75 + saturate(-raw) * 0.25;
+        // A thin surface lets light through even where its own back is in shadow.
+        let lit = mix(shadow, 1.0, through);
+        back = s.subsurface.rgb * s.color * along * through * through * lit / PI;
+    }
+    return (diffuse + spec + back) * radiance;
 }
 
 // A rectangle light's light on a surface: the diffuse part from the rectangle's exact shape
@@ -672,6 +711,8 @@ fn shade(in: VsOut, front: bool) -> Shaded {
     s.f0 = mix(vec3<f32>(0.04), base, metallic);
     s.roughness = clamp(1.0 - sp.z, 0.03, 1.0);
     s.alpha = s.roughness * s.roughness;
+    s.subsurface = m.subsurface;
+    s.thickness = m.thickness;
     let frag = in.clip.xy;
     let view_z = (frame.view * vec4<f32>(in.world, 1.0)).z;
     let receive = o.probes.w > 0.5;

@@ -61,7 +61,7 @@ pub use types::{
     Quality, Shading, ShadowFilter, Skinning, SkyMode, Surface, Texture, Tonemapper, Upscaler,
     View,
 };
-pub use types::{DecalDraw, Lookup, PlanarView, Ssgi};
+pub use types::{DecalDraw, Lookup, PlanarView, Ssgi, Subsurface};
 
 use cache::Caches;
 use lighting::{Bounds, Clusters, Shadows};
@@ -6604,6 +6604,95 @@ fn surface(in: SurfaceInput) -> Surface {{ return default_surface(); }}
         assert!(kept.is_some());
         renderer.render(&mut target, &view, &all);
         assert_eq!(renderer.ddgi_lights, kept);
+    }
+
+    /// Subsurface: light wraps past where a surface turns away, in its colour (a floor lit
+    /// from just below its horizon shows red, an ordinary one nothing); and from behind, it
+    /// comes through as the surface is thin (none through a thick one).
+    #[test]
+    fn subsurface_wraps_light_and_lets_it_through() {
+        let Some((device, queue, _gpu)) = device() else {
+            return;
+        };
+        let mut renderer = Renderer::new(&device, &queue);
+        let mut target = Target::new(&device, [16, 16]);
+        let eye = Vec3::new(0.0, 4.0, 0.01);
+        let look = glam::camera::rh::view::look_at_mat4(eye, Vec3::ZERO, Vec3::Y);
+        let proj = glam::camera::rh::proj::directx::orthographic(-1.0, 1.0, -1.0, 1.0, 0.1, 10.0);
+        let mut view = View::new(look, proj, true, 0.1, 10.0);
+        view.clear = Clear::Color(Vec3::ZERO);
+        view.environment.ambient = AmbientMode::Color;
+        view.environment.ambient_color = Vec3::ZERO;
+        view.environment.sky = SkyMode::Color;
+        view.environment.sky_color = Vec3::ZERO;
+        view.quality.anti_aliasing = AntiAliasing::None;
+        view.quality.ambient_occlusion = AmbientOcclusion::Off;
+        view.quality.ssr = false;
+        view.quality.bloom = false;
+        view.quality.shadow_resolution = 0;
+        view.post.tonemapper = Tonemapper::None;
+        let sun = |direction: Vec3| Light {
+            kind: LightKind::Directional,
+            position: Vec3::ZERO,
+            direction: direction.normalize(),
+            color: Vec3::splat(3.0),
+            range: 0.0,
+            inner_cos: 1.0,
+            outer_cos: 1.0,
+            shadow: None,
+            right: Vec3::X,
+            size: glam::Vec2::ZERO,
+            layers: u8::MAX,
+        };
+        let (_, items) = red_cube_view();
+        let Some(plane) = umbara_assets::mesh::builtin("plane") else {
+            unreachable!()
+        };
+        let floor = |subsurface: Option<Subsurface>| {
+            let mut f = items[0].clone();
+            f.mesh_key = "builtin:plane".into();
+            f.mesh = plane.clone();
+            f.model = Mat4::from_scale(Vec3::splat(0.5));
+            f.material = Arc::new(Material {
+                key: format!("{subsurface:?}"),
+                base_color: [1.0, 1.0, 1.0, 1.0],
+                specular_highlights: false,
+                reflections: false,
+                subsurface,
+                ..Default::default()
+            });
+            f
+        };
+        let skin = |thickness: f32| {
+            Some(Subsurface {
+                color: [1.0, 0.1, 0.05],
+                spread: 1.0,
+                thickness,
+            })
+        };
+        let mut rgb = |view: &View, item: DrawItem| {
+            renderer.render(&mut target, view, &[item]);
+            let Some(img) = renderer.read_pixels(&target) else {
+                unreachable!()
+            };
+            let i = (8 * 16 + 8) * 4;
+            [img.rgba[i], img.rgba[i + 1], img.rgba[i + 2]].map(u32::from)
+        };
+        // Just below the floor's horizon: from the side, a little from under it.
+        view.lights = vec![sun(Vec3::new(-1.0, 0.25, 0.0))];
+        let [r, ..] = rgb(&view, floor(None));
+        assert!(r < 3, "ordinary: unlit ({r})");
+        let [r, g, _] = rgb(&view, floor(skin(1.0)));
+        assert!(
+            r > 40 && r > g * 3,
+            "subsurface: red past its shadow's edge ({r}, {g})"
+        );
+        // Straight from below: through it only as it's thin.
+        view.lights = vec![sun(Vec3::Y)];
+        let [r, ..] = rgb(&view, floor(skin(1.0)));
+        assert!(r < 3, "thick: none through ({r})");
+        let [r, g, _] = rgb(&view, floor(skin(0.0)));
+        assert!(r > 40 && r > g * 2, "thin: red through ({r}, {g})");
     }
 
     /// Light layers: with them on, a light lights only what's on its layers (the floor on

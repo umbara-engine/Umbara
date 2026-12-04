@@ -65,8 +65,22 @@ pub struct Material {
     /// Standard and Unlit: the mesh's vertex colours times the base colour (off: they're
     /// left out, as some exporters fill them with data that isn't a colour).
     pub vertex_colors: bool,
+    /// Standard: light goes in under the surface, comes out softened and tinted, and through
+    /// where it's thin (skin, wax, leaves).
+    pub subsurface: Option<Subsurface>,
     /// Drawn with a project shader (the fields above that it doesn't use are ignored).
     pub custom: Option<crate::custom::CustomMaterial>,
+}
+
+/// How light goes under a surface ([`Material::subsurface`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Subsurface {
+    /// The colour it takes there, linear (skin: red).
+    pub color: [f32; 3],
+    /// How far it spreads, 0 to 1: how softly light turns to shadow.
+    pub spread: f32,
+    /// How much it stops from coming through from behind, 0 (a leaf) to 1 (none).
+    pub thickness: f32,
 }
 
 impl Default for Material {
@@ -93,6 +107,7 @@ impl Default for Material {
             specular_highlights: true,
             reflections: true,
             vertex_colors: true,
+            subsurface: None,
             custom: None,
         }
     }

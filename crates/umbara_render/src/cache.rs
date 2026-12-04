@@ -184,7 +184,7 @@ impl Caches {
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(80),
+                        min_binding_size: wgpu::BufferSize::new(PARAMS_SIZE as u64),
                     },
                     count: None,
                 },
@@ -660,15 +660,30 @@ fn engine_params(m: &Material, maps_bits: u32) -> Vec<u8> {
     if !m.vertex_colors {
         flags |= 256;
     }
-    let mut data: Vec<f32> = Vec::with_capacity(20);
+    let sss = m.subsurface.filter(|_| m.shading == Shading::Standard);
+    if sss.is_some() {
+        flags |= 512;
+    }
+    let mut data: Vec<f32> = Vec::with_capacity(PARAMS_SIZE / 4);
     data.extend_from_slice(&m.base_color);
     data.extend_from_slice(&[m.emission[0], m.emission[1], m.emission[2], m.normal_scale]);
     data.extend_from_slice(&[m.metallic, m.smoothness, m.occlusion, m.cutoff]);
     data.extend_from_slice(&[m.tiling[0], m.tiling[1], m.offset[0], m.offset[1]]);
     let mut bytes = util::f32s(&data).to_vec();
     bytes.extend_from_slice(bytemuck::cast_slice(&[maps_bits, flags, 0u32, 0u32]));
+    let s = sss.unwrap_or(crate::Subsurface {
+        color: [0.0; 3],
+        spread: 0.0,
+        thickness: 1.0,
+    });
+    let [r, g, b] = s.color;
+    let more = [r, g, b, s.spread, s.thickness, 0.0, 0.0, 0.0];
+    bytes.extend_from_slice(util::f32s(&more));
     bytes
 }
+
+/// The size of the engine's part of a material's uniform (`MaterialParams`), in bytes.
+pub(crate) const PARAMS_SIZE: usize = 112;
 
 /// A texture on the GPU, with its mips: block-compressed if it came so (and the GPU reads
 /// it), RGBA otherwise; sRGB for colours, linear for data.

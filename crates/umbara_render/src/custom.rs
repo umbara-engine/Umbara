@@ -313,6 +313,9 @@ fn material_ambient(s: Lit, si: SurfaceInput, occlusion: f32, diffuse: vec3<f32>
 /// What every forward module has whose shader doesn't light itself: Standard's lighting.
 pub(crate) const DEFAULT_LIGHT: &str = r#"
 fn material_light(s: Lit, si: SurfaceInput, l_dir: vec3<f32>, radiance: vec3<f32>, shadow: f32, kind: u32, highlights: bool) -> vec3<f32> {
+    if (s.subsurface.w > 0.0) {
+        return subsurface_direct(s, l_dir, radiance, shadow, highlights);
+    }
     return direct(s, l_dir, radiance * shadow, highlights);
 }
 "#;
@@ -779,7 +782,10 @@ impl CustomGpu {
             },
             count: None,
         };
-        let mut entries = vec![uniform(0, 80), uniform(1, decl.uniform_size() as u64)];
+        let mut entries = vec![
+            uniform(0, crate::cache::PARAMS_SIZE as u64),
+            uniform(1, decl.uniform_size() as u64),
+        ];
         let textures = decl.textures().count() as u32;
         for i in 0..textures {
             entries.push(wgpu::BindGroupLayoutEntry {

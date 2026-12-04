@@ -695,9 +695,18 @@ fn material_ui(ui: &mut Ui, path: &Path, guid: &str, ctx: &mut Context) -> Optio
             }
             for p in &decl.properties {
                 // Standard's strengths only once their map is set.
+                let subsurface = matches!(
+                    decl.property("subsurface")
+                        .map(|s| decl.value(s, &m.properties)),
+                    Some(umbara_assets::PropertyValue::Bool(true))
+                );
                 if decl.builtin
                     && ((p.name == "occlusion" && m.texture("mask_map").is_empty())
-                        || (p.name == "normal_scale" && m.texture("normal_map").is_empty()))
+                        || (p.name == "normal_scale" && m.texture("normal_map").is_empty())
+                        || (matches!(
+                            p.name.as_str(),
+                            "subsurface_color" | "subsurface_spread" | "thickness"
+                        ) && !subsurface))
                 {
                     continue;
                 }

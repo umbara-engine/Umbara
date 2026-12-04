@@ -76,6 +76,10 @@ fn material_surface(si: SurfaceInput) -> MatSurface {
     m.occlusion = sp.y;
     m.smoothness = sp.z;
     m.emission = emission(si.uv);
+    if (has_flag(512u)) {
+        m.subsurface = material.subsurface;
+        m.thickness = material.thickness.x;
+    }
     return m;
 }
 

@@ -738,6 +738,32 @@ fn standard() -> ShaderDecl {
                 V::Texture(String::new()),
                 "",
             ),
+            prop(
+                "subsurface",
+                K::Toggle,
+                V::Bool(false),
+                "Light goes in under the surface and comes out softened and tinted, and \
+                 through where it's thin: skin, wax, marble, leaves. A little dearer to light.",
+            ),
+            prop(
+                "subsurface_color",
+                K::Color { hdr: false },
+                V::Color([0.9, 0.35, 0.25, 1.0]),
+                "The colour light takes under the surface (skin: red).",
+            ),
+            prop(
+                "subsurface_spread",
+                K::Range(0.0, 1.0),
+                V::Float(0.5),
+                "How far light spreads under the surface: how softly it turns to shadow.",
+            ),
+            prop(
+                "thickness",
+                K::Range(0.0, 1.0),
+                V::Float(0.8),
+                "How much light it stops from coming through from behind: 0, thin as a leaf \
+                 or an ear's edge; 1, none through.",
+            ),
             prop("vertex_colors", K::Toggle, V::Bool(true), VERTEX_COLORS),
             prop(SWITCHES[0].0, K::Toggle, V::Bool(true), SWITCHES[0].1),
             prop(SWITCHES[1].0, K::Toggle, V::Bool(true), SWITCHES[1].1),

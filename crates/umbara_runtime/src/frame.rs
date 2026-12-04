@@ -623,6 +623,18 @@ fn material(
         m.smoothness = float("smoothness", 0.5).clamp(0.0, 1.0);
         m.occlusion = float("occlusion", 1.0).clamp(0.0, 1.0);
         m.normal_scale = float("normal_scale", 1.0);
+        if matches!(value("subsurface"), Some(PropertyValue::Bool(true))) {
+            let c = color("subsurface_color", [0.9, 0.35, 0.25, 1.0]);
+            m.subsurface = Some(umbara_render::Subsurface {
+                color: [
+                    srgb_to_linear(c[0]),
+                    srgb_to_linear(c[1]),
+                    srgb_to_linear(c[2]),
+                ],
+                spread: float("subsurface_spread", 0.5).clamp(0.0, 1.0),
+                thickness: float("thickness", 0.8).clamp(0.0, 1.0),
+            });
+        }
         m.emission = [
             srgb_to_linear(e[0]) * intensity,
             srgb_to_linear(e[1]) * intensity,
@@ -4613,6 +4625,24 @@ fn surface(in: SurfaceInput) -> Surface {
         assert!(!material(&Glow, &mut cache, &mut state, &standard).same_back_faces);
         standard.double_sided = true;
         assert!(material(&Glow, &mut cache, &mut state, &standard).same_back_faces);
+        // Subsurface: off unless the material turns it on; its colour linear.
+        assert!(
+            material(&Glow, &mut cache, &mut state, &standard)
+                .subsurface
+                .is_none()
+        );
+        standard.set("subsurface", PropertyValue::Bool(true));
+        standard.set(
+            "subsurface_color",
+            PropertyValue::Color([1.0, 0.5, 0.0, 1.0]),
+        );
+        standard.set("thickness", PropertyValue::Float(0.25));
+        let Some(s) = material(&Glow, &mut cache, &mut state, &standard).subsurface else {
+            unreachable!("on")
+        };
+        assert_eq!(s.color[0], 1.0);
+        assert!((s.color[1] - 0.214).abs() < 0.01, "linear: {}", s.color[1]);
+        assert_eq!((s.spread, s.thickness), (0.5, 0.25));
     }
 
     /// A mesh renderer's material is resolved once: a steady frame reads no asset, and a
