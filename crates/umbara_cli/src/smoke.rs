@@ -1,5 +1,6 @@
 //! `smoke`: a project's own tests, from its `smoke.txt`: commands of this tool run on it
 //! (`check`, `run`, `shot`…), each passing when it exits 0 and prints what's expected of it.
+//! They run in the project's folder: the files they name (`--edit`, `-o`) are the project's.
 //!
 //! ```text
 //! # A comment.
@@ -128,13 +129,15 @@ pub fn main(all: &[String]) -> i32 {
             return 2;
         }
     };
+    // The project's own folder, where each command runs.
+    let root = std::path::absolute(project).unwrap_or_else(|_| Path::new(project).to_path_buf());
     let mut failed = 0;
     for case in &cases {
         let shown = case.args.join(" ");
         let start = Instant::now();
         let mut args = case.args.clone();
-        args.insert(1, project.clone());
-        let (code, out) = match Command::new(&exe).args(&args).output() {
+        args.insert(1, root.to_string_lossy().into_owned());
+        let (code, out) = match Command::new(&exe).args(&args).current_dir(&root).output() {
             Ok(o) => (
                 o.status.code().unwrap_or(-1),
                 String::from_utf8_lossy(&o.stdout).into_owned()

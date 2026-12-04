@@ -1086,6 +1086,17 @@ fn smoke_files_run_a_projects_own_tests() {
     let _ = std::fs::write(project.join("smoke.txt"), "play Main\n");
     let (code, out) = cli(&["smoke", &p]);
     assert_eq!(code, 2, "{out}");
+    // Its commands run in the project's folder: the files they name are the project's, from
+    // wherever the smoke is run.
+    let _ = std::fs::create_dir_all(project.join("Shots"));
+    let _ = std::fs::write(project.join("Shots/still.edit"), "# The scene as it is.\n");
+    let _ = std::fs::write(
+        project.join("smoke.txt"),
+        "run Main --seconds 1 --edit Shots/still.edit\nnever error\n",
+    );
+    let (code, out) = cli(&["smoke", &p]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.ends_with("1 of 1 passed\n"), "{out}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

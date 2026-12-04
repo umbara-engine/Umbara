@@ -94,8 +94,9 @@ umbara-cli smoke <project>
 The project's own tests: the commands in its `smoke.txt` (at the project's root), run in
 turn on it, a line each. `check`, `run`, `shot`, `dump`, `refs` and `build` work, with their
 arguments as on the command line, without the project, quoted as a shell would (`'…'` as it
-is, `"…"` with `\"` inside). Each passes when it exits with 0
-and its output has what's asked of it:
+is, `"…"` with `\"` inside). They run in the project's folder, wherever the smoke is run
+from: the files a line names (`--edit Source/shots/a.edit`, `-o Library/shot.png`) are the
+project's. Each passes when it exits with 0 and its output has what's asked of it:
 
 - `expect TEXT` (under a command): a line it printed has `TEXT`; several are looked for in
   their order;
