@@ -229,7 +229,10 @@ Helpers:
 - `tangent_to_world(normal, in.normal, in.tangent)`: a tangent-space normal in world space.
 - `unpack_normal(texel) -> vec3<f32>`: a normal map's texel as a tangent-space normal, for
   `s.normal` (from its red and green: two-channel maps, as normal maps are compressed, too).
-- WGSL's own functions: `mix`, `smoothstep`, `fract`, `sin`, `dot`, `normalize`…
+- WGSL's own functions: `mix`, `smoothstep`, `saturate` (numbers and vectors), `fract`,
+  `sin`, `dot`, `normalize`…
+- `PI` and `luminance(colour) -> f32` are there already: a shader that defines its own
+  fails as a redefinition.
 
 The same function also runs for the shadows a surface casts and for picking: there only its
 `alpha` matters, and `in` has the point, the UVs and the time (not the view: `view_dir` and

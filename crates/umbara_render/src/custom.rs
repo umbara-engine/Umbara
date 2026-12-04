@@ -1106,6 +1106,24 @@ fn surface(in: SurfaceInput) -> Surface {{ return default_surface(); }}
         check(&lit)
     }
 
+    /// WGSL's own `saturate` takes vectors as well as numbers in a shader's functions: the
+    /// prelude doesn't hide it with one of its own for numbers only.
+    #[test]
+    fn saturate_takes_vectors() -> Result<(), ShaderError> {
+        let decl = ShaderDecl::parse(
+            "shader \"Custom/Saturated\" { lighting: lit }
+fn surface(in: SurfaceInput) -> Surface {
+    var s = default_surface();
+    s.albedo = saturate(vec3<f32>(in.uv * 2.0, 1.5)) * saturate(in.time);
+    return s;
+}
+fn light(in: LightInput) -> vec3<f32> {
+    return in.albedo * in.color * saturate(vec3<f32>(dot(in.normal, in.direction)));
+}",
+        )?;
+        check(&decl)
+    }
+
     const WATER: &str = r#"shader "Custom/Water" {
     lighting: lit,
     surface: transparent,

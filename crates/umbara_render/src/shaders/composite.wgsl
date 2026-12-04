@@ -244,7 +244,3 @@ fn fs_composite(v: FsOut) -> @location(0) vec4<f32> {
     }
     return vec4<f32>(c, alpha);
 }
-
-fn saturate(x: f32) -> f32 {
-    return clamp(x, 0.0, 1.0);
-}

@@ -112,10 +112,6 @@ struct Object {
 const PI: f32 = 3.14159265359;
 const MAX_PER_CLUSTER: u32 = 128u;
 
-fn saturate(x: f32) -> f32 {
-    return clamp(x, 0.0, 1.0);
-}
-
 fn luminance(c: vec3<f32>) -> f32 {
     return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
 }
