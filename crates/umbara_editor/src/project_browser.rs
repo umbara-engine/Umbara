@@ -199,7 +199,7 @@ pub fn file_icon(name: &str, t: &Tokens) -> (&'static str, Color32) {
         "uphysmat" => ("magnet", rgb(120, 200, 150)),
         "uanim" => ("clapperboard", rgb(240, 170, 90)),
         "uanimator" => ("list-tree", rgb(240, 170, 90)),
-        "gltf" | "glb" | "obj" | "fbx" | "blend" | "hair" => ("box", rgb(110, 190, 170)),
+        "gltf" | "glb" | "obj" | "fbx" | "blend" => ("box", rgb(110, 190, 170)),
         "png" | "jpg" | "jpeg" | "tga" | "bmp" | "gif" | "webp" | "tif" | "tiff" | "qoi"
         | "dds" | "hdr" | "exr" | "ktx2" | "psd" | "psb" | "svg" => ("image", rgb(160, 116, 196)),
         "wav" | "ogg" | "mp3" | "flac" | "aif" | "aiff" | "m4a" => ("music", rgb(230, 120, 140)),

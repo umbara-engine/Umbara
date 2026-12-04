@@ -216,7 +216,7 @@ struct LightInput {
     view_dir: vec3<f32>,
     world: vec3<f32>,
     // Along the surface, square to the normal: its tangent (along the texture's U) and
-    // bitangent (along V), in the world. Hair and brushed metal are lit along their grain.
+    // bitangent (along V), in the world: for light along a grain (brushed metal, satin).
     tangent: vec3<f32>,
     bitangent: vec3<f32>,
     // What `surface()` returned: base colour (linear), metallic, smoothness.
@@ -1219,8 +1219,6 @@ fn ambient(in: AmbientInput) -> vec3<f32> {
         assert!(toon.is_some_and(|d| d.has_light && d.has_ambient && !d.reads_scene));
         let veg = ShaderDecl::builtin("builtin:vegetation");
         assert!(veg.is_some_and(|d| d.has_light && !d.has_ambient && d.has_vertex));
-        let hair = ShaderDecl::builtin("builtin:hair");
-        assert!(hair.is_some_and(|d| d.has_light && !d.has_ambient && d.has_vertex));
         Ok(())
     }
 

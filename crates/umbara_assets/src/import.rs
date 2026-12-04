@@ -1017,8 +1017,7 @@ pub struct ModelCamera {
     pub far: Option<f32>,
 }
 
-/// Reads a model file (glTF, GLB, FBX, OBJ, Blender's, or strands of hair) and everything it
-/// refers to.
+/// Reads a model file (glTF, GLB, FBX, OBJ or Blender's) and everything it refers to.
 pub fn load_model(path: &Path) -> Result<ModelData, String> {
     let ext = path
         .extension()
@@ -1027,47 +1026,8 @@ pub fn load_model(path: &Path) -> Result<ModelData, String> {
     match ext.as_str() {
         "fbx" | "obj" => load_ufbx(path),
         "blend" => load_blend(path),
-        "hair" => load_hair(path),
         _ => load_gltf(path),
     }
-}
-
-/// A HAIR file's strands: one mesh of ribbons (see [`crate::hair::Strands::ribbons`]), for
-/// the Hair shader to widen facing the camera.
-fn load_hair(path: &Path) -> Result<ModelData, String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let strands =
-        crate::hair::Strands::from_hair(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
-    let name = path
-        .file_stem()
-        .map_or_else(|| "Hair".to_owned(), |s| s.to_string_lossy().into_owned());
-    Ok(ModelData {
-        meshes: vec![ModelMesh {
-            name: name.clone(),
-            data: Arc::new(strands.ribbons()),
-            color: [1.0; 4],
-            texture: None,
-            material: ModelMaterial {
-                name: "Hair".to_owned(),
-                double_sided: true,
-                ..Default::default()
-            },
-        }],
-        nodes: vec![ModelNode {
-            name,
-            position: Vec3::ZERO,
-            rotation: Quat::IDENTITY,
-            scale: Vec3::ONE,
-            meshes: vec![0],
-            children: Vec::new(),
-            light: None,
-            camera: None,
-            skin: None,
-            hidden: false,
-        }],
-        roots: vec![0],
-        ..Default::default()
-    })
 }
 
 /// A `.blend` file: exported by Blender as GLB (to a temporary file), then read as glTF.

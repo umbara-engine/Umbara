@@ -5,7 +5,7 @@ A **shader** decides how a material's surface looks. Umbara comes with these:
 - **Standard**: physically based (metallic/smoothness), with base, mask, normal and emission
   maps. See [Materials and textures](materials-and-textures.md).
 - **Unlit**: its colour as it is.
-- **Vegetation**, **Triplanar**, **Terrain**, **Toon**, **Hair**, **Matcap** and **Impostor**: written as
+- **Vegetation**, **Triplanar**, **Terrain**, **Toon**, **Matcap** and **Impostor**: written as
   a project's shaders are, see [The built-in shaders](#the-built-in-shaders).
 
 Projects can add their own: `.ushader` files with a **surface function** in WGSL (the language
@@ -271,7 +271,7 @@ after them, as always.
 | `shadow` | 1 lit, 0 in the light's shadow, soft in between (contact shadows included). |
 | `kind` | 0 directional, 1 point, 2 spot. |
 | `normal`, `view_dir`, `world` | The surface's world normal (as `surface()` bent it), the way to the camera, the point. |
-| `tangent`, `bitangent` | Along the surface, square to `normal`: along its texture's U and V (world). Light along a grain (hair, brushed metal, satin) needs them. |
+| `tangent`, `bitangent` | Along the surface, square to `normal`: along its texture's U and V (world). Light along a grain (brushed metal, satin) needs them. |
 | `albedo`, `metallic`, `smoothness` | What `surface()` returned. |
 | `uv`, `screen` | The texture coordinates and the pixel. |
 
@@ -333,7 +333,6 @@ material, to change it; the material uses the copy.
 | **Triplanar** | Textures projected from the three axes and blended by which way the surface faces: rocks, cliffs and blockouts need no texture coordinates. In *World* space the texture keeps its size however the object is scaled; in *Object* space it moves with it. *Scale* is the meters a repeat covers; *sharpness* how narrow the blends are. Normal maps too. |
 | **Terrain** | Up to four layers (grass, earth, rock, sand) painted by the red, green, blue and alpha of a *splat map*, or of the mesh's vertex colours. Each layer has a picture, a colour, a tiling and a smoothness; where the pictures have height in their alpha, *height blend* makes the borders meet like real ground. Nothing painted: the first layer. |
 | **Toon** | Cel shading: light in flat bands (*bands*, *softness*) or along a *ramp* picture, crisp shadows, a sharp highlight, a rim of light on the edges and a dark line where the surface turns away (*outline*, on rounded shapes). Shadows take the *shadow colour*. It lights itself with every light, shadow and the sky the scene has. |
-| **Hair** | Hair, fur, brows and lashes, lit along their strands: a highlight shifted one way along them (*shift*, *specular colour*) and a second, wider one the hair's colour (*secondary*), light through them from behind (*translucency*), darker towards the roots (*root occlusion*) and coloured from *root* to *tip colour*. For **cards** (strips painted with strands, cut out by their alpha), the strands run along the texture's V (or U, *along U*). For **strands** ([`.hair` models](projects-and-assets.md#hair-strands)), turn on *face camera*: each ribbon is widened to *width* meters facing the camera, narrowing to its tip by *taper*. Thin edges are *dithered*, so the temporal antialiasing blends them. Cutout and two-sided. |
 | **Matcap** | Lighting painted in a picture: a sphere lit (or drawn) as wanted, and each point takes the colour of the sphere where its normal faces the camera. No lights or shadows: very cheap, any look a sphere can have (clay, chrome, toon). Unlit. |
 | **Impostor** | What the [Impostor Generator](rendering.md#impostors) makes: a card facing the camera that shows a model's captured views. |
 
