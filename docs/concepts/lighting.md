@@ -51,6 +51,23 @@ those casting shadows (a point or tube light's cost six shadow views, a spot, re
 disc light's one)
 and the reflection probes, baked, realtime or not baked yet.
 
+### Cookies
+
+A light's **Cookie** is a picture it shines through; its colours tint the light and black
+stops it. Each kind uses it its own way:
+
+| Kind | The cookie |
+|---|---|
+| Spot, Pyramid | Projected across the beam, like a slide: the picture's square fills the cone (its edges at the Spot Angle) or the pyramid. |
+| Rectangle, Disc | The light's own face: it glows as the picture does (a window's panes, a softbox's round glow). Close up its pattern shows; further off the light reaching a point comes from more of it, so the picture blurs towards its average; highlights show it as sharp as the surface is smooth. |
+| Box | Over its face, along its whole depth. |
+| Directional | Repeated across the world every **Cookie Size** meters (clouds' shadows, leaves). |
+| Point, Tube | None. |
+
+Up to 16 different cookies show at once (each kept at 256 × 256 with its mips). Cookies
+light surfaces as they're drawn; fog, baked lightmaps and traced light (path tracing, realtime
+global illumination's rays) take the light without them.
+
 ### Light layers
 
 Light layers keep a light to the things it's for: a character's rim light that shouldn't
@@ -118,7 +135,8 @@ back and forth, and they're saved with it.
 ### Ambient light and reflections
 
 The sky also lights the scene from all around. Umbara captures it into a cubemap and filters
-it twice: once into **irradiance** (the soft light every surface gets from the whole sky) and
+it twice: once into **irradiance** (the soft light every surface gets from the whole sky, kept
+as nine spherical harmonics) and
 once into **prefiltered reflections**, one level per roughness, so a rough surface reflects a
 blurred sky and a smooth one a sharp sky. This only happens when the sky changes.
 

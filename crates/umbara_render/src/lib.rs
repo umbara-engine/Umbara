@@ -18,6 +18,7 @@ mod ao;
 pub mod bvh;
 mod cache;
 mod contact;
+mod cookies;
 pub mod custom;
 mod ddgi;
 mod decal;
@@ -58,10 +59,10 @@ pub use gi::GiProbes;
 pub use particles::particle_lifetime;
 pub use types::{
     AmbientMode, AmbientOcclusion, AntiAliasing, Clear, DebugView, DrawItem, Environment, Fog,
-    FogMode, Grading, Light, LightKind, LightShadow, Material, ParticleCollision, ParticleDraw,
-    ParticleEmission, ParticleLook, ParticleSheet, ParticleSubEmitter, Post, PostEffect, Probe,
-    Quality, Shading, ShadowFilter, Skinning, SkyMode, Surface, Texture, Tonemapper, Upscaler,
-    View,
+    FogMode, Grading, Light, LightCookie, LightKind, LightShadow, Material, ParticleCollision,
+    ParticleDraw, ParticleEmission, ParticleLook, ParticleSheet, ParticleSubEmitter, Post,
+    PostEffect, Probe, Quality, Shading, ShadowFilter, Skinning, SkyMode, Surface, Texture,
+    Tonemapper, Upscaler, View,
 };
 pub use types::{DecalDraw, Lookup, PlanarView, Ssgi, Subsurface};
 
@@ -489,6 +490,8 @@ pub struct Renderer {
     ssr: ssr::SsrPipelines,
     /// Ray-traced reflections' passes, made the first time they're on.
     rtr: Option<rtr::RtrPipelines>,
+    /// The pictures the view's lights shine through.
+    cookies: cookies::Cookies,
     ssgi: ssgi::SsgiPipelines,
     ditto: dittosr::DittoPipelines,
     probes: probes::ProbeArray,
@@ -610,7 +613,7 @@ fn view_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
                 count: None,
             },
             buffer(7, read),
-            tex(8, float, wgpu::TextureViewDimension::Cube),
+            buffer(8, wgpu::BufferBindingType::Uniform),
             tex(9, float, wgpu::TextureViewDimension::Cube),
             wgpu::BindGroupLayoutEntry {
                 binding: 10,
@@ -642,6 +645,7 @@ fn view_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
                 },
                 count: None,
             },
+            tex(21, float, wgpu::TextureViewDimension::D2Array),
         ],
     })
 }
@@ -994,6 +998,7 @@ impl Renderer {
             ao: ao::AoPipelines::new(device, queue),
             ssr: ssr::SsrPipelines::new(device),
             rtr: None,
+            cookies: cookies::Cookies::new(device, queue),
             ssgi: ssgi::SsgiPipelines::new(device, queue, &view_layout),
             ditto: dittosr::DittoPipelines::new(device, queue),
             probes: probes::ProbeArray::new(device),
@@ -2115,6 +2120,8 @@ impl Renderer {
             (Some(d), Some(_)) => (d.grid_buffer().clone(), d.shown().clone()),
             _ => (self.no_ddgi.0.clone(), self.no_ddgi.1.clone()),
         };
+        // The pictures its lights shine through.
+        self.cookies.update(&device, &queue, &view.cookies);
         // The scene's lightmap (white without: nothing reads it then).
         let lightmap_view = match &view.lightmap {
             Some(t) => self.caches.plain_texture(&device, &queue, t),
@@ -2136,7 +2143,7 @@ impl Renderer {
                 wgpu::BindingResource::TextureView(&self.shadows.atlas_view),
                 wgpu::BindingResource::Sampler(&self.shadow_cmp),
                 self.shadows.tiles.as_entire_binding(),
-                wgpu::BindingResource::TextureView(&self.environment.irradiance_view),
+                self.environment.sky_sh.as_entire_binding(),
                 wgpu::BindingResource::TextureView(&self.environment.specular_view),
                 wgpu::BindingResource::Sampler(&self.linear_clamp),
                 wgpu::BindingResource::TextureView(&ao_view),
@@ -2151,6 +2158,7 @@ impl Renderer {
                 wgpu::BindingResource::TextureView(&lightmap_view),
                 ddgi_grid.as_entire_binding(),
                 ddgi_data.as_entire_binding(),
+                wgpu::BindingResource::TextureView(&self.cookies.view),
             ],
         );
         let env = &view.environment;
@@ -3343,7 +3351,7 @@ impl Renderer {
                 wgpu::BindingResource::TextureView(&self.shadows.atlas_view),
                 wgpu::BindingResource::Sampler(&self.shadow_cmp),
                 self.shadows.tiles.as_entire_binding(),
-                wgpu::BindingResource::TextureView(&self.environment.irradiance_view),
+                self.environment.sky_sh.as_entire_binding(),
                 wgpu::BindingResource::TextureView(&self.environment.specular_view),
                 wgpu::BindingResource::Sampler(&self.linear_clamp),
                 wgpu::BindingResource::TextureView(&self.white),
@@ -3356,6 +3364,7 @@ impl Renderer {
                 wgpu::BindingResource::TextureView(&self.white),
                 self.no_ddgi.0.as_entire_binding(),
                 self.no_ddgi.1.as_entire_binding(),
+                wgpu::BindingResource::TextureView(&self.cookies.view),
             ],
         );
         let mut encoder = device.create_command_encoder(&Default::default());
@@ -4063,6 +4072,7 @@ pub(crate) mod tests {
             size: glam::Vec2::ZERO,
             shadow: None,
             layers: u8::MAX,
+            cookie: None,
         });
         view.environment.ambient = AmbientMode::Color;
         view.environment.ambient_color = Vec3::splat(0.02);
@@ -4620,6 +4630,7 @@ pub(crate) mod tests {
                 size: glam::Vec2::ZERO,
                 shadow: shadow(ShadowFilter::Soft),
                 layers: u8::MAX,
+                cookie: None,
             });
             view.lights.push(Light {
                 kind: LightKind::Spot,
@@ -4633,6 +4644,7 @@ pub(crate) mod tests {
                 size: glam::Vec2::ZERO,
                 shadow: shadow(ShadowFilter::Pcss),
                 layers: u8::MAX,
+                cookie: None,
             });
             variant(&mut view);
             let mut target = Target::new(&device, [96, 96]);
@@ -4687,6 +4699,7 @@ pub(crate) mod tests {
                     size: 0.1,
                 }),
                 layers: u8::MAX,
+                cookie: None,
             };
             items[0].mesh = plane.clone();
             items[0].mesh_key = "builtin:plane".into();
@@ -5655,6 +5668,7 @@ fn surface(in: SurfaceInput) -> Surface { return default_surface(); }
                 size: 0.1,
             }),
             layers: u8::MAX,
+            cookie: None,
         });
         renderer.render(&mut target, &view, &items);
         assert_eq!(renderer.shadows.redrawn, 6, "drawn the first time");
@@ -6192,6 +6206,7 @@ fn surface(in: SurfaceInput) -> Surface {{ return default_surface(); }}
             size: glam::Vec2::ZERO,
             shadow: None,
             layers: u8::MAX,
+            cookie: None,
         });
         let mut floor = items[0].clone();
         floor.model = Mat4::from_scale_rotation_translation(
@@ -6269,6 +6284,7 @@ fn surface(in: SurfaceInput) -> Surface {{ return default_surface(); }}
             size: glam::Vec2::ZERO,
             shadow,
             layers: u8::MAX,
+            cookie: None,
         });
         let mut floor = items[0].clone();
         floor.model = Mat4::from_scale_rotation_translation(
@@ -6338,6 +6354,7 @@ fn surface(in: SurfaceInput) -> Surface {{ return default_surface(); }}
             size: glam::Vec2::ZERO,
             shadow: None,
             layers: u8::MAX,
+            cookie: None,
         });
         let mut floor = items[0].clone();
         floor.model = Mat4::from_scale_rotation_translation(
@@ -6971,6 +6988,7 @@ fn surface(in: SurfaceInput) -> Surface {{ return default_surface(); }}
             right: Vec3::X,
             size: glam::Vec2::ZERO,
             layers: u8::MAX,
+            cookie: None,
         });
         let (_, items) = red_cube_view();
         let Some(plane) = umbara_assets::mesh::builtin("plane") else {
@@ -7063,6 +7081,7 @@ fn surface(in: SurfaceInput) -> Surface {{ return default_surface(); }}
             right: Vec3::X,
             size: glam::Vec2::ZERO,
             layers: u8::MAX,
+            cookie: None,
         };
         let (_, items) = red_cube_view();
         let Some(plane) = umbara_assets::mesh::builtin("plane") else {
@@ -7241,6 +7260,7 @@ fn surface(in: SurfaceInput) -> Surface {{ return default_surface(); }}
             right: Vec3::X,
             size: glam::Vec2::ZERO,
             layers: u8::MAX,
+            cookie: None,
         });
         let (_, items) = red_cube_view();
         let Some(plane) = umbara_assets::mesh::builtin("plane") else {
@@ -7338,6 +7358,7 @@ fn surface(in: SurfaceInput) -> Surface {{ return default_surface(); }}
             right: Vec3::X,
             size: glam::Vec2::ZERO,
             layers: 0b10,
+            cookie: None,
         });
         let (_, items) = red_cube_view();
         let Some(plane) = umbara_assets::mesh::builtin("plane") else {
@@ -7474,6 +7495,7 @@ fn surface(in: SurfaceInput) -> Surface {{ return default_surface(); }}
             right: Vec3::X,
             size: glam::Vec2::ZERO,
             layers: u8::MAX,
+            cookie: None,
         });
         let (_, items) = red_cube_view();
         let Some(plane) = umbara_assets::mesh::builtin("plane") else {
@@ -7567,6 +7589,7 @@ fn surface(in: SurfaceInput) -> Surface {{ return default_surface(); }}
             right: Vec3::X,
             size: glam::Vec2::ZERO,
             layers: u8::MAX,
+            cookie: None,
         });
         let (_, items) = red_cube_view();
         let Some(plane) = umbara_assets::mesh::builtin("plane") else {
@@ -8168,6 +8191,7 @@ fn surface(in: SurfaceInput) -> Surface {{ return default_surface(); }}
             right: Vec3::X,
             size: glam::Vec2::splat(size),
             layers: u8::MAX,
+            cookie: None,
         };
         view.lights.clear();
         let unlit = look(&view);
@@ -8183,6 +8207,92 @@ fn surface(in: SurfaceInput) -> Surface {{ return default_surface(); }}
         view.lights = vec![area(2.0, 2.0, 1.0)];
         let away = look(&view);
         assert_eq!(away, unlit);
+    }
+
+    /// A cookie white on its left half and black on its right: a rectangle close to the
+    /// cube's face, a spot and a directional light each light the face's left and not its
+    /// right; without it, both alike. A point light has none.
+    #[test]
+    fn lights_shine_through_their_cookies() {
+        let Some((device, queue, _gpu)) = device() else {
+            return;
+        };
+        let mut renderer = Renderer::new(&device, &queue);
+        let mut target = Target::new(&device, [64, 64]);
+        let (mut view, items) = red_cube_view();
+        view.quality.anti_aliasing = AntiAliasing::None;
+        view.post.tonemapper = Tonemapper::None;
+        view.environment.ambient_color = Vec3::ZERO;
+        let half = [
+            255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 255, 0, 0, 0, 255,
+        ];
+        view.cookies = vec![Texture {
+            key: "half".into(),
+            image: Arc::new(umbara_assets::mesh::ImageData {
+                width: 4,
+                height: 1,
+                rgba: half.to_vec(),
+                ..Default::default()
+            }),
+            import: Default::default(),
+        }];
+        // The face's red left and right of its middle.
+        let mut look = |view: &View| {
+            renderer.render(&mut target, view, &items);
+            let Some(img) = renderer.read_pixels(&target) else {
+                unreachable!()
+            };
+            let at = |x: usize| i32::from(img.rgba[(32 * 64 + x) * 4]);
+            (at(26), at(38))
+        };
+        let light = |kind: LightKind, z: f32| Light {
+            kind,
+            position: Vec3::new(0.0, 0.0, z),
+            direction: Vec3::NEG_Z,
+            color: Vec3::splat(if kind == LightKind::Directional {
+                1.5
+            } else {
+                3.0
+            }),
+            range: 10.0,
+            inner_cos: 0.9,
+            outer_cos: 0.85,
+            shadow: None,
+            right: Vec3::X,
+            size: glam::Vec2::splat(2.0),
+            layers: u8::MAX,
+            cookie: None,
+        };
+        let cookie = Some(LightCookie {
+            index: 0,
+            size: glam::Vec2::ONE,
+        });
+        for (kind, z) in [
+            (LightKind::Area, 0.7),
+            (LightKind::Spot, 2.0),
+            (LightKind::Directional, 0.0),
+        ] {
+            let mut l = light(kind, z);
+            view.lights = vec![l];
+            let (left, right) = look(&view);
+            assert!(
+                left > 20 && (left - right).abs() < 12,
+                "{kind:?} plain: {left} {right}"
+            );
+            l.cookie = cookie;
+            view.lights = vec![l];
+            let (left, right) = look(&view);
+            assert!(
+                left > right + 30,
+                "{kind:?} through its cookie: {left} {right}"
+            );
+        }
+        let mut point = light(LightKind::Point, 1.5);
+        view.lights = vec![point];
+        let plain = look(&view);
+        point.cookie = cookie;
+        view.lights = vec![point];
+        assert_eq!(look(&view), plain, "a point light shines without");
     }
 
     /// A disc lights as much as its area: a disc as wide as a square, far off, a quarter of
@@ -8217,6 +8327,7 @@ fn surface(in: SurfaceInput) -> Surface {{ return default_surface(); }}
             right: Vec3::X,
             size: glam::Vec2::splat(1.5),
             layers: u8::MAX,
+            cookie: None,
         };
         view.lights.clear();
         let unlit = look(&view);
@@ -8266,6 +8377,7 @@ fn surface(in: SurfaceInput) -> Surface {{ return default_surface(); }}
             right: Vec3::X,
             size: glam::Vec2::new(length, 0.02),
             layers: u8::MAX,
+            cookie: None,
         };
         view.lights.clear();
         let unlit = look(&view);
@@ -8326,6 +8438,7 @@ fn ambient(in: AmbientInput) -> vec3<f32> {
             right: Vec3::X,
             size: glam::Vec2::splat(2.0),
             layers: u8::MAX,
+            cookie: None,
         }];
         renderer.render(&mut target, &view, &items);
         let Some(img) = renderer.read_pixels(&target) else {
@@ -8380,6 +8493,7 @@ fn ambient(in: AmbientInput) -> vec3<f32> {
                 right: Vec3::Z,
                 size: glam::Vec2::splat(1.0),
                 layers: u8::MAX,
+                cookie: None,
             }];
             renderer.render(&mut target, &view, &scene);
             let Some(img) = renderer.read_pixels(&target) else {
@@ -8464,6 +8578,7 @@ fn ambient(in: AmbientInput) -> vec3<f32> {
                     right: Vec3::Z,
                     size,
                     layers: u8::MAX,
+                    cookie: None,
                 }];
                 renderer.render(&mut target, &view, &scene);
                 let Some(img) = renderer.read_pixels(&target) else {
@@ -8531,6 +8646,7 @@ fn ambient(in: AmbientInput) -> vec3<f32> {
             right: Vec3::X,
             size,
             layers: u8::MAX,
+            cookie: None,
         };
         view.lights.clear();
         let unlit = look(&view);
@@ -8590,6 +8706,7 @@ fn ambient(in: AmbientInput) -> vec3<f32> {
             right: Vec3::X,
             size: glam::Vec2::splat(2.0),
             layers: u8::MAX,
+            cookie: None,
         }];
         let mut look = |view: &View, items: &[DrawItem]| {
             renderer.render(&mut target, view, items);

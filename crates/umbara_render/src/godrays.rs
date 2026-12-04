@@ -219,6 +219,7 @@ mod tests {
             size: glam::Vec2::ZERO,
             shadow: None,
             layers: u8::MAX,
+            cookie: None,
         });
         v
     }

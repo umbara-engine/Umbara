@@ -5421,6 +5421,7 @@ version = "0.1.1"
 dependencies = [
  "bytemuck",
  "glam 0.33.12",
+ "half",
  "naga",
  "pollster 0.4.0",
  "rayon",

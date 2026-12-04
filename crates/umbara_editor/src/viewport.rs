@@ -3252,7 +3252,8 @@ fn scene_camera_draw(
         assets.db,
         assets.cache,
     );
-    view.lights = frame::lights(scene, graphics.shadow_filtering);
+    (view.lights, view.cookies) =
+        frame::lights_with_cookies(scene, graphics.shadow_filtering, assets.db, assets.cache);
     if graphics.reflection_probes {
         view.probes = frame::probes(scene, assets.db, assets.cache, state);
     }

@@ -1738,7 +1738,7 @@ pub enum ShadowType {
 
 /// A light. Directional lights shine along the entity's forward (-Z), as do spot lights,
 /// from the entity; point lights shine all around it.
-#[derive(Clone, Copy, Debug, PartialEq, Reflect, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Reflect, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Light {
     pub enabled: bool,
@@ -1772,6 +1772,13 @@ pub struct Light {
     /// With Light Layers on in the graphics settings: the light layers it lights (a bit each,
     /// of 8). Only renderers on one of them are lit by it, and cast its shadows.
     pub light_layers: u8,
+    /// The picture it shines through (its cookie): a spot's or pyramid's slide across its
+    /// beam, a rectangle's or disc's glow (a window, a softbox), a box's face, a directional
+    /// light's pattern repeated across the world (clouds' shadows). Point and tube lights have
+    /// none. Its colours tint the light; black stops it.
+    pub cookie: TextureRef,
+    /// A directional light's cookie: the meters it covers before it repeats.
+    pub cookie_size: glam::Vec2,
 }
 
 impl Default for Light {
@@ -1793,6 +1800,8 @@ impl Default for Light {
             contact_shadow_length: 0.4,
             area_size: glam::Vec2::ONE,
             light_layers: 1,
+            cookie: TextureRef::default(),
+            cookie_size: glam::Vec2::splat(10.0),
         }
     }
 }
@@ -3590,6 +3599,8 @@ pub fn field_applies(value: &dyn bevy_reflect::PartialReflect, field: &str) -> b
             "area_size" => {
                 l.kind.is_area() || matches!(l.kind, LightKind::Pyramid | LightKind::Box)
             }
+            "cookie" => !matches!(l.kind, LightKind::Point | LightKind::Tube),
+            "cookie_size" => l.kind == LightKind::Directional,
             _ => true,
         };
     }

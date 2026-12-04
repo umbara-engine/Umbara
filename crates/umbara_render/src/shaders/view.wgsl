@@ -8,7 +8,8 @@
 @group(0) @binding(5) var shadow_atlas: texture_depth_2d;
 @group(0) @binding(6) var shadow_cmp: sampler_comparison;
 @group(0) @binding(7) var<storage, read> shadow_tiles: array<ShadowTile>;
-@group(0) @binding(8) var irradiance_map: texture_cube<f32>;
+// The sky's light on a surface (its irradiance), as nine spherical harmonics.
+@group(0) @binding(8) var<uniform> sky_sh: SkySh;
 @group(0) @binding(9) var specular_map: texture_cube<f32>;
 @group(0) @binding(10) var linear_clamp: sampler;
 @group(0) @binding(11) var ao_map: texture_2d<f32>;
@@ -27,6 +28,43 @@
 // Realtime global illumination's probes (see ddgi_sample.wgsl).
 @group(0) @binding(19) var<uniform> ddgi_grid: DdgiGrid;
 @group(0) @binding(20) var<storage, read> ddgi_data: array<f32>;
+// The pictures lights shine through (their cookies), a layer each with its mips.
+@group(0) @binding(21) var cookie_maps: texture_2d_array<f32>;
+
+struct SkySh {
+    c: array<vec4<f32>, 9>,
+};
+
+// The sky's light on a surface facing `n` (the cosine-weighted light of the half of the sky
+// it faces), from its spherical harmonics.
+fn sky_irradiance(n: vec3<f32>) -> vec3<f32> {
+    let b = array<f32, 9>(
+        0.282095,
+        0.488603 * n.y,
+        0.488603 * n.z,
+        0.488603 * n.x,
+        1.092548 * n.x * n.y,
+        1.092548 * n.y * n.z,
+        0.315392 * (3.0 * n.z * n.z - 1.0),
+        1.092548 * n.x * n.z,
+        0.546274 * (n.x * n.x - n.y * n.y),
+    );
+    var e = vec3<f32>(0.0);
+    for (var k = 0u; k < 9u; k++) {
+        e += sky_sh.c[k].rgb * b[k];
+    }
+    return max(e, vec3<f32>(0.0));
+}
+
+// Light `l`'s cookie at `uv` (0 to 1 across and down it), at mip `lod` (0 sharp, 8 its
+// mean): white without one.
+fn light_cookie(l: GpuLight, uv: vec2<f32>, lod: f32) -> vec3<f32> {
+    let layer = i32(l.cookie.x + 0.5) - 1;
+    if (layer < 0) {
+        return vec3<f32>(1.0);
+    }
+    return textureSampleLevel(cookie_maps, linear_clamp, uv, layer, lod).rgb;
+}
 
 
 // The cluster of a pixel: screen tile, then an exponential slice of view depth.

@@ -11,6 +11,7 @@ publish.workspace = true
 [dependencies]
 umbara_assets.workspace = true
 bytemuck = "1"
+half = "2"
 glam.workspace = true
 # The version egui-wgpu uses, so the editor and the renderer share one device.
 wgpu = { version = "30", default-features = false, features = ["std", "wgsl", "vulkan", "metal", "dx12", "gles"] }

@@ -138,3 +138,66 @@ fn cs_probe_face(@builtin(global_invocation_id) id: vec3<u32>) {
     let c = textureLoad(face_src, vec2<i32>(i32(size - 1u - id.x), i32(id.y)), 0);
     textureStore(dst, vec2<i32>(id.xy), i32(params.p.x), vec4<f32>(max(c.rgb, vec3<f32>(0.0)), 1.0));
 }
+
+// The irradiance as nine spherical harmonics (see view.wgsl's `sky_irradiance`): its cube
+// (read as six layers) projected on them, each texel by the solid angle it covers. One
+// workgroup; each thread sums a share of the texels, then the first adds up the rest.
+@group(0) @binding(6) var<storage, read_write> sh_out: array<vec4<f32>, 9>;
+var<workgroup> sh_part: array<array<vec3<f32>, 9>, 64>;
+var<workgroup> sh_weight: array<f32, 64>;
+
+fn ibl_sh9(d: vec3<f32>) -> array<f32, 9> {
+    return array<f32, 9>(
+        0.282095,
+        0.488603 * d.y,
+        0.488603 * d.z,
+        0.488603 * d.x,
+        1.092548 * d.x * d.y,
+        1.092548 * d.y * d.z,
+        0.315392 * (3.0 * d.z * d.z - 1.0),
+        1.092548 * d.x * d.z,
+        0.546274 * (d.x * d.x - d.y * d.y),
+    );
+}
+
+@compute @workgroup_size(64)
+fn cs_irradiance_sh(@builtin(local_invocation_index) li: u32) {
+    let size = textureDimensions(below).x;
+    let per_face = size * size;
+    let total = per_face * 6u;
+    var acc: array<vec3<f32>, 9>;
+    var weight = 0.0;
+    for (var i = li; i < total; i += 64u) {
+        let face = i / per_face;
+        let r = i % per_face;
+        let xy = vec2<u32>(r % size, r / size);
+        let uv = (vec2<f32>(xy) + 0.5) / f32(size);
+        let st = uv * 2.0 - 1.0;
+        let w = pow(1.0 + dot(st, st), -1.5);
+        let c = textureLoad(below, vec2<i32>(xy), i32(face), 0).rgb * w;
+        let y = ibl_sh9(cube_dir(face, uv));
+        for (var k = 0u; k < 9u; k++) {
+            acc[k] += c * y[k];
+        }
+        weight += w;
+    }
+    sh_part[li] = acc;
+    sh_weight[li] = weight;
+    workgroupBarrier();
+    if (li != 0u) {
+        return;
+    }
+    var sum: array<vec3<f32>, 9>;
+    var all = 0.0;
+    for (var t = 0u; t < 64u; t++) {
+        for (var k = 0u; k < 9u; k++) {
+            sum[k] += sh_part[t][k];
+        }
+        all += sh_weight[t];
+    }
+    // The weights add up to the sphere's 4π.
+    let scale = 4.0 * PI / max(all, 1e-6);
+    for (var k = 0u; k < 9u; k++) {
+        sh_out[k] = vec4<f32>(sum[k] * scale, 0.0);
+    }
+}

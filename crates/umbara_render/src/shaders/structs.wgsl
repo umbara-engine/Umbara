@@ -57,7 +57,8 @@ struct Frame {
 struct GpuLight {
     // xyz position, w range.
     position: vec4<f32>,
-    // xyz direction (where light goes), w kind (0 directional, 1 point, 2 spot, 3 area).
+    // xyz direction (where light goes), w kind (0 directional, 1 point, 2 spot, 3 rectangle,
+    // 4 disc, 5 tube, 6 pyramid, 7 box).
     direction: vec4<f32>,
     // rgb colour × intensity, w inner cone cosine (an area light: its half width).
     color: vec4<f32>,
@@ -66,9 +67,11 @@ struct GpuLight {
     params: vec4<f32>,
     // x bias, y normal bias, z size, w its contact shadows' channel (-1 none).
     shadow: vec4<f32>,
-    // x: its light layers, 256 over the mask (0: it lights everything, layers off); yzw an
-    // area light's width direction.
+    // x: its light layers, 256 over the mask (0: it lights everything, layers off); yzw its
+    // width's direction (across its cookie).
     extra: vec4<f32>,
+    // x: its cookie's layer + 1 (0: none), yz: the meters a directional light's covers.
+    cookie: vec4<f32>,
 };
 
 // Whether light `l` lights a surface on the light layers `layers` (its object's bits 8 to 15).

@@ -16,7 +16,7 @@ const PASS_SIZE: u64 = 96;
 /// The atlas is cut into 4×4 tiles: a spot light takes one, a point light six.
 pub(crate) const ATLAS_TILES: u32 = 16;
 pub(crate) const MAX_TILES: usize = (MAX_CASCADES + ATLAS_TILES) as usize;
-pub(crate) const LIGHT_SIZE: usize = 24;
+pub(crate) const LIGHT_SIZE: usize = 28;
 const TILE_SIZE: usize = 24;
 
 /// A tile of a shadow map to draw: where, from where, and which casters.
@@ -415,12 +415,22 @@ pub(crate) fn plan(view: &View, bounds: &[Bounds], casts: &[u8]) -> LightPlan {
         } else {
             0.0
         };
-        let r = if area || matches!(l.kind, LightKind::Pyramid | LightKind::Box) {
-            l.right.normalize_or(Vec3::X)
-        } else {
-            Vec3::ZERO
-        };
+        // Its width's direction (a spot's too: which way its cookie's across).
+        let r = l.right.normalize_or(Vec3::X);
         data.extend_from_slice(&[layers, r.x, r.y, r.z]);
+        // Its cookie's layer + 1 (0: none), and the meters a directional light's covers.
+        let cookie = l
+            .cookie
+            .filter(|c| usize::from(c.index) < crate::cookies::MAX_COOKIES)
+            .map_or([0.0; 4], |c| {
+                [
+                    f32::from(c.index) + 1.0,
+                    c.size.x.max(1e-3),
+                    c.size.y.max(1e-3),
+                    0.0,
+                ]
+            });
+        data.extend_from_slice(&cookie);
     }
     LightPlan {
         data,
@@ -795,6 +805,29 @@ mod tests {
     use super::*;
     use crate::types::LightShadow;
 
+    /// The lights' record: the clusters' copy of it has the same fields as the shaders',
+    /// as many floats as each light is packed into.
+    #[test]
+    fn the_light_record_agrees_everywhere() {
+        let fields = |src: &str| -> Vec<String> {
+            let Some(start) = src.find("struct GpuLight {") else {
+                return Vec::new();
+            };
+            src[start..]
+                .lines()
+                .skip(1)
+                .take_while(|l| !l.starts_with('}'))
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with("//"))
+                .map(str::to_owned)
+                .collect()
+        };
+        let shared = fields(include_str!("shaders/structs.wgsl"));
+        assert_eq!(fields(include_str!("shaders/cluster.wgsl")), shared);
+        assert!(shared.iter().all(|f| f.ends_with("vec4<f32>,")));
+        assert_eq!(shared.len() * 4, LIGHT_SIZE);
+    }
+
     /// Cascades split evenly (0), logarithmically (1) or between; as many as asked (up to
     /// four), the last at the shadow distance.
     #[test]
@@ -839,6 +872,7 @@ mod tests {
             size: glam::Vec2::ZERO,
             shadow: None,
             layers: u8::MAX,
+            cookie: None,
         }];
         let plan = plan(&view, &[], &[]);
         // Its third row's w is the inner edge, the fourth's x the outer.
@@ -878,6 +912,7 @@ mod tests {
                 contact: 0.0,
             }),
             layers: u8::MAX,
+            cookie: None,
         }];
         let at = |center: Vec3, radius: f32| Bounds { center, radius };
         let bounds = [

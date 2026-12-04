@@ -520,7 +520,7 @@ fn area_light(s: Lit, si: SurfaceInput, l: GpuLight, world: vec3<f32>, highlight
     // nothing there, its edge would flare (red, as its light goes further).
     let skin = s.subsurface.w > 0.0;
     let nol = select(max(dot(s.n, to_c), 1e-3), max(dot(s.n, to_c), 0.25), skin);
-    let e = radiance * (PI * form / nol) * fade;
+    let e = radiance * (PI * form / nol) * fade * area_cookie(l, world);
     var out = none;
     if (split) {
         out = subsurface_parts(s, to_c, e, shadow, false, 0.3);
@@ -565,7 +565,12 @@ fn area_light(s: Lit, si: SurfaceInput, l: GpuLight, world: vec3<f32>, highlight
         sp.alpha = alpha;
         sp.roughness = sqrt(alpha);
         let keep = (s.alpha / alpha) * (s.alpha / alpha);
-        let eq = radiance * shape_area * max(dot(-ld, facing), 0.0) / (dq * dq);
+        var eq = radiance * shape_area * max(dot(-ld, facing), 0.0) / (dq * dq);
+        // Its cookie where the highlight comes from, as blurred as the highlight's spread.
+        if (l.cookie.x > 0.5) {
+            let lod = log2(max(256.0 * alpha * dq / (2.0 * max(hw, hh)), 1.0));
+            eq = eq * light_cookie(l, vec2<f32>(x / hw, -y / hh) * 0.5 + 0.5, min(lod, 8.0));
+        }
         out.rest = out.rest + material_light(sp, si, ld, eq * keep * fade, shadow, 3u, true);
     }
     return out;
@@ -646,6 +651,61 @@ fn tube_light(s: Lit, si: SurfaceInput, l: GpuLight, world: vec3<f32>, highlight
 // edges a hair soft (against aliasing). A pyramid's sides' slopes in `color.w` (across, along
 // `extra.yzw`) and `params.x` (up); a box's half width and height there, its depth in
 // `shadow.z`.
+// A light's cookie where it reaches `world`: across a spot's or pyramid's beam, over a box's
+// face, repeating across the world for a directional light; white for the rest (and without
+// one).
+fn beam_cookie(l: GpuLight, world: vec3<f32>) -> vec3<f32> {
+    if (l.cookie.x < 0.5) {
+        return vec3<f32>(1.0);
+    }
+    let kind = u32(l.direction.w);
+    let f = normalize(l.direction.xyz);
+    let right = normalize(l.extra.yzw);
+    let up = normalize(cross(f, right));
+    if (kind == 0u) {
+        let across = vec2<f32>(dot(world, right) / l.cookie.y, -dot(world, up) / l.cookie.z);
+        return light_cookie(l, fract(across + 0.5), 0.0);
+    }
+    let rel = world - l.position.xyz;
+    let z = max(dot(rel, f), 1e-4);
+    var x = dot(rel, right);
+    var y = dot(rel, up);
+    if (kind == 2u) {
+        // The cone's square: its edge where the outer angle is.
+        let c = clamp(l.params.x, 0.01, 0.9999);
+        let t = sqrt(1.0 - c * c) / c;
+        x = x / (z * t);
+        y = y / (z * t);
+    } else if (kind == 6u) {
+        x = x / (z * max(l.color.w, 1e-4));
+        y = y / (z * max(l.params.x, 1e-4));
+    } else if (kind == 7u) {
+        x = x / max(l.color.w, 1e-4);
+        y = y / max(l.params.x, 1e-4);
+    } else {
+        return vec3<f32>(1.0);
+    }
+    return light_cookie(l, vec2<f32>(x, -y) * 0.5 + 0.5, 0.0);
+}
+
+// A rectangle's or disc's cookie seen from `world`: its picture where the point faces it
+// (blurrier the further the point is, as the light reaching it comes from more of it), for
+// its diffuse light.
+fn area_cookie(l: GpuLight, world: vec3<f32>) -> vec3<f32> {
+    if (l.cookie.x < 0.5) {
+        return vec3<f32>(1.0);
+    }
+    let facing = normalize(l.direction.xyz);
+    let right = normalize(l.extra.yzw);
+    let up = normalize(cross(facing, right));
+    let hw = max(l.color.w, 1e-4);
+    let hh = max(l.params.x, 1e-4);
+    let d = world - l.position.xyz;
+    let uv = clamp(vec2<f32>(dot(d, right) / hw, -dot(d, up) / hh), vec2<f32>(-1.0), vec2<f32>(1.0));
+    let lod = log2(max(256.0 * dot(d, facing) / (2.0 * max(hw, hh)), 1.0));
+    return light_cookie(l, uv * 0.5 + 0.5, min(lod, 8.0));
+}
+
 fn shaped_beam(l: GpuLight, world: vec3<f32>) -> f32 {
     let f = normalize(l.direction.xyz);
     let right = normalize(l.extra.yzw);
@@ -712,7 +772,7 @@ fn ambient_diffuse(n: vec3<f32>) -> vec3<f32> {
     let mode = u32(frame.ambient.x);
     var c: vec3<f32>;
     if (mode == 0u) {
-        c = textureSampleLevel(irradiance_map, linear_clamp, n, 0.0).rgb;
+        c = sky_irradiance(n);
     } else if (mode == 1u) {
         let y = n.y;
         if (y >= 0.0) {
@@ -909,12 +969,13 @@ fn shade(in: VsOut, front: bool) -> Shaded {
         if (receive) {
             sh = light_shadow(l, in.world, n, view_z, frag) * contact_shadow(l, frag);
         }
+        let lc = l.color.rgb * beam_cookie(l, in.world);
         if (split) {
-            let p = subsurface_parts(s, -l.direction.xyz, l.color.rgb, sh, highlights, 0.3);
+            let p = subsurface_parts(s, -l.direction.xyz, lc, sh, highlights, 0.3);
             scatter += p.diffuse;
             color += p.rest;
         } else {
-            color = color + material_light(s, si, -l.direction.xyz, l.color.rgb, sh, 0u, highlights);
+            color = color + material_light(s, si, -l.direction.xyz, lc, sh, 0u, highlights);
         }
     }
     // Point and spot lights in this pixel's cluster.
@@ -961,12 +1022,16 @@ fn shade(in: VsOut, front: bool) -> Shaded {
         if (receive) {
             sh = light_shadow(l, in.world, n, view_z, frag) * contact_shadow(l, frag);
         }
+        var lc = l.color.rgb * att;
+        if (lk == 2u || lk >= 6u) {
+            lc = lc * beam_cookie(l, in.world);
+        }
         if (split) {
-            let p = subsurface_parts(s, ld, l.color.rgb * att, sh, highlights, 0.3);
+            let p = subsurface_parts(s, ld, lc, sh, highlights, 0.3);
             scatter += p.diffuse;
             color += p.rest;
         } else {
-            color = color + material_light(s, si, ld, l.color.rgb * att, sh, u32(l.direction.w), highlights);
+            color = color + material_light(s, si, ld, lc, sh, u32(l.direction.w), highlights);
         }
     }
     // Ambient: the shader's own, or Standard's.

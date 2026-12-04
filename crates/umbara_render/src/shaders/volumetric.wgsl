@@ -113,8 +113,8 @@ fn fs_fog(in: VsOut) -> @location(0) vec4<f32> {
     // The sky's light: an even sky of radiance L scatters L back (the phase sums to 1 over
     // the sphere); the irradiance map holds about that (what a white surface facing up gives
     // back), averaged with the horizon's.
-    let up = textureSampleLevel(irradiance_map, linear_clamp, vec3<f32>(0.0, 1.0, 0.0), 0.0).rgb;
-    let side = textureSampleLevel(irradiance_map, linear_clamp, vec3<f32>(1.0, 0.0, 0.0), 0.0).rgb;
+    let up = sky_irradiance(vec3<f32>(0.0, 1.0, 0.0));
+    let side = sky_irradiance(vec3<f32>(1.0, 0.0, 0.0));
     let sky = (up + side) * 0.5 * frame.ambient.y * vp.tint.w;
 
     var through = 1.0;

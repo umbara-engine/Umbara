@@ -15,8 +15,8 @@ use umbara_assets::{
 use umbara_render::probes::ProbeImage;
 use umbara_render::{
     AmbientMode, AmbientOcclusion, AntiAliasing, Clear, DrawItem, Environment, Fog, FogMode, Light,
-    LightKind, LightShadow, Material, Post, PostEffect, Probe, Quality, Renderer, Shading,
-    ShadowFilter, Skinning, SkyMode, Surface, Target, Texture, Tonemapper, Upscaler, View,
+    LightCookie, LightKind, LightShadow, Material, Post, PostEffect, Probe, Quality, Renderer,
+    Shading, ShadowFilter, Skinning, SkyMode, Surface, Target, Texture, Tonemapper, Upscaler, View,
     srgb_to_linear,
 };
 use umbara_scene::components::{
@@ -788,10 +788,49 @@ pub fn environment(
 /// The scene's enabled lights, their shadows filtered as `filtering` says (each its own, or
 /// all the same).
 pub fn lights(scene: &Scene, filtering: ShadowFiltering) -> Vec<Light> {
-    lights_in(scene, &scene.world_pass(), filtering)
+    lights_in(scene, &scene.world_pass(), filtering, &mut |_| None)
 }
 
-fn lights_in(scene: &Scene, pass: &WorldPass, filtering: ShadowFiltering) -> Vec<Light> {
+/// [`lights`], and the pictures they shine through (their cookies), for the view's
+/// [`umbara_render::View::cookies`].
+pub fn lights_with_cookies(
+    scene: &Scene,
+    filtering: ShadowFiltering,
+    src: &dyn AssetSource,
+    cache: &mut AssetCache,
+) -> (Vec<Light>, Vec<Texture>) {
+    lights_and_cookies(scene, &scene.world_pass(), filtering, src, cache)
+}
+
+fn lights_and_cookies(
+    scene: &Scene,
+    pass: &WorldPass,
+    filtering: ShadowFiltering,
+    src: &dyn AssetSource,
+    cache: &mut AssetCache,
+) -> (Vec<Light>, Vec<Texture>) {
+    let mut refs: Vec<String> = Vec::new();
+    let mut cookies: Vec<Texture> = Vec::new();
+    let lights = lights_in(scene, pass, filtering, &mut |r| {
+        if let Some(i) = refs.iter().position(|x| x == r) {
+            return u16::try_from(i).ok();
+        }
+        let t = texture(src, cache, r)?;
+        refs.push(r.to_owned());
+        cookies.push(t);
+        u16::try_from(cookies.len() - 1).ok()
+    });
+    (lights, cookies)
+}
+
+/// The scene's lights in `pass`; `cookie` gives a cookie's index among the view's (by its
+/// texture reference).
+fn lights_in(
+    scene: &Scene,
+    pass: &WorldPass,
+    filtering: ShadowFiltering,
+    cookie: &mut dyn FnMut(&str) -> Option<u16>,
+) -> Vec<Light> {
     let mut out = Vec::new();
     for e in scene.pass_with::<LightComponent>(pass) {
         let Some(l) = scene.get_ref::<LightComponent>(e) else {
@@ -836,6 +875,14 @@ fn lights_in(scene: &Scene, pass: &WorldPass, filtering: ShadowFiltering) -> Vec
             right: m.transform_vector3(Vec3::X).normalize_or(Vec3::X),
             size: l.area_size.max(glam::Vec2::ZERO),
             layers: l.light_layers,
+            cookie: if l.cookie.0.is_empty() || matches!(kind, LightKind::Point | LightKind::Tube) {
+                None
+            } else {
+                cookie(&l.cookie.0).map(|index| LightCookie {
+                    index,
+                    size: l.cookie_size.max(glam::Vec2::splat(0.01)),
+                })
+            },
             shadow: filter.map(|filter| LightShadow {
                 filter,
                 strength: l.shadow_strength.clamp(0.0, 1.0),
@@ -3237,7 +3284,7 @@ pub fn cameras(
         lod_shapes(scene, &pass, &objects, state)
     };
     let environment = environment(&scene.settings.lighting, sun_in(scene, &pass), src, cache);
-    let lights = lights_in(scene, &pass, graphics.shadow_filtering);
+    let (lights, cookies) = lights_and_cookies(scene, &pass, graphics.shadow_filtering, src, cache);
     let _s = umbara_assets::profile::scope("Frame: Cameras");
     let probes = if graphics.reflection_probes {
         probes_in(scene, &pass, src, cache, state)
@@ -3287,6 +3334,7 @@ pub fn cameras(
         // Realtime global illumination, traced with the first camera's view.
         view.realtime_gi = realtime_gi(scene, out.is_empty());
         view.lights = lights.clone();
+        view.cookies = cookies.clone();
         view.probes = probes.clone();
         let mut q = quality;
         (view.post, view.effects) = camera_look(
@@ -3410,7 +3458,7 @@ pub fn bake_view(
 ) -> (View, Vec<DrawItem>) {
     let mut view = View::new(Mat4::IDENTITY, Mat4::IDENTITY, false, 0.05, 1000.0);
     view.environment = environment(&scene.settings.lighting, sun(scene), src, cache);
-    view.lights = lights(scene, graphics.shadow_filtering);
+    (view.lights, view.cookies) = lights_with_cookies(scene, graphics.shadow_filtering, src, cache);
     view.quality = quality(graphics);
     let mut state = FrameState::default();
     let mut items = free_view_items(
@@ -3941,6 +3989,92 @@ mod tests {
                 .all(|p| (p[1] - 2.0).abs() < 1e-5)
         );
         assert_eq!(item.mesh.max.y, 2.0);
+    }
+
+    /// Lights' cookies reach the view: loaded once however many lights share one, each
+    /// light pointing at its own; point lights and pictures that don't load go without.
+    #[test]
+    fn cookies_reach_the_view() {
+        use umbara_scene::components::{LightKind as Kind, TextureRef};
+        struct Slides;
+        impl AssetSource for Slides {
+            fn load_model(&self, g: &str) -> Result<umbara_assets::ModelData, String> {
+                Err(g.to_owned())
+            }
+            fn load_image(&self, g: &str) -> Result<ImageData, String> {
+                match g {
+                    "slide" | "clouds" => Ok(ImageData {
+                        width: 2,
+                        height: 2,
+                        rgba: vec![200; 16],
+                        ..Default::default()
+                    }),
+                    _ => Err(g.to_owned()),
+                }
+            }
+            fn load_material(&self, g: &str) -> Result<MaterialData, String> {
+                Err(g.to_owned())
+            }
+            fn texture_import(&self, _: &str) -> umbara_assets::TextureImport {
+                Default::default()
+            }
+            fn load_render_texture(
+                &self,
+                g: &str,
+            ) -> Result<umbara_assets::RenderTextureData, String> {
+                Err(g.to_owned())
+            }
+            fn load_probe(&self, g: &str) -> Result<Vec<u8>, String> {
+                Err(g.to_owned())
+            }
+            fn load_text(&self, g: &str) -> Result<String, String> {
+                Err(g.to_owned())
+            }
+        }
+        let mut scene = Scene::new("t");
+        for (name, kind, cookie) in [
+            ("Spot", Kind::Spot, "slide"),
+            ("Window", Kind::Area, "slide"),
+            ("Bulb", Kind::Point, "slide"),
+            ("Sun", Kind::Directional, "clouds"),
+            ("Lost", Kind::Pyramid, "missing"),
+        ] {
+            let e = scene.spawn(name, None);
+            scene.insert(
+                e,
+                LightComponent {
+                    kind,
+                    cookie: TextureRef::new(cookie),
+                    cookie_size: glam::Vec2::new(30.0, 20.0),
+                    ..Default::default()
+                },
+            );
+        }
+        let mut cache = AssetCache::default();
+        let (lit, cookies) =
+            lights_with_cookies(&scene, ShadowFiltering::PerLight, &Slides, &mut cache);
+        let keys: Vec<&str> = cookies.iter().map(|t| t.key.as_str()).collect();
+        assert_eq!(keys, ["slide", "clouds"]);
+        let index = |kind: LightKind| {
+            lit.iter()
+                .find(|l| l.kind == kind)
+                .and_then(|l| l.cookie)
+                .map(|c| (c.index, c.size))
+        };
+        assert_eq!(index(LightKind::Spot).map(|c| c.0), Some(0));
+        assert_eq!(index(LightKind::Area).map(|c| c.0), Some(0));
+        assert_eq!(index(LightKind::Point), None);
+        assert_eq!(
+            index(LightKind::Directional),
+            Some((1, glam::Vec2::new(30.0, 20.0)))
+        );
+        assert_eq!(index(LightKind::Pyramid), None);
+        // Without assets to load them from: none.
+        assert!(
+            lights(&scene, ShadowFiltering::PerLight)
+                .iter()
+                .all(|l| l.cookie.is_none())
+        );
     }
 
     /// Light layers reach the renderer: each renderer's and light's, and whether they're on.

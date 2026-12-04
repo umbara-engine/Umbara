@@ -273,6 +273,20 @@ pub struct Light {
     /// The light layers it lights (a bit each, of 8), with [`Quality::light_layers`] on: only
     /// surfaces on one of them, and only they cast its shadows.
     pub layers: u8,
+    /// The picture it shines through, if any.
+    pub cookie: Option<LightCookie>,
+}
+
+/// A light's cookie: the picture it shines through. Spot and pyramid lights project it
+/// over their beam, rectangles and discs glow with it (their light as bright as the picture
+/// is where it comes from), boxes cover their face with it and directional lights repeat it
+/// across the world. Point and tube lights have none.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LightCookie {
+    /// Which of the view's cookies ([`View::cookies`]; those past the 16th are left out).
+    pub index: u16,
+    /// A directional light's: the meters the picture covers before it repeats.
+    pub size: glam::Vec2,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -904,6 +918,8 @@ pub struct View {
     pub clear: Clear,
     pub environment: Environment,
     pub lights: Vec<Light>,
+    /// The pictures its lights shine through (their [`LightCookie::index`]).
+    pub cookies: Vec<Texture>,
     pub probes: Vec<Probe>,
     pub quality: Quality,
     pub post: Post,
@@ -1015,6 +1031,7 @@ impl View {
             clear: Clear::Sky,
             environment: Environment::default(),
             lights: Vec::new(),
+            cookies: Vec::new(),
             probes: Vec::new(),
             quality: Quality::default(),
             post: Post::default(),

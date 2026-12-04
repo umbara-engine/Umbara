@@ -1,6 +1,7 @@
 //! The sky and the light it gives: drawn behind everything, captured into a cubemap, and
-//! filtered into the irradiance (ambient light) and the prefiltered specular cubemap
-//! (reflections, one mip per roughness). Made again only when the sky changes.
+//! filtered into the irradiance (ambient light, kept as nine spherical harmonics) and the
+//! prefiltered specular cubemap (reflections, one mip per roughness). Made again only when
+//! the sky changes.
 
 use crate::util;
 
@@ -14,13 +15,15 @@ pub(crate) struct Environment {
     env: wgpu::Texture,
     env_cube: wgpu::TextureView,
     irradiance: wgpu::Texture,
-    pub irradiance_view: wgpu::TextureView,
+    /// The irradiance as nine spherical harmonics (`vec4`s, rgb each), the view's uniform.
+    pub sky_sh: wgpu::Buffer,
     specular: wgpu::Texture,
     pub specular_view: wgpu::TextureView,
     key: String,
     capture: wgpu::ComputePipeline,
     downsample: wgpu::ComputePipeline,
     irradiance_pass: wgpu::ComputePipeline,
+    irradiance_sh: wgpu::ComputePipeline,
     prefilter: wgpu::ComputePipeline,
     probe_face: wgpu::ComputePipeline,
     params: Vec<wgpu::Buffer>,
@@ -140,14 +143,20 @@ impl Environment {
         Environment {
             env_cube: util::cube_view(&env),
             env,
-            irradiance_view: util::cube_view(&irradiance),
             irradiance,
+            sky_sh: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("sky harmonics"),
+                size: 9 * 16,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            }),
             specular_view: util::cube_view(&specular),
             specular,
             key: String::new(),
             capture,
             downsample: util::compute(device, &ibl, "cs_downsample"),
             irradiance_pass: util::compute(device, &ibl, "cs_irradiance"),
+            irradiance_sh: util::compute(device, &ibl, "cs_irradiance_sh"),
             prefilter: util::compute(device, &ibl, "cs_prefilter"),
             probe_face: util::compute(device, &ibl, "cs_probe_face"),
             params: (0..=SPECULAR_MIPS)
@@ -318,6 +327,16 @@ impl Environment {
                 6,
             ],
         );
+        // As harmonics, which the view reads.
+        let g = util::bind_at(
+            device,
+            &self.irradiance_sh.get_bind_group_layout(0),
+            &[
+                (4, wgpu::BindingResource::TextureView(&dst)),
+                (6, self.sky_sh.as_entire_binding()),
+            ],
+        );
+        util::dispatch(encoder, &self.irradiance_sh, &[&g], [1, 1, 1]);
         for mip in 0..SPECULAR_MIPS {
             let size = (SPECULAR_SIZE >> mip).max(1);
             let roughness = (mip as f32 / (SPECULAR_MIPS - 1) as f32).max(0.02);

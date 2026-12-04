@@ -11,6 +11,7 @@ struct ClusterParams {
     depth: vec4<f32>,
 };
 
+// As structs.wgsl has it (its fields' meanings there).
 struct GpuLight {
     position: vec4<f32>,
     direction: vec4<f32>,
@@ -18,6 +19,7 @@ struct GpuLight {
     params: vec4<f32>,
     shadow: vec4<f32>,
     extra: vec4<f32>,
+    cookie: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> params: ClusterParams;

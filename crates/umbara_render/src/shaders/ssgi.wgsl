@@ -99,7 +99,7 @@ fn ambient_light(n: vec3<f32>) -> vec3<f32> {
     let mode = u32(frame.ambient.x);
     var c: vec3<f32>;
     if (mode == 0u) {
-        c = textureSampleLevel(irradiance_map, linear_clamp, n, 0.0).rgb;
+        c = sky_irradiance(n);
     } else if (mode == 1u) {
         if (n.y >= 0.0) {
             c = mix(frame.gradient_horizon.rgb, frame.gradient_top.rgb, n.y);
