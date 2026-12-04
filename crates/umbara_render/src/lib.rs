@@ -37,6 +37,7 @@ mod particles;
 mod pathtrace;
 mod post;
 pub mod probes;
+mod rtr;
 mod smaa;
 mod ssgi;
 mod ssr;
@@ -274,6 +275,8 @@ struct ViewTextures {
     /// Its particle systems' particles.
     particles: particles::ViewParticles,
     ssr: ssr::SsrTextures,
+    /// Ray-traced reflections' images and frames kept, made the first time they're on.
+    rtr: Option<rtr::RtrTextures>,
     ssgi: Option<ssgi::SsgiTextures>,
     ditto: Option<dittosr::DittoTextures>,
     occlusion: occlusion::OcclusionState,
@@ -348,6 +351,7 @@ impl ViewTextures {
             sss: None,
             particles: Default::default(),
             ssr: ssr::SsrTextures::new(device, internal),
+            rtr: None,
             ssgi: None,
             ditto: ditto.then(|| dittosr::DittoTextures::new(device, internal, output)),
             occlusion: occlusion::OcclusionState::default(),
@@ -483,6 +487,8 @@ pub struct Renderer {
     post: PostPipelines,
     ao: ao::AoPipelines,
     ssr: ssr::SsrPipelines,
+    /// Ray-traced reflections' passes, made the first time they're on.
+    rtr: Option<rtr::RtrPipelines>,
     ssgi: ssgi::SsgiPipelines,
     ditto: dittosr::DittoPipelines,
     probes: probes::ProbeArray,
@@ -987,6 +993,7 @@ impl Renderer {
             post: PostPipelines::new(device, queue),
             ao: ao::AoPipelines::new(device, queue),
             ssr: ssr::SsrPipelines::new(device),
+            rtr: None,
             ssgi: ssgi::SsgiPipelines::new(device, queue, &view_layout),
             ditto: dittosr::DittoPipelines::new(device, queue),
             probes: probes::ProbeArray::new(device),
@@ -2099,6 +2106,11 @@ impl Renderer {
                 queue.submit([encoder.finish()]);
             }
         }
+        // Reflections traced through the scene: its hierarchy for rays kept up to date.
+        let rtr_on = ssr_on && q.ray_tracing && view.post.ssr_ray_traced;
+        if rtr_on {
+            self.ensure_bvh_soon(items);
+        }
         let (ddgi_grid, ddgi_data) = match (&self.ddgi, view.realtime_gi) {
             (Some(d), Some(_)) => (d.grid_buffer().clone(), d.shown().clone()),
             _ => (self.no_ddgi.0.clone(), self.no_ddgi.1.clone()),
@@ -2684,8 +2696,42 @@ impl Renderer {
             }
             None => vt.ssgi = None,
         }
-        // Screen-space reflections replace part of the environment's.
-        if ssr_on {
+        // Reflections replace part of the environment's: traced through the scene once its
+        // hierarchy for rays is there, otherwise through the screen.
+        let traced = rtr_on
+            .then_some(())
+            .and(self.scene_bvh.as_ref().filter(|b| b.fits));
+        if let Some(bvh) = traced {
+            let pipelines = self
+                .rtr
+                .get_or_insert_with(|| rtr::RtrPipelines::new(&device));
+            if vt.rtr.as_ref().is_none_or(|t| !t.fits(internal)) {
+                vt.rtr = Some(rtr::RtrTextures::new(&device, internal));
+            }
+            if let Some(t) = &mut vt.rtr {
+                pipelines.run(
+                    &device,
+                    &queue,
+                    &mut encoder,
+                    t,
+                    view,
+                    &rtr::RtrScene {
+                        bvh,
+                        lights: (&self.clusters.lights, plan.count),
+                        ddgi: (&ddgi_grid, &ddgi_data),
+                        sky: (&self.environment.specular_view, &self.linear_clamp),
+                    },
+                    &rtr::RtrTargets {
+                        depth: &vt.depth,
+                        normals: &vt.normal,
+                        color: &vt.color,
+                        weight: &vt.weight,
+                        env: &vt.env,
+                    },
+                );
+            }
+            self.mark(&mut encoder, "Reflections");
+        } else if ssr_on {
             self.ssr.run(
                 &device,
                 &queue,
@@ -6478,6 +6524,76 @@ fn surface(in: SurfaceInput) -> Surface {{ return default_surface(); }}
         // Rougher than the most: the environment's reflection only.
         let (rough_red, _) = measure(&shade(1.0, 0.0, 0.3));
         assert!(rough_red < plain + 100, "{plain} -> {rough_red}");
+    }
+
+    /// A mirror floor seen from above, a red cube above it out of the picture: screen-space
+    /// reflections can't show what isn't on screen; traced ones can, with ray tracing on
+    /// for the project. Asked for without it, reflections stay screen-space.
+    #[test]
+    fn traced_reflections_show_what_is_off_screen() {
+        let Some((device, queue, _gpu)) = device() else {
+            return;
+        };
+        let mut renderer = Renderer::new(&device, &queue);
+        renderer.build_rays_at_once(true);
+        let size = 128usize;
+        let mut target = Target::new(&device, [size as u32, size as u32]);
+        let (cube_view, items) = red_cube_view();
+        let mut view = View::new(
+            glam::camera::rh::view::look_at_mat4(Vec3::new(0.0, 3.0, 3.0), Vec3::ZERO, Vec3::Y),
+            cube_view.proj,
+            false,
+            0.1,
+            100.0,
+        );
+        view.clear = Clear::Color(Vec3::new(0.02, 0.02, 0.03));
+        view.lights = cube_view.lights.clone();
+        view.lights[0].direction = Vec3::new(0.2, -1.0, 0.3).normalize();
+        view.environment.ambient = AmbientMode::Color;
+        view.environment.ambient_color = Vec3::splat(0.05);
+        view.quality.anti_aliasing = AntiAliasing::None;
+        view.quality.ssr = true;
+        view.post.ssr_intensity = 1.0;
+        view.post.ssr_distance = 20.0;
+        let mut cube = items[0].clone();
+        cube.model =
+            Mat4::from_translation(Vec3::new(0.0, 3.0, -3.0)) * Mat4::from_scale(Vec3::splat(2.0));
+        let Some(plane) = umbara_assets::mesh::builtin("plane") else {
+            unreachable!()
+        };
+        let mut floor = items[0].clone();
+        floor.mesh_key = "builtin:plane".into();
+        floor.mesh = plane;
+        floor.model = Mat4::from_scale(Vec3::splat(20.0));
+        floor.id = 8;
+        floor.material = Arc::new(Material {
+            key: "mirror".into(),
+            base_color: [0.9, 0.9, 0.9, 1.0],
+            metallic: 1.0,
+            smoothness: 1.0,
+            ..Default::default()
+        });
+        let items = vec![cube, floor];
+        let mut shade = |capable: bool, traced: bool| -> u32 {
+            view.quality.ray_tracing = capable;
+            view.post.ssr_ray_traced = traced;
+            // A few frames: the first builds the hierarchy for rays.
+            for _ in 0..3 {
+                renderer.render(&mut target, &view, &items);
+            }
+            let Some(img) = renderer.read_pixels(&target) else {
+                unreachable!()
+            };
+            img.rgba
+                .chunks(4)
+                .map(|p| u32::from(p[0]).saturating_sub(u32::from(p[1])))
+                .sum()
+        };
+        let screen = shade(true, false);
+        let traced = shade(true, true);
+        let incapable = shade(false, true);
+        assert!(traced > screen + 2000, "reflected: {screen} -> {traced}");
+        assert_eq!(incapable, screen, "without ray tracing: screen-space");
     }
 
     /// A track's shiny floor seen from low down, boxes and posts along it: their reflections

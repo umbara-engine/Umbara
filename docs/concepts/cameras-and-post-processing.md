@@ -262,20 +262,34 @@ off screen gives nothing. For a cheap start: *Resolution* Quarter, 2 rays, 6 ste
   Above 0 the image is read and written again: a full-screen pass more.
 - *Debug*: the bounce light alone, in place of the image.
 
-### Screen-space reflections
+### Reflections
 
-Shiny surfaces reflect what's on screen: each reflecting pixel marches along its reflected
-ray through the depth buffer (in even steps across the screen) and, where it hits something,
-shows it instead of the sky or probe. Rough surfaces, rays leaving the screen and distant hits fade back to the
-environment's reflection, so there are no hard edges. An intensity of 0 skips the pass.
+Shiny surfaces reflect the scene around them, in place of the sky or probe. *Tracing* says
+how they find it:
+
+- **Screen Space**: each reflecting pixel marches along its reflected ray through the depth
+  buffer (in even steps across the screen) and, where it hits something, shows it. Only
+  what's on screen can be reflected: rough surfaces, rays leaving the screen and distant
+  hits fade back to the environment's reflection, so there are no hard edges.
+- **Ray Traced** (with *Ray Tracing* on in [the graphics settings](rendering.md#graphics-settings);
+  screen-space otherwise): each pixel's ray is traced through the scene's hierarchy for
+  rays, so what's behind the camera, off screen or hidden shows too. What a ray meets is
+  lit as realtime global illumination lights it: its colour (its texture's average) by the
+  lights, through shadow rays, and the grid's light there (the sky's without it). Rough
+  surfaces turn their ray by their roughness, one ray a pixel a frame; the frames add up
+  where the camera keeps still and neighbouring pixels are averaged, so a rough reflection
+  is soft rather than grainy. Skinned and transparent objects aren't reflected.
+
+An intensity of 0 skips the pass.
 
 - *Intensity*, and *Distance*: how far rays go (meters).
-- *Quality*: steps along each ray (Low 16, Medium 32, High 64, never more than the pixels it
-  crosses): fewer gaps where rays pass thin things, and the blur takes more taps.
-- *Thickness*: how thick what's on screen is taken to be (meters). Thicker, rays hit what
+- *Quality* (screen space): steps along each ray (Low 16, Medium 32, High 64, never more
+  than the pixels it crosses): fewer gaps where rays pass thin things, and the blur takes
+  more taps.
+- *Thickness* (screen space): how thick what's on screen is taken to be (meters). Thicker, rays hit what
   they pass just behind; thinner, they slip behind thin things less wrongly.
 - *Max Roughness*: surfaces rougher than this (0 to 1) reflect only the sky or probe.
-- *Blur*: rough surfaces blur what they reflect, more the rougher they are and the farther
+- *Blur* (screen space): rough surfaces blur what they reflect, more the rougher they are and the farther
   the reflected thing is beyond them (as a glossy reflection spreads). 0 keeps every
   reflection mirror-sharp.
 

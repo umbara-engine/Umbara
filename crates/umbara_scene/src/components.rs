@@ -2536,11 +2536,14 @@ impl Default for GlobalIlluminationEffect {
     }
 }
 
-/// Screen-space reflections' strength, reach, quality and blur.
+/// Reflections of the scene (screen-space or traced): their strength, reach, quality and blur.
 #[derive(Clone, Copy, Debug, PartialEq, Reflect, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ReflectionsEffect {
     pub enabled: bool,
+    /// Screen Space, or Ray Traced through the scene (when the graphics settings' ray
+    /// tracing is on; screen-space otherwise).
+    pub tracing: crate::settings::ReflectionTracing,
     pub intensity: f32,
     /// How far reflected rays go (meters).
     pub distance: f32,
@@ -2560,6 +2563,7 @@ impl Default for ReflectionsEffect {
     fn default() -> Self {
         ReflectionsEffect {
             enabled: false,
+            tracing: crate::settings::ReflectionTracing::ScreenSpace,
             intensity: 1.0,
             distance: 40.0,
             quality: crate::settings::QualityLevel::Medium,
@@ -3655,6 +3659,16 @@ pub fn field_applies(value: &dyn bevy_reflect::PartialReflect, field: &str) -> b
     if let Some(a) = value.try_downcast_ref::<AudioSource>() {
         return match field {
             "min_distance" | "max_distance" => a.spatial,
+            _ => true,
+        };
+    }
+    // Reflections: the screen's steps, thickness and blur only while marching through it
+    // (traced ones spread as rough as the surface is).
+    if let Some(r) = value.try_downcast_ref::<ReflectionsEffect>() {
+        return match field {
+            "quality" | "thickness" | "blur" => {
+                r.tracing == crate::settings::ReflectionTracing::ScreenSpace
+            }
             _ => true,
         };
     }

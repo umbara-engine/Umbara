@@ -273,6 +273,17 @@ pub enum AmbientOcclusion {
     Cortao,
 }
 
+/// How reflections find what they reflect.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Reflect, Serialize, Deserialize)]
+pub enum ReflectionTracing {
+    /// Marching through the screen's depth: only what's on screen.
+    #[default]
+    ScreenSpace,
+    /// Traced through the scene (with ray tracing on in the graphics settings): what's
+    /// behind the camera or hidden too.
+    RayTraced,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Reflect, Serialize, Deserialize)]
 pub enum QualityLevel {
     Low,
@@ -353,6 +364,10 @@ pub struct GraphicsSettings {
     pub light_layers: bool,
     /// The light layers' names (8).
     pub light_layer_names: Vec<String>,
+    /// Ray tracing: effects that can trace rays through the scene (reflections set to Ray
+    /// Traced) do so. Off, they fall back to their screen-space methods. The scene's
+    /// hierarchy for rays is built on another thread and kept as things move.
+    pub ray_tracing: bool,
 }
 
 /// A post-processing effect's setting a script set on a volume (`volume.bloom.intensity =
@@ -414,6 +429,7 @@ impl Default for GraphicsSettings {
             subsurface_scattering: true,
             light_layers: false,
             light_layer_names: default_light_layer_names(),
+            ray_tracing: false,
         }
     }
 }

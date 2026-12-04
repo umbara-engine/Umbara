@@ -187,7 +187,7 @@ return Options
 | `chromatic_aberration` | `enabled`, `intensity` |
 | `ambient_occlusion` | `enabled`, `mode` (Off, Gtao, Cortao), `quality` (Low, Medium, High), `intensity`, `radius`, `denoise`, `resolution` (Full, Half) |
 | `global_illumination` | `enabled`, `intensity`, `resolution` (Full, Half, Third, Quarter), `rays`, `steps`, `radius`, `thickness`, `radiance_clamp`, `max_distance`, `diffuse_reflectance`, `refine_hits`, `hit_rejection`, `spatial_radius`, `temporal_smoothing`, `temporal_weight`, `ambient_override`, `ambient_removal`, `ambient_reflectance`, `keep_shadows`, `debug` |
-| `reflections` | `enabled`, `intensity`, `distance`, `quality` (Low, Medium, High), `thickness`, `max_roughness`, `blur` |
+| `reflections` | `enabled`, `tracing` (ScreenSpace, RayTraced), `intensity`, `distance`, `quality` (Low, Medium, High), `thickness`, `max_roughness`, `blur` |
 | `depth_of_field` | `enabled`, `mode` (Manual, Physical), `focus_distance`, `quality` (Low, Medium, High), `focus_range`, `near_transition`, `far_transition`, `near_blur`, `far_blur`, `focal_length`, `aperture`, `max_blur` |
 | `motion_blur` | `enabled`, `intensity` |
 | `sharpening` | `enabled`, `sharpness` |

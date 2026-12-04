@@ -19,6 +19,7 @@ menu, or settings picked by device. Changes apply from the next frame.
 | `Graphics.occlusion_culling` | `boolean` |
 | `Graphics.order_independent_transparency` | `boolean` |
 | `Graphics.vsync` | `boolean` |
+| `Graphics.ray_tracing` | `boolean`: reflections set to Ray Traced trace through the scene. |
 
 Setting an unknown name, a value of the wrong type or a choice that doesn't exist is an
 error. Post-processing effects (ambient occlusion, reflections, bloom…) are each

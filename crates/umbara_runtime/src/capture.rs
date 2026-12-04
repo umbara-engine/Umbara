@@ -87,7 +87,8 @@ pub fn capture_with_stats(
     let replay = frame::particles_replay(scene, 4.0);
     let steps = (replay * 30.0).ceil() as u32;
     // The last of the frames drawn is at `time`.
-    let settle = if traces_light(scene) {
+    // Traced light and reflections add up over frames: more of them before it.
+    let settle = if traces_light(scene) || graphics.ray_tracing {
         SETTLE_TRACED
     } else {
         8

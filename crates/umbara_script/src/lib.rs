@@ -835,6 +835,7 @@ fn graphics_table(lua: &Lua, g: &GraphicsSettings) -> mlua::Result<Table> {
         g.order_independent_transparency,
     )?;
     t.set("vsync", g.vsync)?;
+    t.set("ray_tracing", g.ray_tracing)?;
     Ok(t)
 }
 
@@ -868,6 +869,7 @@ fn graphics_from_table(t: &Table, d: &GraphicsSettings) -> GraphicsSettings {
         subsurface_scattering: d.subsurface_scattering,
         light_layers: d.light_layers,
         light_layer_names: d.light_layer_names.clone(),
+        ray_tracing: flag("ray_tracing", d.ray_tracing),
     }
 }
 

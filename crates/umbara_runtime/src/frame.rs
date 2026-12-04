@@ -380,6 +380,7 @@ pub fn quality(g: &GraphicsSettings) -> Quality {
         soft_shadows: g.shadow_filtering != ShadowFiltering::Hard,
         shadow_softness: g.softness(),
         ssr: false,
+        ray_tracing: g.ray_tracing,
         reflection_probes: g.reflection_probes,
         bloom: false,
         occlusion_culling: g.occlusion_culling,
@@ -1044,6 +1045,7 @@ pub fn post(p: &PostProfile) -> Post {
         out.ssr_thickness = r.thickness.max(0.01);
         out.ssr_max_roughness = r.max_roughness.clamp(0.01, 1.0);
         out.ssr_blur = r.blur.clamp(0.0, 1.0);
+        out.ssr_ray_traced = r.tracing == settings::ReflectionTracing::RayTraced;
     }
     let g = &p.global_illumination;
     if g.enabled && g.intensity > 0.0 {
@@ -3969,6 +3971,9 @@ mod tests {
         assert!(!quality(&g).light_layers, "off by default");
         g.light_layers = true;
         assert!(quality(&g).light_layers);
+        assert!(!quality(&g).ray_tracing, "ray tracing off by default");
+        g.ray_tracing = true;
+        assert!(quality(&g).ray_tracing);
     }
 
     /// The project's shadow settings as the renderer takes them: each light's filter (its own,
@@ -5965,6 +5970,9 @@ fn surface(in: SurfaceInput) -> Surface {
         };
         let out = post(&p);
         assert_eq!((out.ssr_steps, out.dof_samples), (64, 16));
+        assert!(!out.ssr_ray_traced, "screen-space unless asked");
+        p.reflections.tracing = settings::ReflectionTracing::RayTraced;
+        assert!(post(&p).ssr_ray_traced);
         assert!(out.dof_physical && out.dof_radius == 20.0);
     }
 

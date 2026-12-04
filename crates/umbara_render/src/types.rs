@@ -454,6 +454,9 @@ pub struct Quality {
     /// How wide soft shadows' edges are (1 as drawn by default).
     pub shadow_softness: f32,
     pub ssr: bool,
+    /// Ray tracing: what asks to be traced through the scene (reflections) is; off, it falls
+    /// back to the screen.
+    pub ray_tracing: bool,
     pub reflection_probes: bool,
     pub bloom: bool,
     /// Objects hidden behind others aren't drawn (found against a depth pyramid, Hi-Z).
@@ -491,6 +494,7 @@ impl Default for Quality {
             soft_shadows: true,
             shadow_softness: 1.0,
             ssr: true,
+            ray_tracing: false,
             reflection_probes: true,
             bloom: true,
             msaa: 1,
@@ -621,6 +625,9 @@ pub struct Post {
     pub ssr_thickness: f32,
     pub ssr_max_roughness: f32,
     pub ssr_blur: f32,
+    /// Reflections traced through the scene, not the screen (with the quality's ray
+    /// tracing on): what's off screen shows too; steps, thickness and blur unused.
+    pub ssr_ray_traced: bool,
     /// Screen-space global illumination, when on.
     pub ssgi: Option<Ssgi>,
     /// Depth of field: the distance in focus (meters), and the samples for each pixel.
@@ -764,6 +771,7 @@ impl Default for Post {
             ssr_thickness: 0.3,
             ssr_max_roughness: 0.6,
             ssr_blur: 0.0,
+            ssr_ray_traced: false,
             ssgi: None,
             dof_focus_distance: 10.0,
             dof_samples: 24,

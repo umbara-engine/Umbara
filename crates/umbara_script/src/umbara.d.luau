@@ -528,6 +528,7 @@ declare extern type PostVolume with
 	}
 	reflections: {
 		enabled: boolean,
+		tracing: "ScreenSpace" | "RayTraced",
 		intensity: number,
 		distance: number,
 		quality: "Low" | "Medium" | "High",
@@ -1032,6 +1033,8 @@ declare Graphics: {
 	occlusion_culling: boolean,
 	order_independent_transparency: boolean,
 	vsync: boolean,
+	-- Reflections set to Ray Traced trace through the scene (off: screen-space).
+	ray_tracing: boolean,
 }
 
 export type RaycastHit = { entity: Entity, point: vector, normal: vector, distance: number }
