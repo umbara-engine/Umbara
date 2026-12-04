@@ -407,9 +407,22 @@ fn direct(s: Lit, l_dir: vec3<f32>, radiance: vec3<f32>, highlights: bool) -> ve
 // shadow's edge softened the same way; and from behind, light through it where it's thin,
 // tinted and spread round the light's direction (translucency, after Barré-Brisebois).
 fn subsurface_direct(s: Lit, l_dir: vec3<f32>, radiance: vec3<f32>, shadow: f32, highlights: bool) -> vec3<f32> {
+    let p = subsurface_parts(s, l_dir, radiance, shadow, highlights, 1.0);
+    return p.diffuse + p.rest;
+}
+
+// A light on a surface light goes under, in two: the diffuse light (what scatters under
+// it) and the rest (highlights, and light through it). `wrap`: how much of the light's
+// wrapping round it does itself (1: all of it; screen-space subsurface spreads the rest).
+struct SubsurfaceParts {
+    diffuse: vec3<f32>,
+    rest: vec3<f32>,
+};
+
+fn subsurface_parts(s: Lit, l_dir: vec3<f32>, radiance: vec3<f32>, shadow: f32, highlights: bool, wrap: f32) -> SubsurfaceParts {
     let raw = dot(s.n, l_dir);
     let nol = max(raw, 0.0);
-    let w = s.subsurface.rgb * s.subsurface.w;
+    let w = s.subsurface.rgb * s.subsurface.w * wrap;
     let wrapped = saturate((vec3<f32>(raw) + w) / (1.0 + w));
     // Light scattered under the shadow's edge: softer where it spreads more.
     let soft = pow(vec3<f32>(shadow), 1.0 / (1.0 + 4.0 * w));
@@ -433,7 +446,7 @@ fn subsurface_direct(s: Lit, l_dir: vec3<f32>, radiance: vec3<f32>, shadow: f32,
         let lit = mix(shadow, 1.0, through);
         back = s.subsurface.rgb * s.color * along * through * through * lit / PI;
     }
-    return (diffuse + spec + back) * radiance;
+    return SubsurfaceParts(diffuse * radiance, (spec + back) * radiance);
 }
 
 // A rectangle light's light on a surface: the diffuse part from the rectangle's exact shape
@@ -652,6 +665,10 @@ struct Shaded {
     spec_weight: vec3<f32>,
     env_spec: vec3<f32>,
     roughness: f32,
+    // Screen-space subsurface: the diffuse light to spread (rgb) and how far (a; 0: none),
+    // and the colour it takes.
+    scatter: vec4<f32>,
+    profile: vec3<f32>,
 };
 
 fn shade(in: VsOut, front: bool) -> Shaded {
@@ -730,6 +747,9 @@ fn shade(in: VsOut, front: bool) -> Shaded {
     }
 
     var color = vec3<f32>(0.0);
+    // Screen-space subsurface: the diffuse light apart, to be spread.
+    let split = frame.debug.y > 0.5 && s.subsurface.w > 0.0;
+    var scatter = vec3<f32>(0.0);
     let layers = (objects[in.instance].extra.w >> 8u) & 255u;
     // Directional lights.
     let dirs = u32(frame.counts.x);
@@ -742,7 +762,13 @@ fn shade(in: VsOut, front: bool) -> Shaded {
         if (receive) {
             sh = light_shadow(l, in.world, n, view_z, frag) * contact_shadow(l, frag);
         }
-        color = color + material_light(s, si, -l.direction.xyz, l.color.rgb, sh, 0u, highlights);
+        if (split) {
+            let p = subsurface_parts(s, -l.direction.xyz, l.color.rgb, sh, highlights, 0.3);
+            scatter += p.diffuse;
+            color += p.rest;
+        } else {
+            color = color + material_light(s, si, -l.direction.xyz, l.color.rgb, sh, 0u, highlights);
+        }
     }
     // Point and spot lights in this pixel's cluster.
     let range = cluster_ranges[cluster_index(frag, view_z)];
@@ -770,7 +796,13 @@ fn shade(in: VsOut, front: bool) -> Shaded {
         if (receive) {
             sh = light_shadow(l, in.world, n, view_z, frag) * contact_shadow(l, frag);
         }
-        color = color + material_light(s, si, ld, l.color.rgb * att, sh, u32(l.direction.w), highlights);
+        if (split) {
+            let p = subsurface_parts(s, ld, l.color.rgb * att, sh, highlights, 0.3);
+            scatter += p.diffuse;
+            color += p.rest;
+        } else {
+            color = color + material_light(s, si, ld, l.color.rgb * att, sh, u32(l.direction.w), highlights);
+        }
     }
     // Ambient: the shader's own, or Standard's.
     let nov = max(dot(s.n, s.v), 1e-4);
@@ -778,6 +810,8 @@ fn shade(in: VsOut, front: bool) -> Shaded {
     if (material_has_ambient()) {
         let env = ambient_specular(o, in.world, reflect(-s.v, n), s.roughness);
         color = color + material_ambient(s, si, occlusion, object_ambient(o, n, in.uv1, in.world), env);
+    } else if (split) {
+        scatter += object_ambient(o, n, in.uv1, in.world) * s.albedo * occlusion;
     } else {
         color = color + object_ambient(o, n, in.uv1, in.world) * s.albedo * occlusion;
     }
@@ -793,6 +827,10 @@ fn shade(in: VsOut, front: bool) -> Shaded {
     out.roughness = s.roughness;
     color = color + em;
     out.color = apply_fog(color, in.world);
+    if (split) {
+        out.scatter = vec4<f32>(scatter, s.subsurface.w);
+        out.profile = s.subsurface.rgb;
+    }
     return out;
 }
 
@@ -815,6 +853,42 @@ fn fs_opaque_ssr(in: VsOut, @builtin(front_facing) front: bool) -> OpaqueSsrOut 
     out.color = vec4<f32>(s.color, 1.0);
     out.weight = vec4<f32>(s.spec_weight, s.roughness);
     out.env = vec4<f32>(s.env_spec, 1.0);
+    return out;
+}
+
+struct OpaqueSssOut {
+    @location(0) color: vec4<f32>,
+    @location(1) light: vec4<f32>,
+    @location(2) profile: vec4<f32>,
+};
+
+@fragment
+fn fs_opaque_sss(in: VsOut, @builtin(front_facing) front: bool) -> OpaqueSssOut {
+    let s = shade(in, front);
+    var out: OpaqueSssOut;
+    out.color = vec4<f32>(s.color, 1.0);
+    out.light = s.scatter;
+    out.profile = vec4<f32>(s.profile, 1.0);
+    return out;
+}
+
+struct OpaqueSsrSssOut {
+    @location(0) color: vec4<f32>,
+    @location(1) weight: vec4<f32>,
+    @location(2) env: vec4<f32>,
+    @location(3) light: vec4<f32>,
+    @location(4) profile: vec4<f32>,
+};
+
+@fragment
+fn fs_opaque_ssr_sss(in: VsOut, @builtin(front_facing) front: bool) -> OpaqueSsrSssOut {
+    let s = shade(in, front);
+    var out: OpaqueSsrSssOut;
+    out.color = vec4<f32>(s.color, 1.0);
+    out.weight = vec4<f32>(s.spec_weight, s.roughness);
+    out.env = vec4<f32>(s.env_spec, 1.0);
+    out.light = s.scatter;
+    out.profile = vec4<f32>(s.profile, 1.0);
     return out;
 }
 

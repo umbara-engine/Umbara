@@ -38,6 +38,8 @@ pub struct CustomMaterial {
     pub constants: Vec<(String, f64)>,
     /// The shader and the variant: what its pipelines are kept by.
     pub pipeline: u64,
+    /// Its shader sets the surface's subsurface (it may scatter light).
+    pub scatters: bool,
 }
 
 impl CustomMaterial {
@@ -55,6 +57,7 @@ impl CustomMaterial {
             v.to_bits().hash(&mut h);
         }
         CustomMaterial {
+            scatters: shader.code.contains(".subsurface"),
             shader,
             key,
             props,
@@ -165,11 +168,18 @@ struct Surface {
     occlusion: f32,
     // Light given off (linear; brighter than 1 glows with bloom).
     emission: vec3<f32>,
+    // Light that goes in under the surface (skin, wax, leaves): rgb the colour it takes there
+    // (linear), w how far it spreads (0 to 1; 0: none, an ordinary surface). Such a surface
+    // is lit by the engine's subsurface lighting (not the shader's `light()`).
+    subsurface: vec4<f32>,
+    // How much light it stops coming through from behind: 0 thin as a leaf, 1 none.
+    thickness: f32,
 };
 
-// White, opaque, the mesh's normal, not metallic, half smooth, unoccluded, dark.
+// White, opaque, the mesh's normal, not metallic, half smooth, unoccluded, dark; no
+// subsurface.
 fn default_surface() -> Surface {
-    return Surface(vec3<f32>(1.0), 1.0, vec3<f32>(0.0, 0.0, 1.0), 0.0, 0.5, 1.0, vec3<f32>(0.0));
+    return Surface(vec3<f32>(1.0), 1.0, vec3<f32>(0.0, 0.0, 1.0), 0.0, 0.5, 1.0, vec3<f32>(0.0), vec4<f32>(0.0), 1.0);
 }
 
 // A texture at `uv`. A texture property named here is sampled with its own sampler (its
@@ -251,6 +261,8 @@ fn material_surface(si: SurfaceInput) -> MatSurface {
     m.occlusion = s.occlusion;
     m.smoothness = s.smoothness;
     m.emission = s.emission;
+    m.subsurface = s.subsurface;
+    m.thickness = s.thickness;
     return m;
 }
 
@@ -264,6 +276,10 @@ fn material_alpha(si: SurfaceInput) -> f32 {
 /// what's behind them.
 const LIGHT_ADAPTER: &str = r#"
 fn material_light(s: Lit, si: SurfaceInput, l_dir: vec3<f32>, radiance: vec3<f32>, shadow: f32, kind: u32, highlights: bool) -> vec3<f32> {
+    // A surface light goes under: the engine's subsurface lighting.
+    if (s.subsurface.w > 0.0) {
+        return subsurface_direct(s, l_dir, radiance, shadow, highlights);
+    }
     var li: LightInput;
     li.direction = l_dir;
     li.color = radiance;

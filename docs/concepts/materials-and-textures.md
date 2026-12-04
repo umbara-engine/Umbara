@@ -63,8 +63,18 @@ sun). Turn on **Subsurface** for them:
 
 Each light's diffuse part wraps round past where the surface turns away, further in the
 channels the colour holds, and the edges of shadows on it soften the same way; from behind,
-light comes through as it's thin, brightest along the light's own direction. It costs a little
-more to light than an ordinary surface, and nothing on materials without it.
+light comes through as it's thin, brightest along the light's own direction.
+
+With **Subsurface Scattering** on in *Project Settings > Graphics* (the default), the diffuse
+light is spread across the screen as far as it would go under the surface, a channel at a
+time (skin's red furthest), over the surface only (depth keeps it from spreading onto what's
+behind): shadows on a face soften and warm, pores and lips blur a little, as real skin does.
+That's two passes over the screen while such a surface is in view, nothing otherwise. Without
+it (the setting off, or with MSAA) the light wraps round as above. A material with Subsurface
+costs a little more to light than an ordinary one; materials without it, nothing.
+
+Project shaders get the same with their surface's `subsurface` and `thickness`
+([shaders](shaders.md)).
 
 ### Unlit
 

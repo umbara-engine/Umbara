@@ -40,6 +40,7 @@ pub mod probes;
 mod smaa;
 mod ssgi;
 mod ssr;
+mod subsurface;
 mod timer;
 mod types;
 mod util;
@@ -268,6 +269,8 @@ struct ViewTextures {
     godrays: Option<godrays::GodRaysTextures>,
     /// Order-independent transparency's images, made the first time it's on.
     oit: Option<oit::OitTextures>,
+    /// Subsurface scattering's images, made the first time a surface scatters in view.
+    sss: Option<subsurface::SubsurfaceTextures>,
     /// Its particle systems' particles.
     particles: particles::ViewParticles,
     ssr: ssr::SsrTextures,
@@ -342,6 +345,7 @@ impl ViewTextures {
             fog: None,
             godrays: None,
             oit: None,
+            sss: None,
             particles: Default::default(),
             ssr: ssr::SsrTextures::new(device, internal),
             ssgi: None,
@@ -362,6 +366,9 @@ enum PassKind {
     Prepass,
     Opaque,
     OpaqueSsr,
+    /// The opaque pass with surfaces' light to scatter drawn apart (and reflections').
+    OpaqueSss,
+    OpaqueSsrSss,
     Transparent,
     /// Transparent surfaces into order-independent transparency's images.
     TransparentOit,
@@ -395,6 +402,8 @@ fn samples_of(kind: PassKind, msaa: u32) -> u32 {
         PassKind::Prepass
         | PassKind::Opaque
         | PassKind::OpaqueSsr
+        | PassKind::OpaqueSss
+        | PassKind::OpaqueSsrSss
         | PassKind::Wireframe
         | PassKind::Overdraw => msaa,
         _ => 1,
@@ -440,6 +449,7 @@ pub struct Renderer {
     volumetric: volumetric::VolumetricPipelines,
     godrays: godrays::GodRaysPipelines,
     oit: oit::OitComposite,
+    subsurface: subsurface::Subsurface,
     /// Where planar reflections are drawn, and the one this view reflects (while it's drawn).
     planar_target: Option<Target>,
     planar_view: Option<wgpu::TextureView>,
@@ -920,6 +930,7 @@ impl Renderer {
         let volumetric = volumetric::VolumetricPipelines::new(device, &view_layout);
         let godrays = godrays::GodRaysPipelines::new(device);
         let oit = oit::OitComposite::new(device);
+        let subsurface = subsurface::Subsurface::new(device);
         let particles = particles::ParticlePipelines::new(device, queue);
         let decals = decal::DecalPipeline::new(device, &view_layout);
         Renderer {
@@ -952,6 +963,7 @@ impl Renderer {
             volumetric,
             godrays,
             oit,
+            subsurface,
             planar_target: None,
             planar_view: None,
             path: None,
@@ -1503,6 +1515,28 @@ impl Renderer {
                 false,
                 less_equal,
             ),
+            PassKind::OpaqueSss => (
+                vec![
+                    target(util::HDR_FORMAT, None),
+                    target(subsurface::LIGHT_FORMAT, None),
+                    target(subsurface::PROFILE_FORMAT, None),
+                ],
+                Some("fs_opaque_sss"),
+                false,
+                less_equal,
+            ),
+            PassKind::OpaqueSsrSss => (
+                vec![
+                    target(util::HDR_FORMAT, None),
+                    target(util::HDR_FORMAT, None),
+                    target(util::HDR_FORMAT, None),
+                    target(subsurface::LIGHT_FORMAT, None),
+                    target(subsurface::PROFILE_FORMAT, None),
+                ],
+                Some("fs_opaque_ssr_sss"),
+                false,
+                less_equal,
+            ),
             PassKind::Transparent => (
                 vec![target(util::HDR_FORMAT, Some(premultiplied))],
                 Some("fs_transparent"),
@@ -1894,6 +1928,15 @@ impl Renderer {
             _ => None,
         };
         let ssr_on = q.ssr && view.post.ssr_intensity > 0.0 && debug_kind.is_none();
+        // Screen-space subsurface: while a surface that scatters is drawn, one sample a pixel
+        // (and the GPU takes reflections' images and its own at once).
+        let sss_on = q.subsurface
+            && debug_kind.is_none()
+            && self.samples == 1
+            && (!ssr_on || device.limits().max_color_attachment_bytes_per_sample >= 36)
+            && items
+                .iter()
+                .any(|i| !i.shadow_only && !i.material.blended() && i.material.scatters());
         let f = frame_uniform(
             view,
             &plan,
@@ -1905,6 +1948,7 @@ impl Renderer {
             jitter_ndc,
             vt.frames,
             ao_on,
+            sss_on,
             self.shadows.resolution,
         );
         queue.write_buffer(&vt.frame_uniform, 0, util::f32s(&f));
@@ -2201,11 +2245,15 @@ impl Renderer {
             }
         }
 
-        let main_kind = if ssr_on {
-            PassKind::OpaqueSsr
-        } else {
-            PassKind::Opaque
+        let main_kind = match (ssr_on, sss_on) {
+            (true, true) => PassKind::OpaqueSsrSss,
+            (true, false) => PassKind::OpaqueSsr,
+            (false, true) => PassKind::OpaqueSss,
+            (false, false) => PassKind::Opaque,
         };
+        if sss_on && vt.sss.as_ref().is_none_or(|t| !t.fits(internal)) {
+            vt.sss = Some(subsurface::SubsurfaceTextures::new(&device, internal));
+        }
         for b in &opaque_batches {
             self.ensure_pipeline(PassKind::Prepass, b.double_sided, b.shader.as_deref());
             self.ensure_pipeline(main_kind, b.double_sided, b.shader.as_deref());
@@ -2452,6 +2500,15 @@ impl Renderer {
                     wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                 ));
             }
+            if let Some(t) = vt.sss.as_ref().filter(|_| sss_on) {
+                for v in [&t.light, &t.profile] {
+                    colors.push(attach(
+                        v,
+                        None,
+                        wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    ));
+                }
+            }
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("opaque"),
                 color_attachments: &colors,
@@ -2505,6 +2562,20 @@ impl Renderer {
             }
         }
         self.mark(&mut encoder, "Opaque");
+        // Light under surfaces that scatter it, spread as far as it goes there.
+        if let Some(t) = vt.sss.as_ref().filter(|_| sss_on) {
+            self.subsurface.run(
+                &device,
+                &queue,
+                &mut encoder,
+                t,
+                &vt.depth,
+                &vt.color,
+                proj,
+                view.orthographic,
+            );
+            self.mark(&mut encoder, "Subsurface Scattering");
+        }
         // Light bouncing off what's on screen, added before reflections show it.
         match view.post.ssgi.filter(|_| debug_kind.is_none()) {
             Some(g) => {
@@ -3123,6 +3194,7 @@ impl Renderer {
             [0.0, 0.0],
             1,
             false,
+            false,
             self.shadows.resolution,
         );
         queue.write_buffer(&frame, 0, util::f32s(&f));
@@ -3502,6 +3574,7 @@ fn frame_uniform(
     jitter_ndc: [f32; 2],
     frames: u64,
     ao_on: bool,
+    subsurface: bool,
     shadow_res: u32,
 ) -> Vec<f32> {
     let q = &view.quality;
@@ -3615,7 +3688,12 @@ fn frame_uniform(
             0.0
         },
     ]);
-    f.extend_from_slice(&[f32::from(view.debug as u8), 0.0, 0.0, 0.0]);
+    f.extend_from_slice(&[
+        f32::from(view.debug as u8),
+        f32::from(u8::from(subsurface)),
+        0.0,
+        0.0,
+    ]);
     f.extend_from_slice(&view.clip_plane.to_array());
     f
 }
@@ -3761,7 +3839,13 @@ pub(crate) mod tests {
                     wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
                 let adapter =
                     pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
-                pollster::block_on(adapter.request_device(&Default::default())).ok()
+                // As the engine asks for its devices: the adapter's bigger limits.
+                let limits = gpu::limits(&adapter.limits());
+                pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                    required_limits: limits,
+                    ..Default::default()
+                }))
+                .ok()
             })
             .clone()?;
         Some((device, queue, gpu))
@@ -6693,6 +6777,106 @@ fn surface(in: SurfaceInput) -> Surface {{ return default_surface(); }}
         assert!(r < 3, "thick: none through ({r})");
         let [r, g, _] = rgb(&view, floor(skin(0.0)));
         assert!(r > 40 && r > g * 2, "thin: red through ({r}, {g})");
+    }
+
+    /// Screen-space subsurface: a narrow spot on skin spreads its light past the spot's
+    /// edge, as far as light goes under skin (without it, nothing lights past the edge); an
+    /// ordinary surface keeps its edge.
+    #[test]
+    fn subsurface_spreads_light_across_the_screen() {
+        let Some((device, queue, _gpu)) = device() else {
+            return;
+        };
+        let mut renderer = Renderer::new(&device, &queue);
+        let mut target = Target::new(&device, [64, 64]);
+        let eye = Vec3::new(0.0, 4.0, 0.01);
+        let look = glam::camera::rh::view::look_at_mat4(eye, Vec3::ZERO, Vec3::Y);
+        let proj = glam::camera::rh::proj::directx::orthographic(-0.1, 0.1, -0.1, 0.1, 0.1, 10.0);
+        let mut view = View::new(look, proj, true, 0.1, 10.0);
+        view.orthographic = true;
+        view.clear = Clear::Color(Vec3::ZERO);
+        view.environment.ambient = AmbientMode::Color;
+        view.environment.ambient_color = Vec3::ZERO;
+        view.environment.sky = SkyMode::Color;
+        view.environment.sky_color = Vec3::ZERO;
+        view.quality.anti_aliasing = AntiAliasing::None;
+        view.quality.ambient_occlusion = AmbientOcclusion::Off;
+        view.quality.ssr = false;
+        view.quality.bloom = false;
+        view.quality.shadow_resolution = 0;
+        view.post.tonemapper = Tonemapper::None;
+        // A spot 5 cm across on the floor, its edge sharp.
+        view.lights.push(Light {
+            kind: LightKind::Spot,
+            position: Vec3::new(0.0, 0.5, 0.0),
+            direction: Vec3::NEG_Y,
+            color: Vec3::splat(20.0),
+            range: 2.0,
+            inner_cos: 0.99505,
+            outer_cos: 0.995,
+            shadow: None,
+            right: Vec3::X,
+            size: glam::Vec2::ZERO,
+            layers: u8::MAX,
+        });
+        let (_, items) = red_cube_view();
+        let Some(plane) = umbara_assets::mesh::builtin("plane") else {
+            unreachable!()
+        };
+        let floor = |subsurface: Option<Subsurface>| {
+            let mut f = items[0].clone();
+            f.mesh_key = "builtin:plane".into();
+            f.mesh = plane.clone();
+            f.model = Mat4::from_scale(Vec3::splat(0.05));
+            f.material = Arc::new(Material {
+                key: format!("{subsurface:?}"),
+                base_color: [1.0, 1.0, 1.0, 1.0],
+                specular_highlights: false,
+                reflections: false,
+                subsurface,
+                ..Default::default()
+            });
+            f
+        };
+        let skin = Some(Subsurface {
+            color: [1.0, 0.2, 0.1],
+            spread: 1.0,
+            thickness: 1.0,
+        });
+        // The red along the middle row.
+        let mut row = |view: &View, item: DrawItem| {
+            renderer.render(&mut target, view, &[item]);
+            let Some(img) = renderer.read_pixels(&target) else {
+                unreachable!()
+            };
+            (0..64)
+                .map(|x| u32::from(img.rgba[(32 * 64 + x) * 4]))
+                .collect::<Vec<_>>()
+        };
+        view.quality.subsurface = false;
+        let off = row(&view, floor(skin));
+        // Where the spot ends, and 4 pixels (a centimetre) past it.
+        let edge = (32..60).find(|&x| off[x] < 3).unwrap_or(59);
+        let past = edge + 4;
+        assert!(off[32] > 100, "lit: {}", off[32]);
+        assert!(
+            edge < 50 && off[past] < 3,
+            "off: nothing past the edge ({edge})"
+        );
+        view.quality.subsurface = true;
+        let plain = row(&view, floor(None))[past];
+        assert!(plain < 3, "ordinary: nothing past the edge ({plain})");
+        let on = row(&view, floor(skin));
+        let (middle, spread) = (on[32], on[past]);
+        assert!(middle > 60, "still lit: {middle}");
+        assert!(spread > 10, "on: spread past the edge ({spread})");
+        // With screen-space reflections too (where the GPU takes both's images at once).
+        if device.limits().max_color_attachment_bytes_per_sample >= 36 {
+            view.quality.ssr = true;
+            view.post.ssr_intensity = 1.0;
+            let both = row(&view, floor(skin))[past];
+            assert!(both > 10, "with reflections: {both}");
+        }
     }
 
     /// Light layers: with them on, a light lights only what's on its layers (the floor on

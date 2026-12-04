@@ -327,6 +327,10 @@ pub struct GraphicsSettings {
     /// The post-processing profile under every volume: what cameras show where no volume
     /// reaches (anti-aliasing and ambient occlusion included).
     pub post_profile: PostProfileRef,
+    /// Screen-space subsurface scattering: materials with Subsurface have their light spread
+    /// across the screen as far as it goes under them (only while one is in view, without
+    /// MSAA). Off, their light wraps round instead.
+    pub subsurface_scattering: bool,
     /// Light layers: lights light only the renderers on their layers (each light's and
     /// renderer's Light Layers). Off, every light lights everything.
     pub light_layers: bool,
@@ -390,6 +394,7 @@ impl Default for GraphicsSettings {
             order_independent_transparency: false,
             vsync: false,
             post_profile: PostProfileRef::default(),
+            subsurface_scattering: true,
             light_layers: false,
             light_layer_names: default_light_layer_names(),
         }

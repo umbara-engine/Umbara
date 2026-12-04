@@ -220,6 +220,8 @@ What it returns, a `Surface` (start from `default_surface()`):
 | `smoothness` | 0.5 | 0 rough, 1 mirror-like. |
 | `occlusion` | 1 | How much ambient light reaches it (times the screen-space ambient occlusion). |
 | `emission` | black | Light it gives off, linear (above 1 glows with bloom). |
+| `subsurface` | (0, 0, 0, 0) | Light that goes in under it (skin, wax, leaves): rgb the colour it takes there (linear), w how far it spreads, 0 to 1 (0: none). Such a surface is lit as Standard's [Subsurface](materials-and-textures.md#subsurface) is, not by the shader's `light()`. |
+| `thickness` | 1 | With `subsurface`: how much light it stops coming through from behind, 0 (a leaf) to 1 (none). |
 
 Helpers:
 

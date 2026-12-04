@@ -115,6 +115,14 @@ impl Default for Material {
 
 impl Material {
     /// Whether it's drawn after the opaque things, blended.
+    /// Light may go in under it: Standard's Subsurface, or a project shader setting it.
+    pub fn scatters(&self) -> bool {
+        match &self.custom {
+            Some(c) => c.scatters,
+            None => self.subsurface.is_some() && self.shading == Shading::Standard,
+        }
+    }
+
     pub fn blended(&self) -> bool {
         matches!(
             self.surface,
@@ -417,6 +425,10 @@ pub struct Quality {
     pub bloom: bool,
     /// Objects hidden behind others aren't drawn (found against a depth pyramid, Hi-Z).
     pub occlusion_culling: bool,
+    /// Screen-space subsurface scattering: surfaces light goes under have their diffuse
+    /// light spread across the screen (two passes, only while one is in view, without MSAA).
+    /// Off: they wrap their light round instead.
+    pub subsurface: bool,
     /// Light layers: lights light only the surfaces on their layers (off: every light
     /// lights everything, whatever the layers say).
     pub light_layers: bool,
@@ -450,6 +462,7 @@ impl Default for Quality {
             bloom: true,
             msaa: 1,
             occlusion_culling: true,
+            subsurface: true,
             light_layers: false,
             oit: false,
         }
@@ -1132,5 +1145,25 @@ mod sky_tests {
         env.hdri = Some(hdri());
         assert_ne!(env.sky_key(), before);
         drop(kept);
+    }
+}
+
+#[cfg(test)]
+mod material_tests {
+    use super::*;
+
+    /// Standard materials scatter with their Subsurface on; Unlit ones never.
+    #[test]
+    fn only_subsurface_materials_scatter() {
+        let mut m = Material::default();
+        assert!(!m.scatters());
+        m.subsurface = Some(Subsurface {
+            color: [1.0, 0.3, 0.2],
+            spread: 0.5,
+            thickness: 1.0,
+        });
+        assert!(m.scatters());
+        m.shading = Shading::Unlit;
+        assert!(!m.scatters());
     }
 }

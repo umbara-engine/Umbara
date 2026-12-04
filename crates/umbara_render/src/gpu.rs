@@ -72,6 +72,9 @@ pub fn limits(adapter: &wgpu::Limits) -> wgpu::Limits {
             .max_storage_buffer_binding_size
             .max(adapter.max_storage_buffer_binding_size),
         max_buffer_size: base.max_buffer_size.max(adapter.max_buffer_size),
+        max_color_attachment_bytes_per_sample: base
+            .max_color_attachment_bytes_per_sample
+            .max(adapter.max_color_attachment_bytes_per_sample),
         ..base
     }
 }
@@ -135,11 +138,14 @@ mod tests {
             max_storage_buffer_binding_size: 1 << 31,
             max_buffer_size: 1 << 32,
             max_bind_groups: 16,
+            max_color_attachment_bytes_per_sample: 64,
             ..base.clone()
         };
         let l = super::limits(&big);
         assert_eq!(l.max_storage_buffer_binding_size, 1 << 31);
         assert_eq!(l.max_buffer_size, 1 << 32);
+        // Reflections' and subsurface's images together.
+        assert_eq!(l.max_color_attachment_bytes_per_sample, 64);
         assert_eq!(l.max_bind_groups, base.max_bind_groups);
         let small = wgpu::Limits {
             max_storage_buffer_binding_size: 1 << 20,

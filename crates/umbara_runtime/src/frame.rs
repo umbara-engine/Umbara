@@ -345,6 +345,7 @@ pub fn quality(g: &GraphicsSettings) -> Quality {
         occlusion_culling: g.occlusion_culling,
         oit: g.order_independent_transparency,
         light_layers: g.light_layers,
+        subsurface: g.subsurface_scattering,
     }
 }
 
