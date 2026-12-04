@@ -101,6 +101,20 @@ pub struct FrameState {
     /// Their joints' boxes, when skinned too: by entity, the mix they were found for (each
     /// mix is a mesh of its own, so it isn't kept by mesh as `joint_bounds` is).
     morph_joints: EntityMap<(Arc<MeshData>, JointBounds)>,
+    /// Vertex caches' data by GUID (read again when the project's files change), and the
+    /// files' generation they were read at.
+    vertex_caches: HashMap<String, Option<Arc<umbara_assets::vertex_cache::VertexCacheData>>>,
+    caches_generation: u64,
+    /// Meshes played by vertex caches, by entity: what they were posed from (the mesh's and
+    /// the cache's addresses, the samples and how far between) and the result.
+    cached: EntityMap<(CacheKey, Arc<MeshData>)>,
+    /// Which of a cache's points each of a mesh's vertices is, by the mesh and the cache
+    /// (kept alive with them, so their addresses stay theirs).
+    cache_maps: HashMap<(usize, usize), CacheMap>,
+    /// When each entity's vertex cache started playing (frames' time).
+    cache_clocks: EntityMap<f32>,
+    /// Surface Attachments' holds on their surfaces, by entity.
+    attachments: EntityMap<Attachment>,
     /// Frames drawn, for realtime probes that capture every frame.
     probe_frame: u64,
     /// Lines' and trails' ribbons, by entity: what they were made from (hashed), and the
@@ -223,6 +237,29 @@ impl GeneratedRead {
 /// A mesh mixed by morph weights: the mesh and weights, and the result.
 type Morphed = (Arc<MeshData>, Vec<f32>, Arc<MeshData>);
 
+/// What a vertex cache's pose was made from: the mesh's and the cache's addresses, the
+/// samples either side and how far between (its bits).
+type CacheKey = (usize, usize, usize, usize, u32);
+
+/// A mesh and a vertex cache, and which point each of the mesh's vertices is.
+type CacheMap = (
+    Arc<MeshData>,
+    Arc<umbara_assets::vertex_cache::VertexCacheData>,
+    Arc<Vec<Option<u32>>>,
+);
+
+/// Where a Surface Attachment holds its surface: what it was found on (the target, the
+/// entity's Transform then, the target's mesh), the triangle and the point in it, and where
+/// the entity is from that point's frame.
+struct Attachment {
+    target: Entity,
+    local: umbara_scene::components::Transform,
+    mesh: Arc<MeshData>,
+    triangle: usize,
+    barycentric: Vec3,
+    offset: Mat4,
+}
+
 type JointBounds = Arc<Vec<Option<(Vec3, Vec3)>>>;
 
 /// Where a skin's bones were found.
@@ -254,6 +291,9 @@ impl FrameState {
         self.bone_paths.clear();
         self.morphed.clear();
         self.morph_joints.clear();
+        self.cached.clear();
+        self.cache_clocks.clear();
+        self.attachments.clear();
         self.renderers.clear();
     }
 
@@ -1322,38 +1362,12 @@ fn objects(
             cache.watched(watch);
             continue;
         };
-        // Mixed by blend shapes, it changes without the renderer changing.
-        let morphs = mesh.has_morphs();
-        // Morph targets mixed by its Blend Shapes (on the CPU, again only when they change):
-        // a mesh of its own on the GPU.
-        let mut mesh_key = None;
-        if mesh.has_morphs()
-            && let Some(b) = scene.get_ref::<umbara_scene::components::BlendShapes>(e)
-            && b.weights.iter().any(|w| w.abs() > 1e-5)
-        {
-            let fresh = state
-                .morphed
-                .get(&e)
-                .is_some_and(|(base, w, _)| Arc::ptr_eq(base, &mesh) && *w == b.weights);
-            if !fresh {
-                // The last mix's mesh refilled (copied only if it's still drawn elsewhere).
-                state.morph_joints.remove(&e);
-                let mut out = state
-                    .morphed
-                    .remove(&e)
-                    .map_or_else(MeshData::default, |(_, _, m)| {
-                        Arc::try_unwrap(m).unwrap_or_else(|m| (*m).clone())
-                    });
-                mesh.morph_into(&b.weights, &mut out);
-                state
-                    .morphed
-                    .insert(e, (mesh.clone(), b.weights.clone(), Arc::new(out)));
-            }
-            if let Some((_, _, m)) = state.morphed.get(&e) {
-                mesh = m.clone();
-                mesh_key = Some(format!("{}@morph{}", mr.mesh.0, e.to_bits()));
-            }
-        }
+        // Mixed by blend shapes or played by a vertex cache, it changes without the renderer
+        // changing: a mesh of its own on the GPU.
+        let (deformed, how) = deformed_mesh(scene, src, cache, state, e, &mesh);
+        let morphs = mesh.has_morphs() || how.is_some();
+        let mesh_key = how.map(|how| format!("{}@{how}{}", mr.mesh.0, e.to_bits()));
+        mesh = deformed;
         morphed.insert(e);
         // Skinned: the GPU poses the bind pose by the bones.
         let skin = if mesh.is_skinned() {
@@ -1435,6 +1449,8 @@ fn objects(
         .retain(|e, _| state.last_bones.contains_key(e));
     state.morphed.retain(|e, _| morphed.contains(e));
     state.morph_joints.retain(|e, _| morphed.contains(e));
+    state.cached.retain(|e, _| morphed.contains(e));
+    state.cache_clocks.retain(|e, _| morphed.contains(e));
     light_from_probes(scene, pass, &state.gi, &mut out);
     apply_lightmaps(scene, state, &mut out);
     out
@@ -2453,6 +2469,306 @@ fn resolved_material(
     m
 }
 
+/// Entity `e`'s `mesh` as it's deformed: mixed by its Blend Shapes, or played by its Vertex
+/// Cache (on the CPU, again only when they change); and which (`"morph"`, `"cache"`), `None`
+/// as it is.
+fn deformed_mesh(
+    scene: &Scene,
+    src: &dyn AssetSource,
+    cache: &mut AssetCache,
+    state: &mut FrameState,
+    e: Entity,
+    mesh: &Arc<MeshData>,
+) -> (Arc<MeshData>, Option<&'static str>) {
+    let mut out = (mesh.clone(), None);
+    if mesh.has_morphs()
+        && let Some(b) = scene.get_ref::<umbara_scene::components::BlendShapes>(e)
+        && b.weights.iter().any(|w| w.abs() > 1e-5)
+    {
+        let fresh = state
+            .morphed
+            .get(&e)
+            .is_some_and(|(base, w, _)| Arc::ptr_eq(base, mesh) && *w == b.weights);
+        if !fresh {
+            // The last mix's mesh refilled (copied only if it's still drawn elsewhere).
+            state.morph_joints.remove(&e);
+            let mut mixed = state
+                .morphed
+                .remove(&e)
+                .map_or_else(MeshData::default, |(_, _, m)| {
+                    Arc::try_unwrap(m).unwrap_or_else(|m| (*m).clone())
+                });
+            mesh.morph_into(&b.weights, &mut mixed);
+            state
+                .morphed
+                .insert(e, (mesh.clone(), b.weights.clone(), Arc::new(mixed)));
+        }
+        if let Some((_, _, m)) = state.morphed.get(&e) {
+            out = (m.clone(), Some("morph"));
+        }
+    }
+    let Some(vc) = scene
+        .get_ref::<umbara_scene::deform::VertexCache>(e)
+        .filter(|v| v.enabled && !v.cache.is_none())
+        .map(|v| (*v).clone())
+    else {
+        return out;
+    };
+    let Some(data) = vertex_cache_data(src, cache, state, vc.cache.guid()) else {
+        return out;
+    };
+    let start = *state.cache_clocks.entry(e).or_insert(state.time);
+    let played = if vc.play {
+        (state.time - start) * vc.speed
+    } else {
+        0.0
+    };
+    let at = data.at((vc.time + played) * vc.frame_rate.max(1e-3), vc.looping);
+    let base = out.0;
+    let key: CacheKey = (
+        Arc::as_ptr(&base) as usize,
+        Arc::as_ptr(&data) as usize,
+        at.0,
+        at.1,
+        at.2.to_bits(),
+    );
+    if state.cached.get(&e).is_none_or(|(k, _)| *k != key) {
+        if state.cache_maps.len() > 256 {
+            state.cache_maps.clear();
+        }
+        let map = state
+            .cache_maps
+            .entry((key.0, key.1))
+            .or_insert_with(|| {
+                let map = Arc::new(data.map_to(&base.positions));
+                (base.clone(), data.clone(), map)
+            })
+            .2
+            .clone();
+        let mut posed = state
+            .cached
+            .remove(&e)
+            .map_or_else(MeshData::default, |(_, m)| {
+                Arc::try_unwrap(m).unwrap_or_else(|m| (*m).clone())
+            });
+        data.pose_into(&base, &map, at, &mut posed);
+        state.cached.insert(e, (key, Arc::new(posed)));
+    }
+    match state.cached.get(&e) {
+        Some((_, m)) => (m.clone(), Some("cache")),
+        None => (base, out.1),
+    }
+}
+
+/// Vertex cache `guid`'s data, read once (again when the project's files change).
+fn vertex_cache_data(
+    src: &dyn AssetSource,
+    cache: &AssetCache,
+    state: &mut FrameState,
+    guid: &str,
+) -> Option<Arc<umbara_assets::vertex_cache::VertexCacheData>> {
+    if state.caches_generation != cache.file_generation() {
+        state.vertex_caches.clear();
+        state.caches_generation = cache.file_generation();
+    }
+    state
+        .vertex_caches
+        .entry(guid.to_owned())
+        .or_insert_with(|| {
+            src.load_vertex_cache(guid)
+                .ok()
+                .and_then(|b| umbara_assets::vertex_cache::VertexCacheData::from_pc2(&b).ok())
+                .map(Arc::new)
+        })
+        .clone()
+}
+
+/// The world as it's drawn: every entity where its Transform puts it, and those on a Surface
+/// Attachment where their surface carries them (their children with them).
+pub fn world_pass(
+    scene: &Scene,
+    src: &dyn AssetSource,
+    cache: &mut AssetCache,
+    state: &mut FrameState,
+) -> WorldPass {
+    let mut pass = scene.world_pass();
+    attach(scene, &mut pass, src, cache, state);
+    pass
+}
+
+/// Surface Attachments: each carried entity where its point of its target's surface is now,
+/// turned as the surface there is. The point is found the first time (and when the entity's
+/// Transform, the target or its mesh changes): the nearest on the surface as it is then.
+fn attach(
+    scene: &Scene,
+    pass: &mut WorldPass,
+    src: &dyn AssetSource,
+    cache: &mut AssetCache,
+    state: &mut FrameState,
+) {
+    use umbara_scene::deform::SurfaceAttachment;
+    let carried = scene.active_with::<SurfaceAttachment>();
+    if carried.is_empty() {
+        state.attachments.clear();
+        return;
+    }
+    let mut seen = EntitySet::default();
+    for e in carried {
+        let Some(a) = scene.get::<SurfaceAttachment>(e).filter(|a| a.enabled) else {
+            continue;
+        };
+        let Some(target) = scene.entity(a.target).filter(|&t| t != e) else {
+            continue;
+        };
+        let Some(mr) = scene
+            .get_ref::<MeshRenderer>(target)
+            .map(|m| m.mesh.0.clone())
+        else {
+            continue;
+        };
+        let Some(base) = cache.mesh(src, &mr) else {
+            continue;
+        };
+        let (mesh, _) = deformed_mesh(scene, src, cache, state, target, &base);
+        let skin = if mesh.is_skinned() {
+            skinning(scene, pass, src, cache, state, target, &mesh)
+        } else {
+            None
+        };
+        let world = pass.matrix(target);
+        // A vertex where the surface has it now, in the world.
+        let point = |v: usize| -> Vec3 {
+            let p = Vec3::from(mesh.positions.get(v).copied().unwrap_or_default());
+            let p = match (&skin, mesh.joints.get(v), mesh.weights.get(v)) {
+                (Some(s), Some(j), Some(w)) => {
+                    let mut m = Mat4::ZERO;
+                    let mut total = 0.0;
+                    for k in 0..4 {
+                        if let Some(b) = s.bones.get(usize::from(j[k])).filter(|_| w[k] > 0.0) {
+                            m += *b * w[k];
+                            total += w[k];
+                        }
+                    }
+                    if total > 0.0 {
+                        (m * (1.0 / total)).transform_point3(p)
+                    } else {
+                        p
+                    }
+                }
+                _ => p,
+            };
+            world.transform_point3(p)
+        };
+        let corners = |t: usize| -> Option<[Vec3; 3]> {
+            let i = mesh.indices.get(t * 3..t * 3 + 3)?;
+            Some([
+                point(i[0] as usize),
+                point(i[1] as usize),
+                point(i[2] as usize),
+            ])
+        };
+        let local = scene.transform(e);
+        let held = state
+            .attachments
+            .get(&e)
+            .is_some_and(|h| h.target == target && h.local == local && Arc::ptr_eq(&h.mesh, &base));
+        if !held {
+            // The nearest point of the surface as it is now.
+            let at = pass.matrix(e).w_axis.truncate();
+            let mut best: Option<(f32, usize, Vec3)> = None;
+            for t in 0..mesh.indices.len() / 3 {
+                let Some(c) = corners(t) else {
+                    continue;
+                };
+                let (q, bary) = nearest_on_triangle(at, c);
+                let d = q.distance_squared(at);
+                if best.is_none_or(|(b, _, _)| d < b) {
+                    best = Some((d, t, bary));
+                }
+            }
+            let Some((_, triangle, barycentric)) = best else {
+                continue;
+            };
+            let Some(c) = corners(triangle) else {
+                continue;
+            };
+            let offset = triangle_frame(c, barycentric).inverse() * pass.matrix(e);
+            state.attachments.insert(
+                e,
+                Attachment {
+                    target,
+                    local,
+                    mesh: base.clone(),
+                    triangle,
+                    barycentric,
+                    offset,
+                },
+            );
+        }
+        let Some(h) = state.attachments.get(&e) else {
+            continue;
+        };
+        if let Some(c) = corners(h.triangle) {
+            let m = triangle_frame(c, h.barycentric) * h.offset;
+            pass.set_matrix(scene, e, m);
+        }
+        seen.insert(e);
+    }
+    state.attachments.retain(|e, _| seen.contains(e));
+}
+
+/// A point of a triangle's surface and its turn: at its barycentric point `b`, x along its
+/// first edge, z its normal.
+fn triangle_frame([a, b0, c]: [Vec3; 3], b: Vec3) -> Mat4 {
+    let origin = a * b.x + b0 * b.y + c * b.z;
+    let x = (b0 - a).normalize_or(Vec3::X);
+    let z = (b0 - a).cross(c - a).normalize_or(Vec3::Z);
+    let y = z.cross(x).normalize_or(Vec3::Y);
+    Mat4::from_cols(
+        x.extend(0.0),
+        y.extend(0.0),
+        z.extend(0.0),
+        origin.extend(1.0),
+    )
+}
+
+/// The point of triangle `abc` nearest `p`, and its barycentric coordinates (Ericson's).
+fn nearest_on_triangle(p: Vec3, [a, b, c]: [Vec3; 3]) -> (Vec3, Vec3) {
+    let (ab, ac, ap) = (b - a, c - a, p - a);
+    let (d1, d2) = (ab.dot(ap), ac.dot(ap));
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return (a, Vec3::X);
+    }
+    let bp = p - b;
+    let (d3, d4) = (ab.dot(bp), ac.dot(bp));
+    if d3 >= 0.0 && d4 <= d3 {
+        return (b, Vec3::Y);
+    }
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3);
+        return (a + ab * v, Vec3::new(1.0 - v, v, 0.0));
+    }
+    let cp = p - c;
+    let (d5, d6) = (ab.dot(cp), ac.dot(cp));
+    if d6 >= 0.0 && d5 <= d6 {
+        return (c, Vec3::Z);
+    }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6);
+        return (a + ac * w, Vec3::new(1.0 - w, 0.0, w));
+    }
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        return (b + (c - b) * w, Vec3::new(0.0, 1.0 - w, w));
+    }
+    let denom = 1.0 / (va + vb + vc).max(1e-20);
+    let (v, w) = (vb * denom, vc * denom);
+    (a + ab * v + ac * w, Vec3::new(1.0 - v - w, v, w))
+}
+
 /// Entity `e`'s skinned `mesh` as its Skin's bones pose it, now and last frame (`None`
 /// without a Skin, or while its skeleton isn't loaded: the mesh as it was bound).
 fn skinning(
@@ -2841,7 +3157,7 @@ pub fn cameras(
     hidden: &dyn Fn(Entity) -> bool,
 ) -> Vec<CameraDraw> {
     let _s = umbara_assets::profile::scope("Render: Build Frame");
-    let pass = {
+    let mut pass = {
         let _s = umbara_assets::profile::scope("Frame: World Pass");
         scene.world_pass()
     };
@@ -2858,6 +3174,8 @@ pub fn cameras(
     }
     cams.sort_by(|a, b| a.1.depth.total_cmp(&b.1.depth));
     state.time += input.dt;
+    // What rides on surfaces, where they are this frame.
+    attach(scene, &mut pass, src, cache, state);
     let objects = {
         let _s = umbara_assets::profile::scope("Frame: Objects");
         objects(scene, &pass, src, cache, state, hidden)
@@ -3308,6 +3626,116 @@ mod tests {
         assert!(!sphere_in_view(&planes, Vec3::new(0.0, 2.0, -130.0), 1.0));
         // Big enough to reach into it from the side: seen.
         assert!(sphere_in_view(&planes, Vec3::new(20.0, 2.0, -10.0), 15.0));
+    }
+
+    /// A vertex cache plays on its entity's mesh (its time, or the frames' as it plays),
+    /// and a Surface Attachment rides the surface it moves: an entity over a plane lifted a
+    /// meter a second by its cache is drawn a meter higher after a second.
+    #[test]
+    fn vertex_caches_play_and_carry_what_rides_them() {
+        use umbara_assets::vertex_cache::VertexCacheData;
+        use umbara_scene::deform::{SurfaceAttachment, VertexCache};
+        let Some(plane) = umbara_assets::mesh::builtin("plane") else {
+            unreachable!()
+        };
+        // Two samples a second apart: the plane as it is, then a meter up.
+        let rest = plane.positions.clone();
+        let up: Vec<[f32; 3]> = rest.iter().map(|p| [p[0], p[1] + 1.0, p[2]]).collect();
+        let data = VertexCacheData {
+            points: rest.len(),
+            start: 0.0,
+            step: 30.0,
+            positions: [rest, up].concat(),
+        };
+        struct Cached(Vec<u8>);
+        impl AssetSource for Cached {
+            fn load_model(&self, g: &str) -> Result<umbara_assets::ModelData, String> {
+                Err(g.to_owned())
+            }
+            fn load_image(&self, g: &str) -> Result<ImageData, String> {
+                Err(g.to_owned())
+            }
+            fn load_material(&self, g: &str) -> Result<MaterialData, String> {
+                Err(g.to_owned())
+            }
+            fn texture_import(&self, _: &str) -> umbara_assets::TextureImport {
+                Default::default()
+            }
+            fn load_render_texture(
+                &self,
+                g: &str,
+            ) -> Result<umbara_assets::RenderTextureData, String> {
+                Err(g.to_owned())
+            }
+            fn load_probe(&self, g: &str) -> Result<Vec<u8>, String> {
+                Err(g.to_owned())
+            }
+            fn load_text(&self, g: &str) -> Result<String, String> {
+                Err(g.to_owned())
+            }
+            fn load_vertex_cache(&self, g: &str) -> Result<Vec<u8>, String> {
+                match g {
+                    "lift" => Ok(self.0.clone()),
+                    _ => Err(g.to_owned()),
+                }
+            }
+        }
+        let src = Cached(data.to_pc2());
+        let mut scene = Scene::new("t");
+        let floor = scene.spawn("Floor", None);
+        scene.insert(
+            floor,
+            MeshRenderer {
+                mesh: umbara_scene::components::MeshRef::new("builtin:plane"),
+                ..Default::default()
+            },
+        );
+        scene.insert(
+            floor,
+            VertexCache {
+                cache: umbara_scene::components::VertexCacheRef::new("lift"),
+                play: false,
+                time: 0.5,
+                ..Default::default()
+            },
+        );
+        let rider = scene.spawn("Rider", None);
+        scene.set_transform(rider, Transform::from_position(Vec3::new(0.5, 0.25, 0.5)));
+        scene.insert(
+            rider,
+            SurfaceAttachment {
+                target: scene.id(floor),
+                ..Default::default()
+            },
+        );
+        let mut cache = AssetCache::default();
+        let mut state = FrameState::default();
+        // Half way: half a meter up, the rider where it stood (it found its hold there).
+        let pass = world_pass(&scene, &src, &mut cache, &mut state);
+        let rider_at = |pass: &WorldPass| pass.matrix(rider).w_axis.truncate();
+        assert!(rider_at(&pass).abs_diff_eq(Vec3::new(0.5, 0.25, 0.5), 1e-4));
+        let objects = objects(&scene, &pass, &src, &mut cache, &mut state, &|_| false);
+        let Some(o) = objects.iter().find(|o| o.entity == floor) else {
+            unreachable!("drawn")
+        };
+        assert!(o.item.mesh_key.contains("@cache"), "{}", o.item.mesh_key);
+        assert!(
+            o.item
+                .mesh
+                .positions
+                .iter()
+                .all(|p| (p[1] - 0.5).abs() < 1e-4)
+        );
+        // At its end: a meter up, the rider half a meter higher than it was found.
+        let mut vc = scene.get::<VertexCache>(floor).unwrap_or_default();
+        vc.time = 1.0;
+        scene.insert(floor, vc);
+        let pass = world_pass(&scene, &src, &mut cache, &mut state);
+        assert!(
+            rider_at(&pass).abs_diff_eq(Vec3::new(0.5, 0.75, 0.5), 1e-4),
+            "{}",
+            rider_at(&pass)
+        );
     }
 
     /// Light layers reach the renderer: each renderer's and light's, and whether they're on.

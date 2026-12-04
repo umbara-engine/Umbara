@@ -15,6 +15,7 @@ use crate::components::{
     UiInputField, UiLayout, UiLine, UiMask, UiRect, UiScroll, UiSlider, UiText, UiToggle, Volume,
 };
 use crate::decal::Decal;
+use crate::deform::{SurfaceAttachment, VertexCache};
 use crate::lines::{LineRenderer, TrailRenderer};
 use crate::particles::ParticleSystem;
 use crate::rig::{LookAt, TwoBoneIk};
@@ -54,6 +55,8 @@ pub enum ComponentData {
     Animation(Animation),
     Skin(Skin),
     BlendShapes(BlendShapes),
+    VertexCache(VertexCache),
+    SurfaceAttachment(SurfaceAttachment),
     Animator(Animator),
     UiToggle(UiToggle),
     UiSlider(UiSlider),
@@ -112,6 +115,8 @@ impl ComponentData {
             ComponentData::Animation(c) => world.insert_one(e, c),
             ComponentData::Skin(c) => world.insert_one(e, c),
             ComponentData::BlendShapes(c) => world.insert_one(e, c),
+            ComponentData::VertexCache(c) => world.insert_one(e, c),
+            ComponentData::SurfaceAttachment(c) => world.insert_one(e, c),
             ComponentData::ParticleSystem(c) => world.insert_one(e, *c),
             ComponentData::Decal(c) => world.insert_one(e, c),
             ComponentData::LineRenderer(c) => world.insert_one(e, *c),
@@ -169,6 +174,8 @@ impl ComponentData {
             ComponentData::Animation(_) => "Animation",
             ComponentData::Skin(_) => "Skin",
             ComponentData::BlendShapes(_) => "Blend Shapes",
+            ComponentData::VertexCache(_) => "Vertex Cache",
+            ComponentData::SurfaceAttachment(_) => "Surface Attachment",
             ComponentData::ParticleSystem(_) => "Particle System",
             ComponentData::Decal(_) => "Decal",
             ComponentData::LineRenderer(_) => "Line Renderer",
@@ -404,6 +411,12 @@ pub fn components() -> &'static [ComponentInfo] {
             ComponentInfo::of::<Skin>("Skin", true, |w, e| get(w, e).map(ComponentData::Skin)),
             ComponentInfo::of::<BlendShapes>("Blend Shapes", true, |w, e| {
                 get(w, e).map(ComponentData::BlendShapes)
+            }),
+            ComponentInfo::of::<VertexCache>("Vertex Cache", true, |w, e| {
+                get(w, e).map(ComponentData::VertexCache)
+            }),
+            ComponentInfo::of::<SurfaceAttachment>("Surface Attachment", true, |w, e| {
+                get(w, e).map(ComponentData::SurfaceAttachment)
             }),
             ComponentInfo::of::<TwoBoneIk>("Two Bone IK", true, |w, e| {
                 get(w, e).map(ComponentData::TwoBoneIk)

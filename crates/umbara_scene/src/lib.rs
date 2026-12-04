@@ -14,6 +14,7 @@ pub mod camera;
 pub mod components;
 pub mod curves;
 pub mod decal;
+pub mod deform;
 pub mod history;
 pub mod lines;
 pub mod merge;
@@ -155,6 +156,33 @@ impl WorldPass {
     /// `e`'s world matrix (identity for an entity the scene doesn't have).
     pub fn matrix(&self, e: Entity) -> Mat4 {
         self.get(e).map_or(Mat4::IDENTITY, |a| a.1)
+    }
+
+    /// Puts `e` at `m` in the world, its descendants with it (each where its Transform puts
+    /// it under its parent): what carries it elsewhere than its Transform says (a surface).
+    pub fn set_matrix(&mut self, scene: &Scene, e: Entity, m: Mat4) {
+        let Some(&(_, _, active, rank)) = self.get(e) else {
+            return;
+        };
+        if let Some(Some(a)) = self.at.get_mut(e.id() as usize) {
+            a.1 = m;
+        }
+        // Its descendants come right after it, parents first.
+        let mut moved = vec![e];
+        for &c in &self.order[rank as usize + 1..] {
+            let Some(parent) = scene.parent(c).filter(|p| moved.contains(p)) else {
+                break;
+            };
+            let local = scene
+                .get_ref::<Transform>(c)
+                .map_or(Mat4::IDENTITY, |t| t.matrix());
+            let pm = self.matrix(parent);
+            if let Some(Some(a)) = self.at.get_mut(c.id() as usize) {
+                a.1 = pm * local;
+            }
+            moved.push(c);
+        }
+        let _ = active;
     }
 
     /// Whether `e` and all its ancestors are on.
@@ -1574,6 +1602,27 @@ mod tests {
 
     /// Entities with a component, active, in hierarchy order: found by a query, ordered as a
     /// walk would have them, again after the hierarchy changes.
+    /// An entity put elsewhere in the world pass takes its descendants with it, each where
+    /// its Transform puts it; what isn't under it stays.
+    #[test]
+    fn world_pass_matrices_carry_children() {
+        let mut scene = Scene::new("t");
+        let a = scene.spawn("A", None);
+        let child = scene.spawn("Child", Some(a));
+        let grandchild = scene.spawn("Grandchild", Some(child));
+        let other = scene.spawn("Other", None);
+        scene.set_transform(child, Transform::from_position(Vec3::X));
+        scene.set_transform(grandchild, Transform::from_position(Vec3::Y));
+        scene.set_transform(other, Transform::from_position(Vec3::Z));
+        let mut pass = scene.world_pass();
+        pass.set_matrix(&scene, a, Mat4::from_translation(Vec3::splat(10.0)));
+        let at = |e: Entity| pass.matrix(e).w_axis.truncate();
+        assert_eq!(at(a), Vec3::splat(10.0));
+        assert_eq!(at(child), Vec3::new(11.0, 10.0, 10.0));
+        assert_eq!(at(grandchild), Vec3::new(11.0, 11.0, 10.0));
+        assert_eq!(at(other), Vec3::Z);
+    }
+
     #[test]
     fn active_with_finds_entities_in_hierarchy_order() {
         let mut s = Scene::new("t");

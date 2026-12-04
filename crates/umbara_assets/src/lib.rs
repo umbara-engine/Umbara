@@ -28,6 +28,7 @@ pub mod shader;
 pub mod svg;
 pub mod testing;
 pub mod tga;
+pub mod vertex_cache;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -90,6 +91,8 @@ pub enum AssetKind {
     WasmModule,
     /// A terrain's data (`.uterrain`): heights, splat map, layers.
     TerrainData,
+    /// A vertex cache (`.pc2`): where a mesh's vertices are, sample by sample.
+    VertexCache,
     Texture,
     Model,
     Audio,
@@ -128,6 +131,7 @@ impl AssetKind {
             "luau" | "lua" => AssetKind::Script,
             "wasm" => AssetKind::WasmModule,
             "uterrain" => AssetKind::TerrainData,
+            "pc2" => AssetKind::VertexCache,
             "png" | "jpg" | "jpeg" | "tga" | "bmp" | "gif" | "webp" | "tif" | "tiff" | "qoi"
             | "dds" | "hdr" | "exr" | "psd" | "psb" | "svg" | "cube" => AssetKind::Texture,
             "gltf" | "glb" | "fbx" | "obj" | "blend" => AssetKind::Model,
@@ -199,6 +203,10 @@ pub trait AssetSource {
         Err(format!("no SVG image {guid}"))
     }
     /// A scene's baked occlusion culling, as its file holds it.
+    /// A vertex cache's file (`.pc2`).
+    fn load_vertex_cache(&self, guid: &str) -> Result<Vec<u8>, String> {
+        Err(format!("no vertex cache {guid}"))
+    }
     fn load_occlusion(&self, guid: &str) -> Result<Vec<u8>, String> {
         Err(format!("no occlusion data {guid}"))
     }
@@ -278,6 +286,15 @@ impl AssetSource for AssetDb {
                 std::fs::read(&a.path).map_err(|e| e.to_string())
             }
             _ => Err(format!("no reflection probe {guid}")),
+        }
+    }
+
+    fn load_vertex_cache(&self, guid: &str) -> Result<Vec<u8>, String> {
+        match self.get(guid) {
+            Some(a) if a.kind == AssetKind::VertexCache => {
+                std::fs::read(&a.path).map_err(|e| e.to_string())
+            }
+            _ => Err(format!("no vertex cache {guid}")),
         }
     }
 

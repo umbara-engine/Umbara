@@ -3217,8 +3217,8 @@ fn scene_camera_draw(
     view.grid = Some(0.35);
     view.dt = dt;
     let ortho = camera.ortho().then(|| camera.half_height());
-    // The hierarchy walked once for all the view gathers.
-    let pass = scene.world_pass();
+    // The hierarchy walked once for all the view gathers (Surface Attachments carried).
+    let pass = frame::world_pass(scene, assets.db, assets.cache, state);
     let mut items = frame::free_view_items(
         scene,
         &pass,

@@ -451,6 +451,11 @@ impl AssetSource for Pak {
             .ok_or_else(|| format!("no reflection probe {guid} in the pak"))
     }
 
+    fn load_vertex_cache(&self, guid: &str) -> Result<Vec<u8>, String> {
+        self.get(&format!("vertexcache/{guid}"))
+            .ok_or_else(|| format!("no vertex cache {guid} in the pak"))
+    }
+
     fn load_occlusion(&self, guid: &str) -> Result<Vec<u8>, String> {
         self.get(&format!("occlusion/{guid}"))
             .ok_or_else(|| format!("no occlusion data {guid} in the pak"))

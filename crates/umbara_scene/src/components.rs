@@ -292,6 +292,10 @@ asset_ref!(
     TerrainDataRef
 );
 asset_ref!(
+    /// A vertex cache (`.pc2`): where a mesh's vertices are, sample by sample.
+    VertexCacheRef
+);
+asset_ref!(
     /// A material (`.umat`), or the material of a mesh inside a model (`GUID#matN`).
     MaterialRef
 );

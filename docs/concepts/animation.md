@@ -217,3 +217,37 @@ are sent, so many characters can share one mesh (and are drawn together). The bo
 positions last frame go along too, so motion blur and temporal anti-aliasing follow a
 character's limbs, not just its body. Its bones are found by path once, and again only when
 the hierarchy changes; clips find the entities they animate the same way.
+
+## Vertex caches
+
+Some motion is baked rather than rigged: a face's performance solved from capture, a cloth's
+fall, a melt, a simulation run in a modelling tool. A **vertex cache** keeps where every vertex
+is, sample by sample: Point Cache 2 files (`.pc2`), which Blender, Maya, 3ds Max and Houdini
+export, import as *Vertex Cache* assets.
+
+A **Vertex Cache** component on an entity with a Mesh Renderer plays one on its mesh:
+
+| Setting | Meaning |
+|---|---|
+| Cache | The `.pc2` file. |
+| Frame Rate | Its frames a second, as the tool that made it ran. |
+| Time | Where it is, in seconds from its start: animations and scripts move it. |
+| Play, Speed | Plays by itself with the game's time, from Time on, this fast. |
+| Looping | Starts over at its end (or holds its last sample). |
+
+The mesh's vertices find their points by where they are in the cache's first sample, so the
+cache must start from the mesh as it was exported; vertices a mesh splits at its seams share
+their point. Between samples it's blended; normals are made again, smooth across seams. Like
+blend shapes it's mixed on the CPU, and only when the time changes; a skinned mesh with a cache
+is skinned after it.
+
+## Surface attachments
+
+A **Surface Attachment** carries an entity (and its children) on another's surface as it
+deforms, skinned, mixed by blend shapes or played by a vertex cache: eyes, brows and teeth on
+a face, buttons on cloth, hair cards on a scalp. Its **Target** is the entity whose Mesh
+Renderer's surface carries it. It holds to the point of that surface nearest where it was when
+it first met it (and again when its Transform, the target or the target's mesh changes),
+turning as the surface there turns. What carries it is how it's drawn: physics and scripts see
+it where its Transform puts it.
+

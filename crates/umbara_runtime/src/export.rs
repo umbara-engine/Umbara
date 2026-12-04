@@ -584,6 +584,12 @@ fn cook(
                 .map_err(|e| format!("{rel}: {e}"))?;
             ("terrain", bytes)
         }
+        AssetKind::VertexCache => {
+            let bytes = read()?;
+            umbara_assets::vertex_cache::VertexCacheData::from_pc2(&bytes)
+                .map_err(|e| format!("{rel}: {e}"))?;
+            ("vertexcache", bytes)
+        }
         AssetKind::Occlusion => {
             let bytes = read()?;
             umbara_assets::occlusion::OcclusionData::from_bytes(&bytes)

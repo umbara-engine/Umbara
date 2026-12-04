@@ -2400,9 +2400,8 @@ fn component_category(name: &str) -> &'static str {
         "Canvas" | "UI Rect" | "UI Image" | "UI Text" | "UI Button" | "UI Toggle" | "UI Slider"
         | "UI Input Field" | "UI Layout" | "UI Scroll" | "UI Mask" | "UI Group" | "UI Dropdown"
         | "UI Effects" | "UI Line" => "UI",
-        "Animation" | "Animator" | "Skin" | "Blend Shapes" | "Two Bone IK" | "Look At" => {
-            "Animation"
-        }
+        "Animation" | "Animator" | "Skin" | "Blend Shapes" | "Two Bone IK" | "Look At"
+        | "Vertex Cache" | "Surface Attachment" => "Animation",
         "Particle System" | "Decal" | "Line Renderer" | "Trail Renderer" => "Effects",
         _ => "Miscellaneous",
     }
@@ -3640,6 +3639,8 @@ fn field_ui(
         pick(ui, id, &mut m.0, Kind::Probe, ctx);
     } else if let Some(m) = field.try_downcast_mut::<umbara_scene::components::TerrainDataRef>() {
         pick(ui, id, &mut m.0, Kind::TerrainData, ctx);
+    } else if let Some(m) = field.try_downcast_mut::<umbara_scene::components::VertexCacheRef>() {
+        pick(ui, id, &mut m.0, Kind::VertexCache, ctx);
     } else if let Some(m) = field.try_downcast_ref::<umbara_scene::components::SkinRef>() {
         // Set by placing the model: shown, not picked.
         let label = asset_label(&m.0, Kind::Mesh, ctx);
@@ -3702,6 +3703,7 @@ pub(crate) enum Kind {
     TextStyle,
     Data,
     TerrainData,
+    VertexCache,
 }
 
 /// The choices for an asset field: its reference and what to call it.
@@ -3778,7 +3780,8 @@ fn asset_options(kind: Kind, ctx: &mut Context) -> Vec<(String, String)> {
         | Kind::Font
         | Kind::TextStyle
         | Kind::Data
-        | Kind::TerrainData => {
+        | Kind::TerrainData
+        | Kind::VertexCache => {
             out.push((String::new(), "None".to_owned()));
             let k = match kind {
                 Kind::Script => AssetKind::Script,
@@ -3795,6 +3798,7 @@ fn asset_options(kind: Kind, ctx: &mut Context) -> Vec<(String, String)> {
                 Kind::TextStyle => AssetKind::TextStyle,
                 Kind::Data => AssetKind::Data,
                 Kind::TerrainData => AssetKind::TerrainData,
+                Kind::VertexCache => AssetKind::VertexCache,
                 _ => AssetKind::Prefab,
             };
             for a in ctx.db.of_kind(k) {
@@ -3915,6 +3919,7 @@ pub(crate) fn asset_picker(
         Kind::TextStyle => "type",
         Kind::Data => "file-text",
         Kind::TerrainData => "mountain",
+        Kind::VertexCache => "waves",
     };
     let pingable = !r.is_empty() && !r.starts_with("builtin:");
     let ping_w = if pingable { 22.0 } else { 0.0 };
@@ -4025,6 +4030,7 @@ fn kind_title(kind: Kind) -> &'static str {
         Kind::TextStyle => "Text Style Sheet",
         Kind::Data => "Data File",
         Kind::TerrainData => "Terrain Data",
+        Kind::VertexCache => "Vertex Cache",
     }
 }
 
@@ -4048,7 +4054,8 @@ pub(crate) fn dropped_value(kind: Kind, dropped: AssetKind, guid: &str) -> Optio
         | (Kind::Font, AssetKind::Font)
         | (Kind::TextStyle, AssetKind::TextStyle)
         | (Kind::Data, AssetKind::Data)
-        | (Kind::TerrainData, AssetKind::TerrainData) => Some(guid.to_owned()),
+        | (Kind::TerrainData, AssetKind::TerrainData)
+        | (Kind::VertexCache, AssetKind::VertexCache) => Some(guid.to_owned()),
         (Kind::Mesh, AssetKind::Model) => Some(format!("{guid}#m0")),
         _ => None,
     }

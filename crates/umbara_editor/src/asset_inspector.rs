@@ -199,6 +199,7 @@ pub fn ui(ui: &mut Ui, path: &Path, ctx: &mut Context) -> Option<AssetAction> {
         AssetKind::Script => "Luau Script",
         AssetKind::WasmModule => "WebAssembly Module",
         AssetKind::TerrainData => "Terrain Data",
+        AssetKind::VertexCache => "Vertex Cache",
         AssetKind::Prefab => "Prefab",
         _ => "Asset",
     };
