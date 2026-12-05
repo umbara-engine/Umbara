@@ -48,7 +48,9 @@ pub struct SceneBvh {
     /// coordinates (xy, zw of the first four, xy of the next) and, as bits, where its
     /// coverage starts among the materials (the sixth).
     pub triangles: Vec<[f32; 12]>,
-    /// Each material: linear colour (w unused) and glow (w unused). After them, the cut-out
+    /// Each material: linear colour and glow, and the light probes' light round its item
+    /// (their first band: red and green as two halves in the colour's w, as bits, blue in the
+    /// glow's w; that w below 0: none). After them, the cut-out
     /// pictures' coverages: [`MASK_SIDE`] rows of as many cells, [`MASK_BITS`] cells a float
     /// (its whole number's bits, the first cell the lowest), row after row.
     pub materials: Vec<[f32; 8]>,
@@ -311,11 +313,15 @@ impl Aabb {
     }
 }
 
+/// An item's material record, by its material, tint and light probes (as pointers and bits).
+type MaterialKey = (usize, [u32; 4], usize);
+
 /// The hierarchy over `items`' triangles in the world.
 pub fn build(items: &[DrawItem]) -> SceneBvh {
     let mut materials: Vec<[f32; 8]> = Vec::new();
-    // Each material (by its item's material and tint): its record and its coverage.
-    let mut by_material: HashMap<(usize, [u32; 4]), (u32, Option<u32>)> = HashMap::new();
+    // Each material (by its item's material, tint and light probes): its record and its
+    // coverage.
+    let mut by_material: HashMap<MaterialKey, (u32, Option<u32>)> = HashMap::new();
     // By picture and where it's cut out.
     let mut averages: HashMap<(usize, Option<CutKey>), Vec3> = HashMap::new();
     let mut coverages: HashMap<CutKey, u32> = HashMap::new();
@@ -323,7 +329,8 @@ pub fn build(items: &[DrawItem]) -> SceneBvh {
     let mut tris: Vec<Tri> = Vec::new();
     for it in items.iter().filter(|i| traced(i)) {
         let m = &it.material;
-        let key = (Arc::as_ptr(m) as usize, it.tint.map(f32::to_bits));
+        let light = it.light.as_ref().map_or(0, |l| Arc::as_ptr(l) as usize);
+        let key = (Arc::as_ptr(m) as usize, it.tint.map(f32::to_bits), light);
         let (material, mask) = *by_material.entry(key).or_insert_with(|| {
             let look = look(it);
             let map = look.map.as_ref().map_or(Vec3::ONE, |img| {
@@ -338,16 +345,8 @@ pub fn build(items: &[DrawItem]) -> SceneBvh {
                 })
             });
             let c = look.color * map;
-            materials.push([
-                c.x,
-                c.y,
-                c.z,
-                0.0,
-                look.glow.x,
-                look.glow.y,
-                look.glow.z,
-                0.0,
-            ]);
+            let (rg, b) = probe_ambient(it);
+            materials.push([c.x, c.y, c.z, rg, look.glow.x, look.glow.y, look.glow.z, b]);
             ((materials.len() - 1) as u32, mask)
         });
         // Cut out: its texture coordinates, as the material lays its picture.
@@ -538,6 +537,32 @@ pub fn build(items: &[DrawItem]) -> SceneBvh {
         },
         signature: signature(items),
     }
+}
+
+/// The light probes' light round `it` as traced reflections light it where they meet it (the
+/// first band of their harmonics, the same from every side), packed for its material record:
+/// red and green as halves (bits), blue; blue -1 if it has none.
+fn probe_ambient(it: &DrawItem) -> (f32, f32) {
+    let Some(sh) = &it.light else {
+        return (0.0, -1.0);
+    };
+    let c = Vec3::new(sh[0], sh[1], sh[2]).max(Vec3::ZERO) * 0.282_095;
+    let rg = u32::from(half::f16::from_f32(c.x).to_bits())
+        | u32::from(half::f16::from_f32(c.y).to_bits()) << 16;
+    (f32::from_bits(rg), c.z)
+}
+
+/// The light probes' light a material record keeps ([`probe_ambient`]), if any.
+#[cfg(test)]
+fn record_ambient(m: &[f32; 8]) -> Option<Vec3> {
+    (m[7] >= 0.0).then(|| {
+        let bits = m[3].to_bits();
+        Vec3::new(
+            half::f16::from_bits(bits as u16).to_f32(),
+            half::f16::from_bits((bits >> 16) as u16).to_f32(),
+            m[7],
+        )
+    })
 }
 
 /// A ray against one triangle (Möller and Trumbore): how far along it meets it, and where
@@ -865,6 +890,29 @@ fn surface(in: SurfaceInput) -> Surface {
         assert_eq!((down(2.0), down(-2.0)), (Some(0), Some(1)));
         let shown = Vec3::from_slice(&bvh.materials[0][..3]);
         assert!(shown.distance(Vec3::Y) < 1e-3, "{shown}");
+    }
+
+    /// What's lit by light probes keeps their light in its material record, for traced
+    /// reflections to light it by; what isn't, none. The same material lit otherwise is
+    /// another record.
+    #[test]
+    fn materials_keep_their_light_probes_light() {
+        let mut items = cubes(3);
+        let mut sh = [0.0f32; crate::light_probes::SH];
+        sh[..3].copy_from_slice(&[2.0, 1.0, 0.5]);
+        items[1].light = Some(Arc::new(sh));
+        let bvh = build(&items);
+        // The two unlit cubes share one; the lit one has its own.
+        assert_eq!(bvh.materials.len(), 2);
+        let kept: Vec<Option<Vec3>> = bvh.materials.iter().map(record_ambient).collect();
+        assert!(kept.contains(&None), "{kept:?}");
+        let expected = Vec3::new(2.0, 1.0, 0.5) * 0.282_095;
+        assert!(
+            kept.iter()
+                .flatten()
+                .any(|lit| lit.distance(expected) < 2e-3),
+            "{kept:?} {expected}"
+        );
     }
 
     /// Rays through the hierarchy meet what testing every triangle meets.

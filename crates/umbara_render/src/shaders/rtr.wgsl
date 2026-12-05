@@ -3,8 +3,9 @@
 // on screen shows too. Rough surfaces turn their ray by the surface's roughness (one sample
 // of its highlight's spread a frame), and frames add up (cs_resolve). What a ray meets is lit
 // as realtime global illumination lights its rays: its glow, the lights through shadow rays,
-// and the grid's light there (the sky's, without it). A ray meeting nothing leaves the
-// environment's reflection (sky or probe) the surface already has.
+// and the grid's light there (without it, the light probes' round what it met, or the sky's).
+// A ray meeting nothing leaves the environment's reflection (sky or probe) the surface
+// already has.
 
 struct RtrParams {
     inv_proj: mat4x4<f32>,
@@ -114,8 +115,14 @@ fn cs_trace(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
     if (!lit_by_grid) {
-        let top = f32(textureNumLevels(sky_map) - 1u);
-        ambient = textureSampleLevel(sky_map, sky_sampler, hn, top).rgb * params.q.z;
+        if (m.glow.w >= 0.0) {
+            // The light probes round what it met.
+            let rg = unpack2x16float(bitcast<u32>(m.color.w));
+            ambient = vec3<f32>(rg.x, rg.y, m.glow.w);
+        } else {
+            let top = f32(textureNumLevels(sky_map) - 1u);
+            ambient = textureSampleLevel(sky_map, sky_sampler, hn, top).rgb * params.q.z;
+        }
     }
     let radiance = m.glow.rgb + m.color.rgb * (rt_direct_sampled(hp, hn, lights, nodes, 2u) / 3.14159265 + ambient);
     // Fading out towards the farthest it reflects.

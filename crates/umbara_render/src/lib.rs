@@ -6859,6 +6859,83 @@ fn surface(in: SurfaceInput) -> Surface {{ return default_surface(); }}
         assert_eq!(incapable, screen, "without ray tracing: screen-space");
     }
 
+    /// What a traced reflection meets is lit by the light probes round it (no realtime global
+    /// illumination there): a grey cube in the dark, lit red by its probes, reflects red.
+    #[test]
+    fn traced_reflections_light_what_they_meet_by_its_light_probes() {
+        let Some((device, queue, _gpu)) = device() else {
+            return;
+        };
+        let size = 128usize;
+        let (cube_view, items) = red_cube_view();
+        let mut view = View::new(
+            glam::camera::rh::view::look_at_mat4(Vec3::new(0.0, 3.0, 3.0), Vec3::ZERO, Vec3::Y),
+            cube_view.proj,
+            false,
+            0.1,
+            100.0,
+        );
+        view.clear = Clear::Color(Vec3::ZERO);
+        view.environment.ambient = AmbientMode::Color;
+        view.environment.ambient_color = Vec3::ZERO;
+        view.quality.anti_aliasing = AntiAliasing::None;
+        view.quality.ssr = true;
+        view.quality.ray_tracing = true;
+        view.post.ssr_intensity = 1.0;
+        view.post.ssr_distance = 20.0;
+        view.post.ssr_ray_traced = true;
+        let mut cube = items[0].clone();
+        cube.model =
+            Mat4::from_translation(Vec3::new(0.0, 3.0, -3.0)) * Mat4::from_scale(Vec3::splat(2.0));
+        cube.material = Arc::new(Material {
+            key: "grey".into(),
+            base_color: [0.8, 0.8, 0.8, 1.0],
+            ..Default::default()
+        });
+        let Some(plane) = umbara_assets::mesh::builtin("plane") else {
+            unreachable!()
+        };
+        let mut floor = items[0].clone();
+        floor.mesh_key = "builtin:plane".into();
+        floor.mesh = plane;
+        floor.model = Mat4::from_scale(Vec3::splat(20.0));
+        floor.id = 8;
+        floor.material = Arc::new(Material {
+            key: "mirror".into(),
+            base_color: [0.9, 0.9, 0.9, 1.0],
+            metallic: 1.0,
+            smoothness: 1.0,
+            ..Default::default()
+        });
+        let red = |light: Option<Arc<[f32; light_probes::SH]>>| -> u32 {
+            let mut renderer = Renderer::new(&device, &queue);
+            renderer.build_rays_at_once(true);
+            let mut target = Target::new(&device, [size as u32, size as u32]);
+            let mut lit = cube.clone();
+            lit.light = light;
+            let items = vec![lit, floor.clone()];
+            for _ in 0..3 {
+                renderer.render(&mut target, &view, &items);
+            }
+            let Some(img) = renderer.read_pixels(&target) else {
+                unreachable!()
+            };
+            // The floor's half of the picture, below the cube (out of the picture itself).
+            img.rgba[img.rgba.len() / 2..]
+                .chunks(4)
+                .map(|p| u32::from(p[0]).saturating_sub(u32::from(p[1])))
+                .sum()
+        };
+        let mut sh = [0.0f32; light_probes::SH];
+        sh[0] = 8.0;
+        let dark = red(None);
+        let lit = red(Some(Arc::new(sh)));
+        assert!(
+            lit > dark + 2000,
+            "its probes' light reflected: {dark} -> {lit}"
+        );
+    }
+
     /// A track's shiny floor seen from low down, boxes and posts along it: their reflections
     /// are whole. Rays stepped evenly in the view's meters (each step meters long far off)
     /// hit and missed by turns from one row of the floor to the next: stripes.
