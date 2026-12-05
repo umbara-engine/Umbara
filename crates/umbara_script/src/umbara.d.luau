@@ -392,6 +392,9 @@ declare extern type MeshRenderer with
 	receive_decals: boolean
 	-- The light layers it's on, a bit each (with Light Layers on in the graphics settings).
 	light_layers: number
+	-- The entity its light and reflection probes are read at (its id when read); set an
+	-- entity, or nil for its own place.
+	probe_anchor: (number | Entity)?
 end
 
 -- An entity's Wheel Collider: a wheel of the Rigid Body above it.
