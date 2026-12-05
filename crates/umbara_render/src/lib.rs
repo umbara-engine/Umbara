@@ -6697,6 +6697,91 @@ fn surface(in: SurfaceInput) -> Surface {{ return default_surface(); }}
         assert!(rough_red < plain + 100, "{plain} -> {rough_red}");
     }
 
+    /// Traced reflections light what they find by a few of the lights, each chosen by how
+    /// much it gives: over frames, as much as all of them. Eight point lights an eighth as
+    /// strong reflect as one does.
+    #[test]
+    fn traced_reflections_add_up_many_lights() {
+        let Some((device, queue, _gpu)) = device() else {
+            return;
+        };
+        let mut renderer = Renderer::new(&device, &queue);
+        renderer.build_rays_at_once(true);
+        let size = 96usize;
+        let mut target = Target::new(&device, [size as u32, size as u32]);
+        let (cube_view, items) = red_cube_view();
+        let mut view = View::new(
+            glam::camera::rh::view::look_at_mat4(Vec3::new(0.0, 3.0, 3.0), Vec3::ZERO, Vec3::Y),
+            cube_view.proj,
+            false,
+            0.1,
+            100.0,
+        );
+        view.clear = Clear::Color(Vec3::ZERO);
+        view.environment.ambient = AmbientMode::Color;
+        view.environment.ambient_color = Vec3::ZERO;
+        view.quality.anti_aliasing = AntiAliasing::None;
+        view.quality.ssr = true;
+        view.quality.ray_tracing = true;
+        view.post.ssr_ray_traced = true;
+        view.post.ssr_intensity = 1.0;
+        view.post.ssr_distance = 20.0;
+        let mut cube = items[0].clone();
+        cube.model =
+            Mat4::from_translation(Vec3::new(0.0, 3.0, -3.0)) * Mat4::from_scale(Vec3::splat(2.0));
+        let Some(plane) = umbara_assets::mesh::builtin("plane") else {
+            unreachable!()
+        };
+        let mut floor = items[0].clone();
+        floor.mesh_key = "builtin:plane".into();
+        floor.mesh = plane;
+        floor.model = Mat4::from_scale(Vec3::splat(20.0));
+        floor.id = 8;
+        floor.material = Arc::new(Material {
+            key: "mirror".into(),
+            base_color: [0.9, 0.9, 0.9, 1.0],
+            metallic: 1.0,
+            smoothness: 1.0,
+            ..Default::default()
+        });
+        let items = vec![cube, floor];
+        let bulb = |strength: f32| Light {
+            kind: LightKind::Point,
+            position: Vec3::new(0.0, 3.0, -0.5),
+            color: Vec3::splat(strength),
+            range: 10.0,
+            shadow: None,
+            ..cube_view.lights[0]
+        };
+        let mut shade = |lights: Vec<Light>| -> f32 {
+            view.lights = lights;
+            let mut sum = 0.0f32;
+            // Frames enough for the choices to average out.
+            for frame in 0..24 {
+                renderer.render(&mut target, &view, &items);
+                if frame >= 16 {
+                    let Some(img) = renderer.read_pixels(&target) else {
+                        unreachable!()
+                    };
+                    // The floor's half of the picture: the reflection, not the cube.
+                    sum += img.rgba[img.rgba.len() / 2..]
+                        .chunks(4)
+                        .map(|p| f32::from(p[0]))
+                        .sum::<f32>();
+                }
+            }
+            sum
+        };
+        let one = shade(vec![bulb(8.0)]);
+        let many = shade((0..8).map(|_| bulb(1.0)).collect());
+        assert!(one > 1000.0, "the cube is reflected: {one}");
+        let ratio = many / one;
+        assert!(
+            (0.8..1.25).contains(&ratio),
+            "one {one}, eight {many}: {ratio}"
+        );
+    }
+
     /// A mirror floor seen from above, a red cube above it out of the picture: screen-space
     /// reflections can't show what isn't on screen; traced ones can, with ray tracing on
     /// for the project. Asked for without it, reflections stay screen-space.

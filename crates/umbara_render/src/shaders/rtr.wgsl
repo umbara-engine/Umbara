@@ -117,7 +117,7 @@ fn cs_trace(@builtin(global_invocation_id) gid: vec3<u32>) {
         let top = f32(textureNumLevels(sky_map) - 1u);
         ambient = textureSampleLevel(sky_map, sky_sampler, hn, top).rgb * params.q.z;
     }
-    let radiance = m.glow.rgb + m.color.rgb * (rt_direct(hp, hn, lights, nodes) / 3.14159265 + ambient);
+    let radiance = m.glow.rgb + m.color.rgb * (rt_direct_sampled(hp, hn, lights, nodes, 2u) / 3.14159265 + ambient);
     // Fading out towards the farthest it reflects.
     let fade = 1.0 - smoothstep(max_dist * 0.8, max_dist, hit.t);
     textureStore(trace_out, p, vec4<f32>(radiance * fade, fade));

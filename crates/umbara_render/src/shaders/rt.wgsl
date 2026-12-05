@@ -183,92 +183,140 @@ fn rt_cosine(n: vec3<f32>) -> vec3<f32> {
     return normalize(t * (r * cos(a)) + b * (r * sin(a)) + n * sqrt(max(0.0, 1.0 - r * r)));
 }
 
+// One light's light at `p` (facing `n`): which way to it (xyz) and how far (w), and what a
+// matte white surface there gets from it unshadowed, times pi (zero: none). Area lights at a
+// random point on them.
+struct RtLightSample {
+    to: vec4<f32>,
+    light: vec3<f32>,
+};
+
+fn rt_light_at(l: GpuLight, p: vec3<f32>, n: vec3<f32>, start: vec3<f32>) -> RtLightSample {
+    var s: RtLightSample;
+    s.light = vec3<f32>(0.0);
+    s.to = vec4<f32>(0.0, 1.0, 0.0, 0.0);
+    let kind = u32(l.direction.w);
+    if (kind == 0u) {
+        let ld = -normalize(l.direction.xyz);
+        let nol = dot(n, ld);
+        if (nol > 0.0) {
+            s.to = vec4<f32>(ld, 1e6);
+            s.light = l.color.rgb * nol;
+        }
+        return s;
+    }
+    var aim = l.position.xyz;
+    var scale = 1.0;
+    if (kind == 3u || kind == 4u) {
+        // A point on the rectangle or disc, its light by the part of the sphere it covers.
+        let facing = normalize(l.direction.xyz);
+        let right = normalize(l.extra.yzw);
+        let up = normalize(cross(facing, right));
+        let hw = l.color.w;
+        let hh = l.params.x;
+        var area = 4.0 * hw * hh;
+        if (kind == 4u) {
+            let r = sqrt(rt_random());
+            let a = 6.2831853 * rt_random();
+            aim = l.position.xyz + right * (r * cos(a) * hw) + up * (r * sin(a) * hh);
+            area = 3.14159265 * hw * hh;
+        } else {
+            aim = l.position.xyz + right * ((rt_random() * 2.0 - 1.0) * hw) + up * ((rt_random() * 2.0 - 1.0) * hh);
+        }
+        let back = normalize(p - aim);
+        scale = max(dot(back, facing), 0.0) * area / 3.14159265;
+    }
+    if (kind == 5u) {
+        // A point along the tube: its light a point light's, spread along it.
+        aim = l.position.xyz + normalize(l.extra.yzw) * ((rt_random() * 2.0 - 1.0) * l.color.w);
+    }
+    if (kind >= 6u) {
+        // A pyramid or box: within its beam. A box's light comes straight along it, back to
+        // its near side.
+        let f = normalize(l.direction.xyz);
+        let right = normalize(l.extra.yzw);
+        let up = normalize(cross(f, right));
+        let rel = p - l.position.xyz;
+        let z = dot(rel, f);
+        var x = abs(dot(rel, right));
+        var y = abs(dot(rel, up));
+        if (kind == 6u) {
+            x = x / max(z, 1e-4);
+            y = y / max(z, 1e-4);
+        }
+        if (z <= 0.0 || x > l.color.w || y > l.params.x || (kind == 7u && z > l.shadow.z)) {
+            return s;
+        }
+        if (kind == 7u) {
+            let nol = dot(n, -f);
+            if (nol > 0.0) {
+                s.to = vec4<f32>(-f, z);
+                s.light = l.color.rgb * nol;
+            }
+            return s;
+        }
+    }
+    let to = aim - start;
+    let dist = length(to);
+    let ld = to / max(dist, 1e-4);
+    let nol = dot(n, ld);
+    if (nol <= 0.0 || scale <= 0.0) {
+        return s;
+    }
+    let r = length(l.position.xyz - p) / max(l.position.w, 1e-3);
+    let window = saturate(1.0 - r * r * r * r);
+    var att = window * window / max(dist * dist, 1e-4) * scale;
+    if (kind == 2u) {
+        att = att * smoothstep(l.params.x, l.color.w, dot(-ld, normalize(l.direction.xyz)));
+    }
+    if (att <= 0.0) {
+        return s;
+    }
+    s.to = vec4<f32>(ld, dist - 2e-3);
+    s.light = l.color.rgb * nol * att;
+    return s;
+}
+
 // The direct light at `p` (facing `n`) from the lights (see GpuLight), each seen by a shadow
-// ray: what a matte white surface there gets, times π.
+// ray: what a matte white surface there gets, times pi.
 fn rt_direct(p: vec3<f32>, n: vec3<f32>, count: u32, nodes: u32) -> vec3<f32> {
     var c = vec3<f32>(0.0);
     let start = p + n * 2e-3;
     for (var i = 0u; i < count; i++) {
-        let l = rt_lights[i];
-        let kind = u32(l.direction.w);
-        if (kind == 0u) {
-            let ld = -normalize(l.direction.xyz);
-            let nol = dot(n, ld);
-            if (nol > 0.0 && !rt_trace(start, ld, 1e6, true, nodes).found) {
-                c = c + l.color.rgb * nol;
-            }
-            continue;
-        }
-        var aim = l.position.xyz;
-        var scale = 1.0;
-        if (kind == 3u || kind == 4u) {
-            // A point on the rectangle or disc, its light by the part of the sphere it
-            // covers.
-            let facing = normalize(l.direction.xyz);
-            let right = normalize(l.extra.yzw);
-            let up = normalize(cross(facing, right));
-            let hw = l.color.w;
-            let hh = l.params.x;
-            var area = 4.0 * hw * hh;
-            if (kind == 4u) {
-                let r = sqrt(rt_random());
-                let a = 6.2831853 * rt_random();
-                aim = l.position.xyz + right * (r * cos(a) * hw) + up * (r * sin(a) * hh);
-                area = 3.14159265 * hw * hh;
-            } else {
-                aim = l.position.xyz + right * ((rt_random() * 2.0 - 1.0) * hw) + up * ((rt_random() * 2.0 - 1.0) * hh);
-            }
-            let back = normalize(p - aim);
-            scale = max(dot(back, facing), 0.0) * area / 3.14159265;
-        }
-        if (kind == 5u) {
-            // A point along the tube: its light a point light's, spread along it.
-            aim = l.position.xyz + normalize(l.extra.yzw) * ((rt_random() * 2.0 - 1.0) * l.color.w);
-        }
-        if (kind >= 6u) {
-            // A pyramid or box: within its beam. A box's light comes straight along it, back
-            // to its near side.
-            let f = normalize(l.direction.xyz);
-            let right = normalize(l.extra.yzw);
-            let up = normalize(cross(f, right));
-            let rel = p - l.position.xyz;
-            let z = dot(rel, f);
-            var x = abs(dot(rel, right));
-            var y = abs(dot(rel, up));
-            if (kind == 6u) {
-                x = x / max(z, 1e-4);
-                y = y / max(z, 1e-4);
-            }
-            if (z <= 0.0 || x > l.color.w || y > l.params.x || (kind == 7u && z > l.shadow.z)) {
-                continue;
-            }
-            if (kind == 7u) {
-                let nol = dot(n, -f);
-                if (nol > 0.0 && !rt_trace(start, -f, z, true, nodes).found) {
-                    c = c + l.color.rgb * nol;
-                }
-                continue;
-            }
-        }
-        let to = aim - start;
-        let dist = length(to);
-        let ld = to / max(dist, 1e-4);
-        let nol = dot(n, ld);
-        if (nol <= 0.0 || scale <= 0.0) {
-            continue;
-        }
-        let r = length(l.position.xyz - p) / max(l.position.w, 1e-3);
-        let window = saturate(1.0 - r * r * r * r);
-        var att = window * window / max(dist * dist, 1e-4) * scale;
-        if (kind == 2u) {
-            att = att * smoothstep(l.params.x, l.color.w, dot(-ld, normalize(l.direction.xyz)));
-        }
-        if (att <= 0.0) {
-            continue;
-        }
-        if (!rt_trace(start, ld, dist - 2e-3, true, nodes).found) {
-            c = c + l.color.rgb * nol * att;
+        let s = rt_light_at(rt_lights[i], p, n, start);
+        if (any(s.light > vec3<f32>(0.0)) && !rt_trace(start, s.to.xyz, s.to.w, true, nodes).found) {
+            c = c + s.light;
         }
     }
     return c;
+}
+
+// rt_direct, for many lights: `picks` shadow rays in all, each towards a light chosen by how
+// much it gives unshadowed (the rest of the light, estimated from those). Noisier, far
+// cheaper where many lights reach: for effects that blend frames over time.
+fn rt_direct_sampled(p: vec3<f32>, n: vec3<f32>, count: u32, nodes: u32, picks: u32) -> vec3<f32> {
+    let start = p + n * 2e-3;
+    var c = vec3<f32>(0.0);
+    for (var k = 0u; k < picks; k++) {
+        // One pass over the lights keeps one of them, each by its share of the total.
+        var total = 0.0;
+        var kept: RtLightSample;
+        var kept_w = 0.0;
+        for (var i = 0u; i < count; i++) {
+            let s = rt_light_at(rt_lights[i], p, n, start);
+            let w = dot(s.light, vec3<f32>(0.2126, 0.7152, 0.0722));
+            if (w <= 0.0) {
+                continue;
+            }
+            total = total + w;
+            if (rt_random() * total <= w) {
+                kept = s;
+                kept_w = w;
+            }
+        }
+        if (kept_w > 0.0 && !rt_trace(start, kept.to.xyz, kept.to.w, true, nodes).found) {
+            c = c + kept.light * (total / kept_w);
+        }
+    }
+    return c / f32(max(picks, 1u));
 }

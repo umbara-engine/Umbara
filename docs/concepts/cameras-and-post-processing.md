@@ -275,7 +275,9 @@ how they find it:
   screen-space otherwise): each pixel's ray is traced through the scene's hierarchy for
   rays, so what's behind the camera, off screen or hidden shows too. What a ray meets is
   lit as realtime global illumination lights it: its colour (its texture's average) by the
-  lights, through shadow rays, and the grid's light there (the sky's without it). Rough
+  lights, through shadow rays (two a pixel, towards lights chosen by how much each gives
+  there: however many lights reach, the frames add up to all of them), and the grid's light
+  there (the sky's without it). Rough
   surfaces turn their ray by their roughness, one ray a pixel a frame; the frames add up
   where the camera keeps still and neighbouring pixels are averaged, so a rough reflection
   is soft rather than grainy. Skinned and transparent objects aren't reflected.
