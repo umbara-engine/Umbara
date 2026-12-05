@@ -48,6 +48,17 @@ pub fn load_image(path: &Path) -> Result<ImageData, String> {
                 .map_err(|e| format!("{}: {e}", path.display()));
         }
     }
+    if ext == "tif" || ext == "tiff" {
+        let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        // Its fourth channel, its meaning unspecified: alpha.
+        let as_alpha = crate::tiff::extra_sample_as_alpha(&bytes);
+        let img = image::load_from_memory_with_format(
+            as_alpha.as_deref().unwrap_or(&bytes),
+            image::ImageFormat::Tiff,
+        )
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+        return Ok(from_dynamic(img));
+    }
     let img = image::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(from_dynamic(img))
 }

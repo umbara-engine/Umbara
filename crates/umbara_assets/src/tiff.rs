@@ -134,22 +134,32 @@ mod tests {
     const PIXELS: [[u8; 4]; 3] = [[200, 10, 10, 0], [10, 200, 10, 128], [10, 10, 200, 255]];
 
     /// A TIFF's fourth channel, its meaning left unspecified, reads as alpha (the decoder
-    /// alone drops it), in either byte order; one already alpha stays as it was.
+    /// alone drops it), in either byte order, from a project's file or a package; one
+    /// already alpha stays as it was.
     #[test]
     fn an_unspecified_fourth_channel_is_alpha() {
+        let dir = std::env::temp_dir().join(format!("umbara-tiff-{}", std::process::id()));
+        assert!(std::fs::create_dir_all(&dir).is_ok());
         for big in [false, true] {
             let tiff = rgba_tiff(&PIXELS, Some(UNSPECIFIED), big);
             let plain = image::load_from_memory(&tiff).map(|i| i.color().has_alpha());
             assert!(matches!(plain, Ok(false)), "{plain:?}");
-            let img = crate::pak::decode_image_as(&tiff, Some("tif"));
-            let alphas: Vec<u8> = img
-                .iter()
-                .flat_map(|i| i.rgba.chunks(4).filter_map(|p| p.get(3).copied()))
-                .collect();
-            assert_eq!(alphas, vec![0, 128, 255], "big-endian {big}");
-            let colour = img.iter().flat_map(|i| i.rgba.get(4..7)).flatten().copied();
-            assert_eq!(colour.collect::<Vec<_>>(), vec![10, 200, 10]);
+            let file = dir.join(format!("mask{big}.tif"));
+            assert!(std::fs::write(&file, &tiff).is_ok());
+            for img in [
+                crate::pak::decode_image_as(&tiff, Some("tif")),
+                crate::import::load_image(&file),
+            ] {
+                let alphas: Vec<u8> = img
+                    .iter()
+                    .flat_map(|i| i.rgba.chunks(4).filter_map(|p| p.get(3).copied()))
+                    .collect();
+                assert_eq!(alphas, vec![0, 128, 255], "big-endian {big}");
+                let colour = img.iter().flat_map(|i| i.rgba.get(4..7)).flatten().copied();
+                assert_eq!(colour.collect::<Vec<_>>(), vec![10, 200, 10]);
+            }
         }
+        let _ = std::fs::remove_dir_all(&dir);
         for extra in [None, Some(UNASSOCIATED_ALPHA)] {
             assert!(extra_sample_as_alpha(&rgba_tiff(&PIXELS, extra, false)).is_none());
         }
