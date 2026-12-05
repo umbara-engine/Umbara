@@ -4,7 +4,6 @@
 
 use glam::Vec3;
 
-use crate::lighting::Bounds;
 use crate::types::Probe;
 use crate::util;
 
@@ -241,12 +240,11 @@ fn influence(p: &Probe, at: Vec3) -> f32 {
     (depth / p.blend.max(1e-3)).clamp(0.0, 1.0)
 }
 
-/// For each item, the probes it reflects: (A, B, blend towards B), or with only A, the blend
+/// For each item (where it reads them: `at`), the probes it reflects: (A, B, blend towards B), or with only A, the blend
 /// towards the sky (1 - A's influence). -1: none.
-pub(crate) fn choose(probes: &[Probe], bounds: &[Bounds], enabled: bool) -> Vec<(f32, f32, f32)> {
-    bounds
-        .iter()
-        .map(|b| {
+pub(crate) fn choose(probes: &[Probe], at: &[Vec3], enabled: bool) -> Vec<(f32, f32, f32)> {
+    at.iter()
+        .map(|&c| {
             if !enabled || probes.is_empty() {
                 return (-1.0, -1.0, 0.0);
             }
@@ -254,7 +252,7 @@ pub(crate) fn choose(probes: &[Probe], bounds: &[Bounds], enabled: bool) -> Vec<
                 .iter()
                 .enumerate()
                 .take(MAX_PROBES)
-                .map(|(i, p)| (i, influence(p, b.center)))
+                .map(|(i, p)| (i, influence(p, c)))
                 .filter(|(_, w)| *w > 0.0)
                 .collect();
             best.sort_by(|a, c| {
@@ -336,10 +334,7 @@ mod tests {
             probe(Vec3::ZERO, 5.0, 1.0),
             probe(Vec3::new(8.0, 0.0, 0.0), 5.0, 1.0),
         ];
-        let b = |x: f32| Bounds {
-            center: Vec3::new(x, 0.0, 0.0),
-            radius: 0.5,
-        };
+        let b = |x: f32| Vec3::new(x, 0.0, 0.0);
         let c = choose(&probes, &[b(0.0), b(4.0), b(40.0)], true);
         assert_eq!(c[0], (0.0, -1.0, 0.0), "deep in the first: just it");
         assert!(

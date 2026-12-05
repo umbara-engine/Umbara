@@ -1969,7 +1969,12 @@ impl Renderer {
         let packing = umbara_assets::profile::scope("Render: Pack Objects");
         let order: Vec<usize> = opaque.iter().chain(transparent.iter()).copied().collect();
         let mut slot_of = vec![u32::MAX; items.len()];
-        let probe_choice = probes::choose(&view.probes, &bounds, q.reflection_probes);
+        let probe_at: Vec<Vec3> = items
+            .iter()
+            .zip(&bounds)
+            .map(|(it, b)| it.probe_anchor.unwrap_or(b.center))
+            .collect();
+        let probe_choice = probes::choose(&view.probes, &probe_at, q.reflection_probes);
         let mut data: Vec<f32> = Vec::with_capacity(order.len() * OBJECT_FLOATS);
         let mut bones: Vec<f32> = Vec::new();
         for (slot, &i) in order.iter().enumerate() {
@@ -4109,6 +4114,7 @@ pub(crate) mod tests {
             shadow_only: false,
             layer: 0,
             light_layers: u8::MAX,
+            probe_anchor: None,
         };
         (view, vec![item])
     }
@@ -5236,6 +5242,7 @@ fn surface(in: SurfaceInput) -> Surface { return default_surface(); }
             shadow_only: false,
             layer: 0,
             light_layers: u8::MAX,
+            probe_anchor: None,
         };
         let items = vec![
             item("plane", Mat4::IDENTITY),

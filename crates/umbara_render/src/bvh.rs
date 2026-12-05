@@ -693,6 +693,7 @@ pub(crate) mod tests {
                     shadow_only: false,
                     layer: 0,
                     light_layers: u8::MAX,
+                    probe_anchor: None,
                 }
             })
             .collect()

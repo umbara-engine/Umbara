@@ -484,8 +484,8 @@ impl Scene {
         (tops, new_ids)
     }
 
-    /// In the scripts of `entities` (and the calls their interface events make, and the
-    /// bodies their joints tie them to), points references to `map`'s keys at its values:
+    /// In the scripts of `entities` (and the calls their interface events make, the bodies
+    /// their joints tie them to and their renderers' probe anchors), points references to `map`'s keys at its values:
     /// copies refer to each other.
     pub fn remap_refs(&mut self, map: &HashMap<EntityId, EntityId>, entities: &[Entity]) {
         for &e in entities {
@@ -493,6 +493,11 @@ impl Scene {
                 && let Some(new) = map.get(&j.connected)
             {
                 j.connected = *new;
+            }
+            if let Ok(mut r) = self.world.get::<&mut MeshRenderer>(e)
+                && let Some(new) = map.get(&r.probe_anchor)
+            {
+                r.probe_anchor = *new;
             }
             // The functions interface events call: on the copies' scripts.
             components::event_lists_mut(&mut self.world, e, &mut |calls| {
@@ -1432,6 +1437,36 @@ mod tests {
             Some(s.id(dup))
         );
         assert_eq!(s.get::<Joint>(arm).map(|j| j.connected), Some(id));
+    }
+
+    /// Copies' renderers read their probes at the copies of their anchors; an anchor outside
+    /// what was copied stays the same.
+    #[test]
+    fn pasted_renderers_keep_their_probe_anchors() {
+        let mut s = Scene::new("t");
+        let root = s.spawn("Ring", None);
+        let cell = s.spawn("Cell", Some(root));
+        let outside = s.spawn("Hall", None);
+        let anchored = |s: &mut Scene, e, to| {
+            let id = s.id(to);
+            s.insert(
+                e,
+                MeshRenderer {
+                    probe_anchor: id,
+                    ..Default::default()
+                },
+            );
+        };
+        anchored(&mut s, cell, root);
+        anchored(&mut s, root, outside);
+        let anchor = |s: &Scene, e| s.get::<MeshRenderer>(e).map(|r| r.probe_anchor);
+        let Some(dup) = s.duplicate(root) else {
+            unreachable!()
+        };
+        let dup_cell = s.children(dup)[0];
+        assert_eq!(anchor(&s, dup_cell), Some(s.id(dup)));
+        assert_eq!(anchor(&s, dup), Some(s.id(outside)));
+        assert_eq!(anchor(&s, cell), Some(s.id(root)));
     }
 
     /// A file may list children before their parents (other tools write them so): they're

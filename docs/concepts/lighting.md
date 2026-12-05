@@ -302,6 +302,18 @@ takes its colour.
 **Intensity** scales the light it gives. Where groups overlap, the first in the hierarchy
 lights what's in both. Bakes leave out what earlier bakes gave: baking twice gives the same.
 
+### Probe anchors
+
+A Mesh Renderer reads its light probes and [reflection probes](#reflection-probes) at the
+centre of its bounds. Its **Probe Anchor** names another entity to read them at instead:
+- the parts of something big lit as one (a ship's pieces, all at its centre, not each part
+  picking different probes);
+- something lit as if it stood elsewhere: a model carried out of the room it was lit in, still
+  taking the room's light.
+
+The anchor is read where it is each frame, wherever the renderer is. A renderer with an
+anchor isn't put in a [static batch](rendering.md#static-batching).
+
 ### Realtime light probes
 
 With **Mode** set to **Realtime**, nothing is baked: while the game runs (and in the editor),

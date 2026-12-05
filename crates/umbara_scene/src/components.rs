@@ -3375,6 +3375,10 @@ pub struct MeshRenderer {
     /// With Light Layers on in the graphics settings: the light layers it's on (a bit each,
     /// of 8), lit only by the lights on one of them.
     pub light_layers: u8,
+    /// Where its light probes and reflection probes are read: at this entity's position
+    /// (none, the default: at the centre of its bounds). For a part of something big that
+    /// should be lit as one, or something lit as if it stood elsewhere.
+    pub probe_anchor: EntityId,
 }
 
 impl Default for MeshRenderer {
@@ -3389,6 +3393,7 @@ impl Default for MeshRenderer {
             receive_shadows: true,
             receive_decals: true,
             light_layers: 1,
+            probe_anchor: EntityId(0),
         }
     }
 }

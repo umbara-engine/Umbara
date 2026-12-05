@@ -866,6 +866,7 @@ fn probe_balls(scene: &Scene, vis: &Visibility) -> Vec<umbara_render::DrawItem> 
             shadow_only: false,
             layer: 0,
             light_layers: u8::MAX,
+            probe_anchor: None,
         });
     }
     out
@@ -3699,6 +3700,7 @@ pub(crate) mod tests {
             shadow_only: false,
             layer: 0,
             light_layers: u8::MAX,
+            probe_anchor: None,
         };
         let items = vec![item(back, -3.0), item(front, 0.0)];
         let proj = glam::camera::rh::proj::directx::perspective(0.8, 1.0, 0.1, 100.0);

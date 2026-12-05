@@ -166,6 +166,9 @@ pub struct DrawItem {
     /// The light layers it's on (a bit each, of 8): lit only by lights on one of them, with
     /// [`Quality::light_layers`] on.
     pub light_layers: u8,
+    /// Where it reads reflection probes (and was given its light probes' light), in the
+    /// world: none, the centre of its bounds.
+    pub probe_anchor: Option<Vec3>,
 }
 
 impl DrawItem {

@@ -1500,6 +1500,7 @@ fn objects(
             shadow_only: false,
             layer: scene.layer(e),
             light_layers: mr.light_layers,
+            probe_anchor: None,
         };
         if plain {
             state.renderers.insert(
@@ -1543,9 +1544,25 @@ fn objects(
     state.morph_joints.retain(|e, _| morphed.contains(e));
     state.cached.retain(|e, _| morphed.contains(e));
     state.cache_clocks.retain(|e, _| morphed.contains(e));
+    anchor_probes(scene, pass, &mut out);
     light_from_probes(scene, pass, &state.gi, &mut out);
     apply_lightmaps(scene, state, &mut out);
     out
+}
+
+/// Each object whose renderer has a probe anchor (in the scene) reads its probes there.
+fn anchor_probes(scene: &Scene, pass: &WorldPass, objects: &mut [Object]) {
+    for o in objects {
+        if o.batch.is_some() {
+            continue;
+        }
+        let anchor = scene
+            .get_ref::<MeshRenderer>(o.entity)
+            .map(|r| r.probe_anchor)
+            .filter(|&a| a != umbara_scene::components::EntityId(0))
+            .and_then(|a| scene.entity(a));
+        o.item.probe_anchor = anchor.map(|a| pass.matrix(a).w_axis.truncate());
+    }
 }
 
 /// The realtime light probe groups' probes, where they are, to trace this frame.
@@ -1607,7 +1624,7 @@ pub fn planar_reflection(
 }
 
 /// Each object inside a baked light probe group takes its light from the probes round its
-/// centre (the first group it's in, in hierarchy order).
+/// centre, or its probe anchor (the first group it's in, in hierarchy order).
 fn light_from_probes(
     scene: &Scene,
     pass: &WorldPass,
@@ -1633,8 +1650,10 @@ fn light_from_probes(
         return;
     }
     for o in objects {
-        let (lo, hi) = o.item.bounds();
-        let center = o.item.model.transform_point3((lo + hi) * 0.5);
+        let center = o.item.probe_anchor.unwrap_or_else(|| {
+            let (lo, hi) = o.item.bounds();
+            o.item.model.transform_point3((lo + hi) * 0.5)
+        });
         o.item.light = groups
             .iter()
             .find_map(|(inv, g, data)| {
@@ -1840,6 +1859,7 @@ fn make_batches(
         let part = (|| {
             if !mr.enabled
                 || in_lods.contains(&e)
+                || mr.probe_anchor != umbara_scene::components::EntityId(0)
                 || scene.has::<umbara_scene::MaterialOverrides>(e)
                 || (scene.statics(e).lightmap && state.lightmap.is_some())
             {
@@ -1919,6 +1939,7 @@ fn make_batches(
                 shadow_only: false,
                 layer,
                 light_layers,
+                probe_anchor: None,
             },
             parts.iter().map(|(e, _)| *e).collect(),
         ));
@@ -2101,6 +2122,7 @@ pub fn ribbon_draws(
             shadow_only: false,
             layer: scene.layer(e),
             light_layers: 1,
+            probe_anchor: None,
         });
     }
     state.ribbons.retain(|e, _| seen.contains(e));
@@ -5267,6 +5289,85 @@ mod tests {
         t.position.y += 5.0;
         scene.set_transform(cube, t);
         assert_eq!(light(&scene), Some(None), "out of the box");
+    }
+
+    /// A renderer with a probe anchor reads its light probes (and reflection probes) at the
+    /// anchor, wherever it is itself; the anchor gone, at its own centre again.
+    #[test]
+    fn probe_anchors_light_renderers_as_if_they_stood_there() {
+        use umbara_scene::components::{EntityId, LightProbeGroup, PROBE_SH};
+        let mut scene = Scene::default_3d("t");
+        let cube = first_mesh(&scene);
+        let at = scene.global_matrix(cube).transform_point3(Vec3::ZERO);
+        let group = scene.spawn("Probes", None);
+        scene.set_transform(group, Transform::from_position(at));
+        let mut g = LightProbeGroup {
+            size: Vec3::splat(4.0),
+            spacing: 4.0,
+            ..Default::default()
+        };
+        g.baked = (0..8 * PROBE_SH)
+            .map(|k| {
+                if k % PROBE_SH == 0 {
+                    g.probe_position(k / PROBE_SH).y + 2.0
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        g.baked_grid = g.grid();
+        scene.insert(group, g);
+        // Far out of the box, its anchor inside it, a metre up.
+        let mut t = scene.transform(cube);
+        t.position.x += 50.0;
+        scene.set_transform(cube, t);
+        let anchor = scene.spawn("Anchor", None);
+        let anchored = at + Vec3::Y;
+        scene.set_transform(anchor, Transform::from_position(anchored));
+        let src = NoAssets;
+        let mut cache = AssetCache::default();
+        let mut state = FrameState::default();
+        let mut item = |scene: &Scene| {
+            let cams = cameras(
+                scene,
+                &src,
+                &mut cache,
+                &mut state,
+                &GraphicsSettings::default(),
+                FrameInput {
+                    size: [64, 64],
+                    dt: 0.1,
+                },
+                &|_| false,
+            );
+            cams.iter()
+                .flat_map(|c| &c.items)
+                .find(|i| i.id == entity_id(cube))
+                .map(|i| (i.light.as_ref().map(|l| l[0]), i.probe_anchor))
+        };
+        assert_eq!(
+            item(&scene),
+            Some((None, None)),
+            "out of the box: the sky's"
+        );
+        let mut mr = scene.get::<MeshRenderer>(cube).unwrap_or_default();
+        mr.probe_anchor = scene.id(anchor);
+        scene.insert(cube, mr.clone());
+        let drawn = item(&scene);
+        assert!(drawn.is_some(), "the cube wasn't drawn");
+        let (light, at_anchor) = drawn.unwrap_or((None, None));
+        assert!(light.is_some_and(|v| (v - 3.0).abs() < 1e-4), "{light:?}");
+        assert!(
+            at_anchor.is_some_and(|p| p.distance(anchored) < 1e-4),
+            "{at_anchor:?}"
+        );
+        // Drawn again from what was resolved: still anchored.
+        assert_eq!(item(&scene).map(|(_, a)| a.is_some()), Some(true));
+        scene.despawn(anchor);
+        assert_eq!(item(&scene), Some((None, None)), "the anchor gone");
+        mr.probe_anchor = EntityId(0);
+        scene.insert(cube, mr);
+        assert_eq!(item(&scene), Some((None, None)));
     }
 
     /// What's marked Static Lightmap with a place in the scene's bake is drawn with it: its

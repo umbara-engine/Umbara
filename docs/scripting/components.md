@@ -40,7 +40,8 @@ scripts alike.
 ### Mesh Renderer
 
 `mesh`, `material`, `color`, `texture`, `cast_shadows`, `receive_shadows`, `receive_decals`,
-`light_layers` (a bit each), `enabled`.
+`light_layers` (a bit each), `probe_anchor` (the entity its light and reflection probes are
+read at; see [probe anchors](../concepts/lighting.md#probe-anchors)), `enabled`.
 
 ```lua
 local mr = self.entity:get_component("MeshRenderer")
