@@ -21,9 +21,9 @@ use umbara_render::{
 };
 use umbara_scene::components::{
     Camera, CameraTarget, ClearFlags, Color, ColorGradingEffect, DepthOfFieldMode, ExposureMode,
-    Light as LightComponent, LightKind as SceneLightKind, LodGroup, MeshRenderer, PostProfile,
-    ProbeMode, ProbeRefresh, ReflectionProbe, ShadowType, Tonemapper as SceneTonemapper, WindZone,
-    WindZoneMode,
+    FocusDistanceMode, Light as LightComponent, LightKind as SceneLightKind, LodGroup,
+    MeshRenderer, PostProfile, ProbeMode, ProbeRefresh, ReflectionProbe, ShadowType,
+    Tonemapper as SceneTonemapper, WindZone, WindZoneMode,
 };
 use umbara_scene::settings::{
     self, GraphicsSettings, Lighting, QualityLevel, ShadowFiltering, ShadowQuality,
@@ -460,13 +460,16 @@ pub fn camera_profile(
 }
 
 /// A camera's finish: the post-processing its volumes make (see [`camera_profile`]), what
-/// they turn on in `quality`, and the project's post-processing shaders they apply.
+/// they turn on in `quality`, and the project's post-processing shaders they apply. A depth of
+/// field that takes its focus from the camera takes `camera_focus` (the camera's *Focus
+/// Distance*; none, as the editor's view has: the volume's).
 #[allow(clippy::too_many_arguments)]
 pub fn camera_look(
     scene: &Scene,
     at: Vec3,
     mask: u32,
     on: bool,
+    camera_focus: Option<f32>,
     graphics: &GraphicsSettings,
     src: &dyn AssetSource,
     cache: &mut AssetCache,
@@ -492,6 +495,11 @@ pub fn camera_look(
         })
         .collect();
     let mut out = post(&p);
+    if p.depth_of_field.focus_distance_mode == FocusDistanceMode::Camera
+        && let Some(f) = camera_focus
+    {
+        out.dof_focus_distance = f.max(0.01);
+    }
     lookups(&mut out, &p, src, cache);
     (out, effects)
 }
@@ -3408,6 +3416,7 @@ pub fn cameras(
             eye,
             cam.volume_mask,
             cam.post_processing,
+            Some(cam.focus_distance),
             graphics,
             src,
             cache,
@@ -4332,6 +4341,51 @@ mod tests {
             cache.invalidate(&["p".to_owned()]);
             assert_eq!(read(&mut cache, &mut state), Some(p.vignette.enabled));
         }
+    }
+
+    /// Depth of field focuses where its volume says, or, taking the focus from the camera,
+    /// at the camera's focus distance (none given, as for the editor's view: the volume's).
+    #[test]
+    fn depth_of_field_can_focus_where_the_camera_does() {
+        let look = |mode: FocusDistanceMode, camera_focus: Option<f32>| {
+            let p = PostProfile {
+                depth_of_field: umbara_scene::components::DepthOfFieldEffect {
+                    enabled: true,
+                    mode: DepthOfFieldMode::Physical,
+                    focus_distance: 5.0,
+                    focus_distance_mode: mode,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let src = OneProfile(std::cell::RefCell::new(p.to_ron()));
+            let graphics = GraphicsSettings {
+                post_profile: umbara_scene::components::PostProfileRef("p".to_owned()),
+                ..Default::default()
+            };
+            let mut quality = quality(&graphics);
+            let (post, _) = camera_look(
+                &Scene::new("t"),
+                Vec3::ZERO,
+                u32::MAX,
+                true,
+                camera_focus,
+                &graphics,
+                &src,
+                &mut AssetCache::default(),
+                &mut FrameState::default(),
+                &mut quality,
+            );
+            post.dof_focus_distance
+        };
+        assert_eq!(look(FocusDistanceMode::Volume, Some(2.0)), 5.0);
+        assert_eq!(look(FocusDistanceMode::Camera, Some(2.0)), 2.0);
+        assert_eq!(look(FocusDistanceMode::Camera, None), 5.0, "no camera's");
+        assert_eq!(
+            look(FocusDistanceMode::Camera, Some(0.0)),
+            0.01,
+            "kept above 0"
+        );
     }
 
     /// What scripts set on a volume's effects (`volume.bloom.intensity`) changes what that

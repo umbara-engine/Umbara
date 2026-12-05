@@ -1646,6 +1646,10 @@ pub struct Camera {
     pub occlusion_culling: bool,
     /// The layers whose volumes reach it, one bit per layer (all by default).
     pub volume_mask: u32,
+    /// Where its lens is focused (meters): what depth of field focuses on when its volume
+    /// takes the focus from the camera (*Focus Distance Mode* Camera). Animate it to pull
+    /// focus from shot to shot.
+    pub focus_distance: f32,
     pub viewport_x: f32,
     pub viewport_y: f32,
     pub viewport_width: f32,
@@ -1672,6 +1676,7 @@ impl Default for Camera {
             post_processing: true,
             occlusion_culling: true,
             volume_mask: u32::MAX,
+            focus_distance: 10.0,
             viewport_x: 0.0,
             viewport_y: 0.0,
             viewport_width: 1.0,
@@ -2095,14 +2100,27 @@ pub enum DepthOfFieldMode {
     Physical,
 }
 
+/// Where depth of field takes its focus from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Reflect, Serialize, Deserialize)]
+pub enum FocusDistanceMode {
+    /// The volume's *Focus Distance*.
+    #[default]
+    Volume,
+    /// The camera's own *Focus Distance*: each camera focused where it is, its focus
+    /// animated with it.
+    Camera,
+}
+
 /// What's nearer or farther than the focus, blurred, as through a camera's lens.
 #[derive(Clone, Copy, Debug, PartialEq, Reflect, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DepthOfFieldEffect {
     pub enabled: bool,
     pub mode: DepthOfFieldMode,
-    /// The distance in focus (meters).
+    /// The distance in focus (meters)…
     pub focus_distance: f32,
+    /// …or the camera's (see [`FocusDistanceMode`]).
+    pub focus_distance_mode: FocusDistanceMode,
     /// Samples for each pixel's blur: Low 16, Medium 32, High 64 (smoother wide blurs).
     pub quality: crate::settings::QualityLevel,
     /// Manual: the depth around the focus kept sharp (meters)…
@@ -2128,6 +2146,7 @@ impl Default for DepthOfFieldEffect {
             enabled: false,
             mode: DepthOfFieldMode::Manual,
             focus_distance: 10.0,
+            focus_distance_mode: FocusDistanceMode::Volume,
             quality: crate::settings::QualityLevel::Medium,
             focus_range: 3.0,
             near_transition: 5.0,

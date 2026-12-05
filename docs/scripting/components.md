@@ -101,7 +101,7 @@ Shader.set_global_float("wind_strength", 0.5 + math.sin(Time.time) * 0.3)
 `projection` (`"Perspective"`, `"Orthographic"`), `field_of_view`, `orthographic_size`,
 `near`, `far`, `clear_flags` (`"Skybox"`, `"SolidColor"`, `"DepthOnly"`, `"Nothing"`),
 `background`, `culling_mask`, `depth`, `anti_aliasing` (`"None"`, `"Fxaa"`, `"Smaa"`,
-`"Taa"`), `taa_history`, `taa_clip`, `msaa` (`"Off"`, `"X2"`, `"X4"`, `"X8"`), `viewport_x`, `viewport_y`, `viewport_width`, `viewport_height`, `enabled`.
+`"Taa"`), `taa_history`, `taa_clip`, `msaa` (`"Off"`, `"X2"`, `"X4"`, `"X8"`), `focus_distance`, `viewport_x`, `viewport_y`, `viewport_width`, `viewport_height`, `enabled`.
 
 ```lua
 -- Zoom in while aiming.
@@ -189,7 +189,7 @@ return Options
 | `ambient_occlusion` | `enabled`, `mode` (Off, Gtao, Cortao), `quality` (Low, Medium, High), `intensity`, `radius`, `denoise`, `resolution` (Full, Half) |
 | `global_illumination` | `enabled`, `intensity`, `resolution` (Full, Half, Third, Quarter), `rays`, `steps`, `radius`, `thickness`, `radiance_clamp`, `max_distance`, `diffuse_reflectance`, `refine_hits`, `hit_rejection`, `spatial_radius`, `temporal_smoothing`, `temporal_weight`, `ambient_override`, `ambient_removal`, `ambient_reflectance`, `keep_shadows`, `debug` |
 | `reflections` | `enabled`, `tracing` (ScreenSpace, RayTraced), `intensity`, `distance`, `quality` (Low, Medium, High), `thickness`, `max_roughness`, `blur` |
-| `depth_of_field` | `enabled`, `mode` (Manual, Physical), `focus_distance`, `quality` (Low, Medium, High), `focus_range`, `near_transition`, `far_transition`, `near_blur`, `far_blur`, `focal_length`, `aperture`, `max_blur` |
+| `depth_of_field` | `enabled`, `mode` (Manual, Physical), `focus_distance`, `focus_distance_mode` (Volume, Camera), `quality` (Low, Medium, High), `focus_range`, `near_transition`, `far_transition`, `near_blur`, `far_blur`, `focal_length`, `aperture`, `max_blur` |
 | `motion_blur` | `enabled`, `intensity` |
 | `sharpening` | `enabled`, `sharpness` |
 | `volumetric_fog` | `enabled`, `density`, `base_height`, `height_falloff`, `anisotropy`, `tint` (colour), `sky_light`, `max_distance`, `quality` (Low, Medium, High) |

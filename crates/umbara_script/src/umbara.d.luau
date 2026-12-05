@@ -543,6 +543,7 @@ declare extern type PostVolume with
 		enabled: boolean,
 		mode: "Manual" | "Physical",
 		focus_distance: number,
+		focus_distance_mode: "Volume" | "Camera",
 		quality: "Low" | "Medium" | "High",
 		focus_range: number,
 		near_transition: number,

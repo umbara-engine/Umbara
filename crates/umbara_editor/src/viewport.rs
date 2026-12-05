@@ -3268,6 +3268,7 @@ fn scene_camera_draw(
         camera.position(),
         u32::MAX,
         true,
+        None,
         graphics,
         assets.db,
         assets.cache,

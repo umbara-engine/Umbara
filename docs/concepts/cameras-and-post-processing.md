@@ -16,6 +16,7 @@ Every enabled **Camera** draws, the lower **Depth** first. Its fields:
 | Viewport X, Y, Width, Height | Its part of the screen, from 0 to 1, from the bottom left: split screen, picture-in-picture. |
 | Post Processing | Whether [volumes](#volumes) finish its image. Off: no effects at all (no ambient occlusion or tonemapping either; its *Anti Aliasing* still applies). |
 | Volume Mask | The layers whose volumes reach it. |
+| Focus Distance | Where its lens is focused (meters), for a [depth of field](#depth-of-field) that takes its focus from the camera. Animate it to pull focus from shot to shot. |
 
 ### Render textures
 
@@ -201,8 +202,10 @@ Half costs about a quarter as much, and is softer: thin creases lose some of the
 What's nearer or farther than the focus blurs, as through a camera's lens. *Focus Distance*
 (meters) is sharp. *Quality* is how many samples each pixel's blur takes: Low 16, Medium 32,
 High 64 (wide blurs smoother, at a cost). Blurs are given in pixels on a 1080-line screen, as
-wide on any screen. Sharp things in front don't smear over blurred ones behind them. Animate
-the focus (a volume's weight, or an animation of the profile's volume) to pull focus.
+wide on any screen. Sharp things in front don't smear over blurred ones behind them.
+*Focus Distance Mode* **Camera** takes the camera's own *Focus Distance* instead: each camera
+focused where it is, its focus animated with the camera (a clip's `Camera.focus_distance`
+track) to pull focus; **Volume**, the default, the volume's.
 
 Its *Mode* says how much each thing blurs:
 
