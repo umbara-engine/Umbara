@@ -90,6 +90,13 @@ pub fn wants_ray_query(adapter: &wgpu::Adapter) -> bool {
         && std::env::var("UMBARA_RAY_QUERY").map_or(true, |v| v.trim() != "0")
 }
 
+/// Asks `d` for what the renderer uses where the adapter has it: starting indirect draws at
+/// any instance (draws sent as multi-draws), and ray queries ([`ask_ray_query`]).
+pub fn ask_features(adapter: &wgpu::Adapter, d: &mut wgpu::DeviceDescriptor<'_>) {
+    d.required_features |= adapter.features() & wgpu::Features::INDIRECT_FIRST_INSTANCE;
+    ask_ray_query(adapter, d);
+}
+
 /// Asks `d` for ray queries where [`wants_ray_query`] (the feature, the adapter's limits for
 /// acceleration structures, and wgpu's consent to experimental features); left as it is
 /// elsewhere. The renderer traces with them wherever its device has them.

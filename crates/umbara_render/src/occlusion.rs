@@ -321,11 +321,42 @@ impl OcclusionState {
             }
             None => return,
         };
-        self.pyramid(device, size);
+        if self
+            .build_pyramid(device, encoder, pipeline, depth, size)
+            .is_none()
+        {
+            return;
+        }
         let Some(p) = &self.pyramid else {
             return;
         };
-        // The pyramid, level by level.
+        // The boxes, all at once.
+        self.test_boxes(
+            device,
+            queue,
+            encoder,
+            pipeline,
+            p.size,
+            p.levels.len(),
+            view_proj,
+            boxes,
+            slot,
+        );
+    }
+
+    /// Brings `depth` (`size`) down into the camera's pyramid; its first level's size, its
+    /// levels, and a view of them all.
+    pub fn build_pyramid(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        pipeline: &OcclusionPipeline,
+        depth: &wgpu::TextureView,
+        size: [u32; 2],
+    ) -> Option<([u32; 2], u32, wgpu::TextureView)> {
+        self.pyramid(device, size);
+        let p = self.pyramid.as_ref()?;
+        // Level by level.
         let g = util::bind(
             device,
             &pipeline.first.get_bind_group_layout(0),
@@ -355,7 +386,25 @@ impl OcclusionState {
                 [util::groups(w, 8), util::groups(h, 8), 1],
             );
         }
-        // The boxes, all at once.
+        Some((p.size, p.levels.len() as u32, p.all.clone()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn test_boxes(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        pipeline: &OcclusionPipeline,
+        size: [u32; 2],
+        levels: usize,
+        view_proj: Mat4,
+        boxes: &[(u64, Vec3, Vec3)],
+        slot: usize,
+    ) {
+        let Some(p) = &self.pyramid else {
+            return;
+        };
         let n = boxes.len() as u64;
         room(
             device,
@@ -383,12 +432,7 @@ impl OcclusionState {
         }
         queue.write_buffer(box_buf, 0, util::f32s(&data));
         let mut params = view_proj.to_cols_array().to_vec();
-        params.extend_from_slice(&[
-            p.size[0] as f32,
-            p.size[1] as f32,
-            p.levels.len() as f32,
-            n as f32,
-        ]);
+        params.extend_from_slice(&[size[0] as f32, size[1] as f32, levels as f32, n as f32]);
         queue.write_buffer(uniform, 0, util::f32s(&params));
         let g = util::bind_at(
             device,

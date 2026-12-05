@@ -313,7 +313,7 @@ pub(crate) fn device() -> Result<(wgpu::Device, wgpu::Queue, String), String> {
         ..Default::default()
     };
     // Rays by the GPU's ray-tracing hardware where it has it, as the editor traces them.
-    umbara_render::gpu::ask_ray_query(&adapter, &mut d);
+    umbara_render::gpu::ask_features(&adapter, &mut d);
     let (device, queue) = pollster::block_on(adapter.request_device(&d))
         .map_err(|e| format!("no GPU device: {e}"))?;
     Ok((device, queue, name))

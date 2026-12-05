@@ -1250,6 +1250,13 @@ pub struct PassStats {
 
 impl PassStats {
     /// One draw of `instances` copies of a mesh of `indices` indices, by one call.
+    /// A draw sent with others in one call (counted apart: [`PassStats::calls`]).
+    pub(crate) fn gathered(&mut self, indices: u32, instances: u32) {
+        self.draws += 1;
+        self.instances += instances;
+        self.triangles += u64::from(indices / 3) * u64::from(instances);
+    }
+
     pub(crate) fn draw(&mut self, indices: u32, instances: u32) {
         self.draws += 1;
         self.calls += 1;

@@ -7,8 +7,11 @@ use std::collections::HashMap;
 
 use crate::util;
 
-/// The floats an object's record takes (as `object.wgsl` reads them).
-pub(crate) const OBJECT_FLOATS: usize = 100;
+/// The floats an object's record takes (as `structs.wgsl`'s `Object` lays them out).
+pub(crate) const OBJECT_FLOATS: usize = 108;
+/// Where its box in the world is (its lowest corner, then its highest: two vec4s), for
+/// culling on the GPU.
+pub(crate) const BOX_FLOATS: usize = 100;
 
 /// See [`ObjectTable::forget_unseen`].
 const KEPT_FRAMES: u64 = 8;
@@ -187,6 +190,11 @@ impl ObjectTable {
         }
         self.dirty.clear();
         false
+    }
+
+    /// Slots there are (in use or free): as many records as the buffer holds in use.
+    pub fn slots(&self) -> u32 {
+        self.key_of.len() as u32
     }
 
     /// The records written since this was last asked.

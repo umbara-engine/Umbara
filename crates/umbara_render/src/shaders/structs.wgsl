@@ -121,6 +121,9 @@ struct Object {
     sh: array<vec4<f32>, 9>,
     // The wind where it stands: xyz its direction × strength (world space), w how gusty.
     wind: vec4<f32>,
+    // Its box in the world (grown a little), for culling: lowest corner, highest.
+    box_lo: vec4<f32>,
+    box_hi: vec4<f32>,
 };
 
 const PI: f32 = 3.14159265359;

@@ -96,7 +96,7 @@ fn run(s: &mut session::Session, args: &Args) -> Result<(), String> {
         required_limits: umbara_render::gpu::limits(&adapter.limits()),
         ..Default::default()
     };
-    umbara_render::gpu::ask_ray_query(&adapter, &mut d);
+    umbara_render::gpu::ask_features(&adapter, &mut d);
     let (device, queue) = pollster::block_on(adapter.request_device(&d))
         .map_err(|e| format!("no GPU device: {e}"))?;
     let mut renderer = umbara_render::Renderer::new(&device, &queue);

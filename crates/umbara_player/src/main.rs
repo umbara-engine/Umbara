@@ -798,7 +798,7 @@ async fn make_gfx(
         ..Default::default()
     };
     // Rays by the GPU's ray-tracing hardware where it has it (never in the browser).
-    umbara_render::gpu::ask_ray_query(&adapter, &mut d);
+    umbara_render::gpu::ask_features(&adapter, &mut d);
     let (device, queue) = adapter
         .request_device(&d)
         .await

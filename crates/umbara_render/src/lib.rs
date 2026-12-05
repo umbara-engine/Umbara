@@ -27,8 +27,10 @@ mod dittosr;
 mod environment;
 pub mod gi;
 mod godrays;
+mod gpu_cull;
 mod hwrt;
 pub mod impostor;
+mod indirect;
 mod lens;
 pub mod light_probes;
 mod lighting;
@@ -294,6 +296,8 @@ struct ViewTextures {
     ssgi: Option<ssgi::SsgiTextures>,
     ditto: Option<dittosr::DittoTextures>,
     occlusion: occlusion::OcclusionState,
+    /// Occlusion culling on the GPU: what the camera's last frame saw, and its buffers.
+    cull: gpu_cull::CullState,
     lens: lens::LensTextures,
     /// Post-processing shaders: two images they take turns drawing into, and a uniform each.
     fx: Option<([wgpu::TextureView; 2], [u32; 2])>,
@@ -369,6 +373,7 @@ impl ViewTextures {
             ssgi: None,
             ditto: ditto.then(|| dittosr::DittoTextures::new(device, internal, output)),
             occlusion: occlusion::OcclusionState::default(),
+            cull: gpu_cull::CullState::default(),
             lens: lens::LensTextures::default(),
             fx: None,
             fx_params: Vec::new(),
@@ -462,6 +467,11 @@ pub struct Renderer {
     /// ([`cache::instance_layout`]): here each slot itself, as many as `instance_capacity`.
     instances: wgpu::Buffer,
     instance_capacity: u64,
+    /// Draws sharing their state sent as one multi-draw ([`indirect`]): where the device can
+    /// start an indirect draw at any instance, unless `UMBARA_MULTI_DRAW=0`.
+    multi_draw: bool,
+    /// The view's draws' arguments.
+    indirect: indirect::IndirectPool,
     clusters: Clusters,
     shadows: Shadows,
     /// Views' work made into the GPU's commands piece by piece on worker threads (the
@@ -530,6 +540,10 @@ pub struct Renderer {
     frame: u64,
     blits: present::Blits,
     occlusion: occlusion::OcclusionPipeline,
+    /// Occlusion culling on the GPU in two phases ([`gpu_cull`]), where draws are multi-draws,
+    /// unless `UMBARA_GPU_CULLING=0`; otherwise tested on the GPU and read back.
+    gpu_culling: bool,
+    cull: gpu_cull::CullPipeline,
     lens: lens::LensPipeline,
     /// Objects the last frame left out because something hid them (occlusion culling).
     pub occluded: usize,
@@ -703,15 +717,93 @@ fn resolved_attachment<'a>(
     resolve: &'a wgpu::TextureView,
     load: wgpu::LoadOp<wgpu::Color>,
 ) -> Option<wgpu::RenderPassColorAttachment<'a>> {
+    resolved_kept(view, resolve, load, false)
+}
+
+/// [`resolved_attachment`], its samples kept (`keep`) for a pass after it to draw on.
+fn resolved_kept<'a>(
+    view: &'a wgpu::TextureView,
+    resolve: &'a wgpu::TextureView,
+    load: wgpu::LoadOp<wgpu::Color>,
+    keep: bool,
+) -> Option<wgpu::RenderPassColorAttachment<'a>> {
     Some(wgpu::RenderPassColorAttachment {
         view,
         depth_slice: None,
         resolve_target: Some(resolve),
         ops: wgpu::Operations {
             load,
-            store: wgpu::StoreOp::Discard,
+            store: if keep {
+                wgpu::StoreOp::Store
+            } else {
+                wgpu::StoreOp::Discard
+            },
         },
     })
+}
+
+/// A run of culled draws ([`gpu_cull`]) sharing a pipeline, a material and a mesh page: the
+/// first's batch, and its records.
+struct CullGroup {
+    batch: usize,
+    start: u32,
+    len: u32,
+}
+
+/// The opaque batches' draws as occlusion culling on the GPU left them (phase `phase`'s
+/// arguments and instances): one multi-draw a group.
+#[allow(clippy::too_many_arguments)]
+fn draw_culled(
+    pass: &mut wgpu::RenderPass<'_>,
+    list: &[Batch],
+    groups: &[CullGroup],
+    kind: PassKind,
+    msaa: u32,
+    pipelines: &Pipelines,
+    caches: &Caches,
+    cull: &gpu_cull::CullState,
+    phase: usize,
+    stats: &mut PassStats,
+) {
+    let (Some(args), Some(instances)) = (&cull.args[phase], &cull.instances) else {
+        return;
+    };
+    pass.set_vertex_buffer(1, instances.slice(..));
+    stats.buffers += 1;
+    let samples = samples_of(kind, msaa);
+    let mut page = None;
+    let mut pipeline: Option<&wgpu::RenderPipeline> = None;
+    for g in groups {
+        let b = &list[g.batch];
+        let (Some(mesh), Some(mat), Some(p)) = (
+            caches.meshes.get(&*b.mesh),
+            caches.materials.get(&b.material),
+            pipelines.get(&(
+                kind,
+                b.double_sided,
+                pipeline_key(b.shader.as_deref()),
+                samples,
+            )),
+        ) else {
+            continue;
+        };
+        if !pipeline.is_some_and(|q| std::ptr::eq(q, p)) {
+            pass.set_pipeline(p);
+            pipeline = Some(p);
+            stats.pipelines += 1;
+        }
+        // A group is a material's (or its page's): each sets its own.
+        pass.set_bind_group(2, &mat.group, &[]);
+        stats.bind_groups += 1;
+        if page != Some(mesh.slot.page) {
+            caches.arena.bind(pass, mesh.slot);
+            page = Some(mesh.slot.page);
+            stats.buffers += 2;
+        }
+        pass.multi_draw_indexed_indirect(args, u64::from(g.start) * 20, g.len);
+        stats.calls += 1;
+        stats.draws += g.len;
+    }
 }
 
 /// The pass bringing a multisampled depth image down to one sample a pixel (the nearest), and
@@ -789,11 +881,19 @@ fn instance_buffer(device: &wgpu::Device, n: u64) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("instances"),
         size: n * cache::INSTANCE_STRIDE,
-        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        // (Read by occlusion culling on the GPU too.)
+        usage: wgpu::BufferUsages::VERTEX
+            | wgpu::BufferUsages::COPY_DST
+            | wgpu::BufferUsages::COPY_SRC
+            | wgpu::BufferUsages::STORAGE,
         mapped_at_creation: false,
     })
 }
 
+/// `list`'s draws, with `kind`'s pipelines. With `multi` (a device that can start an
+/// indirect draw at any instance), those that share a pipeline, a material and a mesh page go
+/// as one multi-draw, their arguments in its pool.
+#[allow(clippy::too_many_arguments)]
 fn draw_batches(
     pass: &mut wgpu::RenderPass<'_>,
     list: &[Batch],
@@ -802,11 +902,13 @@ fn draw_batches(
     pipelines: &Pipelines,
     caches: &Caches,
     stats: &mut PassStats,
+    multi: Option<(&wgpu::Device, &mut indirect::IndirectPool)>,
 ) {
     let samples = samples_of(kind, msaa);
     let mut page = None;
     let mut pipeline: Option<&wgpu::RenderPipeline> = None;
     let mut group: Option<&wgpu::BindGroup> = None;
+    let mut gather = indirect::Gather::new(multi);
     for b in list {
         let (Some(mesh), Some(mat), Some(p)) = (
             caches.meshes.get(&*b.mesh),
@@ -823,29 +925,40 @@ fn draw_batches(
         if mesh.count == 0 {
             continue;
         }
-        // Only what changes from the draw before is set again.
-        if !pipeline.is_some_and(|q| std::ptr::eq(q, p)) {
+        // Only what changes from the draw before is set again (the draws gathered with
+        // what was set sent first).
+        let new_pipeline = !pipeline.is_some_and(|q| std::ptr::eq(q, p));
+        let new_group = !group.is_some_and(|g| std::ptr::eq(g, &mat.group));
+        let new_page = page != Some(mesh.slot.page);
+        if new_pipeline || new_group || new_page {
+            gather.flush(pass, stats);
+        }
+        if new_pipeline {
             pass.set_pipeline(p);
             pipeline = Some(p);
             stats.pipelines += 1;
         }
-        if !group.is_some_and(|g| std::ptr::eq(g, &mat.group)) {
+        if new_group {
             pass.set_bind_group(2, &mat.group, &[]);
             group = Some(&mat.group);
             stats.bind_groups += 1;
         }
-        if page != Some(mesh.slot.page) {
+        if new_page {
             caches.arena.bind(pass, mesh.slot);
             page = Some(mesh.slot.page);
             stats.buffers += 2;
         }
-        pass.draw_indexed(
-            mesh.slot.indices(),
-            mesh.slot.base_vertex(),
-            b.first..b.first + b.count,
+        gather.draw(
+            pass,
+            indirect::args(
+                mesh.slot.indices(),
+                mesh.slot.base_vertex(),
+                b.first..b.first + b.count,
+            ),
+            stats,
         );
-        stats.draw(mesh.count, b.count);
     }
+    gather.flush(pass, stats);
 }
 
 /// The Wireframe and Overdraw debug views: every batch (opaque and transparent) drawn with
@@ -1035,10 +1148,15 @@ impl Renderer {
             object_group,
             instances: instance_buffer(device, 256),
             instance_capacity: 256,
+            multi_draw: indirect::available(device),
+            indirect: indirect::IndirectPool::default(),
             clusters: Clusters::new(device),
             shadows: Shadows::new(device, 2048),
             encode_apart: !cfg!(target_arch = "wasm32"),
             occlusion: occlusion::OcclusionPipeline::new(device),
+            gpu_culling: indirect::available(device)
+                && std::env::var("UMBARA_GPU_CULLING").map_or(true, |v| v != "0"),
+            cull: gpu_cull::CullPipeline::new(device),
             lens: lens::LensPipeline::new(device),
             occluded: 0,
             stats: DrawStats::default(),
@@ -1925,6 +2043,7 @@ impl Renderer {
             let _s = umbara_assets::profile::scope("Render: Prepare Items");
             self.prepare_items(items);
         }
+        self.indirect.reset();
         if q.shadow_resolution > 0 && self.shadows.resolution != q.shadow_resolution.max(16) {
             self.shadows = Shadows::new(&device, q.shadow_resolution);
             self.pipelines
@@ -1966,7 +2085,14 @@ impl Renderer {
         // are left out; every one's box is tested again after the prepass.
         let mut occlusion_tests: Vec<(u64, Vec3, Vec3)> = Vec::new();
         self.occluded = 0;
-        let occlusion_culling = q.occlusion_culling;
+        // On the GPU, in two phases, where it can be; otherwise tested there and read back.
+        let gpu_culling = q.occlusion_culling && self.gpu_culling && self.multi_draw;
+        let occlusion_culling = q.occlusion_culling && !gpu_culling;
+        if gpu_culling {
+            // (What a frame or two ago left out: its counts read back without waiting.)
+            vt.cull.collect(&device);
+            self.occluded = vt.cull.hidden as usize;
+        }
         if occlusion_culling {
             vt.occlusion.collect(&device);
             for (i, it) in items.iter().enumerate() {
@@ -2342,45 +2468,41 @@ impl Renderer {
             let caches = &self.caches;
             let object_group = &self.object_group;
             let instances = &self.instances;
-            let draw_casters =
-                |pass: &mut wgpu::RenderPass<'_>, i: usize, n: u32, stats: &mut PassStats| {
-                    let it = &items[i];
-                    let (Some(mesh), Some(mat)) = (
-                        caches.meshes.get(&*it.mesh_key),
-                        caches.materials.get(&it.material.key),
-                    ) else {
-                        return;
-                    };
-                    let kind = if it.material.surface == Surface::Cutout {
-                        PassKind::ShadowCutout
-                    } else {
-                        PassKind::Shadow
-                    };
-                    let shader = pipeline_key(Some(&it.material));
-                    let Some(p) = pipelines.get(&(kind, it.material.double_sided, shader, 1))
-                    else {
-                        return;
-                    };
-                    pass.set_pipeline(p);
-                    pass.set_bind_group(1, object_group, &[]);
-                    pass.set_vertex_buffer(1, instances.slice(..));
-                    pass.set_bind_group(2, &mat.group, &[]);
-                    caches.arena.bind(pass, mesh.slot);
-                    let s = slot_of[i];
-                    pass.draw_indexed(mesh.slot.indices(), mesh.slot.base_vertex(), s..s + n);
-                    stats.pipelines += 1;
-                    stats.bind_groups += 2;
-                    stats.buffers += 2;
-                    stats.draw(mesh.count, n);
+            // A caster's pipeline, material and mesh (`None`: not ready).
+            let caster = |i: usize| {
+                let it = &items[i];
+                let (Some(mesh), Some(mat)) = (
+                    caches.meshes.get(&*it.mesh_key),
+                    caches.materials.get(&it.material.key),
+                ) else {
+                    return None;
                 };
+                let kind = if it.material.surface == Surface::Cutout {
+                    PassKind::ShadowCutout
+                } else {
+                    PassKind::Shadow
+                };
+                let shader = pipeline_key(Some(&it.material));
+                let p = pipelines.get(&(kind, it.material.double_sided, shader, 1))?;
+                Some((p, mat, mesh))
+            };
             // A tile's casters in slot order, drawn as runs of instances where neighbours share
-            // a mesh and a material.
+            // a mesh and a material; runs sharing a pipeline, a material and a mesh page as one
+            // multi-draw.
             let mut list: Vec<usize> = Vec::new();
             let shadow_stats = &mut self.stats.shadows;
+            let multi = self.multi_draw;
+            let pool = &mut self.indirect;
             let mut draw = |pass: &mut wgpu::RenderPass<'_>, casters: &[usize]| {
                 list.clear();
                 list.extend_from_slice(casters);
                 list.sort_by_key(|&i| slot_of[i]);
+                let stats = &mut *shadow_stats;
+                let mut gather = indirect::Gather::new(multi.then_some((&device, &mut *pool)));
+                let mut pipeline: Option<&wgpu::RenderPipeline> = None;
+                let mut group: Option<&wgpu::BindGroup> = None;
+                let mut page = None;
+                let mut objects_set = false;
                 let mut k = 0;
                 while k < list.len() {
                     let i = list[k];
@@ -2394,9 +2516,47 @@ impl Renderer {
                         }
                         n += 1;
                     }
-                    draw_casters(pass, i, n as u32, shadow_stats);
                     k += n;
+                    let Some((p, mat, mesh)) = caster(i) else {
+                        continue;
+                    };
+                    let new_pipeline = !pipeline.is_some_and(|q| std::ptr::eq(q, p));
+                    let new_group = !group.is_some_and(|g| std::ptr::eq(g, &mat.group));
+                    let new_page = page != Some(mesh.slot.page);
+                    if new_pipeline || new_group || new_page {
+                        gather.flush(pass, stats);
+                    }
+                    if new_pipeline {
+                        pass.set_pipeline(p);
+                        pipeline = Some(p);
+                        stats.pipelines += 1;
+                    }
+                    if !objects_set {
+                        pass.set_bind_group(1, object_group, &[]);
+                        pass.set_vertex_buffer(1, instances.slice(..));
+                        objects_set = true;
+                        stats.bind_groups += 1;
+                        stats.buffers += 1;
+                    }
+                    if new_group {
+                        pass.set_bind_group(2, &mat.group, &[]);
+                        group = Some(&mat.group);
+                        stats.bind_groups += 1;
+                    }
+                    if new_page {
+                        caches.arena.bind(pass, mesh.slot);
+                        page = Some(mesh.slot.page);
+                        stats.buffers += 2;
+                    }
+                    let s = slot_of[i];
+                    let a = indirect::args(
+                        mesh.slot.indices(),
+                        mesh.slot.base_vertex(),
+                        s..s + n as u32,
+                    );
+                    gather.draw(pass, a, stats);
                 }
+                gather.flush(pass, stats);
             };
             // What a caster looks like to a shadow map: its mesh (as posed: a skinned mesh
             // changes in place, its revision goes up; one imported again under its key starts
@@ -2477,8 +2637,59 @@ impl Renderer {
             );
         }
 
+        // Occlusion culling on the GPU: a record a drawable opaque batch, gathered into runs
+        // that share their state; phase A (what the camera saw last frame) before the prepass.
+        let cull_input = gpu_cull::CullInput {
+            candidates: self.instances.clone(),
+            candidate_count: slot_of.iter().filter(|&&s| s != u32::MAX).count() as u32,
+            objects: self.objects.buffer.clone(),
+            slots: self.objects.slots(),
+            view_proj,
+            eye: view.eye,
+            near: view.near,
+        };
+        let culled: Option<Vec<CullGroup>> = (gpu_culling && debug_kind.is_none()).then(|| {
+            let mut records: Vec<gpu_cull::Record> = Vec::new();
+            let mut groups: Vec<CullGroup> = Vec::new();
+            let mut last: Option<(&str, bool, Option<u64>, u32)> = None;
+            for (k, b) in opaque_batches.iter().enumerate() {
+                let Some(mesh) = self.caches.meshes.get(&*b.mesh).filter(|m| m.count > 0) else {
+                    continue;
+                };
+                if !self.caches.materials.contains_key(&b.material) {
+                    continue;
+                }
+                let key = (
+                    b.material.as_str(),
+                    b.double_sided,
+                    pipeline_key(b.shader.as_deref()),
+                    mesh.slot.page,
+                );
+                let n = records.len() as u32;
+                match groups.last_mut() {
+                    Some(g) if last == Some(key) => g.len += 1,
+                    _ => groups.push(CullGroup {
+                        batch: k,
+                        start: n,
+                        len: 1,
+                    }),
+                }
+                last = Some(key);
+                records.push(gpu_cull::record(
+                    b.first,
+                    b.count,
+                    mesh.slot.indices(),
+                    mesh.slot.base_vertex(),
+                ));
+            }
+            vt.cull.begin(&device, &queue, &cull_input, &records);
+            vt.cull
+                .phase_a(&device, &queue, &mut encoder, &self.cull, &cull_input);
+            groups
+        });
         // Prepass: depth, normals and roughness, motion.
         self.environment.ensure_sky_motion(&device, self.samples);
+        let keep = culled.is_some();
         {
             // With MSAA: into the multisampled images, normals and motion resolved into the
             // view's as the pass ends.
@@ -2490,12 +2701,19 @@ impl Renderer {
                 a: 1.0,
             };
             let colors = match ms {
+                // (Kept for phase B's prepass with culling on the GPU.)
                 Some(m) => [
-                    resolved_attachment(&m.normal, &vt.normal, wgpu::LoadOp::Clear(flat_normal)),
-                    resolved_attachment(
+                    resolved_kept(
+                        &m.normal,
+                        &vt.normal,
+                        wgpu::LoadOp::Clear(flat_normal),
+                        keep,
+                    ),
+                    resolved_kept(
                         &m.velocity,
                         &vt.velocity,
                         wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        keep,
                     ),
                 ],
                 None => [
@@ -2517,15 +2735,30 @@ impl Renderer {
             pass.set_bind_group(0, &view_group, &[]);
             pass.set_bind_group(1, &self.object_group, &[]);
             pass.set_vertex_buffer(1, self.instances.slice(..));
-            draw_batches(
-                &mut pass,
-                &opaque_batches,
-                PassKind::Prepass,
-                self.samples,
-                &self.pipelines,
-                &self.caches,
-                &mut main_stats,
-            );
+            match &culled {
+                Some(groups) => draw_culled(
+                    &mut pass,
+                    &opaque_batches,
+                    groups,
+                    PassKind::Prepass,
+                    self.samples,
+                    &self.pipelines,
+                    &self.caches,
+                    &vt.cull,
+                    0,
+                    &mut main_stats,
+                ),
+                None => draw_batches(
+                    &mut pass,
+                    &opaque_batches,
+                    PassKind::Prepass,
+                    self.samples,
+                    &self.pipelines,
+                    &self.caches,
+                    &mut main_stats,
+                    self.multi_draw.then_some((&device, &mut self.indirect)),
+                ),
+            }
             // Behind it all: the camera's turning.
             if let Some(p) = self.environment.sky_motion(self.samples) {
                 pass.set_pipeline(p);
@@ -2546,6 +2779,73 @@ impl Renderer {
             pass.set_pipeline(&self.depth_resolve.0);
             pass.set_bind_group(0, &m.depth_group, &[]);
             pass.draw(0..3, 0..1);
+        }
+        // Phase B: the rest tested against what phase A drew, those that show drawn too.
+        if let Some(groups) = &culled
+            && let Some((size, levels, pyramid)) = vt.occlusion.build_pyramid(
+                &device,
+                &mut encoder,
+                &self.occlusion,
+                &vt.depth,
+                internal,
+            )
+        {
+            vt.cull.set_pyramid(&queue, &cull_input, size, levels);
+            vt.cull
+                .phase_b(&device, &mut encoder, &self.cull, &cull_input, &pyramid);
+            vt.cull.copy_back(&device, &mut encoder);
+            let ms = vt.msaa.as_ref();
+            let load = wgpu::LoadOp::Load;
+            let colors = match ms {
+                Some(m) => [
+                    resolved_attachment(&m.normal, &vt.normal, load),
+                    resolved_attachment(&m.velocity, &vt.velocity, load),
+                ],
+                None => [
+                    color_attachment(&vt.normal, load),
+                    color_attachment(&vt.velocity, load),
+                ],
+            };
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("prepass (shown since)"),
+                    color_attachments: &colors,
+                    depth_stencil_attachment: depth_attachment(
+                        ms.map_or(&vt.depth, |m| &m.depth),
+                        wgpu::LoadOp::Load,
+                    ),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_bind_group(0, &view_group, &[]);
+                pass.set_bind_group(1, &self.object_group, &[]);
+                draw_culled(
+                    &mut pass,
+                    &opaque_batches,
+                    groups,
+                    PassKind::Prepass,
+                    self.samples,
+                    &self.pipelines,
+                    &self.caches,
+                    &vt.cull,
+                    1,
+                    &mut main_stats,
+                );
+            }
+            if let Some(m) = &vt.msaa {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("depth resolve"),
+                    color_attachments: &[],
+                    depth_stencil_attachment: depth_attachment(&vt.depth, wgpu::LoadOp::Clear(1.0)),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(&self.depth_resolve.0);
+                pass.set_bind_group(0, &m.depth_group, &[]);
+                pass.draw(0..3, 0..1);
+            }
         }
         self.mark(&mut encoder, "Prepass");
         if occlusion_culling {
@@ -2751,15 +3051,35 @@ impl Renderer {
                         &mut main_stats,
                     );
                 }
-                _ => draw_batches(
-                    &mut pass,
-                    &opaque_batches,
-                    main_kind,
-                    samples,
-                    &self.pipelines,
-                    &self.caches,
-                    &mut main_stats,
-                ),
+                _ => match &culled {
+                    Some(groups) => {
+                        for phase in 0..2 {
+                            draw_culled(
+                                &mut pass,
+                                &opaque_batches,
+                                groups,
+                                main_kind,
+                                samples,
+                                &self.pipelines,
+                                &self.caches,
+                                &vt.cull,
+                                phase,
+                                &mut main_stats,
+                            );
+                        }
+                        pass.set_vertex_buffer(1, self.instances.slice(..));
+                    }
+                    None => draw_batches(
+                        &mut pass,
+                        &opaque_batches,
+                        main_kind,
+                        samples,
+                        &self.pipelines,
+                        &self.caches,
+                        &mut main_stats,
+                        self.multi_draw.then_some((&device, &mut self.indirect)),
+                    ),
+                },
             }
             if ms.is_some() && !ssr_on {
                 let (sky, grid) = self.environment.sky_and_grid(&device, samples);
@@ -2978,6 +3298,7 @@ impl Renderer {
                     &self.pipelines,
                     &self.caches,
                     &mut main_stats,
+                    self.multi_draw.then_some((&device, &mut self.indirect)),
                 );
                 drop(pass);
                 self.oit.run(&device, &mut encoder, t, &vt.color);
@@ -3003,6 +3324,7 @@ impl Renderer {
                 &self.pipelines,
                 &self.caches,
                 &mut main_stats,
+                self.multi_draw.then_some((&device, &mut self.indirect)),
             );
             if let Some(groups) = &particle_draw {
                 let (meshes, arena) = (&self.caches.meshes, &self.caches.arena);
@@ -3186,6 +3508,8 @@ impl Renderer {
         self.mark(&mut encoder, "Post-processing");
         {
             let _s = umbara_assets::profile::scope("Render: Queue Submit");
+            // The draws' arguments, before the commands that read them.
+            self.indirect.upload(&queue);
             let after = encoder.finish();
             let mut all: Vec<wgpu::CommandBuffer> = made_apart
                 .into_iter()
@@ -3196,6 +3520,7 @@ impl Renderer {
             queue.submit(all);
         }
         vt.occlusion.after_submit();
+        vt.cull.after_submit();
         if let Some(g) = &mut self.gi {
             g.after_submit();
         }
@@ -3530,6 +3855,7 @@ impl Renderer {
                 &self.pipelines,
                 &self.caches,
                 &mut PassStats::default(),
+                None,
             );
         }
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -3800,6 +4126,12 @@ fn pack_object(
         sh[6 * 4 + 3] = 1.0;
     }
     out[96..100].copy_from_slice(&wind);
+    let (lo, hi) = it.bounds();
+    let (lo, hi) = occlusion::world_box(it.model, lo, hi);
+    // As far as its shader may move its vertices.
+    let moved = Vec3::splat(it.material.custom.as_ref().map_or(0.0, |c| c.shader.bounds));
+    let (lo, hi) = (lo - moved, hi + moved);
+    out[100..108].copy_from_slice(&[lo.x, lo.y, lo.z, 0.0, hi.x, hi.y, hi.z, 0.0]);
 }
 
 fn item_bounds(i: &DrawItem) -> Bounds {
@@ -4238,8 +4570,11 @@ pub(crate) mod tests {
                     pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
                 // As the engine asks for its devices: the adapter's bigger limits.
                 let limits = gpu::limits(&adapter.limits());
+                // And its features: multi-draws (their CPU fallback tested apart).
+                let features = adapter.features() & wgpu::Features::INDIRECT_FIRST_INSTANCE;
                 pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
                     required_limits: limits,
+                    required_features: features,
                     ..Default::default()
                 }))
                 .ok()
@@ -5986,6 +6321,8 @@ fn surface(in: SurfaceInput) -> Surface { return default_surface(); }
             return;
         };
         let mut renderer = Renderer::new(&device, &queue);
+        // (One draw a batch: as the CPU culls.)
+        renderer.gpu_culling = false;
         let mut target = Target::new(&device, [64, 64]);
         let (mut view, items) = red_cube_view();
         let tris = items[0].mesh.indices.len() as u64 / 3;
@@ -6046,6 +6383,80 @@ fn surface(in: SurfaceInput) -> Surface { return default_surface(); }
         assert_eq!(moved.objects_written, 1, "{moved:?}");
     }
 
+    /// Draws sent as multi-draws (arguments in buffers) draw what one draw at a time does,
+    /// shadows included, with fewer calls.
+    #[test]
+    fn multi_draws_draw_what_single_draws_do() {
+        let Some((device, queue, _gpu)) = device() else {
+            return;
+        };
+        let (mut view, items) = red_cube_view();
+        view.lights[0].shadow = Some(LightShadow {
+            contact: 0.0,
+            filter: ShadowFilter::Hard,
+            strength: 1.0,
+            bias: 0.05,
+            normal_bias: 0.4,
+            size: 0.0,
+        });
+        let blue = Arc::new(Material {
+            key: "blue".into(),
+            base_color: [0.0, 0.0, 1.0, 1.0],
+            ..Default::default()
+        });
+        let sphere = umbara_assets::mesh::builtin("sphere").unwrap_or(items[0].mesh.clone());
+        let mut scene: Vec<DrawItem> = Vec::new();
+        for i in 0..8u32 {
+            let mut c = items[0].clone();
+            c.id = 10 + i;
+            c.model = Mat4::from_translation(Vec3::new(i as f32 * 0.4 - 1.4, 0.0, -2.5))
+                * Mat4::from_scale(Vec3::splat(0.15));
+            // Two meshes, two materials, side by side in the lists.
+            if i % 2 == 1 {
+                c.mesh = sphere.clone();
+                c.mesh_key = "sphere".into();
+            }
+            if i >= 4 {
+                c.material = blue.clone();
+            }
+            scene.push(c);
+        }
+        let mut ground = items[0].clone();
+        ground.id = 99;
+        ground.model = Mat4::from_translation(Vec3::new(0.0, -0.4, -2.5))
+            * Mat4::from_scale(Vec3::new(3.0, 0.05, 3.0));
+        scene.push(ground);
+        let shot = |multi: bool| {
+            let mut renderer = Renderer::new(&device, &queue);
+            if !renderer.multi_draw && multi {
+                return None;
+            }
+            renderer.multi_draw = multi;
+            // (Culled on the GPU, the draws are counted apart.)
+            renderer.gpu_culling = false;
+            let mut target = Target::new(&device, [64, 64]);
+            renderer.begin_timing(&mut target);
+            renderer.render(&mut target, &view, &scene);
+            renderer.end_timing(&mut target);
+            let img = renderer.read_pixels(&target)?;
+            Some((img.rgba, target.draw_stats()))
+        };
+        let Some((single, s)) = shot(false) else {
+            unreachable!("readback works")
+        };
+        assert_eq!(s.main.calls, s.main.draws);
+        let Some((multi, m)) = shot(true) else {
+            return;
+        };
+        assert!(single == multi, "the same image");
+        assert_eq!(
+            (m.main.draws, m.shadows.draws),
+            (s.main.draws, s.shadows.draws)
+        );
+        assert!(m.main.calls < m.main.draws, "{m:?}");
+        assert!(m.shadows.calls < m.shadows.draws, "{m:?}");
+    }
+
     /// Prewarming compiles what a scene's first frame would: that frame makes no pipeline.
     #[test]
     fn prewarmed_pipelines_are_ready_for_the_first_frame() {
@@ -6071,6 +6482,97 @@ fn surface(in: SurfaceInput) -> Surface { return default_surface(); }
         assert_eq!(renderer.pipeline_count(), warmed, "nothing left to make");
     }
 
+    /// Culled on the GPU: a cube behind a wall isn't drawn (its draw has no instance in
+    /// either phase), and the picture is what drawing everything gives; the same frame again
+    /// culls the same; with the wall gone, the cube is drawn in that very frame (phase B finds
+    /// it), not after.
+    #[test]
+    fn gpu_culling_hides_what_is_behind_and_shows_it_at_once() {
+        let Some((device, queue, _gpu)) = device() else {
+            return;
+        };
+        let mut renderer = Renderer::new(&device, &queue);
+        if !renderer.gpu_culling || !renderer.multi_draw {
+            return;
+        }
+        let mut target = Target::new(&device, [64, 64]);
+        let (view, items) = red_cube_view();
+        let mut wall = items[0].clone();
+        wall.id = 8;
+        wall.material = Arc::new(Material {
+            key: "grey".into(),
+            base_color: [0.5, 0.5, 0.5, 1.0],
+            ..Default::default()
+        });
+        wall.model = Mat4::from_translation(Vec3::new(0.0, 0.0, 1.5))
+            * Mat4::from_scale(Vec3::new(6.0, 6.0, 0.2));
+        let with_wall = vec![items[0].clone(), wall];
+        // Each draw's instances in phase A and in phase B.
+        let drawn = |target: &Target| -> Vec<(u32, u32)> {
+            let Some(tv) = target.views[0].as_ref() else {
+                return Vec::new();
+            };
+            let n = u64::from(tv.cull.count);
+            let read = |phase: usize| -> Vec<u32> {
+                let Some(a) = &tv.cull.args[phase] else {
+                    return Vec::new();
+                };
+                let bytes = crate::tests::read_buffer(&device, &queue, a, 0, n * 20);
+                bytemuck::cast_slice::<u8, u32>(&bytes).to_vec()
+            };
+            let (a, b) = (read(0), read(1));
+            (0..n as usize)
+                .map(|r| (a[r * 5 + 1], b[r * 5 + 1]))
+                .collect()
+        };
+        let center = |renderer: &Renderer, target: &Target| -> Vec<u8> {
+            let Some(img) = renderer.read_pixels(target) else {
+                unreachable!("readback works")
+            };
+            let i = (32 * 64 + 32) * 4;
+            img.rgba[i..i + 3].to_vec()
+        };
+        for _ in 0..3 {
+            renderer.render(&mut target, &view, &with_wall);
+        }
+        let hidden = drawn(&target);
+        assert_eq!(hidden.len(), 2, "two draws");
+        let total: u32 = hidden.iter().map(|d| d.0 + d.1).sum();
+        assert_eq!(total, 1, "only the wall: {hidden:?}");
+        let culled = renderer.read_pixels(&target).map(|i| i.rgba);
+        // Counted for the stats once the frame's counts come back.
+        for _ in 0..10 {
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            renderer.render(&mut target, &view, &with_wall);
+            if renderer.occluded == 1 {
+                break;
+            }
+        }
+        assert_eq!(renderer.occluded, 1, "the cube counted as culled");
+        renderer.render(&mut target, &view, &with_wall);
+        assert_eq!(drawn(&target), hidden, "the same frame culls the same");
+        // Everything drawn: the same picture.
+        let mut all = Renderer::new(&device, &queue);
+        let mut all_target = Target::new(&device, [64, 64]);
+        let mut plain = view.clone();
+        plain.quality.occlusion_culling = false;
+        for _ in 0..4 {
+            all.render(&mut all_target, &plain, &with_wall);
+        }
+        assert!(
+            all.read_pixels(&all_target).map(|i| i.rgba) == culled,
+            "the picture culling leaves"
+        );
+        // The wall gone: the cube drawn in this frame, by phase B.
+        renderer.render(&mut target, &view, &items);
+        let px = center(&renderer, &target);
+        assert!(px[0] > 100 && px[1] < 60, "the red cube at once: {px:?}");
+        assert_eq!(drawn(&target), vec![(0, 1)]);
+        // And seen since: drawn in phase A.
+        renderer.render(&mut target, &view, &items);
+        assert_eq!(drawn(&target), vec![(1, 0)]);
+    }
+
     /// A wall in front of the cube: after the queries come back the cube isn't drawn; with
     /// the wall gone, it is again (a frame or two later).
     #[test]
@@ -6079,6 +6581,8 @@ fn surface(in: SurfaceInput) -> Surface { return default_surface(); }
             return;
         };
         let mut renderer = Renderer::new(&device, &queue);
+        // (Tested on the GPU and read back: culling on the GPU is tested apart.)
+        renderer.gpu_culling = false;
         let mut target = Target::new(&device, [64, 64]);
         let (view, items) = red_cube_view();
         let mut wall = items[0].clone();
@@ -7467,6 +7971,8 @@ fn surface(in: SurfaceInput) -> Surface {{ return default_surface(); }}
             return;
         };
         let mut renderer = Renderer::new(&device, &queue);
+        // (Read back: culling on the GPU is tested apart.)
+        renderer.gpu_culling = false;
         let mut target = Target::new(&device, [64, 64]);
         let (mut view, mut items) = red_cube_view();
         view.quality.anti_aliasing = AntiAliasing::None;
