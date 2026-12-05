@@ -73,7 +73,7 @@ use post::{PostInput, PostPipelines, PostTextures};
 /// The format of finished images: sRGB-encoded bytes (shaders write linear light through an
 /// sRGB view).
 /// The version of DittoSR, the temporal upscaler, built in.
-pub const DITTOSR_VERSION: &str = "0.7.0";
+pub const DITTOSR_VERSION: &str = "0.7.1";
 
 pub const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 

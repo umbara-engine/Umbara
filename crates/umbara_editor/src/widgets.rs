@@ -408,7 +408,7 @@ pub fn fill(ui: &mut Ui) {
 }
 
 /// An enum variant as the inspector shows it: as [`field_label`] does, with the version of
-/// what's built in where it has one ("DittoSR (0.7.0)").
+/// what's built in where it has one ("DittoSR (0.7.1)").
 pub fn variant_label(name: &str) -> String {
     match name {
         "DittoSr" => format!("DittoSR ({})", umbara_render::DITTOSR_VERSION),
@@ -790,7 +790,7 @@ mod tests {
         assert_eq!(field_label("position"), "Position");
         assert_eq!(field_label("cast_shadows"), "Cast Shadows");
         assert_eq!(field_label("DittoSr"), "DittoSR");
-        assert_eq!(variant_label("DittoSr"), "DittoSR (0.7.0)");
+        assert_eq!(variant_label("DittoSr"), "DittoSR (0.7.1)");
         assert_eq!(variant_label("Bilinear"), "Bilinear");
         assert_eq!(field_label("dittosr_sharpness"), "DittoSR Sharpness");
         assert_eq!(field_label("Smaa"), "SMAA");

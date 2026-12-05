@@ -14,7 +14,7 @@ Every asset bundled with Umbara, its author, source and licence.
 
 | Files | What | Author | Source | Licence |
 |---|---|---|---|---|
-| `crates/umbara_render/src/shaders/dittosr.wgsl`, `src/dittosr.rs` | DittoSR 0.7.0, the temporal upscaler, derived from Snapdragon Game Super Resolution 2 | Qualcomm Innovation Center (GSR 2); Iván Serrano (DittoSR) | <https://github.com/quic/snapdragon-gsr> | BSD 3-Clause, [`LICENSE-snapdragon-gsr.txt`](crates/umbara_render/src/shaders/LICENSE-snapdragon-gsr.txt) |
+| `crates/umbara_render/src/shaders/dittosr.wgsl`, `src/dittosr.rs` | DittoSR 0.7.1, the temporal upscaler, derived from Snapdragon Game Super Resolution 2 | Qualcomm Innovation Center (GSR 2); Iván Serrano (DittoSR) | <https://github.com/quic/snapdragon-gsr> | BSD 3-Clause, [`LICENSE-snapdragon-gsr.txt`](crates/umbara_render/src/shaders/LICENSE-snapdragon-gsr.txt) |
 | `crates/umbara_render/src/shaders/ao.wgsl` (CORTAO passes), `shaders/cortao/24x24x16x16_R16_UINT.bin` | CORTAO ambient occlusion and its occluder lookup table | Daniel Isheden | CORTAO | MIT, [`LICENSE-CORTAO`](crates/umbara_render/src/shaders/cortao/LICENSE-CORTAO) |
 | `crates/umbara_render/src/shaders/ao.wgsl` (GTAO passes) | Ground-truth ambient occlusion, after XeGTAO | Intel Corporation (XeGTAO); Jimenez et al. (the technique) | <https://github.com/GameTechDev/XeGTAO> | MIT |
 | `crates/umbara_render/src/shaders/smaa.wgsl`, `src/smaa.rs` | SMAA 1x, its area and search textures generated as AreaTex.py and SearchTex.py do | Jorge Jimenez, Jose I. Echevarria, Tiago Sousa, Diego Gutierrez | <https://github.com/iryoku/smaa> | MIT |

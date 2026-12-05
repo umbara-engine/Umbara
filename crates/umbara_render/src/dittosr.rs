@@ -1,4 +1,4 @@
-//! DittoSR 0.7.0 ([`crate::DITTOSR_VERSION`]), the temporal upscaler: rebuilds the output resolution from jittered frames
+//! DittoSR 0.7.1 ([`crate::DITTOSR_VERSION`]), the temporal upscaler: rebuilds the output resolution from jittered frames
 //! rendered at a lower one (see `shaders/dittosr.wgsl` for the passes).
 
 use crate::types::View;

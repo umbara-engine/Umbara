@@ -222,7 +222,7 @@ pub enum Upscaler {
     /// Stretched smoothly: cheap, softer as the scale goes down.
     #[default]
     Bilinear,
-    /// DittoSR 0.7.0: temporal reconstruction from several frames, sharp even well below
+    /// DittoSR 0.7.1: temporal reconstruction from several frames, sharp even well below
     /// full resolution. It also smooths edges (no other anti-aliasing is needed).
     DittoSr,
 }

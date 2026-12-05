@@ -1,4 +1,4 @@
-// DittoSR 0.7.0: a temporal upscaler. Each frame is rendered at the internal resolution with a
+// DittoSR 0.7.1: a temporal upscaler. Each frame is rendered at the internal resolution with a
 // sub-pixel jitter; four compute passes rebuild an image at the output resolution from it and
 // from the frames before.
 //
