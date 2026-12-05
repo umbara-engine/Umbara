@@ -1315,6 +1315,7 @@ function Maker:start()
     print(pcall(function() Model.save("../Out.glb", { { mesh = block } }) end))
     print(pcall(function() Model.save("Models/Bad.glb", { { mesh = block, material = "Materials/None.umat" } }) end))
     print(pcall(function() Model.save("Models/Bad.glb", { { mesh = block, collider = "round" } }) end))
+    print(pcall(function() Model.save("Models/Bad.glb", { { mesh = block }, { mesh = Mesh.merge({}), name = "Nothing" } }) end))
 end
 return Maker
 "#,
@@ -1347,6 +1348,11 @@ return Maker
         logs[16].contains("\"mesh\", \"convex\" or \"box\""),
         "{}",
         logs[16]
+    );
+    assert!(
+        logs[17].contains("part 2 (Nothing) has no triangles"),
+        "{}",
+        logs[17]
     );
     let dir = std::env::temp_dir().join(format!("umbara-api-modelling-{}", std::process::id()));
     let model = umbara_assets::import::load_model(&dir.join("Assets/Models/Block.glb"));

@@ -714,6 +714,14 @@ fn part(
     let name = t
         .get::<Option<String>>("name")?
         .unwrap_or_else(|| format!("Part {i}"));
+    // A file can't hold a mesh of nothing (its corners' bounds would be missing): say which
+    // part, as an empty mesh is easy to make by mistake (Mesh.merge of a list whose first
+    // item is nil merges nothing).
+    if mesh.indices.is_empty() || mesh.positions.is_empty() {
+        return Err(mlua::Error::runtime(format!(
+            "Model.save: part {i} ({name}) has no triangles"
+        )));
+    }
     let mut p = ModelPart::new(name, (*mesh).clone());
     p.position = vector(Some(t), "position")?.unwrap_or(Vec3::ZERO);
     p.rotation = rotation(t.get("rotation")?)?;
