@@ -614,6 +614,9 @@ pub fn decode_image_as(bytes: &[u8], extension: Option<&str>) -> Result<ImageDat
     if tga_like && crate::tga::is_color_mapped(bytes) {
         return crate::tga::decode(bytes).map(crate::import::from_dynamic);
     }
+    // A TIFF's fourth channel, its meaning unspecified: alpha.
+    let as_alpha = crate::tiff::extra_sample_as_alpha(bytes);
+    let bytes = as_alpha.as_deref().unwrap_or(bytes);
     let by_extension = extension
         .and_then(image::ImageFormat::from_extension)
         .and_then(|f| image::load_from_memory_with_format(bytes, f).ok());

@@ -30,6 +30,7 @@ pub mod shader;
 pub mod svg;
 pub mod testing;
 pub mod tga;
+mod tiff;
 pub mod vertex_cache;
 
 use std::collections::HashMap;

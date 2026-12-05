@@ -18,7 +18,7 @@ use crate::mesh::ImageData;
 use crate::pak::{decode_model, encode_model};
 
 /// Bumped when an importer changes what it produces: what was cached before is imported again.
-pub const IMPORTER_VERSION: u32 = 8;
+pub const IMPORTER_VERSION: u32 = 9;
 
 const MAGIC: &[u8; 4] = b"UIA1";
 
