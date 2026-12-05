@@ -62,7 +62,7 @@ pub(crate) struct Ddgi {
 
 impl Ddgi {
     pub fn new(device: &wgpu::Device) -> Ddgi {
-        let module = util::module(
+        let module = crate::hwrt::module(
             device,
             "realtime global illumination",
             &[

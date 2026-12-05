@@ -1,12 +1,8 @@
-// Rays against a scene's bounding volume hierarchy (see bvh.rs): what compute shaders that
-// trace rays share. The hierarchy's node count is given by the shader using it (`rt_nodes`).
-
-struct BvhNode {
-    // xyz: the box's low corner, w: its first child or triangle (bits).
-    lo: vec4<f32>,
-    // xyz: the high corner, w: how many triangles (bits; 0: an inner node).
-    hi: vec4<f32>,
-};
+// Rays against a scene's triangles (see bvh.rs): what compute shaders that trace rays share.
+// `rt_trace` is the GPU's ray-tracing hardware's (rt_query.wgsl) where the device has ray
+// queries, else the hierarchy's walked here (rt_walk.wgsl); the shaders are made with one or
+// the other (hwrt.rs). The hierarchy's node count is given by the shader using it (0: nothing
+// to meet).
 
 struct BvhTri {
     // xyz: a corner, w: its material (bits).
@@ -23,7 +19,6 @@ struct RtMaterial {
     glow: vec4<f32>,
 };
 
-@group(1) @binding(0) var<storage, read> bvh_nodes: array<BvhNode>;
 @group(1) @binding(1) var<storage, read> bvh_tris: array<BvhTri>;
 @group(1) @binding(2) var<storage, read> bvh_materials: array<RtMaterial>;
 
@@ -32,29 +27,6 @@ struct RtHit {
     tri: u32,
     found: bool,
 };
-
-// How far along the ray meets the triangle (x; -1: it doesn't), and where (yz: the weights of
-// its second and third corners).
-fn rt_triangle(t: BvhTri, o: vec3<f32>, d: vec3<f32>) -> vec3<f32> {
-    let p = cross(d, t.e2.xyz);
-    let det = dot(t.e1.xyz, p);
-    if (abs(det) < 1e-12) {
-        return vec3<f32>(-1.0);
-    }
-    let inv = 1.0 / det;
-    let s = o - t.v0.xyz;
-    let u = dot(s, p) * inv;
-    if (u < 0.0 || u > 1.0) {
-        return vec3<f32>(-1.0);
-    }
-    let q = cross(s, t.e1.xyz);
-    let v = dot(d, q) * inv;
-    if (v < 0.0 || u + v > 1.0) {
-        return vec3<f32>(-1.0);
-    }
-    let dist = dot(t.e2.xyz, q) * inv;
-    return vec3<f32>(select(-1.0, dist, dist > 1e-4), u, v);
-}
 
 // Whether the triangle shows where the ray meets it (`w`: the weights of its second and third
 // corners): a cut-out one where its picture's coverage (512 cells a side, 16 a float, as
@@ -73,76 +45,6 @@ fn rt_shows(t: BvhTri, w: vec2<f32>) -> bool {
     let i = word % 8u;
     let bits = u32(select(m.glow, m.color, i < 4u)[i % 4u]);
     return ((bits >> (bit % 16u)) & 1u) == 1u;
-}
-
-// Where a ray enters a node's box (-1: it misses it before `tmax`).
-fn rt_box(n: BvhNode, o: vec3<f32>, inv: vec3<f32>, tmax: f32) -> f32 {
-    let a = (n.lo.xyz - o) * inv;
-    let b = (n.hi.xyz - o) * inv;
-    let near = max(max(max(min(a.x, b.x), min(a.y, b.y)), min(a.z, b.z)), 0.0);
-    let far = min(min(min(max(a.x, b.x), max(a.y, b.y)), max(a.z, b.z)), tmax);
-    return select(-1.0, near, near <= far);
-}
-
-// The nearest triangle the ray meets before `tmax` (with `any`: the first found, for
-// shadows). `nodes`: how many the hierarchy has (0: nothing to meet).
-fn rt_trace(o: vec3<f32>, d: vec3<f32>, tmax: f32, any: bool, nodes: u32) -> RtHit {
-    var hit: RtHit;
-    hit.t = tmax;
-    hit.found = false;
-    if (nodes == 0u) {
-        return hit;
-    }
-    let safe = select(d, sign(d) * 1e-9 + d, abs(d) < vec3<f32>(1e-9));
-    let inv = 1.0 / safe;
-    var stack: array<u32, 48>;
-    var sp = 1u;
-    stack[0] = 0u;
-    loop {
-        if (sp == 0u) {
-            break;
-        }
-        sp = sp - 1u;
-        let n = bvh_nodes[stack[sp]];
-        if (rt_box(n, o, inv, hit.t) < 0.0) {
-            continue;
-        }
-        let a = bitcast<u32>(n.lo.w);
-        let count = bitcast<u32>(n.hi.w);
-        if (count == 0u) {
-            // The nearer child last, so it's walked first.
-            let dl = rt_box(bvh_nodes[a], o, inv, hit.t);
-            let dr = rt_box(bvh_nodes[a + 1u], o, inv, hit.t);
-            let left_first = dl >= 0.0 && (dr < 0.0 || dl <= dr);
-            let first = select(a + 1u, a, left_first);
-            let second = select(a, a + 1u, left_first);
-            let d_first = select(dr, dl, left_first);
-            let d_second = select(dl, dr, left_first);
-            if (d_second >= 0.0 && sp < 47u) {
-                stack[sp] = second;
-                sp = sp + 1u;
-            }
-            if (d_first >= 0.0 && sp < 47u) {
-                stack[sp] = first;
-                sp = sp + 1u;
-            }
-            continue;
-        }
-        for (var k = a; k < a + count; k++) {
-            let tri = bvh_tris[k];
-            let m = rt_triangle(tri, o, d);
-            let t = m.x;
-            if (t > 0.0 && t < hit.t && rt_shows(tri, m.yz)) {
-                hit.t = t;
-                hit.tri = k;
-                hit.found = true;
-                if (any) {
-                    return hit;
-                }
-            }
-        }
-    }
-    return hit;
 }
 
 // The triangle's normal, facing back along `d`.

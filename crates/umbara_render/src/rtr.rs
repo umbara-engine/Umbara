@@ -92,7 +92,7 @@ pub(crate) struct RtrTargets<'a> {
 
 impl RtrPipelines {
     pub fn new(device: &wgpu::Device) -> RtrPipelines {
-        let module = util::module(
+        let module = crate::hwrt::module(
             device,
             "ray-traced reflections",
             &[

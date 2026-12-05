@@ -14,8 +14,9 @@ use crate::util;
 /// Paths averaged at most: then it stops tracing, the image as good as it gets.
 pub const MAX_SAMPLES: u32 = 4096;
 
-/// The hierarchy on the GPU: nodes, triangles, materials (each at least one, for bindings).
-/// Each pipeline tracing rays binds them in its own group 1.
+/// The hierarchy on the GPU: nodes, triangles, materials (each at least one, for bindings);
+/// where the device has ray queries, its triangles in an acceleration structure too
+/// ([`crate::hwrt`]). Each pipeline tracing rays binds them in its own group 1.
 pub(crate) struct GpuBvh {
     pub signature: u64,
     /// Whether it fitted the GPU's buffers (if not: nothing in it, nothing met).
@@ -24,6 +25,7 @@ pub(crate) struct GpuBvh {
     /// The box round all of it.
     pub bounds: (glam::Vec3, glam::Vec3),
     buffers: [wgpu::Buffer; 3],
+    hw: Option<crate::hwrt::HwScene>,
 }
 
 impl GpuBvh {
@@ -34,17 +36,18 @@ impl GpuBvh {
         }
     }
 
-    /// Its buffers bound for a pipeline's group 1 (`layout`).
+    /// Its buffers bound for a pipeline's group 1 (`layout`): the hierarchy's nodes where the
+    /// shaders walk it, the acceleration structure where the hardware traces.
     pub fn group(&self, device: &wgpu::Device, layout: &wgpu::BindGroupLayout) -> wgpu::BindGroup {
-        util::bind(
-            device,
-            layout,
-            &[
-                self.buffers[0].as_entire_binding(),
-                self.buffers[1].as_entire_binding(),
-                self.buffers[2].as_entire_binding(),
-            ],
-        )
+        let mut entries = vec![
+            (1, self.buffers[1].as_entire_binding()),
+            (2, self.buffers[2].as_entire_binding()),
+        ];
+        match &self.hw {
+            Some(hw) => entries.extend(hw.entries()),
+            None => entries.push((0, self.buffers[0].as_entire_binding())),
+        }
+        util::bind_at(device, layout, &entries)
     }
 }
 
@@ -76,7 +79,7 @@ impl PathTracer {
             util::FULLSCREEN_VS,
             include_str!("shaders/pathtrace.wgsl"),
         ];
-        let module = util::module(device, "path tracer", &source);
+        let module = crate::hwrt::module(device, "path tracer", &source);
         PathTracer {
             trace: util::compute(device, &module, "cs_trace"),
             resolve: util::fullscreen(device, &module, "fs_resolve", util::HDR_FORMAT, None),
@@ -204,8 +207,10 @@ impl PathTracer {
     }
 }
 
-/// The hierarchy written to the GPU; empty (not [`GpuBvh::fits`]) if a buffer of it would be
-/// bigger than the GPU binds, rather than failing.
+/// The hierarchy written to the GPU (and built into an acceleration structure where the
+/// device has ray queries); empty (not [`GpuBvh::fits`]) if a buffer of it would be bigger than
+/// the GPU binds, or its triangles more than its acceleration structures take, rather than
+/// failing.
 pub(crate) fn upload_bvh(device: &wgpu::Device, queue: &wgpu::Queue, bvh: &SceneBvh) -> GpuBvh {
     let limits = device.limits();
     let most = limits
@@ -218,6 +223,23 @@ pub(crate) fn upload_bvh(device: &wgpu::Device, queue: &wgpu::Queue, bvh: &Scene
     ]
     .into_iter()
     .all(|floats| (floats as u64) * 4 <= most);
+    let hw = if crate::hwrt::enabled(device) && fits {
+        let hw = crate::hwrt::build(device, queue, bvh);
+        if hw.is_none() && !bvh.nodes.is_empty() {
+            return upload_bvh(
+                device,
+                queue,
+                &SceneBvh {
+                    signature: bvh.signature,
+                    ..SceneBvh::default()
+                },
+            )
+            .unfit();
+        }
+        hw
+    } else {
+        None
+    };
     if !fits {
         return upload_bvh(
             device,
@@ -268,6 +290,7 @@ pub(crate) fn upload_bvh(device: &wgpu::Device, queue: &wgpu::Queue, bvh: &Scene
                 8,
             ),
         ],
+        hw,
     }
 }
 

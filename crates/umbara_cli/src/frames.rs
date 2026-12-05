@@ -307,12 +307,15 @@ fn device() -> Result<(wgpu::Device, wgpu::Queue, String), String> {
         & (wgpu::Features::TEXTURE_COMPRESSION_BC
             | wgpu::Features::TIMESTAMP_QUERY
             | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
-    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+    let mut d = wgpu::DeviceDescriptor {
         required_features: features,
         required_limits: umbara_render::gpu::limits(&adapter.limits()),
         ..Default::default()
-    }))
-    .map_err(|e| format!("no GPU device: {e}"))?;
+    };
+    // Rays by the GPU's ray-tracing hardware where it has it, as the editor traces them.
+    umbara_render::gpu::ask_ray_query(&adapter, &mut d);
+    let (device, queue) = pollster::block_on(adapter.request_device(&d))
+        .map_err(|e| format!("no GPU device: {e}"))?;
     Ok((device, queue, name))
 }
 

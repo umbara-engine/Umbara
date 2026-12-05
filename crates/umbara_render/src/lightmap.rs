@@ -75,7 +75,7 @@ impl Renderer {
             usage,
         );
         let (world_v, normal_v) = (util::view(&world), util::view(&normal));
-        let module = util::module(
+        let module = crate::hwrt::module(
             &device,
             "lightmap bake",
             &[

@@ -91,11 +91,14 @@ fn run(s: &mut session::Session, args: &Args) -> Result<(), String> {
     let instance = wgpu::Instance::new(umbara_render::gpu::instance_descriptor());
     let adapter = pollster::block_on(instance.request_adapter(&Default::default()))
         .map_err(|e| format!("no GPU: {e}"))?;
-    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+    // Rays by the GPU's ray-tracing hardware where it has it, as the editor traces them.
+    let mut d = wgpu::DeviceDescriptor {
         required_limits: umbara_render::gpu::limits(&adapter.limits()),
         ..Default::default()
-    }))
-    .map_err(|e| format!("no GPU device: {e}"))?;
+    };
+    umbara_render::gpu::ask_ray_query(&adapter, &mut d);
+    let (device, queue) = pollster::block_on(adapter.request_device(&d))
+        .map_err(|e| format!("no GPU device: {e}"))?;
     let mut renderer = umbara_render::Renderer::new(&device, &queue);
     if !probes.is_empty() {
         let stem = path

@@ -43,7 +43,9 @@ trash = "5"
 web-time = "1"
 
 [workspace.lints.rust]
-unsafe_code = "forbid"
+# Denied, not forbidden: wgpu's consent to experimental features (ray queries) is an unsafe
+# call, allowed in umbara_render's gpu.rs alone.
+unsafe_code = "deny"
 
 [workspace.lints.clippy]
 unwrap_used = "deny"

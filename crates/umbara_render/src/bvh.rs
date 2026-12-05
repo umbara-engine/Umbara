@@ -748,13 +748,9 @@ pub(crate) mod tests {
         crate::custom::CustomMaterial::new(Arc::new(decl), props, vec![None; n], Vec::new())
     }
 
-    /// A cut-out surface (a leaf, a grass card) is met only where its picture shows: rays
-    /// pass its transparent half and meet its opaque one, and it's the colour of what shows.
-    /// An impostor's card isn't met at all; a project shader's surface is its main colour, and
-    /// its outline its alpha map's red when it has one.
-    #[test]
-    fn cut_out_surfaces_are_met_where_they_show() {
-        // Left half see-through red, right half green.
+    /// A 10 m leaf at height `y`: cut out, its left half (x below 0) see-through red, its right
+    /// half green.
+    pub(crate) fn leaf(y: f32, id: u32) -> DrawItem {
         let image = umbara_assets::ImageData {
             width: 4,
             height: 2,
@@ -780,6 +776,15 @@ pub(crate) mod tests {
             }),
             ..Default::default()
         };
+        plane_of(leaf, y, id)
+    }
+
+    /// A cut-out surface (a leaf, a grass card) is met only where its picture shows: rays
+    /// pass its transparent half and meet its opaque one, and it's the colour of what shows.
+    /// An impostor's card isn't met at all; a project shader's surface is its main colour, and
+    /// its outline its alpha map's red when it has one.
+    #[test]
+    fn cut_out_surfaces_are_met_where_they_show() {
         let card = Material {
             key: "card".into(),
             custom: Some(custom(umbara_assets::shader::IMPOSTOR)),
@@ -793,7 +798,7 @@ pub(crate) mod tests {
         };
         let mut card = plane_of(card, -1.0, 2);
         card.mesh_key = "builtin:impostor".into();
-        let items = [plane_of(leaf, 0.0, 1), card, plane_of(ground, -2.0, 3)];
+        let items = [leaf(0.0, 1), card, plane_of(ground, -2.0, 3)];
         let bvh = build(&items);
         let down = |x: f32| {
             bvh.trace(Vec3::new(x, 1.0, 0.3), Vec3::NEG_Y, 1e9)

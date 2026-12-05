@@ -791,13 +791,16 @@ async fn make_gfx(
     );
     // Block-compressed textures (what built games carry), where the GPU reads them.
     let bc = adapter.features() & wgpu::Features::TEXTURE_COMPRESSION_BC;
+    let mut d = wgpu::DeviceDescriptor {
+        required_features: bc,
+        // Buffers as big as the editor's: a big scene's realtime light is traced as there.
+        required_limits: umbara_render::gpu::limits(&adapter.limits()),
+        ..Default::default()
+    };
+    // Rays by the GPU's ray-tracing hardware where it has it (never in the browser).
+    umbara_render::gpu::ask_ray_query(&adapter, &mut d);
     let (device, queue) = adapter
-        .request_device(&wgpu::DeviceDescriptor {
-            required_features: bc,
-            // Buffers as big as the editor's: a big scene's realtime light is traced as there.
-            required_limits: umbara_render::gpu::limits(&adapter.limits()),
-            ..Default::default()
-        })
+        .request_device(&d)
         .await
         .map_err(|e| e.to_string())?;
     let caps = surface.get_capabilities(&adapter);

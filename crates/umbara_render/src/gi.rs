@@ -57,7 +57,7 @@ pub(crate) struct Gi {
 
 impl Gi {
     pub fn new(device: &wgpu::Device) -> Gi {
-        let module = util::module(
+        let module = crate::hwrt::module(
             device,
             "realtime light probes",
             &[

@@ -29,6 +29,8 @@ pub fn options() -> WgpuConfiguration {
             .max_storage_buffer_binding_size
             .max(most.max_storage_buffer_binding_size);
         l.max_buffer_size = l.max_buffer_size.max(most.max_buffer_size);
+        // Rays by the GPU's ray-tracing hardware where it has it.
+        umbara_render::gpu::ask_ray_query(adapter, &mut d);
         d
     });
     WgpuConfiguration {

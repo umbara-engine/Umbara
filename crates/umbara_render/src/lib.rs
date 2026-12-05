@@ -26,6 +26,7 @@ mod dittosr;
 mod environment;
 pub mod gi;
 mod godrays;
+mod hwrt;
 pub mod impostor;
 mod lens;
 pub mod light_probes;
