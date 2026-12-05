@@ -227,6 +227,120 @@ fn lights_and_upscaling_look_as_they_did() {
     check("lights_dittosr", &img);
 }
 
+/// Rails far off, thinner than a pixel and nearly level, with the camera turning slowly (about
+/// 0.8 of a pixel a frame): what makes a temporal upscaler's far edges shimmer, a thin line
+/// broken into dashes crawling along it. Each frame's mean distance from the mean of the frames
+/// either side, in luma steps (0 to 255), over the last frames of `frames`.
+fn rails_shimmer(
+    graphics: &GraphicsSettings,
+    aa: umbara_scene::settings::AntiAliasing,
+) -> Option<f64> {
+    let (device, queue) = gpu()?;
+    let mut scene = Scene::default_3d("Rails");
+    for e in scene.roots().to_vec() {
+        if scene.name(e) == "Cube" {
+            scene.set_transform(e, Transform::from_position(glam::Vec3::new(0.0, -5.0, 0.0)));
+        }
+    }
+    for i in 0..6 {
+        let rail = scene.spawn(&format!("Rail {i}"), None);
+        let mut t = Transform::from_position(glam::Vec3::new(
+            0.0,
+            4.0 + 1.6 * i as f32,
+            -14.0 - 3.0 * i as f32,
+        ));
+        t.rotation = glam::Quat::from_rotation_z(0.03 + 0.01 * i as f32);
+        t.scale = glam::Vec3::new(60.0, 0.05, 0.05);
+        scene.set_transform(rail, t);
+        scene.insert(rail, MeshRenderer::with_mesh("builtin:cube"));
+    }
+    let cam = scene.main_camera()?;
+    let mut c: umbara_scene::components::Camera = scene.get(cam).unwrap_or_default();
+    c.anti_aliasing = aa;
+    scene.insert(cam, c);
+    let mut renderer = Renderer::new(&device, &queue);
+    let mut target = Target::new(&device, SIZE);
+    let mut state = FrameState::default();
+    let mut cache = AssetCache::default();
+    let mut lumas: Vec<Vec<f32>> = Vec::new();
+    let (frames, kept) = (48, 24);
+    for n in 0..frames {
+        let yaw = 0.0025 * n as f32;
+        let mut t = Transform::from_position(glam::Vec3::new(0.0, 1.2, 4.0));
+        t.rotation = glam::Quat::from_rotation_y(-0.1 + yaw) * glam::Quat::from_rotation_x(0.25);
+        scene.set_transform(cam, t);
+        let input = FrameInput {
+            size: SIZE,
+            dt: 1.0 / 60.0,
+        };
+        let cams = frame::cameras(
+            &scene,
+            &NoAssets,
+            &mut cache,
+            &mut state,
+            graphics,
+            input,
+            &|_| false,
+        );
+        frame::draw(&mut renderer, &mut target, &mut state, &cams);
+        if n >= frames - kept {
+            let img = renderer.read_pixels(&target)?;
+            let luma = img
+                .rgba
+                .chunks(4)
+                .map(|p| {
+                    0.2126 * f32::from(p[0]) + 0.7152 * f32::from(p[1]) + 0.0722 * f32::from(p[2])
+                })
+                .collect();
+            lumas.push(luma);
+        }
+    }
+    let mut sum = 0.0f64;
+    let mut count = 0usize;
+    // The band of sky the rails cross.
+    let w = SIZE[0] as usize;
+    let band = w * SIZE[1] as usize / 3..w * SIZE[1] as usize * 2 / 3;
+    for f in lumas.windows(3) {
+        for i in band.clone() {
+            sum += f64::from((f[1][i] - 0.5 * (f[0][i] + f[2][i])).abs());
+            count += 1;
+        }
+    }
+    Some(sum / count.max(1) as f64)
+}
+
+/// DittoSR keeps thin far lines steadier than the native image with temporal anti-aliasing
+/// does while the view moves slowly: the lock on lines one sample thin holds in motion.
+#[test]
+fn thin_lines_hold_steady_in_slow_motion() {
+    use umbara_scene::settings::AntiAliasing;
+    let _gpu = gpu_lock();
+    let ditto = |scale: f32| GraphicsSettings {
+        render_scale: scale,
+        upscaler: Upscaler::DittoSr,
+        ..Default::default()
+    };
+    let Some(native) = rails_shimmer(&GraphicsSettings::default(), AntiAliasing::None) else {
+        return;
+    };
+    let taa = rails_shimmer(&GraphicsSettings::default(), AntiAliasing::Taa).unwrap_or(0.0);
+    let d67 = rails_shimmer(&ditto(0.67), AntiAliasing::Taa).unwrap_or(0.0);
+    let d50 = rails_shimmer(&ditto(0.5), AntiAliasing::Taa).unwrap_or(0.0);
+    // Before the lock held in motion, DittoSR shimmered here as much as the native image with
+    // temporal anti-aliasing (0.27 against 0.26 at 67 %), now a quarter less (0.20).
+    println!("rails shimmer: native {native:.3} taa {taa:.3} dittosr 67% {d67:.3} 50% {d50:.3}");
+    assert!(
+        taa < native * 0.5,
+        "TAA steadies the rails: {taa} against {native}"
+    );
+    for (scale, d) in [(67, d67), (50, d50)] {
+        assert!(
+            d < taa * 0.9,
+            "DittoSR at {scale} %: {d} against TAA's {taa}"
+        );
+    }
+}
+
 /// A tall pole in the sun, its shadow filtered with `shadows` and the sun `size` degrees wide.
 fn pole(shadows: ShadowType, size: f32) -> Scene {
     let mut scene = Scene::default_3d("Pole");

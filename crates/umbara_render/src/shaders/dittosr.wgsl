@@ -500,9 +500,11 @@ fn cs_upscale(
     }
     let lmnh = ymn.x;
     let lmxh = ymx.x;
-    // The thin-feature lock: a line one sample thin, at rest.
+    // The thin-feature lock: a line one sample thin, held while it moves slowly (up to 4
+    // output pixels a frame). Moving, the samples land on it only now and then: without the
+    // lock a far rail or a lane line breaks into dashes that crawl along it.
     var lock_f = 0.0;
-    if (mlen < 1.0) {
+    if (mlen < 4.0) {
         let lc0 = cc[4].x;
         let la = vec4<f32>(cc[3].x, cc[1].x, cc[0].x, cc[2].x);
         let lb = vec4<f32>(cc[5].x, cc[7].x, cc[8].x, cc[6].x);
@@ -605,7 +607,7 @@ fn cs_upscale(
     }
     // A texture swapped under the pixel (a flipbook, particles): no lock, a narrower box.
     let chg = saturate((abs(m1.x - hl.x) / (sig.x + 0.03) - 0.5 * (1.0 + 2.0 * saturate(u.ratio - 1.5))) * 2.0);
-    let lock_k = lock_f * sp * (1.0 - saturate(mlen)) * (1.0 - chg);
+    let lock_k = lock_f * (1.0 - saturate(mlen * 0.25)) * (1.0 - chg);
     gam *= 1.0 + lock_k;
     gam = mix(gam, min(gam, 1.0), chg);
     var tm_y = m1.x;

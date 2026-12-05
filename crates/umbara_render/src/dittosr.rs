@@ -163,7 +163,7 @@ impl DittoPipelines {
             0.0, k.anti_shimmer, sharpness.clamp(0.0, 1.0), 1.0, // motion min/max, anti-shimmer, sharpness, change scale
             k.share_far, 3.0, 1.5, k.frame_weight, // shares far and near, near while moving, frame weight
             0.5, k.history_sharpen, k.fused_sharpen, k.sharpen_mode, // auto reactive
-            0.25, 1.0, 0.15, cur as f32, // ramp, slow share, exposure slot
+            0.25, 4.0, 0.15, cur as f32, // slow ramp (0.25 to 4 pixels a frame), slow share, exposure slot
         ];
         queue.write_buffer(&t.params, 0, util::f32s(&consts));
         if reset {

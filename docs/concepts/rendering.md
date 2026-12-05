@@ -86,8 +86,10 @@ scale of 0.5 the 3D view is drawn at a quarter of the pixels, then brought up to
   and DittoSR combines the new frame with what it built from the previous ones, following
   the scene's motion. Detail at the full resolution builds up over a few frames; where
   something is revealed or changes, it takes more of the new frame so nothing trails behind.
-  It works in a perceptual encoding of HDR colour, keeps thin features (wires, foliage)
-  steady, and has its own sharpening.
+  It works in a perceptual encoding of HDR colour, keeps thin features (wires, far rails,
+  foliage) steady, also while the view moves, and has its own sharpening. To see it at work,
+  [`umbara-cli frames`](../command-line.md#frames) records a few seconds and measures how much
+  they shimmer.
 - **Point** makes each pixel a square block, unblurred: the pixelated look of pixel art games.
   Pair it with a low render scale (0.25 makes 4 × 4 blocks), no anti-aliasing, and textures
   imported with the **Point** filter.
