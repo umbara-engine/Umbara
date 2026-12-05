@@ -635,7 +635,9 @@ fn cs_upscale(
     let hcc = select(hl, bc + dir / t, t > 1.0);
     let rfr = fract(puv * u.os - 0.5);
     let rl = 4.0 * rfr * (1.0 - rfr);
-    let dk = 1.0 + u.history_sharpen * 0.5 * (rl.x + rl.y);
+    // Stronger where a thin line is locked: it takes less of each new frame there, and each
+    // resampling of the history would soften it the more.
+    let dk = 1.0 + u.history_sharpen * (1.0 + 2.0 * lock_k) * 0.5 * (rl.x + rl.y);
     let dtl = (hy - hl) * (1.0 - smoothstep(1.0, 2.5, t));
     let bse = hcc + dtl;
     let lo = min(bse, min(hcc, ymn));
