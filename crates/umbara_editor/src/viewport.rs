@@ -3140,6 +3140,9 @@ pub struct GameStats {
     pub shadow_draws: usize,
     /// Objects baked occlusion culling left out of the cameras' views.
     pub occlusion_culled: usize,
+    /// What the renderer asked the GPU to draw (its draws and state changes, the objects
+    /// GPU occlusion culling left out), when the game was drawn.
+    pub draws: Option<umbara_render::DrawStats>,
     pub resolution: [u32; 2],
     /// What it's drawn at before being brought up to `resolution` (a render scale below 1).
     pub rendered: [u32; 2],
@@ -3169,16 +3172,31 @@ impl GameStats {
             format!("Entities: {}", self.entities),
             if self.shadow_draws > 0 {
                 format!(
-                    "Draw calls: {} (+{} shadows only)",
+                    "Objects: {} (+{} shadows only)",
                     self.draw_calls, self.shadow_draws
                 )
             } else {
-                format!("Draw calls: {}", self.draw_calls)
+                format!("Objects: {}", self.draw_calls)
             },
             format!("Triangles: {}", group_thousands(self.triangles)),
         ];
-        if self.occlusion_culled > 0 {
-            lines.push(format!("Occlusion culled: {}", self.occlusion_culled));
+        if let Some(d) = &self.draws {
+            lines.push(format!(
+                "Draws: {} (+{} shadows)",
+                d.main.draws, d.shadows.draws
+            ));
+            lines.push(format!(
+                "Calls: {}  Pipelines: {}",
+                d.main.calls + d.shadows.calls,
+                d.main.pipelines + d.shadows.pipelines
+            ));
+        }
+        let gpu_culled = self.draws.map_or(0, |d| d.occluded as usize);
+        if self.occlusion_culled > 0 || gpu_culled > 0 {
+            lines.push(format!(
+                "Occlusion culled: {}",
+                self.occlusion_culled + gpu_culled
+            ));
         }
         if let Some(p) = &self.physics {
             lines.push(format!("Bodies: {}  Colliders: {}", p.bodies, p.colliders));
@@ -3458,6 +3476,7 @@ No cameras rendering",
         return (rect, pressed, size);
     };
     let mut gpu_ms = None;
+    let mut draws = None;
     let mut occlusion_culled = 0;
     // The game's picture and where to draw the interface's own (text, effects) over it.
     let mut ui_gpu = None;
@@ -3465,6 +3484,7 @@ No cameras rendering",
         occlusion_culled = g.frames[GAME_SLOT].occlusion_culled();
         let tex = g.draw(GAME_SLOT, size, &cams);
         gpu_ms = g.targets[GAME_SLOT].as_ref().and_then(Target::gpu_ms);
+        draws = g.targets[GAME_SLOT].as_ref().map(Target::draw_stats);
         ui_gpu = g.targets[GAME_SLOT]
             .as_ref()
             .map(|t| (g.state.clone(), t.texture().clone()));
@@ -3528,6 +3548,7 @@ No cameras rendering",
         st.triangles = seen.triangles;
         st.shadow_draws = seen.shadow_draws;
         st.occlusion_culled = occlusion_culled;
+        st.draws = draws;
         st.resolution = size;
         // The screen's camera's (the first to the screen) internal size.
         st.rendered = cams
@@ -3760,6 +3781,7 @@ pub(crate) mod tests {
             triangles: 1234567,
             shadow_draws: 0,
             occlusion_culled: 0,
+            draws: None,
             resolution: [1920, 1080],
             rendered: [1920, 1080],
             physics: None,
@@ -3782,11 +3804,30 @@ pub(crate) mod tests {
             ..st
         };
         let lines = culled.lines();
-        assert_eq!(lines[4], "Draw calls: 3 (+12 shadows only)");
+        assert_eq!(lines[4], "Objects: 3 (+12 shadows only)");
         assert_eq!(
             lines.last().map(String::as_str),
             Some("Occlusion culled: 40")
         );
+        // What the renderer drew: its draws and calls, and what GPU occlusion left out
+        // added to the baked culling's.
+        let mut d = umbara_render::DrawStats::default();
+        d.main.draws = 40;
+        d.main.calls = 40;
+        d.main.pipelines = 6;
+        d.shadows.draws = 90;
+        d.shadows.calls = 30;
+        d.shadows.pipelines = 4;
+        d.occluded = 2;
+        let drawn = GameStats {
+            draws: Some(d),
+            occlusion_culled: 40,
+            ..st
+        };
+        let lines = drawn.lines();
+        assert_eq!(lines[6], "Draws: 40 (+90 shadows)");
+        assert_eq!(lines[7], "Calls: 70  Pipelines: 10");
+        assert_eq!(lines[8], "Occlusion culled: 42");
         let idle = GameStats {
             fps: None,
             gpu_ms: None,

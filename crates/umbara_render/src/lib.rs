@@ -65,7 +65,7 @@ pub use types::{
     PostEffect, Probe, Quality, Shading, ShadowFilter, Skinning, SkyMode, Surface, Texture,
     Tonemapper, Upscaler, View, Wind, WindSphere,
 };
-pub use types::{DecalDraw, Lookup, PlanarView, Ssgi, Subsurface};
+pub use types::{DecalDraw, DrawStats, Lookup, PassStats, PlanarView, Ssgi, Subsurface};
 
 use cache::Caches;
 use lighting::{Bounds, Clusters, Shadows};
@@ -111,9 +111,18 @@ pub struct Target {
     /// How long the GPU takes to draw into it (made on first use; `None` inside without
     /// timestamp queries).
     timer: Option<Option<timer::GpuTimer>>,
+    /// What its latest frame (between `Renderer::begin_timing` and `end_timing`) asked the
+    /// GPU to draw.
+    stats: DrawStats,
 }
 
 impl Target {
+    /// What the latest frame drawn into it (between `Renderer::begin_timing` and
+    /// `end_timing`) asked the GPU to draw: draws, state changes, triangles.
+    pub fn draw_stats(&self) -> DrawStats {
+        self.stats
+    }
+
     /// The finished image as sRGB (`COLOR_FORMAT`): to draw more over it (the game's UI).
     pub fn srgb_view(&self) -> &wgpu::TextureView {
         &self.color_view
@@ -166,6 +175,7 @@ impl Target {
             color,
             views: Vec::new(),
             timer: None,
+            stats: DrawStats::default(),
         }
     }
 
@@ -517,6 +527,9 @@ pub struct Renderer {
     lens: lens::LensPipeline,
     /// Objects the last frame left out because something hid them (occlusion culling).
     pub occluded: usize,
+    /// What the frame being recorded has asked the GPU to draw so far (from
+    /// `begin_timing`).
+    stats: DrawStats,
 }
 
 /// A post-processing shader's inputs: its uniform, the image, its depth and a sampler.
@@ -772,6 +785,7 @@ fn draw_batches(
     msaa: u32,
     pipelines: &Pipelines,
     caches: &Caches,
+    stats: &mut PassStats,
 ) {
     let samples = samples_of(kind, msaa);
     for b in list {
@@ -795,11 +809,16 @@ fn draw_batches(
         pass.set_vertex_buffer(0, mesh.vertices.slice(..));
         pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
         pass.draw_indexed(0..mesh.count, 0, b.first..b.first + b.count);
+        stats.pipelines += 1;
+        stats.bind_groups += 1;
+        stats.buffers += 2;
+        stats.draw(mesh.count, b.count);
     }
 }
 
 /// The Wireframe and Overdraw debug views: every batch (opaque and transparent) drawn with
 /// `kind`'s pipeline, a mesh's edges for the wireframe.
+#[allow(clippy::too_many_arguments)]
 fn draw_debug(
     pass: &mut wgpu::RenderPass<'_>,
     list: &[&Batch],
@@ -808,9 +827,11 @@ fn draw_debug(
     pipelines: &Pipelines,
     caches: &Caches,
     group: &wgpu::BindGroup,
+    stats: &mut PassStats,
 ) {
     let samples = samples_of(kind, msaa);
     pass.set_bind_group(2, group, &[]);
+    stats.bind_groups += 1;
     for b in list {
         let (Some(mesh), Some(p)) = (
             caches.meshes.get(&*b.mesh),
@@ -830,6 +851,10 @@ fn draw_debug(
         pass.set_vertex_buffer(0, mesh.vertices.slice(..));
         pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
         pass.draw_indexed(0..count, 0, b.first..b.first + b.count);
+        stats.pipelines += 1;
+        stats.buffers += 2;
+        // (The wireframe's lines counted as their mesh's triangles.)
+        stats.draw(mesh.count, b.count);
     }
 }
 
@@ -973,6 +998,7 @@ impl Renderer {
             occlusion: occlusion::OcclusionPipeline::new(device),
             lens: lens::LensPipeline::new(device),
             occluded: 0,
+            stats: DrawStats::default(),
             environment,
             volumetric,
             godrays,
@@ -1997,6 +2023,19 @@ impl Renderer {
         }
         let planning = umbara_assets::profile::scope("Render: Batches & Light Plan");
         let opaque_batches = batches(items, &opaque, &slot_of, Some(&visible));
+        // What the view's own passes draw, counted as they're recorded.
+        let mut main_stats = PassStats::default();
+        let material_groups = {
+            let mut seen = std::collections::HashSet::new();
+            for b in &opaque_batches {
+                seen.insert((
+                    b.double_sided,
+                    pipeline_key(b.shader.as_deref()),
+                    &b.material,
+                ));
+            }
+            seen.len() as u32
+        };
         // With order-independent transparency, all but additive surfaces go into its images.
         let (oit_list, sorted_list): (Vec<usize>, Vec<usize>) = transparent
             .iter()
@@ -2248,34 +2287,41 @@ impl Renderer {
             let pipelines = &self.pipelines;
             let caches = &self.caches;
             let object_group = &self.object_group;
-            let draw_casters = |pass: &mut wgpu::RenderPass<'_>, i: usize, n: u32| {
-                let it = &items[i];
-                let (Some(mesh), Some(mat)) = (
-                    caches.meshes.get(&*it.mesh_key),
-                    caches.materials.get(&it.material.key),
-                ) else {
-                    return;
+            let draw_casters =
+                |pass: &mut wgpu::RenderPass<'_>, i: usize, n: u32, stats: &mut PassStats| {
+                    let it = &items[i];
+                    let (Some(mesh), Some(mat)) = (
+                        caches.meshes.get(&*it.mesh_key),
+                        caches.materials.get(&it.material.key),
+                    ) else {
+                        return;
+                    };
+                    let kind = if it.material.surface == Surface::Cutout {
+                        PassKind::ShadowCutout
+                    } else {
+                        PassKind::Shadow
+                    };
+                    let shader = pipeline_key(Some(&it.material));
+                    let Some(p) = pipelines.get(&(kind, it.material.double_sided, shader, 1))
+                    else {
+                        return;
+                    };
+                    pass.set_pipeline(p);
+                    pass.set_bind_group(1, object_group, &[]);
+                    pass.set_bind_group(2, &mat.group, &[]);
+                    pass.set_vertex_buffer(0, mesh.vertices.slice(..));
+                    pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
+                    let s = slot_of[i];
+                    pass.draw_indexed(0..mesh.count, 0, s..s + n);
+                    stats.pipelines += 1;
+                    stats.bind_groups += 2;
+                    stats.buffers += 2;
+                    stats.draw(mesh.count, n);
                 };
-                let kind = if it.material.surface == Surface::Cutout {
-                    PassKind::ShadowCutout
-                } else {
-                    PassKind::Shadow
-                };
-                let shader = pipeline_key(Some(&it.material));
-                let Some(p) = pipelines.get(&(kind, it.material.double_sided, shader, 1)) else {
-                    return;
-                };
-                pass.set_pipeline(p);
-                pass.set_bind_group(1, object_group, &[]);
-                pass.set_bind_group(2, &mat.group, &[]);
-                pass.set_vertex_buffer(0, mesh.vertices.slice(..));
-                pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
-                let s = slot_of[i];
-                pass.draw_indexed(0..mesh.count, 0, s..s + n);
-            };
             // A tile's casters in slot order, drawn as runs of instances where neighbours share
             // a mesh and a material.
             let mut list: Vec<usize> = Vec::new();
+            let shadow_stats = &mut self.stats.shadows;
             let mut draw = |pass: &mut wgpu::RenderPass<'_>, casters: &[usize]| {
                 list.clear();
                 list.extend_from_slice(casters);
@@ -2293,7 +2339,7 @@ impl Renderer {
                         }
                         n += 1;
                     }
-                    draw_casters(pass, i, n as u32);
+                    draw_casters(pass, i, n as u32, shadow_stats);
                     k += n;
                 }
             };
@@ -2422,6 +2468,7 @@ impl Renderer {
                 self.samples,
                 &self.pipelines,
                 &self.caches,
+                &mut main_stats,
             );
             // Behind it all: the camera's turning.
             if let Some(p) = self.environment.sky_motion(self.samples) {
@@ -2644,6 +2691,7 @@ impl Renderer {
                         &self.pipelines,
                         &self.caches,
                         group,
+                        &mut main_stats,
                     );
                 }
                 _ => draw_batches(
@@ -2653,6 +2701,7 @@ impl Renderer {
                     samples,
                     &self.pipelines,
                     &self.caches,
+                    &mut main_stats,
                 ),
             }
             if ms.is_some() && !ssr_on {
@@ -2870,6 +2919,7 @@ impl Renderer {
                     samples,
                     &self.pipelines,
                     &self.caches,
+                    &mut main_stats,
                 );
                 drop(pass);
                 self.oit.run(&device, &mut encoder, t, &vt.color);
@@ -2893,6 +2943,7 @@ impl Renderer {
                 samples,
                 &self.pipelines,
                 &self.caches,
+                &mut main_stats,
             );
             if let Some(groups) = &particle_draw {
                 let meshes = &self.caches.meshes;
@@ -2970,6 +3021,11 @@ impl Renderer {
                 self.mark(&mut encoder, "God Rays");
             }
         }
+
+        self.stats.main.add(&main_stats);
+        self.stats.views += 1;
+        self.stats.material_groups += material_groups;
+        self.stats.occluded += self.occluded as u32;
 
         // Temporal resolve: TAA at the internal size, or DittoSR up to the output's.
         let (scene, scene_size) = if q.upscaler == Upscaler::DittoSr {
@@ -3242,6 +3298,7 @@ impl Renderer {
     /// Starts timing the GPU's work on `target` (every view drawn into it until `end_timing`),
     /// each pass on its own.
     pub fn begin_timing(&mut self, target: &mut Target) {
+        self.stats = DrawStats::default();
         let timer = target
             .timer
             .get_or_insert_with(|| timer::GpuTimer::new(&self.device, &self.queue));
@@ -3251,7 +3308,13 @@ impl Renderer {
         }
     }
 
+    /// What the frame recorded since `begin_timing` asked the GPU to draw (all its views).
+    pub fn stats(&self) -> DrawStats {
+        self.stats
+    }
+
     pub fn end_timing(&mut self, target: &mut Target) {
+        target.stats = self.stats;
         if let Some(mut t) = self.timing.take() {
             t.end(&self.device, &self.queue);
             target.timer = Some(Some(t));
@@ -3398,6 +3461,7 @@ impl Renderer {
                 1,
                 &self.pipelines,
                 &self.caches,
+                &mut PassStats::default(),
             );
         }
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -5792,6 +5856,69 @@ fn surface(in: SurfaceInput) -> Surface { return default_surface(); }
         let same = red(true);
         assert!(flipped < 40, "the side away from the light: {flipped}");
         assert!(same > 120, "lit as its front: {same}");
+    }
+
+    /// A frame's draws are counted as they're recorded: copies of a cube in one material are
+    /// one instanced draw a pass (the prepass and the opaque one), another material another
+    /// draw and group, and a sun with shadows draws the casters into its cascades too.
+    #[test]
+    fn draws_are_counted_as_recorded() {
+        let Some((device, queue, _gpu)) = device() else {
+            return;
+        };
+        let mut renderer = Renderer::new(&device, &queue);
+        let mut target = Target::new(&device, [64, 64]);
+        let (mut view, items) = red_cube_view();
+        let tris = items[0].mesh.indices.len() as u64 / 3;
+        let mut cubes: Vec<DrawItem> = (0..3)
+            .map(|i| {
+                let mut c = items[0].clone();
+                c.id = 10 + i;
+                c.model = Mat4::from_translation(Vec3::new(i as f32 - 1.0, 0.0, -2.0))
+                    * Mat4::from_scale(Vec3::splat(0.3));
+                c
+            })
+            .collect();
+        let frame =
+            |renderer: &mut Renderer, target: &mut Target, view: &View, items: &[DrawItem]| {
+                renderer.begin_timing(target);
+                renderer.render(target, view, items);
+                renderer.end_timing(target);
+                target.draw_stats()
+            };
+        let s = frame(&mut renderer, &mut target, &view, &cubes);
+        assert_eq!(s.views, 1);
+        assert_eq!((s.main.draws, s.main.calls), (2, 2), "{s:?}");
+        assert_eq!(s.main.instances, 6);
+        assert_eq!(s.main.triangles, 6 * tris);
+        assert_eq!(s.main.pipelines, 2);
+        assert_eq!(s.material_groups, 1);
+        assert_eq!(s.shadows, PassStats::default(), "no light casts");
+
+        let mut blue = cubes[2].clone();
+        blue.material = Arc::new(Material {
+            key: "blue".into(),
+            base_color: [0.0, 0.0, 1.0, 1.0],
+            ..Default::default()
+        });
+        cubes[2] = blue;
+        view.lights[0].shadow = Some(LightShadow {
+            contact: 0.0,
+            filter: ShadowFilter::Hard,
+            strength: 1.0,
+            bias: 0.05,
+            normal_bias: 0.4,
+            size: 0.0,
+        });
+        let s = frame(&mut renderer, &mut target, &view, &cubes);
+        assert_eq!(s.main.draws, 4, "a draw a material a pass: {s:?}");
+        assert_eq!(s.main.instances, 6);
+        assert_eq!(s.material_groups, 2);
+        assert!(s.shadows.draws >= 2, "the casters in the cascades: {s:?}");
+        assert_eq!(s.shadows.instances % 3, 0, "all three, in each cascade");
+        // Counted afresh each frame.
+        let again = frame(&mut renderer, &mut target, &view, &cubes);
+        assert_eq!(again.main, s.main);
     }
 
     /// Prewarming compiles what a scene's first frame would: that frame makes no pipeline.

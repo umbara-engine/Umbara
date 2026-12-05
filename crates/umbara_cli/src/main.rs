@@ -9,6 +9,7 @@
 //! umbara-cli run <project> [scene] [--seconds S] [--input SPEC] [--watch NAME]… [--shot PNG] [--edit FILE]…
 //! umbara-cli shot <project> [scene] -o PNG [--size WxH[,WxH…]] [--edit FILE]… [--ui-only]
 //! umbara-cli frames <project> [scene] -o DIR [--frames N] [--scale S] [--upscaler U] [--reference K]…
+//! umbara-cli bench <project> [scene] [--frames N] [--size WxH] [--camera PATH] [--json FILE]
 //! umbara-cli place|spawn|set|terrain <project> <scene> …
 //! umbara-cli sync <project> [scene]
 //! umbara-cli build <project> [--output DIR] [--platform P]
@@ -21,6 +22,7 @@
 //! ```
 
 mod args;
+mod bench;
 mod build;
 mod check;
 mod dump;
@@ -102,6 +104,18 @@ umbara-cli: Umbara projects without the editor.
       side (sheet.png); --anim: an animated PNG of them all (anim.png); --crop: of that
       part only. --gpu-times: nothing written, the GPU's time for each pass instead (two
       frames in flight, as the player).
+
+  bench <project> [scene] [--frames N] [--warmup S] [--size WxH] [--camera PATH]
+        [--input SPEC] [--edit FILE]... [--json FILE] [--serial] [--profile]
+      Plays the scene as run does and draws it as the player does (its GPU device, two
+      frames in flight; --serial: waiting for each), N frames (600) after S seconds (2),
+      at 1920x1080 unless --size. Prints the frame rate and where each frame's CPU time
+      went (scripts and physics, building the frame, recording and sending it, waiting
+      for the GPU), the GPU's time pass by pass (when it takes timestamps), and what was
+      asked of the GPU a frame: draws, instances, triangles and the pipelines, bind
+      groups and buffers set, for the views' own passes and the shadow maps. --profile
+      adds the CPU's named scopes; --json FILE writes the numbers, to compare two builds.
+      --camera moves the screen camera along a path as frames does.
 
   place <project> <scene> <model|prefab> [--name N] [--parent P] [--at X,Y,Z]
         [--rotation X,Y,Z] [--scale X,Y,Z] [--component RON]...
@@ -249,6 +263,7 @@ fn main() {
         Some("smoke") => smoke::main(&all[1..]),
         Some("shot") => run::main(&all[1..], true),
         Some("frames") => frames::main(&all[1..]),
+        Some("bench") => bench::main(&all[1..]),
         Some("place") => edit::place_cmd(&all[1..]),
         Some("spawn") => edit::spawn_cmd(&all[1..]),
         Some("set") => edit::set_cmd(&all[1..]),

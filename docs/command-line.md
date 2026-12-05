@@ -203,6 +203,37 @@ umbara-cli frames . Track --scale 0.67 --upscaler dittosr --reference 2 --frames
 umbara-cli frames . Track --scale 0.67 --upscaler dittosr --gpu-times --frames 300 -o runs/t
 ```
 
+## bench
+
+```text
+umbara-cli bench <project> [scene] [--frames N] [--warmup S] [--size WxH] [--camera PATH]
+                 [--input SPEC] [--edit FILE]... [--json FILE] [--serial] [--profile]
+```
+
+How fast a scene runs, and why. It's played as [`run`](#run) plays it and drawn as the
+player draws it: the player's GPU device, two frames in flight (`--serial`: waiting for each
+frame instead). After `--warmup` seconds (2), `--frames` frames (600) are measured at
+`--size` (1920x1080):
+
+- the frame rate, and each frame's CPU time by part: **update** (scripts, physics,
+  animation), **build** (gathering what the cameras see), **draw** (recording the GPU's work
+  and sending it) and **wait** (for the GPU, when it's the slower);
+- the GPU's time pass by pass, on adapters that can time them;
+- what was asked of the GPU a frame, for the views' own passes (`main`) and the shadow maps:
+  draws, the calls that made them (a multi-draw is one call), instances, triangles, and how
+  many pipelines, bind groups and buffers were set; the views drawn, the
+  pipeline-and-material groups of the opaque passes and the objects GPU occlusion culling
+  left out.
+
+`--profile` adds the CPU's named scopes (as the editor's Profiler shows them). `--json FILE`
+writes the numbers, to compare two builds of the engine on the same scene: run each a few
+times, alternating, as the GPU's clocks change from run to run. `--camera` moves the screen
+camera along a path, as [`frames`](#frames) does, so every run sees the same.
+
+```text
+umbara-cli bench . Demo --frames 900 --json before.json
+```
+
 ## Changing scenes
 
 ```text

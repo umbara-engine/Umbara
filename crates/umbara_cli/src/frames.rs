@@ -100,7 +100,7 @@ pub(crate) fn path_at(keys: &[Key], t: f32) -> (Vec3, Vec3) {
 
 /// The camera that draws to the screen: enabled, active, with no render texture; of several,
 /// the one drawn last (the highest depth).
-fn screen_camera(scene: &Scene) -> Option<umbara_scene::Entity> {
+pub(crate) fn screen_camera(scene: &Scene) -> Option<umbara_scene::Entity> {
     scene
         .walk()
         .into_iter()
@@ -116,7 +116,7 @@ fn screen_camera(scene: &Scene) -> Option<umbara_scene::Entity> {
 }
 
 /// Puts camera `e` at `eye` looking at `at` (its parent's transform taken out).
-fn place_camera(scene: &mut Scene, e: umbara_scene::Entity, eye: Vec3, at: Vec3) {
+pub(crate) fn place_camera(scene: &mut Scene, e: umbara_scene::Entity, eye: Vec3, at: Vec3) {
     let rot = look_rotation(at - eye).unwrap_or(Quat::IDENTITY);
     let world = glam::Mat4::from_rotation_translation(rot, eye);
     let local = match scene.parent(e) {
@@ -298,7 +298,7 @@ fn write_png(path: &std::path::Path, img: &ImageData) -> Result<(), String> {
 
 /// A GPU device for recording: with timestamps when it can take them (for --gpu-times), and
 /// block-compressed textures as the game has them.
-fn device() -> Result<(wgpu::Device, wgpu::Queue, String), String> {
+pub(crate) fn device() -> Result<(wgpu::Device, wgpu::Queue, String), String> {
     let instance = wgpu::Instance::new(umbara_render::gpu::instance_descriptor());
     let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()));
     let adapter = umbara_render::gpu::pick_adapter(&adapters, None)?;

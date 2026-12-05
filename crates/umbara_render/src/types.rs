@@ -1230,6 +1230,71 @@ pub struct DecalDraw {
     pub texture: Option<Texture>,
 }
 
+/// What a kind of pass asked the GPU for while a frame was recorded: its draws, the
+/// instances and triangles they drew, and how often the state changed between them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PassStats {
+    /// Draws: each of a multi-draw's counted.
+    pub draws: u32,
+    /// The calls the CPU made to draw (a multi-draw is one).
+    pub calls: u32,
+    pub instances: u32,
+    pub triangles: u64,
+    /// Pipelines set.
+    pub pipelines: u32,
+    /// Materials' (and objects') bind groups set.
+    pub bind_groups: u32,
+    /// Vertex and index buffers set.
+    pub buffers: u32,
+}
+
+impl PassStats {
+    /// One draw of `instances` copies of a mesh of `indices` indices, by one call.
+    pub(crate) fn draw(&mut self, indices: u32, instances: u32) {
+        self.draws += 1;
+        self.calls += 1;
+        self.instances += instances;
+        self.triangles += u64::from(indices / 3) * u64::from(instances);
+    }
+
+    pub fn add(&mut self, o: &PassStats) {
+        self.draws += o.draws;
+        self.calls += o.calls;
+        self.instances += o.instances;
+        self.triangles += o.triangles;
+        self.pipelines += o.pipelines;
+        self.bind_groups += o.bind_groups;
+        self.buffers += o.buffers;
+    }
+}
+
+/// What a frame asked the GPU to draw, counted as it was recorded (every view of it: the
+/// cameras, mirrors and realtime reflection probes' faces).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DrawStats {
+    /// The passes that draw what a view sees: prepass, opaque and transparent (or a debug
+    /// view instead of the lit ones).
+    pub main: PassStats,
+    /// Shadow maps: the cascades and the atlas's tiles drawn again.
+    pub shadows: PassStats,
+    /// Views drawn.
+    pub views: u32,
+    /// The pipeline-and-material pairs the opaque passes drew, added up over the views.
+    pub material_groups: u32,
+    /// Opaque objects in view that occlusion culling left out.
+    pub occluded: u32,
+}
+
+impl DrawStats {
+    pub fn add(&mut self, o: &DrawStats) {
+        self.main.add(&o.main);
+        self.shadows.add(&o.shadows);
+        self.views += o.views;
+        self.material_groups += o.material_groups;
+        self.occluded += o.occluded;
+    }
+}
+
 #[cfg(test)]
 mod sky_tests {
     use super::*;
