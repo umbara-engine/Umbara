@@ -5311,6 +5311,7 @@ dependencies = [
  "resvg",
  "ron",
  "serde",
+ "serde_json",
  "symphonia",
  "texpresso",
  "toml 0.9.12+spec-1.1.0",

@@ -18,6 +18,8 @@ pub mod lightmap;
 pub mod lut;
 pub mod material;
 pub mod mesh;
+pub mod model_file;
+pub mod modeling;
 pub mod occlusion;
 #[cfg(feature = "import")]
 pub mod package;

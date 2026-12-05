@@ -2467,6 +2467,14 @@ end
 
 -- ---- Meshes and textures made by scripts ----
 
+-- A colour as given: a vector, or a field's declaration (`Color(1, 0, 0)`).
+local function color_of(c)
+	if is_field(c) then
+		return c.default
+	end
+	return c
+end
+
 local GeneratedMesh = {}
 GeneratedMesh.__index = GeneratedMesh
 function GeneratedMesh:set(data)
@@ -2478,17 +2486,52 @@ end
 function GeneratedMesh:destroy()
 	engine.generated_remove(self.guid)
 end
+-- Changes, each done to the mesh itself (what draws it shows it from the next frame), each
+-- giving the mesh back so they chain: `Mesh.box():transform(…):project_uvs()`.
+function GeneratedMesh:transform(position, rotation, scale)
+	engine.mesh_edit(self.guid, "transform", { position = position, rotation = rotation, scale = scale })
+	return self
+end
+function GeneratedMesh:recalculate_normals(angle)
+	engine.mesh_edit(self.guid, "normals", { angle = angle })
+	return self
+end
+function GeneratedMesh:flip()
+	engine.mesh_edit(self.guid, "flip", nil)
+	return self
+end
+function GeneratedMesh:project_uvs(options)
+	engine.mesh_edit(self.guid, "project_uvs", options)
+	return self
+end
+function GeneratedMesh:transform_uvs(options)
+	engine.mesh_edit(self.guid, "transform_uvs", options)
+	return self
+end
+function GeneratedMesh:unwrap_lightmap()
+	engine.mesh_edit(self.guid, "unwrap", nil)
+	return self
+end
+function GeneratedMesh:paint(color, alpha)
+	engine.mesh_edit(self.guid, "paint", { color = color_of(color), alpha = alpha })
+	return self
+end
+function GeneratedMesh:copy()
+	return setmetatable({ guid = engine.mesh_copy(self.guid) }, GeneratedMesh)
+end
+function GeneratedMesh:bounds()
+	return engine.mesh_info(self.guid)
+end
+-- Saved as a model of one part (see Model.save).
+function GeneratedMesh:save(path, options)
+	local part = table.clone(options or {})
+	part.mesh = self
+	return api.Model.save(path, { part })
+end
 GeneratedMesh.__tostring = function(m)
 	return "Mesh(" .. m.guid .. ")"
 end
 
--- A colour as given: a vector, or a field's declaration (`Color(1, 0, 0)`).
-local function color_of(c)
-	if is_field(c) then
-		return c.default
-	end
-	return c
-end
 
 local GeneratedTexture = {}
 GeneratedTexture.__index = GeneratedTexture
@@ -2515,21 +2558,174 @@ end
 function GeneratedTexture:destroy()
 	engine.generated_remove(self.guid)
 end
+-- Saved into the project as a PNG (in the editor and from the command line).
+function GeneratedTexture:save(path, options)
+	local kind = options and options.kind
+	return engine.texture_save(self.guid, path, kind, self.filter, self.wrap)
+end
 GeneratedTexture.__tostring = function(t)
 	return "Texture(" .. t.guid .. ")"
 end
 
--- `Mesh()` declares a field; `Mesh.create { … }` makes one.
+local function made_mesh(guid)
+	return setmetatable({ guid = guid }, GeneratedMesh)
+end
+
+-- A part of a merge or a model: a mesh, or a table with one (`mesh`) and its placement.
+local function mesh_part(p, what)
+	if getmetatable(p) == GeneratedMesh then
+		return { guid = p.guid }
+	end
+	if type(p) ~= "table" or getmetatable(p.mesh) ~= GeneratedMesh then
+		error(what .. ": each part is a mesh, or a table with a mesh (`{ mesh = m, position = … }`)", 3)
+	end
+	local out = table.clone(p)
+	out.guid = p.mesh.guid
+	out.mesh = nil
+	return out
+end
+
+-- `Mesh()` declares a field; `Mesh.create { … }` makes one, and so do the rest.
 api.Mesh = setmetatable({
 	create = function(data)
 		local guid = engine.mesh_set(nil, data or {})
-		return setmetatable({ guid = guid }, GeneratedMesh)
+		return made_mesh(guid)
+	end,
+	box = function(options)
+		return made_mesh(engine.mesh_make("box", nil, nil, options))
+	end,
+	plane = function(options)
+		return made_mesh(engine.mesh_make("plane", nil, nil, options))
+	end,
+	sphere = function(options)
+		return made_mesh(engine.mesh_make("sphere", nil, nil, options))
+	end,
+	cylinder = function(options)
+		return made_mesh(engine.mesh_make("cylinder", nil, nil, options))
+	end,
+	torus = function(options)
+		return made_mesh(engine.mesh_make("torus", nil, nil, options))
+	end,
+	extrude = function(shape, options)
+		return made_mesh(engine.mesh_make("extrude", shape, nil, options))
+	end,
+	lathe = function(profile, options)
+		return made_mesh(engine.mesh_make("lathe", profile, nil, options))
+	end,
+	loft = function(rings, options)
+		return made_mesh(engine.mesh_make("loft", rings, nil, options))
+	end,
+	sweep = function(profile, path, options)
+		return made_mesh(engine.mesh_make("sweep", profile, path, options))
+	end,
+	merge = function(parts)
+		local list = table.create(#parts)
+		for i, p in ipairs(parts) do
+			list[i] = mesh_part(p, "Mesh.merge")
+		end
+		return made_mesh(engine.mesh_merge(list))
 	end,
 }, {
 	__call = function()
 		return field("asset", nil, { asset = "mesh" })
 	end,
 })
+
+-- Models saved into the project from meshes made here (in the editor and from the command
+-- line): imported, placed and built like any other.
+api.Model = {
+	save = function(path, parts)
+		local list = table.create(#parts)
+		for i, p in ipairs(parts) do
+			list[i] = mesh_part(p, "Model.save")
+			if type(p) == "table" and getmetatable(p) ~= GeneratedMesh and type(p.material) == "table" then
+				local m = table.clone(p.material)
+				m.color = color_of(m.color)
+				m.emission = color_of(m.emission)
+				list[i].material = m
+			end
+		end
+		return engine.model_save(path, list)
+	end,
+}
+
+-- 2D outlines and paths for the shapes meshes are made from (points as vectors' x and y, or
+-- x, y and z for paths).
+local function arc_points(radius, from, to, segments, centre)
+	local out = table.create(segments + 1)
+	local c = centre or vector.zero
+	for i = 0, segments do
+		local a = math.rad(from + (to - from) * i / segments)
+		out[i + 1] = c + vector.create(math.cos(a) * radius, math.sin(a) * radius, 0)
+	end
+	return out
+end
+
+api.Shape = {
+	-- Counter-clockwise, its first point on +x.
+	circle = function(radius, segments)
+		local s = segments or 24
+		local pts = arc_points(radius, 0, 360, s)
+		table.remove(pts)
+		return pts
+	end,
+	-- Centred, counter-clockwise from the bottom left.
+	rect = function(width, height)
+		local w, h = width / 2, height / 2
+		return {
+			vector.create(-w, -h, 0), vector.create(w, -h, 0),
+			vector.create(w, h, 0), vector.create(-w, h, 0),
+		}
+	end,
+	rounded_rect = function(width, height, radius, segments)
+		local w, h = width / 2, height / 2
+		local r = math.min(radius, w, h)
+		local s = segments or 4
+		local out = {}
+		local corners = {
+			{ vector.create(w - r, -h + r, 0), -90 },
+			{ vector.create(w - r, h - r, 0), 0 },
+			{ vector.create(-w + r, h - r, 0), 90 },
+			{ vector.create(-w + r, -h + r, 0), 180 },
+		}
+		for _, c in ipairs(corners) do
+			for _, p in ipairs(arc_points(r, c[2], c[2] + 90, s, c[1])) do
+				table.insert(out, p)
+			end
+		end
+		return out
+	end,
+	-- Points round an arc (degrees, anticlockwise from +x), both ends included.
+	arc = function(radius, from, to, segments, centre)
+		return arc_points(radius, from, to, segments or 16, centre)
+	end,
+	-- A smooth curve through the points (Catmull-Rom), `steps` points between each two;
+	-- `loop`: it goes round.
+	smooth = function(points, steps, loop)
+		local n = #points
+		local s = steps or 8
+		local out = {}
+		local function at(i)
+			if loop then
+				return points[((i - 1) % n) + 1]
+			end
+			return points[math.clamp(i, 1, n)]
+		end
+		local last = if loop then n else n - 1
+		for i = 1, last do
+			local p0, p1, p2, p3 = at(i - 1), at(i), at(i + 1), at(i + 2)
+			for k = 0, s - 1 do
+				local t = k / s
+				local t2, t3 = t * t, t * t * t
+				out[#out + 1] = 0.5 * ((2 * p1) + (p2 - p0) * t + (2 * p0 - 5 * p1 + 4 * p2 - p3) * t2 + (3 * p1 - p0 - 3 * p2 + p3) * t3)
+			end
+		end
+		if not loop then
+			out[#out + 1] = points[n]
+		end
+		return out
+	end,
+}
 
 -- `Texture()` declares a field; `Texture.create(width, height)` makes one.
 api.Texture = setmetatable({

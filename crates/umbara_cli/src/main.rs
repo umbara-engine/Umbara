@@ -11,6 +11,7 @@
 //! umbara-cli place|spawn|set|terrain <project> <scene> …
 //! umbara-cli sync <project> [scene]
 //! umbara-cli build <project> [--output DIR] [--platform P]
+//! umbara-cli generate <project> <script.luau> [--arg NAME=VALUE]…
 //! umbara-cli impostor <project> <model|prefab|entity> [--scene SCENE] [--resolution N] …
 //! umbara-cli guid <project> <path>      umbara-cli path <project> <guid>
 //! umbara-cli refs <project> <guid|path>
@@ -23,6 +24,7 @@ mod build;
 mod check;
 mod dump;
 mod edit;
+mod generate;
 mod impostor;
 mod occlusion;
 mod package;
@@ -127,6 +129,14 @@ umbara-cli: Umbara projects without the editor.
       for --platform instead of its platform); without Scenes In Build it starts in --scene,
       else the scene the editor had open last.
 
+  generate <project> <script.luau> [--arg NAME=VALUE]... [--timeout S]
+      Runs a generator script once, without a scene, with the scripting API: what it makes
+      from code (Mesh.box, Mesh.sweep…, Texture.create) it saves into the project with
+      Model.save and texture:save, as models (.glb) and images (.png) that are imported,
+      placed and built like any other. The script (from here, or from the project) gets the
+      --arg pairs as a table (`local args = ...`), may require the scripts beside it, and
+      has S seconds (600). Prints what it logs; exits 1 if it fails.
+
   impostor <project> <model|prefab> [--output DIR] [--resolution N] [--latitudes N]
            [--longitudes N] [--lod H] [--cull H] [--normals S] [--cutoff A] [--smoothing S]
            [--replace]
@@ -203,6 +213,7 @@ fn main() {
     let all: Vec<String> = std::env::args().skip(1).collect();
     let code = match all.first().map(String::as_str) {
         Some("build") => build::main(&all[1..]),
+        Some("generate") => generate::main(&all[1..]),
         Some("impostor") => impostor::main(&all[1..]),
         Some("occlusion") => occlusion::main(&all[1..]),
         Some("probes") => probes::main(&all[1..]),

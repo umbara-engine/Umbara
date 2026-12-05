@@ -1395,13 +1395,107 @@ declare function AudioClip(): Asset?
 declare function AnimationClip(): Asset?
 declare function DataFile(): Asset?
 declare function Material(): Asset?
--- A mesh made by a script: `renderer.mesh = mesh`.
+-- A mesh made by a script: `renderer.mesh = mesh`. Its changes are done to it and give it
+-- back, so they chain.
 export type GeneratedMesh = {
 	guid: string,
 	-- Its vertices and triangles again (the same table `Mesh.create` takes).
 	set: (self: GeneratedMesh, data: MeshDataTable) -> (),
 	get: (self: GeneratedMesh) -> MeshDataTable?,
 	destroy: (self: GeneratedMesh) -> (),
+	-- Moved, turned (a Quat or degrees) and scaled (a number or a vector), in that order
+	-- backwards: scaled, turned, then moved.
+	transform: (self: GeneratedMesh, position: vector?, rotation: (vector | Quat)?, scale: (vector | number)?) -> GeneratedMesh,
+	-- Normals worked out again: smooth where faces meet at less than `angle` degrees (60),
+	-- sharp elsewhere; 0: every face flat.
+	recalculate_normals: (self: GeneratedMesh, angle: number?) -> GeneratedMesh,
+	-- Facing the other way (its triangles turned round).
+	flip: (self: GeneratedMesh) -> GeneratedMesh,
+	-- Texture coordinates laid on by a projection (see the docs).
+	project_uvs: (self: GeneratedMesh, options: UvProjection?) -> GeneratedMesh,
+	-- Texture coordinates scaled, turned (degrees) and moved; `set` 2: the lightmap's.
+	transform_uvs: (self: GeneratedMesh, options: { scale: (vector | number)?, rotation: number?, offset: vector?, set: number? }) -> GeneratedMesh,
+	-- A second set of texture coordinates, for its lightmap: faces laid flat without overlap.
+	unwrap_lightmap: (self: GeneratedMesh) -> GeneratedMesh,
+	-- Every vertex this colour (and opacity): materials that use vertex colours show it.
+	paint: (self: GeneratedMesh, color: vector, alpha: number?) -> GeneratedMesh,
+	copy: (self: GeneratedMesh) -> GeneratedMesh,
+	-- Its corners' lowest and highest x, y and z, and how many vertices and triangles it has.
+	bounds: (self: GeneratedMesh) -> (vector, vector, number, number),
+	-- Saved into the project as a model of one part (see Model.save): its GUID.
+	save: (self: GeneratedMesh, path: string, part: ModelPartOptions?) -> string,
+}
+
+-- How `project_uvs` lays texture coordinates: `mode` "box" (each face from the axis it
+-- faces most), "planar" (along `axis` "x", "y" or "z"), "cylindrical" (round y) or
+-- "spherical"; `scale` meters a tile (turns for the round ones); the projector placed at
+-- `position` and `rotation`; `set` 2 for the lightmap's coordinates.
+export type UvProjection = {
+	mode: string?,
+	axis: string?,
+	scale: (vector | number)?,
+	offset: vector?,
+	position: vector?,
+	rotation: (vector | Quat)?,
+	set: number?,
+}
+
+-- A mesh placed for `Mesh.merge`.
+export type MeshPlacement = {
+	mesh: GeneratedMesh,
+	position: vector?,
+	rotation: (vector | Quat)?,
+	scale: (vector | number)?,
+}
+
+-- A model's material as its file has it (a project material can replace it).
+export type ModelMaterial = {
+	name: string?,
+	color: vector?,
+	alpha: number?,
+	metallic: number?,
+	roughness: number?,
+	emission: vector?,
+}
+
+-- What a part of a saved model is besides its mesh.
+export type ModelPartOptions = {
+	-- Its entity's name when placed.
+	name: string?,
+	position: vector?,
+	rotation: (vector | Quat)?,
+	scale: (vector | number)?,
+	-- A material of the project (its path under Assets/) or one of the model's own.
+	material: (string | ModelMaterial)?,
+	-- The collider placing it adds: "mesh", "convex" or "box".
+	collider: string?,
+	-- The collider's physics material (its path under Assets/).
+	physics_material: string?,
+	trigger: boolean?,
+	-- Placed switched off: a collider's shape alone.
+	hidden: boolean?,
+}
+
+export type ModelPart = ModelPartOptions & { mesh: GeneratedMesh }
+
+-- How `Mesh.sweep` lays its profile along the path.
+export type SweepOptions = {
+	-- Each point's up (the profile's y): a loop's, towards its middle.
+	ups: { vector }?,
+	-- The first point's up when `ups` isn't given (then carried without twisting): +Y.
+	up: vector?,
+	-- Each point's bank, degrees clockwise looking along the path.
+	rolls: { number }?,
+	-- Each point's size for the profile.
+	scales: { number }?,
+	-- The profile goes round (a pipe) rather than being a strip (a road).
+	closed: boolean?,
+	-- The path goes round.
+	loop: boolean?,
+	caps: boolean?,
+	flip: boolean?,
+	-- Smooth where faces meet at less than this many degrees (60).
+	smooth: number?,
 }
 
 export type MeshDataTable = {
@@ -1413,6 +1507,8 @@ export type MeshDataTable = {
 	normals: { vector }?,
 	-- Each vertex's texture coordinates, in x and y.
 	uvs: { vector }?,
+	-- A second set, for a lightmap.
+	uvs2: { vector }?,
 	-- Each vertex's colour (and opacity).
 	colors: { vector }?,
 	alphas: { number }?,
@@ -1436,13 +1532,51 @@ export type GeneratedTexture = {
 	set_pixels: (self: GeneratedTexture, colors: { vector }, alphas: { number }?) -> (),
 	apply: (self: GeneratedTexture) -> (),
 	destroy: (self: GeneratedTexture) -> (),
+	-- Saved into the project as a PNG (`kind`: "color", "normal" or "data"): its GUID.
+	save: (self: GeneratedTexture, path: string, options: { kind: string? }?) -> string,
 }
 
 -- `Mesh()`: a field for a model's mesh or a built-in one. `Mesh.create { … }`: one made here.
 declare Mesh: typeof(setmetatable(
-	{} :: { create: (data: MeshDataTable) -> GeneratedMesh },
+	{} :: {
+		create: (data: MeshDataTable) -> GeneratedMesh,
+		-- Centred; `bevel` rounds its edges in `segments` steps.
+		box: (options: { size: (vector | number)?, bevel: number?, segments: number? }?) -> GeneratedMesh,
+		-- On y = 0 facing up: `size` across x and z, in `cells` squares each way.
+		plane: (options: { size: (vector | number)?, cells: number? }?) -> GeneratedMesh,
+		sphere: (options: { radius: number?, segments: number?, rings: number? }?) -> GeneratedMesh,
+		-- Standing on y = 0; `top_radius` 0 makes a cone.
+		cylinder: (options: { radius: number?, top_radius: number?, height: number?, segments: number?, caps: boolean? }?) -> GeneratedMesh,
+		torus: (options: { radius: number?, tube: number?, segments: number?, sides: number? }?) -> GeneratedMesh,
+		-- A shape (x, y) pushed back along -z by `depth`.
+		extrude: (shape: { vector }, options: { depth: number?, bevel: number?, segments: number?, caps: boolean? }?) -> GeneratedMesh,
+		-- A profile (x out, y up) turned round y.
+		lathe: (profile: { vector }, options: { segments: number?, angle: number?, smooth: number? }?) -> GeneratedMesh,
+		-- A surface through rings of points (each as many).
+		loft: (rings: { { vector } }, options: { closed: boolean?, loop: boolean?, caps: boolean?, flip: boolean?, smooth: number? }?) -> GeneratedMesh,
+		-- A profile (x right, y up) carried along a path.
+		sweep: (profile: { vector }, path: { vector }, options: SweepOptions?) -> GeneratedMesh,
+		-- One mesh of several, each placed.
+		merge: (parts: { GeneratedMesh | MeshPlacement }) -> GeneratedMesh,
+	},
 	{} :: { __call: (any) -> Asset? }
 ))
+-- Models saved into the project (in the editor and from the command line), from meshes
+-- made by scripts: a part each, with its material and collider. Gives the model's GUID.
+declare Model: {
+	save: (path: string, parts: { ModelPart }) -> string,
+}
+-- Outlines and paths for the shapes meshes are made from.
+declare Shape: {
+	-- Counter-clockwise, from +x.
+	circle: (radius: number, segments: number?) -> { vector },
+	rect: (width: number, height: number) -> { vector },
+	rounded_rect: (width: number, height: number, radius: number, segments: number?) -> { vector },
+	-- Degrees anticlockwise from +x, both ends included.
+	arc: (radius: number, from: number, to: number, segments: number?, centre: vector?) -> { vector },
+	-- A smooth curve through the points, `steps` between each two.
+	smooth: (points: { vector }, steps: number?, loop: boolean?) -> { vector },
+}
 -- `Texture()`: a field for an image. `Texture.create(width, height)`: one drawn here.
 declare Texture: typeof(setmetatable(
 	{} :: { create: (width: number, height: number, options: { filter: string?, wrap: string? }?) -> GeneratedTexture },

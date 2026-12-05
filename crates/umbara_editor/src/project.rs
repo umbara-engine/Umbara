@@ -593,6 +593,10 @@ fn first_scene(dir: &Path) -> Option<PathBuf> {
 pub struct ProjectSource<'a>(pub &'a umbara_assets::AssetDb);
 
 impl umbara_script::ScriptSource for ProjectSource<'_> {
+    fn assets_folder(&self) -> Option<std::path::PathBuf> {
+        Some(self.0.root().to_owned())
+    }
+
     fn script(&self, guid: &str) -> Result<umbara_script::ScriptCode, String> {
         match self.0.path(guid) {
             Some(path) => umbara_script::ScriptCode::read(path, self.0.root()),

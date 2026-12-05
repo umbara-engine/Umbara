@@ -553,7 +553,7 @@ impl ModelData {
             }
         }
         for (n, path) in self.node_paths().into_iter().enumerate() {
-            self.nodes[n].hidden = settings.hidden.contains(&path);
+            self.nodes[n].hidden = settings.hidden.contains(&path) || self.nodes[n].hidden;
         }
         for m in &mut self.meshes {
             m.material.remap = settings
@@ -978,8 +978,11 @@ pub struct ModelNode {
     pub camera: Option<ModelCamera>,
     /// The skeleton its meshes are skinned to (an index into the model's skins).
     pub skin: Option<usize>,
-    /// Placed switched off (its import settings hide it: a kit's spare parts).
+    /// Placed switched off (its import settings hide it: a kit's spare parts; or its file
+    /// does, a collider's shape alone).
     pub hidden: bool,
+    /// The collider placing it adds (a model saved by the engine says, in its extras).
+    pub collider: Option<crate::model_file::NodeCollider>,
 }
 
 /// A light in a model file, in the file's units. Like the node, it shines along its -Z.
@@ -1302,6 +1305,10 @@ fn load_gltf(path: &Path) -> Result<ModelData, String> {
     first_of_mesh.push(model.meshes.len());
     for node in doc.nodes() {
         let (t, r, s) = node.transform().decomposed();
+        let extras = node
+            .extras()
+            .as_ref()
+            .and_then(|r| gltf::json::deserialize::from_str::<gltf::json::Value>(r.get()).ok());
         let meshes = node
             .mesh()
             .map(|m| {
@@ -1323,7 +1330,15 @@ fn load_gltf(path: &Path) -> Result<ModelData, String> {
             light: node.light().map(gltf_light),
             camera: node.camera().map(gltf_camera),
             skin: node.skin().map(|s| s.index()),
-            hidden: false,
+            hidden: extras
+                .as_ref()
+                .and_then(|v| v.get("hidden"))
+                .and_then(|h| h.as_bool())
+                .unwrap_or(false),
+            collider: node
+                .extras()
+                .as_ref()
+                .and_then(|r| crate::model_file::NodeCollider::from_extras(r.get())),
         });
     }
     let buffer = |b: gltf::Buffer<'_>| buffers.get(b.index()).map(|d| &d.0[..]);
@@ -1893,6 +1908,7 @@ fn load_ufbx(path: &Path) -> Result<ModelData, String> {
                 .as_ref()
                 .and_then(|m| mesh_skins.get(&m.element.typed_id).copied()),
             hidden: false,
+            collider: None,
         });
     }
     // Animations: each stack baked to keys per node.
@@ -2535,6 +2551,7 @@ mod tests {
             camera: None,
             skin: None,
             hidden: false,
+            collider: None,
         };
         let model = ModelData {
             nodes: vec![
@@ -2665,6 +2682,7 @@ mod tests {
                 camera: None,
                 skin: None,
                 hidden: false,
+                collider: None,
             };
         let model = || ModelData {
             meshes: vec![mesh(tri())],
@@ -2723,6 +2741,7 @@ mod tests {
             camera: None,
             skin: None,
             hidden: false,
+            collider: None,
         };
         let model = || ModelData {
             nodes: vec![
@@ -3084,6 +3103,7 @@ mod tests {
             camera: None,
             skin: None,
             hidden: false,
+            collider: None,
         };
         let mut top = node("Top", vec![], vec![1, 2]);
         top.position = Vec3::new(0.0, 0.0, 1.0);
@@ -3123,6 +3143,7 @@ mod tests {
                 name: n.name.clone(),
                 children: n.children.clone(),
                 meshes: n.meshes.clone(),
+                collider: n.collider.clone(),
                 ..*n
             }
         }

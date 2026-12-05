@@ -1465,3 +1465,79 @@ fn failed_edits_leave_no_files_behind() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A generator script makes a model and a texture from code and saves them into the project:
+/// they're checked, placed (its collider with it) and kept by GUID when made again.
+#[test]
+fn generators_make_models_from_code() {
+    let dir = std::env::temp_dir().join(format!("umbara-cli-generate-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (code, out) = cli(&["new", &dir.to_string_lossy(), "Demo"]);
+    assert_eq!(code, 0, "{out}");
+    let project = dir.join("Demo").to_string_lossy().into_owned();
+    let gen_dir = dir.join("Demo/Source/Gen");
+    let _ = std::fs::create_dir_all(&gen_dir);
+    let _ = std::fs::write(
+        gen_dir.join("Parts.luau"),
+        r#"local Parts = {}
+function Parts.ramp(length: number)
+    return Mesh.sweep({ vector.create(-2, 0, 0), vector.create(2, 0, 0) }, { vector.zero, vector.create(0, length / 4, -length) })
+end
+return Parts
+"#,
+    );
+    let _ = std::fs::write(
+        gen_dir.join("Main.luau"),
+        r#"local args = ...
+local Parts = require("./Parts")
+local length = tonumber(args.length) or 8
+local ramp = Parts.ramp(length):unwrap_lightmap()
+local guid = Model.save("Models/Ramp.glb", {
+    { mesh = ramp, name = "Deck", material = { name = "Tarmac", color = Color(0.2, 0.2, 0.2) }, collider = "mesh" },
+})
+local t = Texture.create(8, 8)
+t:fill(Color(1, 0, 1))
+t:save("Textures/Pink.png")
+print("ramp", length, #guid)
+"#,
+    );
+    let (code, out) = cli(&[
+        "generate",
+        &project,
+        "Source/Gen/Main.luau",
+        "--arg",
+        "length=12",
+    ]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("info: ramp  12  32"), "{out}");
+    let (_, guid) = cli(&["guid", &project, "Models/Ramp.glb"]);
+    let guid = guid.trim().to_owned();
+    assert_eq!(guid.len(), 32, "{guid}");
+    let (code, out) = cli(&["info", &project, "Models/Ramp.glb"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("Deck"), "{out}");
+    let (code, out) = cli(&[
+        "place",
+        &project,
+        "Main",
+        "Models/Ramp.glb",
+        "--name",
+        "Ramp",
+    ]);
+    assert_eq!(code, 0, "{out}");
+    let (_, dump) = cli(&["dump", &project, "Main"]);
+    assert!(dump.contains("Deck") && dump.contains("Collider"), "{dump}");
+    let (code, out) = cli(&["check", &project, "--no-types"]);
+    assert_eq!(code, 0, "{out}");
+    // Made again, it's the same asset.
+    let (code, out) = cli(&["generate", &project, "Source/Gen/Main.luau"]);
+    assert_eq!(code, 0, "{out}");
+    let (_, again) = cli(&["guid", &project, "Models/Ramp.glb"]);
+    assert_eq!(again.trim(), guid);
+    // A script that fails says where, and exits 1.
+    let _ = std::fs::write(gen_dir.join("Bad.luau"), "Model.save(\"../Out\", {})\n");
+    let (code, out) = cli(&["generate", &project, "Source/Gen/Bad.luau"]);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("isn't a path under Assets"), "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

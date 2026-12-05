@@ -198,6 +198,12 @@ pub trait ScriptSource {
     fn scripts(&self) -> Vec<(String, ScriptCode)> {
         Vec::new()
     }
+
+    /// The project's Assets folder, where scripts save what they made (`Model.save`,
+    /// `texture:save`): the editor's and the command line's. None in a built game.
+    fn assets_folder(&self) -> Option<PathBuf> {
+        None
+    }
 }
 
 impl<F: Fn(&str) -> Result<ScriptCode, String>> ScriptSource for F {
@@ -499,6 +505,8 @@ pub struct Runtime {
     ui_view: ui::Shared,
     /// WebAssembly modules in scripts' slots, and their instances.
     wasm: wasm::Modules,
+    /// The scripts `require` finds.
+    modules: ModuleSet,
 }
 
 /// What an Animator is doing as the game plays ([`Runtime::animator_live`]).
@@ -962,6 +970,8 @@ fn new_state() -> mlua::Result<(Lua, Table, Table, ModuleSet)> {
         "LayerMask",
         "Material",
         "Mesh",
+        "Model",
+        "Shape",
         "Font",
         "AnimatorController",
         "App",
@@ -1196,7 +1206,9 @@ impl Runtime {
             quitting: false,
             debug: debug::Shared::default(),
             ui_view: ui::Shared::default(),
+            modules: modules.clone(),
         };
+        rt.made.borrow_mut().assets = source.assets_folder();
         save::register(&rt.lua, &rt.engine, &rt.saves, &rt.logs).map_err(|e| e.to_string())?;
         net::register(&rt.lua, &rt.engine, rt.net.clone()).map_err(|e| e.to_string())?;
         page::register(&rt.lua, &rt.engine, rt.page.clone()).map_err(|e| e.to_string())?;
@@ -1820,6 +1832,72 @@ impl Runtime {
             }
         }
         self.classes.insert(guid.to_owned(), loaded);
+        result
+    }
+
+    /// Runs a generator: a script that isn't on an entity, run once from its first line (what
+    /// `umbara-cli generate` runs to make a project's models and textures). It gets `args` (a
+    /// table, as `...`), may `require` the scripts beside it, and has `budget` to finish. What
+    /// it logged is in [`Runtime::take_logs`].
+    pub fn run_generator(
+        &mut self,
+        scene: &mut Scene,
+        path: &Path,
+        args: &[(String, String)],
+        budget: Duration,
+    ) -> Result<(), String> {
+        let code = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.modules.borrow_mut().disk = path.parent().map(Path::to_owned);
+        let table = self.lua.create_table().map_err(|e| e.to_string())?;
+        for (k, v) in args {
+            table
+                .set(k.as_str(), v.as_str())
+                .map_err(|e| e.to_string())?;
+        }
+        *self.deadline.borrow_mut() = Instant::now() + budget;
+        let function =
+            compile_class(&self.lua, &self.api, &code, &name).map_err(|e| e.to_string())?;
+        // As a frame of no time: the scene's functions (logging among them) are there.
+        let input = Input::default();
+        let frame = bindings::Frame {
+            scene: RefCell::new(scene),
+            input: &input,
+            actions: &self.actions,
+            logs: self.logs.clone(),
+            prefabs: &self.prefabs,
+            spawned: RefCell::new(Vec::new()),
+            destroy: &self.destroy,
+            clock: &self.clock,
+            time: self.time,
+            physics: &self.physics,
+            audio: &self.audio,
+            rumbles: &self.rumbles,
+            warned: &self.warned,
+            post: &self.post,
+            anims: &self.anims,
+            dt: std::cell::Cell::new(0.0),
+            api: &self.api,
+            removed: RefCell::new(Vec::new()),
+        };
+        let engine = &self.engine;
+        let result = self
+            .lua
+            .scope(|scope| {
+                bindings::register(scope, engine, &frame)?;
+                for k in ["dt", "unscaled_dt", "time", "unscaled_time", "frame"] {
+                    engine.set(k, 0.0)?;
+                }
+                engine.set("time_scale", 1.0)?;
+                engine.set("fixed_dt", self.clock.borrow().fixed_dt)?;
+                function.call::<Value>(table)
+            })
+            .map(|_| ())
+            .map_err(|e| e.to_string());
+        self.arm();
         result
     }
 

@@ -51,7 +51,7 @@ const VERSION: u32 = 3;
 const ZSTD_LEVEL: i32 = 12;
 const CODEC_NONE: u8 = 0;
 const CODEC_ZSTD: u8 = 1;
-pub const MODEL_VERSION: u32 = 10;
+pub const MODEL_VERSION: u32 = 11;
 /// The most vertices (or indices) a packed mesh may say it has: far past any real one.
 const MAX_PACKED_ELEMENTS: usize = 1 << 28;
 
@@ -788,7 +788,8 @@ fn encode_model_as(model: &ModelData, images: ModelImages) -> Result<Vec<u8>, St
         put_u32s(&mut out, n.children.iter().map(|&i| i as u32));
         put_str(
             &mut out,
-            &ron::to_string(&(n.light, n.camera, n.skin, n.hidden)).map_err(|e| e.to_string())?,
+            &ron::to_string(&(n.light, n.camera, n.skin, n.hidden, &n.collider))
+                .map_err(|e| e.to_string())?,
         );
     }
     put_u32s(&mut out, model.roots.iter().map(|&i| i as u32));
@@ -960,7 +961,8 @@ pub fn decode_model(bytes: &[u8]) -> Result<ModelData, String> {
         let scale = Vec3::new(r.f32()?, r.f32()?, r.f32()?);
         let meshes = r.indices()?;
         let children = r.indices()?;
-        let (light, camera, skin, hidden) = ron::from_str(&r.string()?).map_err(|_| damaged())?;
+        let (light, camera, skin, hidden, collider) =
+            ron::from_str(&r.string()?).map_err(|_| damaged())?;
         model.nodes.push(ModelNode {
             name,
             position,
@@ -972,6 +974,7 @@ pub fn decode_model(bytes: &[u8]) -> Result<ModelData, String> {
             camera,
             skin,
             hidden,
+            collider,
         });
     }
     model.roots = r.indices()?;

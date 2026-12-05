@@ -8,7 +8,8 @@ use egui::{Color32, Pos2, Rect, RichText, Sense, Stroke, Ui, pos2, vec2};
 use glam::{Quat, Vec3};
 use umbara_assets::{AssetKind, ImageData, ModelData};
 use umbara_scene::components::{
-    Camera, Color, Light, LightKind, MaterialRef, MeshRef, MeshRenderer, Skin, SkinRef, Transform,
+    Camera, Collider, ColliderShape, Color, Light, LightKind, MaterialRef, MeshRef, MeshRenderer,
+    PhysicsMaterialRef, Skin, SkinRef, Transform,
 };
 use umbara_scene::{Entity, Scene};
 
@@ -707,6 +708,26 @@ pub fn spawn_model(scene: &mut Scene, guid: &str, model: &ModelData, root: Entit
             ..Default::default()
         })
     };
+    // The collider a part of a model the engine saved asks for.
+    let collider = |node: &umbara_assets::ModelNode| -> Option<Collider> {
+        use umbara_assets::model_file::ColliderKind;
+        let c = node.collider.as_ref()?;
+        Some(Collider {
+            shape: match c.collider {
+                ColliderKind::Mesh => ColliderShape::Mesh,
+                ColliderKind::Convex => ColliderShape::ConvexHull,
+                ColliderKind::Box => ColliderShape::Box,
+            },
+            fit_to_mesh: true,
+            is_trigger: c.trigger,
+            material: c
+                .physics_material
+                .as_deref()
+                .map(PhysicsMaterialRef::new)
+                .unwrap_or_default(),
+            ..Default::default()
+        })
+    };
     // A mesh with morph targets: its weights as made.
     let shapes = |i: usize| -> Option<umbara_scene::components::BlendShapes> {
         let d = &model.meshes.get(i)?.data;
@@ -750,6 +771,9 @@ pub fn spawn_model(scene: &mut Scene, guid: &str, model: &ModelData, root: Entit
                 if let Some(s) = skin(*one, node, depth) {
                     scene.insert(e, s);
                 }
+                if extras && let Some(c) = collider(node) {
+                    scene.insert(e, c);
+                }
             }
             many => {
                 for &i in many {
@@ -765,6 +789,9 @@ pub fn spawn_model(scene: &mut Scene, guid: &str, model: &ModelData, root: Entit
                     }
                     if let Some(s) = skin(i, node, depth + 1) {
                         scene.insert(child, s);
+                    }
+                    if extras && let Some(c) = collider(node) {
+                        scene.insert(child, c);
                     }
                 }
             }
@@ -1118,6 +1145,7 @@ mod tests {
             camera: None,
             skin: None,
             hidden: false,
+            collider: None,
         };
         let model = ModelData {
             meshes: vec![mesh("Body"), mesh("Wheel"), mesh("Glass")],
@@ -1146,6 +1174,48 @@ mod tests {
         assert_eq!(glass.mesh.0, "g#m2");
         assert_eq!(glass.material.0, "g#mat2");
         assert!(previewable(AssetKind::Audio) && !previewable(AssetKind::Scene));
+    }
+
+    /// A model the engine saved places its parts' colliders (and its hidden parts off).
+    #[test]
+    fn saved_models_place_their_colliders() {
+        use umbara_assets::model_file::{self, ColliderKind, ModelPart, NodeCollider};
+        use umbara_scene::components::{Collider, ColliderShape};
+        let dir = std::env::temp_dir().join(format!("umbara-saved-model-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut road = ModelPart::new("Road", umbara_assets::modeling::cuboid(Vec3::ONE, 0.0, 0));
+        road.collider = Some(NodeCollider {
+            collider: ColliderKind::Mesh,
+            physics_material: Some("ice".into()),
+            trigger: false,
+        });
+        let mut gate = ModelPart::new("Gate", umbara_assets::modeling::cuboid(Vec3::ONE, 0.0, 0));
+        gate.collider = Some(NodeCollider {
+            collider: ColliderKind::Box,
+            physics_material: None,
+            trigger: true,
+        });
+        gate.hidden = true;
+        let path = dir.join("Piece.glb");
+        let saved = model_file::save(
+            &path,
+            &model_file::glb("Piece", &[road, gate]),
+            &Default::default(),
+        );
+        assert!(saved.is_ok(), "{saved:?}");
+        let model = umbara_assets::import::load_model(&path).unwrap_or_default();
+        let mut scene = Scene::new("t");
+        let root = scene.spawn("Model", None);
+        spawn_model(&mut scene, "g", &model, root, true);
+        let road = scene.find("Road").and_then(|e| scene.get::<Collider>(e));
+        assert!(road.is_some_and(|c| c.shape == ColliderShape::Mesh
+            && c.material.0 == "ice"
+            && !c.is_trigger));
+        let gate = scene.find("Gate");
+        assert!(gate.is_some_and(|e| !scene.is_active(e)));
+        let gate = gate.and_then(|e| scene.get::<Collider>(e));
+        assert!(gate.is_some_and(|c| c.shape == ColliderShape::Box && c.is_trigger));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A prefab's thumbnail scene: the prefab, a sun, and a camera looking at it from far

@@ -258,6 +258,26 @@ scene the editor had open last. It prints what the pak holds, largest first, and
 game is. The scenes are brought up to date first, as `sync` does. The player it copies is
 looked for beside `umbara-cli`, as the editor looks beside itself.
 
+## generate
+
+```text
+umbara-cli generate <project> <script.luau> [--arg NAME=VALUE]... [--timeout S]
+```
+
+Runs a generator script once, without a scene, with the scripting API: the meshes and
+textures it makes from code (`Mesh.box`, `Mesh.sweep`, `Texture.create`…) it saves into the
+project with `Model.save` and `texture:save`, as models (`.glb`) and images (`.png`) that are
+imported, placed in scenes and built like any other. The script's path is from where the
+command runs, or from the project. It gets the `--arg` pairs as a table (`local args = ...`),
+may `require` the scripts beside it, and has S seconds (600). What it prints is printed; it
+exits 1 if the script fails. A model saved again keeps its GUID, so the scenes that placed it
+follow. See [Meshes and textures from code](scripting/meshes-and-textures.md).
+
+```text
+umbara-cli generate . Source/Generate/Track.luau --arg seed=7
+umbara-cli place . Race Models/Track/Straight.glb --at 0,0,-32
+```
+
 ## impostor
 
 ```text

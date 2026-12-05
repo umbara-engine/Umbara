@@ -186,8 +186,8 @@ fn documented_signatures_name_the_api() {
     );
 }
 
-/// A snippet as code that compiles alone: in a function of its own (`self` there), the
-/// classes it adds functions to made first.
+/// A snippet as code that compiles alone: in a function of its own (`self` there, and `...`
+/// as a generator's arguments), the classes it adds functions to made first.
 fn as_script(b: &Block) -> String {
     if b.is_whole() {
         return format!("--!strict\n{}", b.code);
@@ -217,7 +217,7 @@ fn as_script(b: &Block) -> String {
         .map(|c| format!("local {c} = GameScript()\n"))
         .collect();
     format!(
-        "--!nonstrict\n{made}local function _example(self: any)\n{}\nend\n",
+        "--!nonstrict\n{made}local function _example(self: any, ...)\n{}\nend\n",
         b.code
     )
 }
@@ -323,7 +323,9 @@ const NOT_RUN: &[(&str, &str)] = &[
 const ON_THEIR_ENTITY: &[(&str, &str)] = &[
     ("docs/scripting/components.md:123", "Volume"),
     ("docs/scripting/layers-and-log.md:80", "Light"),
-    ("docs/scripting/meshes-and-textures.md:11", "Mesh Renderer"),
+    ("docs/scripting/meshes-and-textures.md:13", "Mesh Renderer"),
+    ("docs/scripting/meshes-and-textures.md:53", "Mesh Renderer"),
+    ("docs/scripting/meshes-and-textures.md:89", "Mesh Renderer"),
 ];
 
 #[test]

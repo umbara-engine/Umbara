@@ -22,6 +22,23 @@ fn write(dir: &Path, name: &str, text: &str) -> PathBuf {
     p
 }
 
+/// The probe's one script, and its folder as the project's Assets (what scripts save goes
+/// there).
+struct ProbeSource {
+    path: PathBuf,
+    dir: PathBuf,
+}
+
+impl crate::ScriptSource for ProbeSource {
+    fn script(&self, _: &str) -> Result<ScriptCode, String> {
+        ScriptCode::read(&self.path, &self.dir)
+    }
+
+    fn assets_folder(&self) -> Option<PathBuf> {
+        Some(self.dir.join("Assets"))
+    }
+}
+
 /// A scene with an entity "Box" running `code`, made ready by `setup` first.
 pub(crate) struct Probe {
     pub(crate) scene: Scene,
@@ -42,7 +59,7 @@ impl Probe {
                 slots: vec![ScriptSlot::new(ScriptRef::new("probe"))],
             },
         );
-        let source = move |_: &str| ScriptCode::read(&path, &dir);
+        let source = ProbeSource { path, dir };
         let rt = Runtime::new(&scene, &source);
         let Ok(rt) = rt else {
             unreachable!("{:?}", rt.err());
@@ -1227,4 +1244,150 @@ return P
             format!("false  {}", crate::page::NOT_IN_A_PAGE)
         ]
     );
+}
+
+/// Meshes modelled by a script: primitives, shapes made into surfaces, their changes; a
+/// model and a texture saved into the project, read back as the project reads them.
+#[test]
+fn scripts_model_meshes_and_save_them() {
+    let mut p = Probe::new(
+        "modelling",
+        r#"--!strict
+local Maker = {}
+function Maker:start()
+    local _, top = Mesh.box({ size = vector.create(2, 1, 4), bevel = 0.1, segments = 2 }):bounds()
+    print("box", top.x, top.z)
+    local _, _, v = Mesh.plane({ size = 4, cells = 2 }):bounds()
+    print("plane", v)
+    local _, s = Mesh.sphere({ radius = 2, segments = 8, rings = 4 }):bounds()
+    local _, c = Mesh.cylinder({ radius = 1, top_radius = 0, height = 3 }):bounds()
+    local _, t = Mesh.torus({ radius = 2, tube = 0.5 }):bounds()
+    print("round", s.y, c.y, t.x)
+    local square = Shape.rect(2, 2)
+    local _, e = Mesh.extrude(square, { depth = 3, bevel = 0.2 }):bounds()
+    local low = Mesh.lathe({ vector.create(1, 0, 0), vector.create(0.5, 2, 0) }, { segments = 12 })
+    local _, l = low:bounds()
+    print("shapes", e.x, l.y)
+    local rings = { Shape.circle(1, 8), Shape.circle(1, 8) }
+    for i, q in rings[2] do
+        rings[2][i] = q + vector.create(0, 0, -5)
+    end
+    local lo, _, tubev, tubet = Mesh.loft(rings, { closed = true }):bounds()
+    print("loft", lo.z, tubev > 0, tubet)
+    local path = Shape.smooth({ vector.zero, vector.create(10, 0, -10), vector.create(20, 0, -10) }, 6)
+    local road = Mesh.sweep({ vector.create(-4, 0, 0), vector.create(4, 0, 0) }, path, { rolls = table.create(#path, 0), smooth = 40 })
+    local data = road:get()
+    print("road", #path, data ~= nil and data.normals[1].y > 0.99)
+    local arc = Shape.arc(5, 0, 90, 4)
+    local rounded = Shape.rounded_rect(2, 1, 0.25, 3)
+    print("outlines", #arc, arc[5].y, #rounded)
+    -- Changes chain, each on the mesh itself.
+    local block = Mesh.box()
+        :transform(vector.create(10, 0, 0), Quat.angle_axis(90, vector.create(0, 1, 0)), 2)
+        :recalculate_normals(0)
+        :project_uvs({ mode = "box", scale = 0.5 })
+        :transform_uvs({ scale = 2, rotation = 90, offset = vector.create(1, 0, 0) })
+        :unwrap_lightmap()
+        :paint(Color(1, 0, 0), 0.5)
+    local b = block:get()
+    local blo, bhi = block:bounds()
+    print("changed", math.round(blo.x), math.round(bhi.x), b ~= nil and #b.uvs2 == #b.vertices, b ~= nil and b.alphas ~= nil and b.alphas[1])
+    local flipped = block:copy():flip()
+    local f = flipped:get()
+    print("flipped", f ~= nil and b ~= nil and f.normals[1].x == -b.normals[1].x)
+    local both = Mesh.merge({ block, { mesh = Mesh.box(), position = vector.create(0, 5, 0), rotation = vector.create(0, 45, 0), scale = vector.create(1, 2, 1) } })
+    local _, mhi, mv = both:bounds()
+    print("merged", mhi.y, mv)
+    local p2 = Mesh.cylinder():project_uvs({ mode = "cylindrical" })
+    local p3 = Mesh.sphere():project_uvs({ mode = "spherical", set = 2 })
+    local p4 = Mesh.plane():project_uvs({ mode = "planar", axis = "y", position = vector.create(1, 0, 0) })
+    print("projected", p2 ~= nil and p3 ~= nil and p4 ~= nil)
+    -- Saved into the project.
+    local guid = Model.save("Models/Block", {
+        { mesh = block, name = "Body", material = { name = "Red", color = Color(1, 0, 0), roughness = 0.3 }, collider = "mesh" },
+        { mesh = Mesh.box(), name = "Shape", collider = "box", trigger = true, hidden = true },
+    })
+    print("saved", #guid)
+    print("again", road:save("Models/Road.glb", { name = "Road", collider = "mesh" }) ~= guid)
+    local tex = Texture.create(4, 4)
+    tex:fill(Color(0.5, 0.5, 1))
+    print("texture", #tex:save("Textures/Flat", { kind = "normal" }))
+    print(pcall(function() Model.save("../Out.glb", { { mesh = block } }) end))
+    print(pcall(function() Model.save("Models/Bad.glb", { { mesh = block, material = "Materials/None.umat" } }) end))
+    print(pcall(function() Model.save("Models/Bad.glb", { { mesh = block, collider = "round" } }) end))
+end
+return Maker
+"#,
+        |_, _| {},
+    );
+    let logs = p.frame(0.1, &Input::default());
+    let want = ["box  1  2", "plane  9", "round  2  3  2.5", "shapes  1  2"];
+    assert_eq!(&logs[..4], want, "{logs:#?}");
+    assert!(logs[4].starts_with("loft  -5  true  16"), "{}", logs[4]);
+    assert!(
+        logs[5].starts_with("road  ") && logs[5].ends_with("  true"),
+        "{}",
+        logs[5]
+    );
+    assert_eq!(logs[6], "outlines  5  5  16");
+    assert_eq!(logs[7], "changed  9  11  true  0.5");
+    assert_eq!(logs[8], "flipped  true");
+    assert!(logs[9].starts_with("merged  6  "), "{}", logs[9]);
+    assert_eq!(logs[10], "projected  true");
+    assert_eq!(logs[11], "saved  32");
+    assert_eq!(logs[12], "again  true");
+    assert_eq!(logs[13], "texture  32");
+    assert!(
+        logs[14].contains("isn't a path under Assets"),
+        "{}",
+        logs[14]
+    );
+    assert!(logs[15].contains("there's no material at"), "{}", logs[15]);
+    assert!(
+        logs[16].contains("\"mesh\", \"convex\" or \"box\""),
+        "{}",
+        logs[16]
+    );
+    let dir = std::env::temp_dir().join(format!("umbara-api-modelling-{}", std::process::id()));
+    let model = umbara_assets::import::load_model(&dir.join("Assets/Models/Block.glb"));
+    let Ok(model) = model else {
+        unreachable!("{:?}", model.err());
+    };
+    assert_eq!(model.meshes.len(), 2);
+    assert_eq!(model.meshes[0].material.name, "Red");
+    assert!(model.nodes[2].hidden);
+    assert!(model.nodes[1].collider.is_some());
+    assert_eq!(model.meshes[0].data.colors[0][3], 0.5);
+    assert!(dir.join("Assets/Models/Road.glb").is_file());
+    let img = umbara_assets::import::load_image(&dir.join("Assets/Textures/Flat.png"));
+    assert!(img.is_ok_and(|i| i.width == 4));
+}
+
+/// A part can take a project material by path: the model's import settings put it in place
+/// of the part's own. Built games have no project to save into.
+#[test]
+fn saved_models_take_project_materials() {
+    let mut p = Probe::new(
+        "model-materials",
+        r#"local M = {}
+function M:start()
+    print(#Mesh.box():save("Track/Straight", { material = "Materials/Tarmac.umat", physics_material = "Materials/Tarmac.umat", collider = "convex" }))
+end
+return M
+"#,
+        |_, _| {},
+    );
+    let dir =
+        std::env::temp_dir().join(format!("umbara-api-model-materials-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(dir.join("Assets/Materials"));
+    let _ = std::fs::write(dir.join("Assets/Materials/Tarmac.umat"), "()");
+    let logs = p.frame(0.1, &Input::default());
+    assert_eq!(logs, ["32"]);
+    let meta = std::fs::read_to_string(dir.join("Assets/Track/Straight.glb.meta"));
+    let tarmac = std::fs::read_to_string(dir.join("Assets/Materials/Tarmac.umat.meta"));
+    let (Ok(meta), Ok(tarmac)) = (meta, tarmac) else {
+        unreachable!("both written");
+    };
+    let guid = tarmac.split('"').nth(1).unwrap_or("none");
+    assert!(meta.contains(&format!("Tarmac = \"{guid}\"")), "{meta}");
 }

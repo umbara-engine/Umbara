@@ -4427,6 +4427,7 @@ mod tests {
             camera: None,
             skin: None,
             hidden: false,
+            collider: None,
         };
         let model = ModelData {
             nodes: vec![
