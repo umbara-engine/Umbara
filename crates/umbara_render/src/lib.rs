@@ -4313,7 +4313,8 @@ pub(crate) mod tests {
     }
 
     /// Standard multiplies the vertex colours into its base colour: a white cube painted green
-    /// is green; with the material's Vertex Colors off, white.
+    /// is green; with the material's Vertex Colors off, white. Its glow takes them only when
+    /// the material asks (`vertex_emission`, a line's or trail's own material).
     #[test]
     fn vertex_colours_tint_standard() {
         let Some((device, queue, _gpu)) = device() else {
@@ -4355,6 +4356,35 @@ pub(crate) mod tests {
         assert!(
             c[0] > 150 && c[0].abs_diff(c[1]) < 12 && c[0].abs_diff(c[2]) < 12,
             "white, the green left out: {c:?}"
+        );
+        // A black, glowing white material: its glow is white, unless the vertex colours tint
+        // it too (a ribbon's own material), then green.
+        let glowing = |key: &str, vertex_emission: bool| {
+            Arc::new(Material {
+                key: key.into(),
+                base_color: [0.0, 0.0, 0.0, 1.0],
+                emission: [1.0; 3],
+                vertex_emission,
+                ..Default::default()
+            })
+        };
+        let mut glow = |material| {
+            items[0].material = material;
+            renderer.render(&mut target, &view, &items);
+            let Some(img) = renderer.read_pixels(&target) else {
+                unreachable!("readback works");
+            };
+            [img.rgba[i], img.rgba[i + 1], img.rgba[i + 2]]
+        };
+        let c = glow(glowing("white glow", false));
+        assert!(
+            c[0] > 150 && c[0].abs_diff(c[1]) < 12 && c[0].abs_diff(c[2]) < 12,
+            "its own glow, white: {c:?}"
+        );
+        let c = glow(glowing("white glow, tinted", true));
+        assert!(
+            c[1] > 150 && c[0] < c[1] / 2 && c[2] < c[1] / 2,
+            "its glow in the vertex colour (the sky's reflection over it): {c:?}"
         );
     }
 

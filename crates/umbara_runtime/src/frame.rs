@@ -2094,7 +2094,8 @@ pub fn ribbon_draws(
         let material = if material.is_empty() {
             ribbon_material()
         } else {
-            // Its own material, tinted by the ribbon's colours (kept: the same one each frame).
+            // Its own material, tinted by the ribbon's colours, its glow too (kept: the same
+            // one each frame).
             let own = resolved_material(src, cache, state, &material, "");
             let at = Arc::as_ptr(&own) as usize;
             match state.tinted_ribbons.get(&at) {
@@ -2103,6 +2104,7 @@ pub fn ribbon_draws(
                     let tinted = Arc::new(Material {
                         key: format!("{}+vertex colours", own.key),
                         vertex_colors: true,
+                        vertex_emission: true,
                         ..(*own).clone()
                     });
                     state.tinted_ribbons.insert(at, (own, tinted.clone()));
@@ -5796,7 +5798,7 @@ fn surface(in: SurfaceInput) -> Surface {
     }
 
     /// A ribbon's colours brighter than white glow (its intensity); one with a material of
-    /// its own is tinted by them (vertex colours on), its material made once.
+    /// its own is tinted by them (vertex colours on, its glow too), its material made once.
     #[test]
     fn ribbons_glow_and_tint_their_own_materials() {
         use umbara_scene::lines::LineRenderer;
@@ -5829,6 +5831,10 @@ fn surface(in: SurfaceInput) -> Surface {
         let c = first[0].mesh.colors[0];
         assert!((c[0] - 3.0).abs() < 1e-4, "brighter than white: {c:?}");
         assert!(first[0].material.vertex_colors, "tinted by its colours");
+        assert!(
+            first[0].material.vertex_emission,
+            "its glow too: an emissive material glows in the ribbon's colours"
+        );
         let second = draw();
         assert!(
             Arc::ptr_eq(&first[0].material, &second[0].material),

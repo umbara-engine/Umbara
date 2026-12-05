@@ -65,6 +65,9 @@ pub struct Material {
     /// Standard and Unlit: the mesh's vertex colours times the base colour (off: they're
     /// left out, as some exporters fill them with data that isn't a colour).
     pub vertex_colors: bool,
+    /// Standard: its glow (emission) times the vertex colours too. Lines and trails drawn
+    /// with a material of their own: an emissive one glows in each ribbon's colours.
+    pub vertex_emission: bool,
     /// Standard: light goes in under the surface, comes out softened and tinted, and through
     /// where it's thin (skin, wax, leaves).
     pub subsurface: Option<Subsurface>,
@@ -107,6 +110,7 @@ impl Default for Material {
             specular_highlights: true,
             reflections: true,
             vertex_colors: true,
+            vertex_emission: false,
             subsurface: None,
             custom: None,
         }

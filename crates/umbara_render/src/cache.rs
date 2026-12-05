@@ -660,6 +660,9 @@ fn engine_params(m: &Material, maps_bits: u32) -> Vec<u8> {
     if !m.vertex_colors {
         flags |= 256;
     }
+    if m.vertex_emission && m.vertex_colors {
+        flags |= 1024;
+    }
     let sss = m.subsurface.filter(|_| m.shading == Shading::Standard);
     if sss.is_some() {
         flags |= 512;

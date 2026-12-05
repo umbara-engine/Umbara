@@ -76,6 +76,10 @@ fn material_surface(si: SurfaceInput) -> MatSurface {
     m.occlusion = sp.y;
     m.smoothness = sp.z;
     m.emission = emission(si.uv);
+    if (has_flag(1024u)) {
+        // A ribbon's own material: it glows in the ribbon's colours.
+        m.emission = m.emission * si.color.rgb;
+    }
     if (has_flag(512u)) {
         m.subsurface = material.subsurface;
         m.thickness = material.thickness.x;
