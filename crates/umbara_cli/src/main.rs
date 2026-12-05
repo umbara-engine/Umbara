@@ -8,6 +8,7 @@
 //! umbara-cli smoke <project>
 //! umbara-cli run <project> [scene] [--seconds S] [--input SPEC] [--watch NAME]… [--shot PNG] [--edit FILE]…
 //! umbara-cli shot <project> [scene] -o PNG [--size WxH[,WxH…]] [--edit FILE]… [--ui-only]
+//! umbara-cli frames <project> [scene] -o DIR [--frames N] [--scale S] [--upscaler U] [--reference K]…
 //! umbara-cli place|spawn|set|terrain <project> <scene> …
 //! umbara-cli sync <project> [scene]
 //! umbara-cli build <project> [--output DIR] [--platform P]
@@ -24,6 +25,8 @@ mod build;
 mod check;
 mod dump;
 mod edit;
+mod flicker;
+mod frames;
 mod generate;
 mod impostor;
 mod occlusion;
@@ -77,6 +80,28 @@ umbara-cli: Umbara projects without the editor.
       batch lines (set, spawn, place, scene) applied to the scene first, in memory (its
       file stays as it is): a gauge at 7000 r/min, a panel moved, a state to look at.
       --ui-only: the interface alone, over grey (quicker; no world drawn).
+
+  frames <project> [scene] -o DIR [--frames N] [--fps N] [--warmup S] [--size WxH]
+         [--scale S] [--upscaler point|bilinear|dittosr] [--sharpness K]
+         [--aa none|fxaa|smaa|taa] [--camera PATH] [--input SPEC] [--edit FILE]...
+         [--reference K] [--far X,Y,W,H] [--crop X,Y,W,H] [--sheet] [--anim] [--no-png]
+         [--gpu-times]
+      Plays the scene as run does and records N frames (60) of its view after S seconds
+      (1), at a fixed step, without the interface: what one shot can't show, temporal
+      anti-aliasing and upscaling at work. Writes DIR/frame_0000.png... and measures how
+      steady they are, in luma steps (0-255): the change from frame to frame (flicker),
+      and what goes back and forth over three frames (shimmer); with --reference K,
+      against the same frames drawn at K x K samples a pixel (natively, without
+      anti-aliasing): the changes the reference doesn't have (excess), its own shimmer,
+      the error, PSNR and sharpness (below 1 blurrier than it). Over the whole image, its edges, its far
+      part (--far, in pixels; the upper half unless given) and the edges there. Prints
+      them, and writes metrics.json and flicker.png (where it shimmers).
+      --scale, --upscaler, --sharpness and --aa replace the screen camera's own;
+      --camera moves it: `T:X,Y,Z>X,Y,Z;...`, where the eye is and what it looks at, at
+      T seconds of the recording. --sheet: the first 8 frames and the heat map side by
+      side (sheet.png); --anim: an animated PNG of them all (anim.png); --crop: of that
+      part only. --gpu-times: nothing written, the GPU's time for each pass instead (two
+      frames in flight, as the player).
 
   place <project> <scene> <model|prefab> [--name N] [--parent P] [--at X,Y,Z]
         [--rotation X,Y,Z] [--scale X,Y,Z] [--component RON]...
@@ -223,6 +248,7 @@ fn main() {
         Some("run") => run::main(&all[1..], false),
         Some("smoke") => smoke::main(&all[1..]),
         Some("shot") => run::main(&all[1..], true),
+        Some("frames") => frames::main(&all[1..]),
         Some("place") => edit::place_cmd(&all[1..]),
         Some("spawn") => edit::spawn_cmd(&all[1..]),
         Some("set") => edit::set_cmd(&all[1..]),

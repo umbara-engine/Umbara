@@ -25,6 +25,7 @@ glam.workspace = true
 bevy_reflect.workspace = true
 ron.workspace = true
 pollster = "0.4"
+png = "0.18"
 
 [lints]
 workspace = true

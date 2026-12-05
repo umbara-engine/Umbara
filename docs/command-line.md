@@ -152,6 +152,56 @@ umbara-cli shot . Track --edit hud-redline.txt --size 1920x1080,1280x1024 --ui-o
 `set --component` replaces the whole component (fields left out take their defaults): name
 the ones the look needs.
 
+## frames
+
+```text
+umbara-cli frames <project> [scene] -o DIR [--frames N] [--fps N] [--warmup S] [--size WxH]
+                  [--scale S] [--upscaler point|bilinear|dittosr] [--sharpness K]
+                  [--aa none|fxaa|smaa|taa] [--camera PATH] [--input SPEC] [--edit FILE]...
+                  [--reference K] [--far X,Y,W,H] [--crop X,Y,W,H] [--sheet] [--anim]
+                  [--no-png] [--gpu-times]
+```
+
+What one shot can't show: temporal anti-aliasing and upscaling at work. The scene is played
+as [`run`](#run) plays it, at a fixed step (`--fps`, 60), and after `--warmup` seconds (1) its
+view is recorded, `--frames` of them (60), without the interface: `DIR/frame_0000.png`...
+Every frame follows from the time alone, so a recording is the same each time.
+
+- **The look**: `--scale` (the render scale), `--upscaler`, `--sharpness` and `--aa` replace
+  the screen camera's own, to compare them on the same frames.
+- **The camera**: `--camera 'T:X,Y,Z>X,Y,Z; ...'` moves it, where the eye is and the point it
+  looks at, at T seconds from the first frame recorded, eased between and held after the
+  last. Without it the scene's scripts (and `--input`, `--edit`) move it.
+- **`--reference K`**: each frame drawn again at K x K the size, natively and without
+  anti-aliasing, and averaged down (in linear light): what the image would be with all the
+  samples it could want (`DIR/reference_0000.png`...).
+- **`--sheet`**: the first 8 frames and the heat map side by side (`sheet.png`); **`--anim`**:
+  an animated PNG of them all (`anim.png`); **`--crop X,Y,W,H`**: of that part only, made
+  bigger when it's small. **`--no-png`**: no frames written, only the measures.
+- **`--gpu-times`**: nothing read back or written; the GPU's time for each pass, mean and
+  median, with two frames in flight as the player has them (on adapters that can time them).
+
+It measures how steady the frames are, in luma steps (0 to 255), over the whole image, its
+edges, its far part (`--far`, in pixels; the upper half unless given) and the edges there:
+
+| Measure | What it is |
+|---|---|
+| flicker | the mean change from one frame to the next |
+| shimmer | how far each frame is from the mean of the frames either side: what goes back and forth, without the steady change of things moving on |
+| excess | the flicker the reference doesn't have |
+| ref shimmer | the reference's own (drawn without anti-aliasing, it shimmers in motion too) |
+| error, PSNR | against the reference |
+| sharpness | the image's gradients over the reference's: below 1 blurrier, above 1 sharper or noisier |
+| spread | each pixel's standard deviation over the frames (of its difference from the reference) |
+
+They're printed and written to `metrics.json`; `flicker.png` shows where the image shimmers
+(white at 16 steps).
+
+```text
+umbara-cli frames . Track --scale 0.67 --upscaler dittosr --reference 2 --frames 40 -o runs/d67 --sheet --crop 900,300,320,180
+umbara-cli frames . Track --scale 0.67 --upscaler dittosr --gpu-times --frames 300 -o runs/t
+```
+
 ## Changing scenes
 
 ```text

@@ -12,7 +12,7 @@ use crate::session::{Session, open_first};
 
 /// One thing the input script does.
 #[derive(Clone, Debug, PartialEq)]
-enum Event {
+pub(crate) enum Event {
     /// A key or mouse button held from `from` to `to` (seconds); `to == from`: one frame.
     Key { name: String, from: f32, to: f32 },
     /// The mouse moved this much a frame (points; up is positive y) between the times.
@@ -22,7 +22,7 @@ enum Event {
 }
 
 /// `KEY@T0-T1; KEY@T; look=DX,DY@T0-T1; pointer=X,Y@T`
-fn parse_input(spec: &str) -> Result<Vec<Event>, String> {
+pub(crate) fn parse_input(spec: &str) -> Result<Vec<Event>, String> {
     let mut out = Vec::new();
     for part in spec.split(';').map(str::trim).filter(|p| !p.is_empty()) {
         let (what, when) = part
@@ -65,7 +65,7 @@ fn parse_input(spec: &str) -> Result<Vec<Event>, String> {
 }
 
 /// The input at time `t` (frame `dt` long), given what was down the frame before.
-fn input_at(
+pub(crate) fn input_at(
     events: &[Event],
     t: f32,
     dt: f32,
@@ -147,20 +147,7 @@ pub fn main(all: &[String], shot_only: bool) -> i32 {
 const SHOT_FRAMES: f32 = 2.0;
 
 fn play(s: &mut Session, args: &Args, shot_only: bool) -> Result<i32, String> {
-    let path = s.scene_path(args.positional.get(1).map(String::as_str))?;
-    let mut scene = s.load_scene(&path)?;
-    // Changes for this run alone (batch lines: set, spawn, place, scene), on the scene as
-    // it's loaded: its file stays as it is.
-    for file in args.all("edit") {
-        let text = std::fs::read_to_string(file).map_err(|e| format!("--edit {file}: {e}"))?;
-        let said = crate::edit::apply_lines(s, &mut scene, ".", "scene", &text, false)
-            .map_err(|e| format!("--edit {file}: {e}"))?;
-        if !args.flag("quiet") {
-            for line in said {
-                println!("edit: {line}");
-            }
-        }
-    }
+    let mut scene = edited_scene(s, args)?;
     let fps = args.number("fps", 60.0)?.clamp(1.0, 1000.0);
     // A shot is the game's first frames: its scripts started, its animation posed (a clip
     // plays from the frame after it's asked for).
@@ -290,8 +277,28 @@ fn egui_pos(p: [f32; 2]) -> egui::Pos2 {
     egui::pos2(p[0], p[1])
 }
 
+/// The scene the command names (the first positional after the project), with the `--edit`
+/// files' changes applied to it in memory: its file stays as it is.
+pub(crate) fn edited_scene(s: &mut Session, args: &Args) -> Result<Scene, String> {
+    let path = s.scene_path(args.positional.get(1).map(String::as_str))?;
+    let mut scene = s.load_scene(&path)?;
+    // Changes for this run alone (batch lines: set, spawn, place, scene), on the scene as
+    // it's loaded.
+    for file in args.all("edit") {
+        let text = std::fs::read_to_string(file).map_err(|e| format!("--edit {file}: {e}"))?;
+        let said = crate::edit::apply_lines(s, &mut scene, ".", "scene", &text, false)
+            .map_err(|e| format!("--edit {file}: {e}"))?;
+        if !args.flag("quiet") {
+            for line in said {
+                println!("edit: {line}");
+            }
+        }
+    }
+    Ok(scene)
+}
+
 /// The scene's scripts' runtime, set up as Play sets it up.
-fn start(s: &mut Session, scene: &Scene) -> Result<Runtime, String> {
+pub(crate) fn start(s: &mut Session, scene: &Scene) -> Result<Runtime, String> {
     let actions = s.input_actions()?;
     let layers = s.project.tags_and_layers.layers.clone();
     let graphics = s.graphics();
@@ -307,7 +314,7 @@ fn start(s: &mut Session, scene: &Scene) -> Result<Runtime, String> {
 
 /// What the runtime waits for (meshes for colliders, clips, controllers, physics
 /// materials), from the project.
-fn provide(s: &mut Session, rt: &mut Runtime) {
+pub(crate) fn provide(s: &mut Session, rt: &mut Runtime) {
     for r in rt.wanted_meshes() {
         if let Some(m) = s.cache.mesh(&s.db, &r) {
             rt.provide_mesh(&r, m);
@@ -333,7 +340,7 @@ fn provide(s: &mut Session, rt: &mut Runtime) {
 }
 
 /// Prints what the scripts logged; how many were errors.
-fn print_logs(rt: &mut Runtime, t: f32, quiet: bool) -> usize {
+pub(crate) fn print_logs(rt: &mut Runtime, t: f32, quiet: bool) -> usize {
     let mut errors = 0;
     for l in rt.take_logs() {
         let level = match l.level {

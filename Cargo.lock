@@ -5343,6 +5343,7 @@ dependencies = [
  "bevy_reflect",
  "egui",
  "glam 0.33.12",
+ "png 0.18.1",
  "pollster 0.4.0",
  "ron",
  "umbara_assets",

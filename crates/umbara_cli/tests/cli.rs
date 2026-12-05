@@ -984,6 +984,105 @@ spawn Graph --parent HUD --component 'UiRect((anchor_min: (0.5, 0.0), anchor_max
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Frames recorded from a new project's scene: still, natively and without anti-aliasing,
+/// they don't change at all; with the camera moving they do. The frames, the reference's,
+/// the measures, the heat map, the sheet and the animation written.
+#[test]
+fn frames_are_recorded_and_measured() {
+    let dir = std::env::temp_dir().join(format!("umbara-cli-frames-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let parent = dir.to_string_lossy().into_owned();
+    let (code, out) = cli(&["new", &parent, "Demo"]);
+    assert_eq!(code, 0, "{out}");
+    let project = dir.join("Demo").to_string_lossy().into_owned();
+    let still = dir.join("still");
+    let (code, out) = cli(&[
+        "frames",
+        &project,
+        "Main",
+        "-o",
+        &still.to_string_lossy(),
+        "--frames",
+        "5",
+        "--warmup",
+        "0.1",
+        "--size",
+        "64x36",
+        "--scale",
+        "1",
+        "--aa",
+        "none",
+        "--reference",
+        "2",
+        "--sheet",
+        "--anim",
+        "--crop",
+        "0,0,32,18",
+    ]);
+    assert_eq!(code, 0, "{out}");
+    for file in [
+        "frame_0000.png",
+        "frame_0004.png",
+        "reference_0004.png",
+        "metrics.json",
+        "flicker.png",
+        "sheet.png",
+        "anim.png",
+    ] {
+        assert!(still.join(file).is_file(), "{file}: {out}");
+    }
+    assert!(!still.join("frame_0005.png").exists(), "{out}");
+    let row = |out: &str, region: &str| -> Vec<f64> {
+        let line = out
+            .lines()
+            .find(|l| l.starts_with(&format!("{region:<12}")));
+        let Some(line) = line else {
+            unreachable!("no {region} row: {out}")
+        };
+        line[12..]
+            .split_whitespace()
+            .filter_map(|v| v.trim_end_matches('%').parse().ok())
+            .collect()
+    };
+    let all = row(&out, "all");
+    assert_eq!(
+        (all[0], all[2]),
+        (0.0, 0.0),
+        "still: no flicker, no shimmer {out}"
+    );
+    assert!(all[5] > 10.0, "near its reference: {out}");
+    let metrics = std::fs::read_to_string(still.join("metrics.json")).unwrap_or_default();
+    assert!(metrics.contains("\"far edges\""), "{metrics}");
+
+    let moving = dir.join("moving");
+    let (code, out) = cli(&[
+        "frames",
+        &project,
+        "Main",
+        "-o",
+        &moving.to_string_lossy(),
+        "--frames",
+        "5",
+        "--warmup",
+        "0.1",
+        "--size",
+        "64x36",
+        "--aa",
+        "taa",
+        "--no-png",
+        "--camera",
+        "0:0,2,-8>0,0,0; 0.1:3,2,-8>0,0,0",
+    ]);
+    assert_eq!(code, 0, "{out}");
+    assert!(row(&out, "all")[0] > 0.0, "moving: it changes {out}");
+    assert!(!moving.join("frame_0000.png").exists(), "--no-png: {out}");
+    assert!(moving.join("metrics.json").is_file(), "{out}");
+
+    let (code, out) = cli(&["frames", &project, "Main", "--upscaler", "fsr"]);
+    assert_ne!(code, 0, "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A package made from one project's material (with its texture) and imported into another:
 /// listed there, its files in place.
 #[test]
