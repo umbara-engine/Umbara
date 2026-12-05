@@ -29,8 +29,9 @@ pub(crate) struct GpuMesh {
     /// Its triangles as uploaded (a hash): a mesh changed in place with as many vertices and
     /// indices may join them differently.
     triangles: u64,
-    pub vertices: wgpu::Buffer,
-    pub indices: wgpu::Buffer,
+    /// Where its vertices and indices are in the mesh arena ([`crate::arena`]).
+    pub slot: crate::arena::Slot,
+    /// Its indices (three a triangle).
     pub count: u32,
     /// Its triangles' edges, each once (as lines), for the Wireframe debug view: made when
     /// it's first shown.
@@ -75,6 +76,19 @@ pub(crate) fn vertex_layout() -> wgpu::VertexBufferLayout<'static> {
     }
 }
 
+/// The instance list: each instance's object (its slot in the objects buffer), as a vertex
+/// attribute stepped per instance. A draw's `first_instance` picks its run of the list.
+pub(crate) const INSTANCE_STRIDE: u64 = 4;
+
+pub(crate) fn instance_layout() -> wgpu::VertexBufferLayout<'static> {
+    const ATTRS: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![8 => Uint32];
+    wgpu::VertexBufferLayout {
+        array_stride: INSTANCE_STRIDE,
+        step_mode: wgpu::VertexStepMode::Instance,
+        attributes: &ATTRS,
+    }
+}
+
 /// A mesh's vertices as the GPU reads them ([`vertex_layout`]).
 pub(crate) fn pack_vertices(mesh: &MeshData) -> Vec<u8> {
     let mut v: Vec<u8> = Vec::with_capacity(mesh.positions.len() * VERTEX_STRIDE as usize);
@@ -111,6 +125,8 @@ pub(crate) fn pack_vertices(mesh: &MeshData) -> Vec<u8> {
 
 pub(crate) struct Caches {
     pub meshes: HashMap<String, GpuMesh>,
+    /// Every mesh's vertices and indices, in shared buffers.
+    pub arena: crate::arena::MeshArena,
     textures: HashMap<String, GpuTexture>,
     pub materials: HashMap<String, GpuMaterial>,
     samplers: HashMap<(TextureFilter, TextureWrap, u8, bool), wgpu::Sampler>,
@@ -202,6 +218,7 @@ impl Caches {
         });
         Caches {
             meshes: HashMap::new(),
+            arena: crate::arena::MeshArena::new(device),
             textures: HashMap::new(),
             materials: HashMap::new(),
             samplers: HashMap::new(),
@@ -221,7 +238,14 @@ impl Caches {
     /// Drops what hasn't been used for a while.
     pub fn sweep(&mut self) {
         let f = self.frame;
-        self.meshes.retain(|_, m| f - m.last_used < KEEP);
+        let arena = &mut self.arena;
+        self.meshes.retain(|_, m| {
+            let keep = f - m.last_used < KEEP;
+            if !keep {
+                arena.free(m.slot);
+            }
+            keep
+        });
         self.textures.retain(|_, t| f - t.last_used < KEEP);
         self.materials.retain(|_, m| f - m.last_used < KEEP);
     }
@@ -244,12 +268,12 @@ impl Caches {
                 && m.count as usize == mesh.indices.len()
                 && !mesh.positions.is_empty()
             {
-                queue.write_buffer(&m.vertices, 0, &pack_vertices(mesh));
                 let triangles = triangles_hash(&mesh.indices);
-                if triangles != m.triangles {
-                    let mut padded = bytemuck::cast_slice::<u32, u8>(&mesh.indices).to_vec();
-                    padded.resize(padded.len().next_multiple_of(4), 0);
-                    queue.write_buffer(&m.indices, 0, &padded);
+                let indices = (triangles != m.triangles)
+                    .then(|| bytemuck::cast_slice::<u32, u8>(&mesh.indices));
+                self.arena
+                    .write(queue, m.slot, &pack_vertices(mesh), indices);
+                if indices.is_some() {
                     m.triangles = triangles;
                     m.edges = None;
                 }
@@ -260,18 +284,18 @@ impl Caches {
             }
         }
         let v = pack_vertices(mesh);
-        let buffer = |label, bytes: &[u8], usage| {
-            let b = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size: (bytes.len() as u64).max(4).next_multiple_of(4),
-                usage: usage | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            let mut padded = bytes.to_vec();
-            padded.resize(padded.len().next_multiple_of(4), 0);
-            queue.write_buffer(&b, 0, &padded);
-            b
-        };
+        // Changed in size (or new): its old room given back, new room found.
+        if let Some(old) = self.meshes.remove(key) {
+            self.arena.free(old.slot);
+        }
+        let slot = self.arena.alloc(
+            device,
+            queue,
+            mesh.positions.len() as u32,
+            mesh.indices.len() as u32,
+        );
+        self.arena
+            .write(queue, slot, &v, Some(bytemuck::cast_slice(&mesh.indices)));
         self.meshes.insert(
             key.to_owned(),
             GpuMesh {
@@ -279,12 +303,7 @@ impl Caches {
                 revision: mesh.revision,
                 vertex_count: mesh.positions.len(),
                 triangles: triangles_hash(&mesh.indices),
-                vertices: buffer("vertices", &v, wgpu::BufferUsages::VERTEX),
-                indices: buffer(
-                    "indices",
-                    bytemuck::cast_slice(&mesh.indices),
-                    wgpu::BufferUsages::INDEX,
-                ),
+                slot,
                 count: mesh.indices.len() as u32,
                 edges: None,
                 last_used: frame,
@@ -947,6 +966,41 @@ mod tests {
             "its indices written too"
         );
         assert!(m.edges.is_none());
+    }
+
+    /// Meshes share the arena's pages; one that changes size moves to new room (its old room
+    /// given back), and one dropped from the cache gives its room back.
+    #[test]
+    fn meshes_take_and_give_back_arena_room() {
+        let Some((device, queue, _gpu)) = crate::tests::device() else {
+            return;
+        };
+        let mut caches = Caches::new(&device, &queue);
+        let strip = |n: u32| {
+            Arc::new(MeshData::new(
+                (0..n).map(|i| [i as f32, 0.0, 0.0]).collect(),
+                None,
+                None,
+                (0..n - 2).flat_map(|i| [i, i + 1, i + 2]).collect(),
+            ))
+        };
+        caches.mesh(&device, &queue, "a", &strip(10));
+        caches.mesh(&device, &queue, "b", &strip(20));
+        let (a, b) = (caches.meshes["a"].slot, caches.meshes["b"].slot);
+        assert_eq!((a.page, b.page), (0, 0), "one page shared");
+        assert_eq!((b.first_vertex, b.first_index), (10, 24));
+        assert_eq!(caches.arena.used(), (30, 24 + 54));
+        // Grown: moved past b, a's old room free.
+        caches.mesh(&device, &queue, "a", &strip(12));
+        let a2 = caches.meshes["a"].slot;
+        assert_eq!((a2.first_vertex, a2.vertex_count), (30, 12));
+        assert_eq!(caches.arena.used(), (32, 30 + 54));
+        // Unused long enough: dropped, its room free.
+        caches.begin_frame(KEEP + 1);
+        caches.mesh(&device, &queue, "b", &strip(20));
+        caches.sweep();
+        assert!(!caches.meshes.contains_key("a"));
+        assert_eq!(caches.arena.used(), (20, 54));
     }
 
     /// A compressed texture without mips (pixel art, an interface's) is uploaded without

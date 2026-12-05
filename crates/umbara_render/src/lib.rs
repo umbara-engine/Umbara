@@ -15,6 +15,7 @@ pub mod gpu;
 mod present;
 
 mod ao;
+mod arena;
 pub mod bvh;
 mod cache;
 mod contact;
@@ -32,6 +33,7 @@ mod lens;
 pub mod light_probes;
 mod lighting;
 pub mod lightmap;
+mod objects;
 mod occlusion;
 pub mod occlusion_bake;
 mod oit;
@@ -375,7 +377,7 @@ impl ViewTextures {
 }
 
 const FRAME_SIZE: u64 = 64 * 8 + 16 * 24;
-const OBJECT_FLOATS: usize = 100;
+use objects::OBJECT_FLOATS;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum PassKind {
@@ -450,12 +452,16 @@ pub struct Renderer {
     /// Post-processing shaders' inputs (the image, its depth) and pipelines by variant.
     post_layout: wgpu::BindGroupLayout,
     post_pipelines: std::collections::HashMap<u64, wgpu::RenderPipeline>,
-    objects: wgpu::Buffer,
-    object_capacity: u64,
+    /// The objects' records, kept from frame to frame ([`objects`]).
+    objects: objects::ObjectTable,
     /// Skinned meshes' bones ([`Skinning`]), as many matrices as fit.
     bones: wgpu::Buffer,
     bone_capacity: u64,
     object_group: wgpu::BindGroup,
+    /// The instance list (each instance's object slot), as the vertex shaders read it
+    /// ([`cache::instance_layout`]): here each slot itself, as many as `instance_capacity`.
+    instances: wgpu::Buffer,
+    instance_capacity: u64,
     clusters: Clusters,
     shadows: Shadows,
     /// Views' work made into the GPU's commands piece by piece on worker threads (the
@@ -778,6 +784,16 @@ fn depth_attachment(
     })
 }
 
+/// Room for an instance list of `n` (each instance's object slot).
+fn instance_buffer(device: &wgpu::Device, n: u64) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("instances"),
+        size: n * cache::INSTANCE_STRIDE,
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
 fn draw_batches(
     pass: &mut wgpu::RenderPass<'_>,
     list: &[Batch],
@@ -788,6 +804,9 @@ fn draw_batches(
     stats: &mut PassStats,
 ) {
     let samples = samples_of(kind, msaa);
+    let mut page = None;
+    let mut pipeline: Option<&wgpu::RenderPipeline> = None;
+    let mut group: Option<&wgpu::BindGroup> = None;
     for b in list {
         let (Some(mesh), Some(mat), Some(p)) = (
             caches.meshes.get(&*b.mesh),
@@ -804,14 +823,27 @@ fn draw_batches(
         if mesh.count == 0 {
             continue;
         }
-        pass.set_pipeline(p);
-        pass.set_bind_group(2, &mat.group, &[]);
-        pass.set_vertex_buffer(0, mesh.vertices.slice(..));
-        pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
-        pass.draw_indexed(0..mesh.count, 0, b.first..b.first + b.count);
-        stats.pipelines += 1;
-        stats.bind_groups += 1;
-        stats.buffers += 2;
+        // Only what changes from the draw before is set again.
+        if !pipeline.is_some_and(|q| std::ptr::eq(q, p)) {
+            pass.set_pipeline(p);
+            pipeline = Some(p);
+            stats.pipelines += 1;
+        }
+        if !group.is_some_and(|g| std::ptr::eq(g, &mat.group)) {
+            pass.set_bind_group(2, &mat.group, &[]);
+            group = Some(&mat.group);
+            stats.bind_groups += 1;
+        }
+        if page != Some(mesh.slot.page) {
+            caches.arena.bind(pass, mesh.slot);
+            page = Some(mesh.slot.page);
+            stats.buffers += 2;
+        }
+        pass.draw_indexed(
+            mesh.slot.indices(),
+            mesh.slot.base_vertex(),
+            b.first..b.first + b.count,
+        );
         stats.draw(mesh.count, b.count);
     }
 }
@@ -839,18 +871,25 @@ fn draw_debug(
         ) else {
             continue;
         };
-        let (indices, count) = match (kind, &mesh.edges) {
-            (PassKind::Wireframe, Some((edges, n))) => (edges, *n),
+        let edges = match (kind, &mesh.edges) {
+            (PassKind::Wireframe, Some((edges, n))) => Some((edges, *n)),
             (PassKind::Wireframe, None) => continue,
-            _ => (&mesh.indices, mesh.count),
+            _ => None,
         };
-        if count == 0 {
+        if edges.map_or(mesh.count, |e| e.1) == 0 {
             continue;
         }
         pass.set_pipeline(p);
-        pass.set_vertex_buffer(0, mesh.vertices.slice(..));
-        pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
-        pass.draw_indexed(0..count, 0, b.first..b.first + b.count);
+        caches.arena.bind(pass, mesh.slot);
+        let instances = b.first..b.first + b.count;
+        match edges {
+            // The edges index the mesh's vertices as its triangles do.
+            Some((edges, n)) => {
+                pass.set_index_buffer(edges.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..n, mesh.slot.base_vertex(), instances);
+            }
+            None => pass.draw_indexed(mesh.slot.indices(), mesh.slot.base_vertex(), instances),
+        }
         stats.pipelines += 1;
         stats.buffers += 2;
         // (The wireframe's lines counted as their mesh's triangles.)
@@ -925,12 +964,15 @@ impl Renderer {
             compare: Some(wgpu::CompareFunction::LessEqual),
             ..Default::default()
         });
-        let objects = util::storage_buffer(device, "objects", 256 * OBJECT_FLOATS as u64 * 4);
+        let objects = objects::ObjectTable::new(device);
         let bones = util::storage_buffer(device, "bones", 64 * 64);
         let object_group = util::bind(
             device,
             &object_layout,
-            &[objects.as_entire_binding(), bones.as_entire_binding()],
+            &[
+                objects.buffer.as_entire_binding(),
+                bones.as_entire_binding(),
+            ],
         );
         let white_tex = util::texture(
             device,
@@ -988,10 +1030,11 @@ impl Renderer {
             post_layout: post_layout(device),
             post_pipelines: std::collections::HashMap::new(),
             objects,
-            object_capacity: 256,
             bones,
             bone_capacity: 64,
             object_group,
+            instances: instance_buffer(device, 256),
+            instance_capacity: 256,
             clusters: Clusters::new(device),
             shadows: Shadows::new(device, 2048),
             encode_apart: !cfg!(target_arch = "wasm32"),
@@ -1045,40 +1088,36 @@ impl Renderer {
         }
     }
 
-    /// Writes the objects' slots ([`OBJECT_FLOATS`] each) and the skinned ones' bones (16
-    /// floats each), growing their buffers when they don't fit.
-    fn upload_objects(&mut self, objects: &[f32], bones: &[f32]) {
+    /// Writes the objects' records that changed ([`objects`]), the skinned ones' bones (16
+    /// floats each) and the view's instance list (`instances`: each instance's object slot),
+    /// growing their buffers when they don't fit.
+    fn upload_objects(&mut self, bones: &[f32], instances: &[u32]) {
         let device = &self.device;
-        let n = (objects.len() / OBJECT_FLOATS) as u64;
         let nb = (bones.len() / 16) as u64;
-        let mut grown = false;
-        if n > self.object_capacity {
-            self.object_capacity = n.next_power_of_two();
-            self.objects = util::storage_buffer(
-                device,
-                "objects",
-                self.object_capacity * OBJECT_FLOATS as u64 * 4,
-            );
-            grown = true;
-        }
+        let n = instances.len() as u64;
+        let mut grown = self.objects.upload(device, &self.queue);
         if nb > self.bone_capacity {
             self.bone_capacity = nb.next_power_of_two();
             self.bones = util::storage_buffer(device, "bones", self.bone_capacity * 64);
             grown = true;
+        }
+        if n > self.instance_capacity {
+            self.instance_capacity = n.next_power_of_two();
+            self.instances = instance_buffer(device, self.instance_capacity);
         }
         if grown {
             self.object_group = util::bind(
                 device,
                 &self.object_layout,
                 &[
-                    self.objects.as_entire_binding(),
+                    self.objects.buffer.as_entire_binding(),
                     self.bones.as_entire_binding(),
                 ],
             );
         }
-        if !objects.is_empty() {
+        if !instances.is_empty() {
             self.queue
-                .write_buffer(&self.objects, 0, util::f32s(objects));
+                .write_buffer(&self.instances, 0, bytemuck::cast_slice(instances));
         }
         if !bones.is_empty() {
             self.queue.write_buffer(&self.bones, 0, util::f32s(bones));
@@ -1713,7 +1752,7 @@ impl Renderer {
                 module,
                 entry_point: Some(if shadow { "vs_shadow" } else { "vs_main" }),
                 compilation_options: options.clone(),
-                buffers: &[Some(vertex_layout)],
+                buffers: &[Some(vertex_layout), Some(cache::instance_layout())],
             },
             primitive: wgpu::PrimitiveState {
                 topology: if kind == PassKind::Wireframe {
@@ -1826,6 +1865,7 @@ impl Renderer {
         forget_unseen(&mut self.captured, &mut self.captured_seen, self.frame);
         self.frame += 1;
         self.caches.begin_frame(self.frame);
+        self.objects.forget_unseen(self.frame);
         let out_size = [viewport[2].max(1.0) as u32, viewport[3].max(1.0) as u32];
         let q = view.quality;
         let ditto = q.upscaler == Upscaler::DittoSr;
@@ -2002,10 +2042,13 @@ impl Renderer {
             .map(|(it, b)| it.probe_anchor.unwrap_or(b.center))
             .collect();
         let probe_choice = probes::choose(&view.probes, &probe_at, q.reflection_probes);
-        let mut data: Vec<f32> = Vec::with_capacity(order.len() * OBJECT_FLOATS);
-        let mut bones: Vec<f32> = Vec::new();
-        for (slot, &i) in order.iter().enumerate() {
-            slot_of[i] = slot as u32;
+        // The bones, in the items' order (where each skin's are stays put from view to view).
+        let (bones, skins) = pack_bones(items);
+        let mut instances: Vec<u32> = Vec::with_capacity(order.len());
+        let mut record = [0.0f32; OBJECT_FLOATS];
+        self.objects.begin_view();
+        for (n, &i) in order.iter().enumerate() {
+            slot_of[i] = n as u32;
             let it = &items[i];
             let (pa, pb, blend) = probe_choice[i];
             let mirror = view
@@ -2014,12 +2057,23 @@ impl Renderer {
                 .filter(|p| p.mirror != 0 && p.mirror == it.id)
                 .map_or(0.0, |p| p.intensity.max(0.0));
             let wind = view.wind.at(it.model.w_axis.truncate()).to_array();
-            pack_object(&mut data, &mut bones, it, [pa, pb, blend], mirror, wind);
+            let slot = self.objects.slot(it.id, mesh_address(it), self.frame);
+            pack_object(
+                &mut record,
+                self.objects.record(slot),
+                it,
+                [pa, pb, blend],
+                mirror,
+                wind,
+                skins[i],
+            );
+            self.objects.set(slot, &record);
+            instances.push(slot);
         }
         drop(packing);
         {
             let _s = umbara_assets::profile::scope("Render: Upload Objects");
-            self.upload_objects(&data, &bones);
+            self.upload_objects(&bones, &instances);
         }
         let planning = umbara_assets::profile::scope("Render: Batches & Light Plan");
         let opaque_batches = batches(items, &opaque, &slot_of, Some(&visible));
@@ -2287,6 +2341,7 @@ impl Renderer {
             let pipelines = &self.pipelines;
             let caches = &self.caches;
             let object_group = &self.object_group;
+            let instances = &self.instances;
             let draw_casters =
                 |pass: &mut wgpu::RenderPass<'_>, i: usize, n: u32, stats: &mut PassStats| {
                     let it = &items[i];
@@ -2308,11 +2363,11 @@ impl Renderer {
                     };
                     pass.set_pipeline(p);
                     pass.set_bind_group(1, object_group, &[]);
+                    pass.set_vertex_buffer(1, instances.slice(..));
                     pass.set_bind_group(2, &mat.group, &[]);
-                    pass.set_vertex_buffer(0, mesh.vertices.slice(..));
-                    pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
+                    caches.arena.bind(pass, mesh.slot);
                     let s = slot_of[i];
-                    pass.draw_indexed(0..mesh.count, 0, s..s + n);
+                    pass.draw_indexed(mesh.slot.indices(), mesh.slot.base_vertex(), s..s + n);
                     stats.pipelines += 1;
                     stats.bind_groups += 2;
                     stats.buffers += 2;
@@ -2461,6 +2516,7 @@ impl Renderer {
             });
             pass.set_bind_group(0, &view_group, &[]);
             pass.set_bind_group(1, &self.object_group, &[]);
+            pass.set_vertex_buffer(1, self.instances.slice(..));
             draw_batches(
                 &mut pass,
                 &opaque_batches,
@@ -2676,6 +2732,7 @@ impl Renderer {
             });
             pass.set_bind_group(0, &view_group, &[]);
             pass.set_bind_group(1, &self.object_group, &[]);
+            pass.set_vertex_buffer(1, self.instances.slice(..));
             match (debug_kind, &debug_group) {
                 (Some(kind), Some(group)) => {
                     let all: Vec<&Batch> = opaque_batches
@@ -2912,6 +2969,7 @@ impl Renderer {
                 });
                 pass.set_bind_group(0, &view_group, &[]);
                 pass.set_bind_group(1, &self.object_group, &[]);
+                pass.set_vertex_buffer(1, self.instances.slice(..));
                 draw_batches(
                     &mut pass,
                     &oit_batches,
@@ -2936,6 +2994,7 @@ impl Renderer {
             });
             pass.set_bind_group(0, &view_group, &[]);
             pass.set_bind_group(1, &self.object_group, &[]);
+            pass.set_vertex_buffer(1, self.instances.slice(..));
             draw_batches(
                 &mut pass,
                 &transparent_batches,
@@ -2946,13 +3005,13 @@ impl Renderer {
                 &mut main_stats,
             );
             if let Some(groups) = &particle_draw {
-                let meshes = &self.caches.meshes;
+                let (meshes, arena) = (&self.caches.meshes, &self.caches.arena);
                 self.particles.draw(
                     &mut pass,
                     &vt.particles,
                     &view.particles,
                     groups,
-                    &|key: &str| meshes.get(key).map(|m| (&m.vertices, &m.indices, m.count)),
+                    &|key: &str| meshes.get(key).map(|m| (arena, m.slot)),
                 );
             }
             drop(pass);
@@ -3026,6 +3085,7 @@ impl Renderer {
         self.stats.views += 1;
         self.stats.material_groups += material_groups;
         self.stats.occluded += self.occluded as u32;
+        self.stats.objects_written += self.objects.take_written();
 
         // Temporal resolve: TAA at the internal size, or DittoSR up to the output's.
         let (scene, scene_size) = if q.upscaler == Upscaler::DittoSr {
@@ -3346,12 +3406,19 @@ impl Renderer {
         let device = self.device.clone();
         let queue = self.queue.clone();
         self.prepare_items(items);
-        let mut data: Vec<f32> = Vec::with_capacity(items.len() * OBJECT_FLOATS);
-        let mut bones: Vec<f32> = Vec::new();
-        for it in items {
-            pack_object(&mut data, &mut bones, it, [-1.0, -1.0, 0.0], 0.0, [0.0; 4]);
+        let (bones, skins) = pack_bones(items);
+        let mut instances: Vec<u32> = Vec::with_capacity(items.len());
+        let mut record = [0.0f32; OBJECT_FLOATS];
+        self.objects.begin_view();
+        for (i, it) in items.iter().enumerate() {
+            let slot = self.objects.slot(it.id, mesh_address(it), self.frame);
+            let had = self.objects.record(slot);
+            let at = [-1.0, -1.0, 0.0];
+            pack_object(&mut record, had, it, at, 0.0, [0.0; 4], skins[i]);
+            self.objects.set(slot, &record);
+            instances.push(slot);
         }
-        self.upload_objects(&data, &bones);
+        self.upload_objects(&bones, &instances);
         let order: Vec<usize> = (0..items.len()).collect();
         let slots: Vec<u32> = (0..items.len() as u32).collect();
         let list = batches(items, &order, &slots, None);
@@ -3454,6 +3521,7 @@ impl Renderer {
             });
             pass.set_bind_group(0, &group, &[]);
             pass.set_bind_group(1, &self.object_group, &[]);
+            pass.set_vertex_buffer(1, self.instances.slice(..));
             draw_batches(
                 &mut pass,
                 &list,
@@ -3647,41 +3715,64 @@ fn forget_unseen<V>(
 /// See [`forget_unseen`]: views are drawn several times a frame (probes' faces, mirrors).
 const CAPTURES_KEPT: u64 = 4096;
 
-/// An item's slot in the objects' buffer (and its bones, if skinned, after `bones`' others).
+/// What an item is drawn with, by address (for [`objects::ObjectTable::slot`]).
+fn mesh_address(it: &DrawItem) -> usize {
+    Arc::as_ptr(&it.mesh_key) as *const u8 as usize
+}
+
+/// The skinned items' bones (this frame's, then the last frame's, 16 floats each), in the
+/// items' order, and where each item's are: (first, count), (0, 0) for none.
+fn pack_bones(items: &[DrawItem]) -> (Vec<f32>, Vec<(u32, u32)>) {
+    let mut bones = Vec::new();
+    let skins = items
+        .iter()
+        .map(|it| match &it.skin {
+            Some(s) if !s.bones.is_empty() => {
+                let first = (bones.len() / 16) as u32;
+                for m in &s.bones {
+                    bones.extend_from_slice(&m.to_cols_array());
+                }
+                for (i, m) in s.bones.iter().enumerate() {
+                    bones.extend_from_slice(&s.prev.get(i).unwrap_or(m).to_cols_array());
+                }
+                (first, s.bones.len() as u32)
+            }
+            _ => (0, 0),
+        })
+        .collect();
+    (bones, skins)
+}
+
+/// An item's record in the objects' table, into `out`. `had`: its slot's record as it was
+/// (its normals' matrix used again if it hasn't moved).
 /// `probes`: the two reflection probes it's lit by and the blend between them.
 /// `mirror`: above 0, it's the view's planar reflection's mirror, reflecting it that strong.
 /// `wind`: the view's wind where it stands ([`Wind::at`]).
+/// `skin`: where its bones are ([`pack_bones`]).
 fn pack_object(
-    data: &mut Vec<f32>,
-    bones: &mut Vec<f32>,
+    out: &mut objects::Record,
+    had: &[f32],
     it: &DrawItem,
     probes: [f32; 3],
     mirror: f32,
     wind: [f32; 4],
+    skin: (u32, u32),
 ) {
-    data.extend_from_slice(&it.model.to_cols_array());
-    data.extend_from_slice(&it.model.inverse().transpose().to_cols_array());
-    data.extend_from_slice(&it.prev_model.to_cols_array());
-    data.extend_from_slice(&it.tint);
+    let model = it.model.to_cols_array();
+    out[..16].copy_from_slice(&model);
+    if had[..16] == model {
+        out[16..32].copy_from_slice(&had[16..32]);
+    } else {
+        out[16..32].copy_from_slice(&it.model.inverse().transpose().to_cols_array());
+    }
+    out[32..48].copy_from_slice(&it.prev_model.to_cols_array());
+    out[48..52].copy_from_slice(&it.tint);
     let shadows = if it.receive_shadows { 1.0 } else { 0.0 };
-    data.extend_from_slice(&[probes[0], probes[1], probes[2], shadows]);
-    let (first, count) = match &it.skin {
-        Some(s) if !s.bones.is_empty() => {
-            let first = (bones.len() / 16) as u32;
-            for m in &s.bones {
-                bones.extend_from_slice(&m.to_cols_array());
-            }
-            for (i, m) in s.bones.iter().enumerate() {
-                bones.extend_from_slice(&s.prev.get(i).unwrap_or(m).to_cols_array());
-            }
-            (first, s.bones.len() as u32)
-        }
-        _ => (0, 0),
-    };
-    data.extend_from_slice(&[
+    out[52..56].copy_from_slice(&[probes[0], probes[1], probes[2], shadows]);
+    out[56..60].copy_from_slice(&[
         f32::from_bits(it.id),
-        f32::from_bits(first),
-        f32::from_bits(count),
+        f32::from_bits(skin.0),
+        f32::from_bits(skin.1),
         // Bit 0: decals land on it; bit 1: its back faces lit as its front; bits 8 to 15: its
         // light layers.
         f32::from_bits(
@@ -3692,7 +3783,8 @@ fn pack_object(
     ]);
     // The light probes round it: nine colours, the first's w saying there are; the second's
     // w, whether it's a mirror.
-    let mut sh = [0.0f32; 36];
+    let sh = &mut out[60..96];
+    sh.fill(0.0);
     if let Some(l) = &it.light {
         for (k, c) in l.as_chunks::<3>().0.iter().enumerate() {
             sh[k * 4..k * 4 + 3].copy_from_slice(c);
@@ -3707,8 +3799,7 @@ fn pack_object(
         }
         sh[6 * 4 + 3] = 1.0;
     }
-    data.extend_from_slice(&sh);
-    data.extend_from_slice(&wind);
+    out[96..100].copy_from_slice(&wind);
 }
 
 fn item_bounds(i: &DrawItem) -> Bounds {
@@ -4092,6 +4183,34 @@ fn fresh_bvh(
 pub(crate) mod tests {
     use super::*;
     use std::sync::Arc;
+
+    /// `len` bytes of `buffer` from `offset`, read back (it must allow copying from).
+    pub(crate) fn read_buffer(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        buffer: &wgpu::Buffer,
+        offset: u64,
+        len: u64,
+    ) -> Vec<u8> {
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test readback"),
+            size: len,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.copy_buffer_to_buffer(buffer, offset, &staging, 0, len);
+        queue.submit([encoder.finish()]);
+        staging.map_async(wgpu::MapMode::Read, .., |_| {});
+        let _ = device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(std::time::Duration::from_secs(10)),
+        });
+        let Ok(bytes) = staging.get_mapped_range(..) else {
+            return Vec::new();
+        };
+        bytes.to_vec()
+    }
 
     /// One GPU test at a time: a dozen devices made at once in parallel tests have hung the
     /// driver (every test spinning, none finishing). Held for the test's length.
@@ -5894,6 +6013,7 @@ fn surface(in: SurfaceInput) -> Surface { return default_surface(); }
         assert_eq!(s.main.pipelines, 2);
         assert_eq!(s.material_groups, 1);
         assert_eq!(s.shadows, PassStats::default(), "no light casts");
+        assert_eq!(s.objects_written, 3);
 
         let mut blue = cubes[2].clone();
         blue.material = Arc::new(Material {
@@ -5919,6 +6039,11 @@ fn surface(in: SurfaceInput) -> Surface { return default_surface(); }
         // Counted afresh each frame.
         let again = frame(&mut renderer, &mut target, &view, &cubes);
         assert_eq!(again.main, s.main);
+        // Nothing changed: no object's record written again; one moved: its own.
+        assert_eq!(again.objects_written, 0, "{again:?}");
+        cubes[1].model = Mat4::from_translation(Vec3::new(0.0, 0.5, -2.0));
+        let moved = frame(&mut renderer, &mut target, &view, &cubes);
+        assert_eq!(moved.objects_written, 1, "{moved:?}");
     }
 
     /// Prewarming compiles what a scene's first frame would: that frame makes no pipeline.

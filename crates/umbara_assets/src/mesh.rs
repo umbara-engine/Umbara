@@ -449,11 +449,7 @@ impl MeshData {
         }
         let ratio = 0.5f32.powi(level.min(8) as i32);
         let target = ((self.indices.len() as f32 * ratio) as usize / 3 * 3).max(3);
-        // A float at a time (a byte at a time took long for big meshes).
-        let mut bytes: Vec<u8> = Vec::with_capacity(self.positions.len() * 12);
-        for v in self.positions.as_flattened() {
-            bytes.extend_from_slice(&v.to_le_bytes());
-        }
+        let bytes = self.position_bytes();
         let Ok(adapter) = meshopt::VertexDataAdapter::new(&bytes, 12, 0) else {
             return self.clone();
         };
@@ -474,9 +470,42 @@ impl MeshData {
         if indices.len() < 3 {
             return self.clone();
         }
-        MeshData {
+        let mut lod = MeshData {
             indices,
             ..self.clone()
+        };
+        lod.optimize_triangles();
+        lod
+    }
+
+    /// Its positions as bytes, for meshoptimizer.
+    fn position_bytes(&self) -> Vec<u8> {
+        // A float at a time (a byte at a time took long for big meshes).
+        let mut bytes: Vec<u8> = Vec::with_capacity(self.positions.len() * 12);
+        for v in self.positions.as_flattened() {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        bytes
+    }
+
+    /// Its triangles put in the order the GPU draws them fastest, by meshoptimizer: those
+    /// sharing vertices together (each vertex shaded fewer times), then, where that costs
+    /// little, those in front first (fewer pixels shaded and covered again). The same
+    /// triangles, facing the same way; the vertices stay as they are (vertex caches and
+    /// morph targets number them).
+    pub fn optimize_triangles(&mut self) {
+        if self.indices.len() < 6 || !self.indices.len().is_multiple_of(3) {
+            return;
+        }
+        let n = self.positions.len();
+        if self.indices.iter().any(|&i| i as usize >= n) {
+            return;
+        }
+        meshopt::optimize_vertex_cache_in_place(&mut self.indices, n);
+        let bytes = self.position_bytes();
+        if let Ok(adapter) = meshopt::VertexDataAdapter::new(&bytes, 12, 0) {
+            // Up to 5% more vertices shaded again for fewer pixels covered again.
+            meshopt::optimize_overdraw_in_place(&mut self.indices, &adapter, 1.05);
         }
     }
 
@@ -1232,6 +1261,58 @@ fn ispc_encode(_: &ImageData, _: image_dds::ImageFormat) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Triangles put in a better order are the same triangles, each turned the same way,
+    /// and shade fewer vertices again (a grid's, shuffled first).
+    #[test]
+    fn optimized_triangles_are_the_same_in_a_better_order() {
+        let n = 32u32;
+        let positions: Vec<[f32; 3]> = (0..n * n)
+            .map(|i| [(i % n) as f32, (i / n) as f32, 0.0])
+            .collect();
+        let mut triangles: Vec<[u32; 3]> = Vec::new();
+        for y in 0..n - 1 {
+            for x in 0..n - 1 {
+                let i = y * n + x;
+                triangles.push([i, i + 1, i + n + 1]);
+                triangles.push([i, i + n + 1, i + n]);
+            }
+        }
+        // Shuffled (the same each run).
+        let mut seed = 12345u32;
+        for k in (1..triangles.len()).rev() {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            triangles.swap(k, (seed >> 8) as usize % (k + 1));
+        }
+        let mut mesh = MeshData::new(positions, None, None, triangles.concat());
+        let before = mesh.indices.clone();
+        let vertices = mesh.positions.len();
+        let acmr = |i: &[u32]| meshopt::analyze_vertex_cache(i, vertices, 16, 0, 0).acmr;
+        mesh.optimize_triangles();
+        // Each triangle as its corners from the smallest (its winding kept).
+        let canon = |i: &[u32]| {
+            let mut t: Vec<[u32; 3]> = i
+                .chunks(3)
+                .map(|c| {
+                    let k = (0..3).min_by_key(|&k| c[k]).unwrap_or(0);
+                    [c[k], c[(k + 1) % 3], c[(k + 2) % 3]]
+                })
+                .collect();
+            t.sort_unstable();
+            t
+        };
+        assert_eq!(canon(&mesh.indices), canon(&before));
+        let (a, b) = (acmr(&before), acmr(&mesh.indices));
+        assert!(
+            b < a * 0.6,
+            "vertices shaded a triangle: {a} before, {b} after"
+        );
+        // A level of detail comes out optimized too.
+        let lod = mesh.lod(1);
+        let mut again = lod.clone();
+        again.optimize_triangles();
+        assert_eq!(again.indices, lod.indices, "already in its best order");
+    }
 
     /// A compressed image's levels decode at their own sizes, to its colour (past its last
     /// level, the last).

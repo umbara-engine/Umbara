@@ -12,7 +12,8 @@ use crate::types::{ParticleDraw, ParticleLook};
 use crate::util;
 
 /// A mesh's vertices, indices and index count, as the renderer's cache has them.
-pub(crate) type MeshBuffers<'a> = Option<(&'a wgpu::Buffer, &'a wgpu::Buffer, u32)>;
+/// A mesh's place in the mesh arena.
+pub(crate) type MeshBuffers<'a> = Option<(&'a crate::arena::MeshArena, crate::arena::Slot)>;
 
 /// Requests a system takes from its parents a frame (as `particles.wgsl`'s `MAX_REQUESTS`).
 const MAX_REQUESTS: u64 = 256;
@@ -631,11 +632,10 @@ impl ParticlePipelines {
             pass.set_bind_group(0, g, &[]);
             match &d.look {
                 ParticleLook::Mesh(key, _) => {
-                    if let Some((vertices, indices, count)) = mesh(key) {
+                    if let Some((arena, slot)) = mesh(key) {
                         pass.set_pipeline(&self.mesh[blend]);
-                        pass.set_vertex_buffer(0, vertices.slice(..));
-                        pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
-                        pass.draw_indexed(0..count, 0, 0..s.slots);
+                        arena.bind(pass, slot);
+                        pass.draw_indexed(slot.indices(), slot.base_vertex(), 0..s.slots);
                     }
                 }
                 _ => {

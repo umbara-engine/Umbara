@@ -246,10 +246,11 @@ fn bench(s: &mut Session, args: &Args) -> Result<i32, String> {
     }
     let n = count;
     println!(
-        "Drawn a frame ({:.1} views, {:.1} pipeline-material groups, {:.1} occluded):",
+        "Drawn a frame ({:.1} views, {:.1} pipeline-material groups, {:.1} occluded,          {:.1} object records written):",
         f64::from(draws.views) / f64::from(n),
         f64::from(draws.material_groups) / f64::from(n),
         f64::from(draws.occluded) / f64::from(n),
+        f64::from(draws.objects_written) / f64::from(n),
     );
     println!("{}", pass_line("main", &draws.main, n));
     println!("{}", pass_line("shadows", &draws.shadows, n));
@@ -272,7 +273,7 @@ fn bench(s: &mut Session, args: &Args) -> Result<i32, String> {
             "{{\n  \"frames\": {count},\n  \"size\": [{}, {}],\n  \"fps\": {fps:.2},\n  \
              \"cpu\": {{\"update\": {}, \"build\": {}, \"draw\": {}, \"wait\": {}, \"frame\": {}}},\n  \
              \"gpu\": {{\"frame\": {gpu_mean:.4}, \"passes\": {{{}}}}},\n  \
-             \"draws\": {{\"views\": {:.2}, \"material_groups\": {:.2}, \"occluded\": {:.2}, \
+             \"draws\": {{\"views\": {:.2}, \"material_groups\": {:.2}, \"occluded\": {:.2}, \"objects_written\": {:.2}, \
              \"main\": {}, \"shadows\": {}}}\n}}\n",
             size[0],
             size[1],
@@ -285,6 +286,7 @@ fn bench(s: &mut Session, args: &Args) -> Result<i32, String> {
             f64::from(draws.views) / f64::from(n),
             f64::from(draws.material_groups) / f64::from(n),
             f64::from(draws.occluded) / f64::from(n),
+            f64::from(draws.objects_written) / f64::from(n),
             pass_json(&draws.main, n),
             pass_json(&draws.shadows, n),
         );

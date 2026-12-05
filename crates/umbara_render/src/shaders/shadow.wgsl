@@ -30,7 +30,8 @@ struct ShadowOut {
 };
 
 @vertex
-fn vs_shadow(in: VsIn, @builtin(instance_index) inst: u32) -> ShadowOut {
+fn vs_shadow(in: VsIn) -> ShadowOut {
+    let inst = in.object;
     let o = objects[inst];
     let sk = posed(in, o);
     var out: ShadowOut;

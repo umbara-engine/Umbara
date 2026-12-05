@@ -1283,6 +1283,8 @@ pub struct DrawStats {
     pub material_groups: u32,
     /// Opaque objects in view that occlusion culling left out.
     pub occluded: u32,
+    /// Objects' records written to the GPU (those new or changed; the rest kept from before).
+    pub objects_written: u32,
 }
 
 impl DrawStats {
@@ -1292,6 +1294,7 @@ impl DrawStats {
         self.views += o.views;
         self.material_groups += o.material_groups;
         self.occluded += o.occluded;
+        self.objects_written += o.objects_written;
     }
 }
 

@@ -51,7 +51,7 @@ const VERSION: u32 = 3;
 const ZSTD_LEVEL: i32 = 12;
 const CODEC_NONE: u8 = 0;
 const CODEC_ZSTD: u8 = 1;
-pub const MODEL_VERSION: u32 = 11;
+pub const MODEL_VERSION: u32 = 12;
 /// The most vertices (or indices) a packed mesh may say it has: far past any real one.
 const MAX_PACKED_ELEMENTS: usize = 1 << 28;
 

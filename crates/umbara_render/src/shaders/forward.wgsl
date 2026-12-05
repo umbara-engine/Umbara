@@ -26,7 +26,8 @@ fn fs_overdraw(in: VsOut) -> @location(0) vec4<f32> {
 }
 
 @vertex
-fn vs_main(in: VsIn, @builtin(instance_index) inst: u32) -> VsOut {
+fn vs_main(in: VsIn) -> VsOut {
+    let inst = in.object;
     let o = objects[inst];
     let sk = posed(in, o);
     var vi: VertexInput;

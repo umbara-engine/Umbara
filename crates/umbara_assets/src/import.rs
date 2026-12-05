@@ -687,6 +687,10 @@ impl ModelData {
             };
             m.data = Arc::new(data);
         }
+        // Triangles in the order the GPU draws them fastest.
+        for m in &mut self.meshes {
+            Arc::make_mut(&mut m.data).optimize_triangles();
+        }
         if !settings.materials {
             self.images.clear();
             self.image_kinds.clear();

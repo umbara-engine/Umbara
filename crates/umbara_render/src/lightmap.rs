@@ -151,9 +151,8 @@ impl Renderer {
                     continue;
                 };
                 pass.set_bind_group(0, g, &[]);
-                pass.set_vertex_buffer(0, mesh.vertices.slice(..));
-                pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..mesh.count, 0, 0..1);
+                self.caches.arena.bind(&mut pass, mesh.slot);
+                pass.draw_indexed(mesh.slot.indices(), mesh.slot.base_vertex(), 0..1);
             }
         }
         queue.submit([encoder.finish()]);

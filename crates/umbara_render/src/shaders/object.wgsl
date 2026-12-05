@@ -37,6 +37,9 @@ struct VsIn {
     @location(5) uv1: vec2<f32>,
     @location(6) joints: vec4<u32>,
     @location(7) weights: vec4<f32>,
+    // The object drawn (its slot in `objects`): an instance attribute, read from the
+    // draw's run of the instance list.
+    @location(8) object: u32,
 };
 
 // A vertex as its bones pose it (object space), now and last frame. As it is without a skin.
