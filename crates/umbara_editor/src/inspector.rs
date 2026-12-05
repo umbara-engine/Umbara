@@ -3350,7 +3350,7 @@ fn range_for(name: &str) -> Option<std::ops::RangeInclusive<f32>> {
         "max_distance" => Some(1.0..=60000.0),
         "hue_shift" => Some(-180.0..=180.0),
         "aperture" => Some(0.5..=32.0),
-        "focal_length" => Some(1.0..=f32::MAX),
+        "focal_length" => Some(0.0..=f32::MAX),
         "thickness" | "near_transition" | "far_transition" | "focus_range" | "scale_factor" => {
             Some(0.0..=f32::MAX)
         }

@@ -1174,7 +1174,12 @@ pub fn post(p: &PostProfile) -> Post {
             }
             DepthOfFieldMode::Physical => {
                 out.dof_physical = true;
-                out.dof_focal_length = d.focal_length.clamp(1.0, 2000.0);
+                // 0: the camera's own.
+                out.dof_focal_length = if d.focal_length > 0.0 {
+                    d.focal_length.clamp(1.0, 2000.0)
+                } else {
+                    0.0
+                };
                 out.dof_aperture = d.aperture.clamp(0.5, 64.0);
                 out.dof_radius = d.max_blur.clamp(0.0, 64.0);
             }

@@ -2114,7 +2114,8 @@ pub struct DepthOfFieldEffect {
     /// 0: sharp that side).
     pub near_blur: f32,
     pub far_blur: f32,
-    /// Physical: the lens's focal length (millimeters) and its aperture (f-number)…
+    /// Physical: the lens's focal length (millimeters; 0: the camera's, from its field of
+    /// view on the 24 mm sensor) and its aperture (f-number)…
     pub focal_length: f32,
     pub aperture: f32,
     /// …and the most anything blurs (pixels on a 1080-line screen).

@@ -211,8 +211,10 @@ Its *Mode* says how much each thing blurs:
   Blur*. A blur of 0 keeps that side sharp (a background-only blur, for instance).
 - **Physical**: as a real lens on a full-frame sensor (24 mm tall). *Focal Length*
   (millimeters) and *Aperture* (the f-number) set how deep the focus is: a longer lens or a
-  wider aperture (a smaller f-number: f/1.4 against f/16) leaves less in focus. Nothing blurs
-  more than *Max Blur*.
+  wider aperture (a smaller f-number: f/1.4 against f/16) leaves less in focus. A *Focal
+  Length* of 0 takes the camera's: the one its field of view gives on that sensor (a narrow
+  view, a long lens), so zooming in blurs the background more, as a real zoom does. Nothing
+  blurs more than *Max Blur*.
 
 ### Motion blur
 

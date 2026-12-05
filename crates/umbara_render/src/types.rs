@@ -658,8 +658,8 @@ pub struct Post {
     pub dof_far_transition: f32,
     pub dof_radius: f32,
     pub dof_near_radius: f32,
-    /// As a lens: its focal length (millimeters) and f-number on a 24 mm tall sensor, the
-    /// most anything blurs being `dof_radius`.
+    /// As a lens: its focal length (millimeters; 0: the view's, from its field of view) and
+    /// f-number on a 24 mm tall sensor, the most anything blurs being `dof_radius`.
     pub dof_physical: bool,
     pub dof_focal_length: f32,
     pub dof_aperture: f32,

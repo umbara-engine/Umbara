@@ -85,7 +85,7 @@ impl LensPipeline {
         let transition = |t: f32| if t > 0.0 { t } else { focus.max(1.0) };
         // A lens: its focal length and aperture's width (meters), and pixels to a meter of
         // its sensor (24 mm tall).
-        let focal = (p.dof_focal_length / 1000.0).max(1e-3);
+        let focal = (focal_length(view) / 1000.0).max(1e-3);
         let opening = focal / p.dof_aperture.max(0.1);
         let data = [
             view.near,
@@ -129,5 +129,40 @@ impl LensPipeline {
             None,
         );
         out.clone()
+    }
+}
+
+/// The view's lens's focal length (millimeters): the post-processing's, or with none (0) the
+/// one its field of view gives on a 24 mm tall sensor.
+pub(crate) fn focal_length(view: &View) -> f32 {
+    if view.post.dof_focal_length > 0.0 {
+        view.post.dof_focal_length
+    } else {
+        12.0 * view.proj.y_axis.y.abs()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glam::Mat4;
+
+    /// With no focal length of its own, the lens is the one the view's field of view gives
+    /// on a 24 mm tall sensor: 85 mm for a view 16 degrees tall; zoomed in, longer.
+    #[test]
+    fn a_lens_without_a_focal_length_takes_the_cameras() {
+        let fov = 2.0 * (12.0f32 / 85.0).atan();
+        let proj = glam::camera::rh::proj::directx::perspective(fov, 16.0 / 9.0, 0.1, 100.0);
+        let mut view = View::new(Mat4::IDENTITY, proj, false, 0.1, 100.0);
+        view.post.dof_focal_length = 0.0;
+        assert!(
+            (focal_length(&view) - 85.0).abs() < 0.01,
+            "{}",
+            focal_length(&view)
+        );
+        view.proj = glam::camera::rh::proj::directx::perspective(fov * 0.5, 16.0 / 9.0, 0.1, 100.0);
+        assert!(focal_length(&view) > 160.0, "{}", focal_length(&view));
+        view.post.dof_focal_length = 35.0;
+        assert!((focal_length(&view) - 35.0).abs() < 1e-4);
     }
 }
