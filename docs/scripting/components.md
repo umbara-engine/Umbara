@@ -232,6 +232,12 @@ volume's `profile` for those.
 
 `lod1`, `lod2`, `lod3`, `cull`, `enabled`.
 
+### Wind Zone
+
+`mode` (`"Directional"`, `"Spherical"`), `radius` (spherical), `main`, `turbulence`,
+`pulse_magnitude`, `pulse_frequency`, `enabled`. See
+[Wind](../concepts/shaders.md#wind).
+
 ### Camera Target
 
 `texture`: the render texture the camera draws into.

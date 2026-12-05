@@ -116,6 +116,9 @@ struct VertexInput {
     to_object: mat4x4<f32>,
     // Drawn into a shadow map (false: seen by a camera).
     shadow: bool,
+    // The wind where the object stands (its scene's wind zones): xyz its direction ×
+    // strength (world space; 1 a fresh breeze), w how gusty it is. Zero without wind zones.
+    wind: vec4<f32>,
 };
 
 // What it returns: where the vertex goes, its normal and tangent (object space; w: the

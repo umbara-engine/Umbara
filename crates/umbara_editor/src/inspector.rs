@@ -368,6 +368,7 @@ fn component_icon(name: &str) -> &'static str {
         "Reflection Probe" => "globe",
         "Occlusion Area" => "eye-off",
         "Light Probe Group" => "grid-3x3",
+        "Wind Zone" => "activity",
         "Planar Reflection" => "scan",
         "Spline" | "Spline Mesh" => "move",
         "Camera Target" => "monitor",
@@ -2389,7 +2390,7 @@ fn component_category(name: &str) -> &'static str {
     match name {
         "Camera" | "Light" | "Mesh Renderer" | "Camera Target" | "Volume" | "Reflection Probe"
         | "LOD Group" | "Occlusion Area" | "Light Probe Group" | "Planar Reflection" | "Spline"
-        | "Spline Mesh" | "3D Text" | "Terrain" => "Rendering",
+        | "Spline Mesh" | "3D Text" | "Terrain" | "Wind Zone" => "Rendering",
         "Rigid Body"
         | "Collider"
         | "Character Controller"

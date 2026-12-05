@@ -177,6 +177,7 @@ fn vertex(in: VertexInput) -> Vertex {
 | `shadow` | `true` while it's drawn into a shadow map (to cast a shadow shaped otherwise, or none: move it away). |
 | `origin` | The object's pivot in the world: to vary things object by object (each plant its own phase). |
 | `to_object` | From the world to the object's space: `(in.to_object * vec4<f32>(dir, 0.0)).xyz` turns a world direction (wind, gravity) into the vertex's. |
+| `wind` | The scene's [wind](#wind) where the object stands: `xyz` its direction × strength (world space, 1 a fresh breeze), `w` how gusty it is. Zero without wind zones. |
 
 It returns a `Vertex`: `position`, `normal` and `tangent` (w: the bitangent's sign), in object
 space. Turning a surface means turning its tangent too, so normal maps stay right. It runs in every pass (what's
@@ -329,12 +330,25 @@ material, to change it; the material uses the copy.
 
 | Shader | What it's for |
 |---|---|
-| **Vegetation** | Trees, bushes, grass. They sway in the wind (more the higher they are, gusts moving across the scene, the leaves fluttering), each plant a little different by where it stands, darker at the foot (*bottom* and *top colour* up to *height*), and light comes through the leaves from behind (*translucency*). Use it on trunks and leaves alike so they sway together. Cutout and two-sided by default. |
+| **Vegetation** | Trees, bushes, grass. They sway in the wind (more the higher they are, gusts moving across the scene, the leaves fluttering): the scene's [wind zones](#wind) where they blow (unless *wind zones* is off), their own *wind direction* where none do. Each plant is a little different by where it stands, darker at the foot (*bottom* and *top colour* up to *height*), and light comes through the leaves from behind (*translucency*, tinted by the *subsurface map*). Tree generators' *extra map* gives smoothness (red), metallic (green) and occlusion (blue). Use it on trunks and leaves alike so they sway together. Cutout and two-sided by default. |
 | **Triplanar** | Textures projected from the three axes and blended by which way the surface faces: rocks, cliffs and blockouts need no texture coordinates. In *World* space the texture keeps its size however the object is scaled; in *Object* space it moves with it. *Scale* is the meters a repeat covers; *sharpness* how narrow the blends are. Normal maps too. |
 | **Terrain** | Up to four layers (grass, earth, rock, sand) painted by the red, green, blue and alpha of a *splat map*, or of the mesh's vertex colours. Each layer has a picture, a colour, a tiling and a smoothness; where the pictures have height in their alpha, *height blend* makes the borders meet like real ground. Nothing painted: the first layer. |
 | **Toon** | Cel shading: light in flat bands (*bands*, *softness*) or along a *ramp* picture, crisp shadows, a sharp highlight, a rim of light on the edges and a dark line where the surface turns away (*outline*, on rounded shapes). Shadows take the *shadow colour*. It lights itself with every light, shadow and the sky the scene has. |
 | **Matcap** | Lighting painted in a picture: a sphere lit (or drawn) as wanted, and each point takes the colour of the sphere where its normal faces the camera. No lights or shadows: very cheap, any look a sphere can have (clay, chrome, toon). Unlit. |
 | **Impostor** | What the [Impostor Generator](rendering.md#impostors) makes: a card facing the camera that shows a model's captured views. |
+
+### Wind
+
+A **Wind Zone** (*Create > Effects > Wind Zone*, or **Add Component > Rendering**) blows through the scene:
+plants with the Vegetation shader lean and flutter in it, and any shader's vertex function reads
+it where its object stands (`in.wind`). The zones reaching a place add up.
+
+| Field | What it does |
+|---|---|
+| *Mode* | **Directional**: everywhere, along the entity's forward (its blue arrow). **Spherical**: out from the entity, fading to nothing at its *radius*. |
+| *Main* | How hard it blows (1 a fresh breeze). |
+| *Turbulence* | How gusty it is: how much plants shake round the way it pushes them. |
+| *Pulse magnitude*, *frequency* | How much its strength swells and drops (0 to 1 of it), and how many times a second. |
 
 ## Post-processing shaders
 

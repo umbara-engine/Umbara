@@ -41,6 +41,7 @@ fn vs_main(in: VsIn, @builtin(instance_index) inst: u32) -> VsOut {
     vi.eye = object_eye(o, camera_eye(o));
     vi.origin = o.model[3].xyz;
     vi.to_object = transpose(o.normal);
+    vi.wind = o.wind;
     let v = material_vertex(vi);
     let world = o.model * vec4<f32>(v.position, 1.0);
     var out: VsOut;

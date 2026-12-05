@@ -119,6 +119,8 @@ struct Object {
     // sh[1].w: above 0, it's a mirror reflecting the view's planar reflection, that strong.
     // sh[2..5].w: its lightmap's place (scale xy, offset zw); sh[6].w: 1, it has one.
     sh: array<vec4<f32>, 9>,
+    // The wind where it stands: xyz its direction × strength (world space), w how gusty.
+    wind: vec4<f32>,
 };
 
 const PI: f32 = 3.14159265359;

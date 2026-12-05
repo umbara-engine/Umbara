@@ -1825,6 +1825,56 @@ pub enum VolumeMode {
     Local,
 }
 
+/// Which way a wind zone blows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Reflect, Serialize, Deserialize)]
+pub enum WindZoneMode {
+    /// Everywhere, along its entity's forward.
+    #[default]
+    Directional,
+    /// Out from its entity, fading to nothing at its radius.
+    Spherical,
+}
+
+/// Wind: plants with the Vegetation shader bend and flutter in it (and any shader's vertex
+/// function reads it, `in.wind`). The zones reaching a plant add up where it stands.
+#[derive(Clone, Copy, Debug, PartialEq, Reflect, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WindZone {
+    pub enabled: bool,
+    pub mode: WindZoneMode,
+    /// Spherical: how far it reaches (meters).
+    pub radius: f32,
+    /// How hard it blows (1 a fresh breeze).
+    pub main: f32,
+    /// How gusty it is: leaves and twigs shaken at random.
+    pub turbulence: f32,
+    /// How much its strength swells and drops (0 to 1 of it), and how often (times a second).
+    pub pulse_magnitude: f32,
+    pub pulse_frequency: f32,
+}
+
+impl Default for WindZone {
+    fn default() -> Self {
+        WindZone {
+            enabled: true,
+            mode: WindZoneMode::Directional,
+            radius: 20.0,
+            main: 1.0,
+            turbulence: 1.0,
+            pulse_magnitude: 0.5,
+            pulse_frequency: 0.1,
+        }
+    }
+}
+
+impl WindZone {
+    /// How hard it blows `seconds` in: its strength, swelling and dropping with its pulses.
+    pub fn strength_at(&self, seconds: f32) -> f32 {
+        let pulse = (seconds * self.pulse_frequency * std::f32::consts::TAU).sin();
+        self.main * (1.0 + self.pulse_magnitude.clamp(0.0, 1.0) * pulse)
+    }
+}
+
 /// A local volume's shape, on its entity (moved, turned and scaled with it).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Reflect, Serialize, Deserialize)]
 pub enum VolumeShape {
@@ -3682,6 +3732,9 @@ pub fn field_applies(value: &dyn bevy_reflect::PartialReflect, field: &str) -> b
             }
             _ => true,
         };
+    }
+    if let Some(w) = value.try_downcast_ref::<WindZone>() {
+        return field != "radius" || w.mode == WindZoneMode::Spherical;
     }
     if let Some(e) = value.try_downcast_ref::<ExposureEffect>() {
         return match field {

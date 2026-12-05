@@ -12,6 +12,11 @@ properties {
     base_color: Color = (1, 1, 1, 1),
     base_map: Texture2D = white,
     normal_map: Texture2D = normal,
+    /// Tree generators' extra map: smoothness (red, times `smoothness`), metallic (green,
+    /// times `metallic`) and occlusion (blue).
+    extra_map: Texture2D = white,
+    /// The colour light takes through the leaves (times the base colour).
+    subsurface_map: Texture2D = white,
     /// Colour at the plant's foot and at its top (times the base colour), up to `height`.
     bottom_color: Color = (0.6, 0.66, 0.5, 1),
     top_color: Color = (1, 1, 1, 1),
@@ -20,7 +25,11 @@ properties {
     /// How different each plant is (by where it stands), towards `variation_color`.
     variation: Range(0, 1) = 0.3,
     variation_color: Color = (0.85, 0.8, 0.45, 1),
-    /// How far the top sways (meters), how fast, which way (world), and the leaves' flutter.
+    /// Swayed by the scene's wind zones where they blow (where none do, by its own wind,
+    /// `wind_direction`).
+    wind_zones: Toggle = true,
+    /// How far the top sways (meters, in a fresh breeze), how fast, which way (world) when no
+    /// wind zone blows, and the leaves' flutter.
     wind_strength: Range(0, 2) = 0.15,
     wind_speed: Range(0, 5) = 1,
     wind_direction: Vector = (1, 0, 0.3, 0),
@@ -28,6 +37,7 @@ properties {
     /// Light coming through the leaves from behind them.
     translucency: Range(0, 1) = 0.5,
     smoothness: Range(0, 1) = 0.15,
+    metallic: Range(0, 1) = 0,
 }
 
 // How high a point is on the plant, 0 at its foot and 1 at `height`.
@@ -43,13 +53,22 @@ fn vertex(in: VertexInput) -> Vertex {
     let t = in.time * props.wind_speed;
     // Gusts move across the scene; each plant has its own phase.
     let phase = dot(in.origin.xz, vec2<f32>(0.11, 0.07));
-    let gust = sin(t + phase) * 0.6 + sin(t * 2.3 + phase * 1.7) * 0.3 + 0.4;
-    let dir = normalize(props.wind_direction.xyz + vec3<f32>(1.0e-5, 0.0, 0.0));
-    let wind = (in.to_object * vec4<f32>(dir, 0.0)).xyz;
+    let wave = sin(t + phase) * 0.6 + sin(t * 2.3 + phase * 1.7) * 0.3;
+    // Its own wind, gusting both ways; or the wind zones', leaning it over with it and
+    // shaking it as gusty as they are.
+    var push = normalize(props.wind_direction.xyz + vec3<f32>(1.0e-5, 0.0, 0.0));
+    var gust = wave + 0.4;
+    var gusty = 1.0;
+    if (props.wind_zones != 0u && any(in.wind != vec4<f32>(0.0))) {
+        push = in.wind.xyz;
+        gusty = in.wind.w;
+        gust = 1.0 + wave * 0.5 * gusty;
+    }
+    let wind = (in.to_object * vec4<f32>(push, 0.0)).xyz;
     v.position = v.position + wind * (props.wind_strength * bend * gust);
     // The leaves flutter, each its own way.
     let flutter = sin(t * 7.0 + dot(in.position, vec3<f32>(5.3, 7.1, 3.7)) + phase);
-    v.position = v.position + v.normal * (flutter * props.flutter * 0.03 * h);
+    v.position = v.position + v.normal * (flutter * props.flutter * gusty * 0.03 * h);
     return v;
 }
 
@@ -64,7 +83,10 @@ fn surface(in: SurfaceInput) -> Surface {
     s.albedo = color;
     s.alpha = tex.a * props.base_color.a;
     s.normal = unpack_normal(sample(normal_map, in.uv));
-    s.smoothness = props.smoothness;
+    let extra = sample(extra_map, in.uv);
+    s.smoothness = props.smoothness * extra.r;
+    s.metallic = props.metallic * extra.g;
+    s.occlusion = extra.b;
     return s;
 }
 
@@ -74,6 +96,7 @@ fn light(in: LightInput) -> vec3<f32> {
     let lit = standard_light(in);
     let through = pow(saturate(dot(in.view_dir, -in.direction)), 4.0);
     let back = saturate(-dot(in.normal, in.direction)) * 0.5;
-    let passed = in.albedo * in.color * in.shadow * (through + back) * props.translucency;
+    let tint = sample_level(subsurface_map, in.uv, 0.0).rgb;
+    let passed = in.albedo * tint * in.color * in.shadow * (through + back) * props.translucency;
     return lit + passed;
 }

@@ -13,6 +13,7 @@ use crate::components::{
     MeshRenderer, OcclusionArea, PlanarReflection, PrefabLink, ReflectionProbe, RigidBody, Scripts,
     Skin, Terrain, Text3D, Transform, UiButton, UiDropdown, UiEffects, UiGroup, UiImage,
     UiInputField, UiLayout, UiLine, UiMask, UiRect, UiScroll, UiSlider, UiText, UiToggle, Volume,
+    WindZone,
 };
 use crate::decal::Decal;
 use crate::deform::{Cloth, SurfaceAttachment, VertexCache};
@@ -80,6 +81,7 @@ pub enum ComponentData {
     TrailRenderer(Box<TrailRenderer>),
     TwoBoneIk(TwoBoneIk),
     LookAt(LookAt),
+    WindZone(WindZone),
 }
 
 impl ComponentData {
@@ -97,6 +99,7 @@ impl ComponentData {
             ComponentData::ReflectionProbe(c) => world.insert_one(e, c),
             ComponentData::OcclusionArea(c) => world.insert_one(e, c),
             ComponentData::LightProbeGroup(c) => world.insert_one(e, c),
+            ComponentData::WindZone(c) => world.insert_one(e, c),
             ComponentData::PlanarReflection(c) => world.insert_one(e, c),
             ComponentData::LodGroup(c) => world.insert_one(e, c),
             ComponentData::RigidBody(c) => world.insert_one(e, c),
@@ -157,6 +160,7 @@ impl ComponentData {
             ComponentData::ReflectionProbe(_) => "Reflection Probe",
             ComponentData::OcclusionArea(_) => "Occlusion Area",
             ComponentData::LightProbeGroup(_) => "Light Probe Group",
+            ComponentData::WindZone(_) => "Wind Zone",
             ComponentData::PlanarReflection(_) => "Planar Reflection",
             ComponentData::LodGroup(_) => "LOD Group",
             ComponentData::RigidBody(_) => "Rigid Body",
@@ -331,6 +335,9 @@ pub fn components() -> &'static [ComponentInfo] {
             }),
             ComponentInfo::of::<LightProbeGroup>("Light Probe Group", true, |w, e| {
                 get(w, e).map(ComponentData::LightProbeGroup)
+            }),
+            ComponentInfo::of::<WindZone>("Wind Zone", true, |w, e| {
+                get(w, e).map(ComponentData::WindZone)
             }),
             ComponentInfo::of::<OcclusionArea>("Occlusion Area", true, |w, e| {
                 get(w, e).map(ComponentData::OcclusionArea)

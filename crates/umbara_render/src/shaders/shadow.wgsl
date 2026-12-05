@@ -47,6 +47,7 @@ fn vs_shadow(in: VsIn, @builtin(instance_index) inst: u32) -> ShadowOut {
     vi.shadow = true;
     vi.origin = o.model[3].xyz;
     vi.to_object = transpose(o.normal);
+    vi.wind = o.wind;
     let world = o.model * vec4<f32>(material_vertex(vi).position, 1.0);
     var clip = pass_.view_proj * world;
     // Casters behind a directional light's near plane still cast: pancaking. Not a spot or

@@ -17,12 +17,13 @@ use umbara_render::{
     AmbientMode, AmbientOcclusion, AntiAliasing, Clear, DrawItem, Environment, Fog, FogMode, Light,
     LightCookie, LightKind, LightShadow, Material, Post, PostEffect, Probe, Quality, Renderer,
     Shading, ShadowFilter, Skinning, SkyMode, Surface, Target, Texture, Tonemapper, Upscaler, View,
-    srgb_to_linear,
+    Wind, WindSphere, srgb_to_linear,
 };
 use umbara_scene::components::{
     Camera, CameraTarget, ClearFlags, Color, ColorGradingEffect, DepthOfFieldMode, ExposureMode,
     Light as LightComponent, LightKind as SceneLightKind, LodGroup, MeshRenderer, PostProfile,
-    ProbeMode, ProbeRefresh, ReflectionProbe, ShadowType, Tonemapper as SceneTonemapper,
+    ProbeMode, ProbeRefresh, ReflectionProbe, ShadowType, Tonemapper as SceneTonemapper, WindZone,
+    WindZoneMode,
 };
 use umbara_scene::settings::{
     self, GraphicsSettings, Lighting, QualityLevel, ShadowFiltering, ShadowQuality,
@@ -734,6 +735,40 @@ fn sun_in(scene: &Scene, pass: &WorldPass) -> (Vec3, Vec3) {
             })
         })
         .unwrap_or((Vec3::new(-0.3, -1.0, -0.4).normalize(), Vec3::splat(0.4)))
+}
+
+/// The wind the scene's wind zones blow `seconds` in (each swelling and dropping with its
+/// pulses), for the view's [`umbara_render::View::wind`].
+pub fn wind(scene: &Scene, seconds: f32) -> Wind {
+    wind_in(scene, &scene.world_pass(), seconds)
+}
+
+fn wind_in(scene: &Scene, pass: &WorldPass, seconds: f32) -> Wind {
+    let mut wind = Wind::default();
+    for e in scene.pass_with::<WindZone>(pass) {
+        let Some(z) = scene.get_ref::<WindZone>(e) else {
+            continue;
+        };
+        if !z.enabled {
+            continue;
+        }
+        let m = pass.matrix(e);
+        let strength = z.strength_at(seconds);
+        match z.mode {
+            WindZoneMode::Directional => {
+                let forward = m.transform_vector3(Vec3::NEG_Z).normalize_or(Vec3::NEG_Z);
+                wind.direction += forward * strength;
+                wind.turbulence += z.turbulence.max(0.0);
+            }
+            WindZoneMode::Spherical => wind.spheres.push(WindSphere {
+                position: m.w_axis.truncate(),
+                radius: z.radius.max(0.0),
+                strength,
+                turbulence: z.turbulence.max(0.0),
+            }),
+        }
+    }
+    wind
 }
 
 /// A scene's lighting settings as the renderer takes them.
@@ -3285,6 +3320,7 @@ pub fn cameras(
     };
     let environment = environment(&scene.settings.lighting, sun_in(scene, &pass), src, cache);
     let (lights, cookies) = lights_and_cookies(scene, &pass, graphics.shadow_filtering, src, cache);
+    let wind = wind_in(scene, &pass, state.time);
     let _s = umbara_assets::profile::scope("Frame: Cameras");
     let probes = if graphics.reflection_probes {
         probes_in(scene, &pass, src, cache, state)
@@ -3335,6 +3371,7 @@ pub fn cameras(
         view.realtime_gi = realtime_gi(scene, out.is_empty());
         view.lights = lights.clone();
         view.cookies = cookies.clone();
+        view.wind = wind.clone();
         view.probes = probes.clone();
         let mut q = quality;
         (view.post, view.effects) = camera_look(
@@ -3989,6 +4026,88 @@ mod tests {
                 .all(|p| (p[1] - 2.0).abs() < 1e-5)
         );
         assert_eq!(item.mesh.max.y, 2.0);
+    }
+
+    /// Wind zones add up to the view's wind: directional ones along their forward, swelling
+    /// and dropping with their pulses; spherical ones blowing out from where they are, to
+    /// their radius; disabled ones not at all.
+    #[test]
+    fn wind_zones_blow_through_the_view() {
+        use umbara_scene::components::Transform;
+        let mut scene = Scene::new("t");
+        assert_eq!(wind(&scene, 0.0), Wind::default());
+        let breeze = scene.spawn("Breeze", None);
+        // Turned to blow along +X (its forward is -Z).
+        scene.set_transform(
+            breeze,
+            Transform {
+                rotation: glam::Quat::from_rotation_y(-std::f32::consts::FRAC_PI_2),
+                ..Transform::default()
+            },
+        );
+        scene.insert(
+            breeze,
+            WindZone {
+                main: 2.0,
+                turbulence: 0.5,
+                pulse_magnitude: 0.5,
+                pulse_frequency: 0.25,
+                ..WindZone::default()
+            },
+        );
+        let fan = scene.spawn("Fan", None);
+        scene.set_transform(
+            fan,
+            Transform {
+                position: Vec3::new(10.0, 0.0, 0.0),
+                ..Transform::default()
+            },
+        );
+        scene.insert(
+            fan,
+            WindZone {
+                mode: WindZoneMode::Spherical,
+                radius: 4.0,
+                main: 3.0,
+                pulse_magnitude: 0.0,
+                ..WindZone::default()
+            },
+        );
+        let off = scene.spawn("Off", None);
+        scene.insert(
+            off,
+            WindZone {
+                enabled: false,
+                main: 50.0,
+                ..WindZone::default()
+            },
+        );
+        // A second in: a quarter of the breeze's pulse, at its strongest.
+        let w = wind(&scene, 1.0);
+        assert!(
+            w.direction.abs_diff_eq(Vec3::new(3.0, 0.0, 0.0), 1e-4),
+            "{w:?}"
+        );
+        assert!((w.turbulence - 0.5).abs() < 1e-5);
+        assert_eq!(w.spheres.len(), 1);
+        // Three seconds in: at its weakest.
+        let calm = wind(&scene, 3.0);
+        assert!(
+            calm.direction.abs_diff_eq(Vec3::new(1.0, 0.0, 0.0), 1e-4),
+            "{calm:?}"
+        );
+        // Halfway out from the fan, towards +Z: half its strength, outwards, on the breeze.
+        let at = w.at(Vec3::new(10.0, 0.0, 2.0));
+        assert!(
+            at.abs_diff_eq(glam::Vec4::new(3.0, 0.0, 1.5, 1.0), 1e-4),
+            "{at}"
+        );
+        // Out of its reach: the breeze alone.
+        let far = w.at(Vec3::new(20.0, 0.0, 0.0));
+        assert!(
+            far.abs_diff_eq(glam::Vec4::new(3.0, 0.0, 0.0, 0.5), 1e-4),
+            "{far}"
+        );
     }
 
     /// Lights' cookies reach the view: loaded once however many lights share one, each

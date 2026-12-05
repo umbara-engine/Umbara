@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Vec3, Vec4};
 use umbara_assets::{ImageData, MeshData, TextureFilter, TextureImport, TextureWrap};
 
 /// A texture as materials use it: its pixels, a key for the GPU cache, and how it's read.
@@ -904,6 +904,46 @@ impl DebugView {
     }
 }
 
+/// The wind blowing through a view's scene: what its wind zones add up to. Each object's
+/// vertex function reads it where the object stands (`in.wind`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Wind {
+    /// The wind blowing everywhere: its direction × strength (world space).
+    pub direction: Vec3,
+    /// How gusty it is everywhere.
+    pub turbulence: f32,
+    /// Winds blowing out from a point, fading to nothing at their radius.
+    pub spheres: Vec<WindSphere>,
+}
+
+/// A wind blowing out from a point (see [`Wind::spheres`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct WindSphere {
+    pub position: Vec3,
+    pub radius: f32,
+    pub strength: f32,
+    pub turbulence: f32,
+}
+
+impl Wind {
+    /// The wind at `p`: xyz its direction × strength, w how gusty it is.
+    pub fn at(&self, p: Vec3) -> Vec4 {
+        let mut w = self.direction.extend(self.turbulence);
+        for s in &self.spheres {
+            let d = p - s.position;
+            let dist = d.length();
+            if s.radius <= 0.0 || dist >= s.radius {
+                continue;
+            }
+            let fade = 1.0 - dist / s.radius;
+            // At its very centre, up.
+            let dir = if dist > 1e-4 { d / dist } else { Vec3::Y };
+            w += (dir * s.strength * fade).extend(s.turbulence * fade);
+        }
+        w
+    }
+}
+
 /// One camera's view of the scene.
 #[derive(Clone, Debug)]
 pub struct View {
@@ -920,6 +960,8 @@ pub struct View {
     pub lights: Vec<Light>,
     /// The pictures its lights shine through (their [`LightCookie::index`]).
     pub cookies: Vec<Texture>,
+    /// The wind blowing through it.
+    pub wind: Wind,
     pub probes: Vec<Probe>,
     pub quality: Quality,
     pub post: Post,
@@ -1032,6 +1074,7 @@ impl View {
             environment: Environment::default(),
             lights: Vec::new(),
             cookies: Vec::new(),
+            wind: Wind::default(),
             probes: Vec::new(),
             quality: Quality::default(),
             post: Post::default(),

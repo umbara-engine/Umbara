@@ -62,7 +62,7 @@ pub use types::{
     FogMode, Grading, Light, LightCookie, LightKind, LightShadow, Material, ParticleCollision,
     ParticleDraw, ParticleEmission, ParticleLook, ParticleSheet, ParticleSubEmitter, Post,
     PostEffect, Probe, Quality, Shading, ShadowFilter, Skinning, SkyMode, Surface, Texture,
-    Tonemapper, Upscaler, View,
+    Tonemapper, Upscaler, View, Wind, WindSphere,
 };
 pub use types::{DecalDraw, Lookup, PlanarView, Ssgi, Subsurface};
 
@@ -364,7 +364,7 @@ impl ViewTextures {
 }
 
 const FRAME_SIZE: u64 = 64 * 8 + 16 * 24;
-const OBJECT_FLOATS: usize = 96;
+const OBJECT_FLOATS: usize = 100;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum PassKind {
@@ -1981,7 +1981,8 @@ impl Renderer {
                 .as_ref()
                 .filter(|p| p.mirror != 0 && p.mirror == it.id)
                 .map_or(0.0, |p| p.intensity.max(0.0));
-            pack_object(&mut data, &mut bones, it, [pa, pb, blend], mirror);
+            let wind = view.wind.at(it.model.w_axis.truncate()).to_array();
+            pack_object(&mut data, &mut bones, it, [pa, pb, blend], mirror, wind);
         }
         drop(packing);
         {
@@ -3279,7 +3280,7 @@ impl Renderer {
         let mut data: Vec<f32> = Vec::with_capacity(items.len() * OBJECT_FLOATS);
         let mut bones: Vec<f32> = Vec::new();
         for it in items {
-            pack_object(&mut data, &mut bones, it, [-1.0, -1.0, 0.0], 0.0);
+            pack_object(&mut data, &mut bones, it, [-1.0, -1.0, 0.0], 0.0, [0.0; 4]);
         }
         self.upload_objects(&data, &bones);
         let order: Vec<usize> = (0..items.len()).collect();
@@ -3579,12 +3580,14 @@ const CAPTURES_KEPT: u64 = 4096;
 /// An item's slot in the objects' buffer (and its bones, if skinned, after `bones`' others).
 /// `probes`: the two reflection probes it's lit by and the blend between them.
 /// `mirror`: above 0, it's the view's planar reflection's mirror, reflecting it that strong.
+/// `wind`: the view's wind where it stands ([`Wind::at`]).
 fn pack_object(
     data: &mut Vec<f32>,
     bones: &mut Vec<f32>,
     it: &DrawItem,
     probes: [f32; 3],
     mirror: f32,
+    wind: [f32; 4],
 ) {
     data.extend_from_slice(&it.model.to_cols_array());
     data.extend_from_slice(&it.model.inverse().transpose().to_cols_array());
@@ -3635,6 +3638,7 @@ fn pack_object(
         sh[6 * 4 + 3] = 1.0;
     }
     data.extend_from_slice(&sh);
+    data.extend_from_slice(&wind);
 }
 
 fn item_bounds(i: &DrawItem) -> Bounds {
@@ -4803,6 +4807,7 @@ fn surface(in: SurfaceInput) -> Surface {{
         assert_eq!(custom::check(&decl), Ok(()), "{key}");
         let props = decl.pack(&Default::default());
         let unlit = custom::unlit(&decl);
+        let textures = vec![None; decl.textures().count()];
         Arc::new(Material {
             key: key.into(),
             shading: if unlit {
@@ -4814,7 +4819,7 @@ fn surface(in: SurfaceInput) -> Surface {{
             custom: Some(custom::CustomMaterial::new(
                 Arc::new(decl),
                 props,
-                Vec::new(),
+                textures,
                 Vec::new(),
             )),
             ..Default::default()
@@ -6083,6 +6088,155 @@ fn surface(in: SurfaceInput) -> Surface { return default_surface(); }
         assert!(edge > 0, "soft edges aren't hard ones");
         assert!(wide > edge + 10, "wider: {edge} → {wide} pixels");
         assert_eq!(shade(false, 3.0), hard, "off, the softness doesn't matter");
+    }
+
+    /// A vertex function feels the view's wind where its object stands (`in.wind`): a cube
+    /// blown by it moves with the wind everywhere, and away from a spherical wind's centre.
+    #[test]
+    fn vertex_functions_feel_the_wind() {
+        let Some((device, queue, _gpu)) = device() else {
+            return;
+        };
+        let mut renderer = Renderer::new(&device, &queue);
+        let size = 128usize;
+        let mut target = Target::new(&device, [size as u32, size as u32]);
+        let (mut view, items) = red_cube_view();
+        view.quality.anti_aliasing = AntiAliasing::None;
+        let source = "shader \"Test/Blown\" { lighting: lit }
+fn vertex(in: VertexInput) -> Vertex {
+    var v = vertex_of(in);
+    v.position = v.position + (in.to_object * vec4<f32>(in.wind.xyz, 0.0)).xyz * 0.5;
+    return v;
+}
+fn surface(in: SurfaceInput) -> Surface {
+    var s = default_surface();
+    s.albedo = vec3<f32>(1.0, 0.0, 0.0);
+    return s;
+}
+";
+        let mut cube = items[0].clone();
+        cube.material = custom_material("blown", source, Surface::Opaque);
+        let items = vec![cube];
+        // The red pixels' mean column (in pixels from the left).
+        let mut centre = |wind: Wind| -> f32 {
+            view.wind = wind;
+            renderer.render(&mut target, &view, &items);
+            let Some(img) = renderer.read_pixels(&target) else {
+                unreachable!()
+            };
+            let (mut sum, mut n) = (0.0f32, 0.0f32);
+            for (i, p) in img.rgba.chunks(4).enumerate() {
+                if p[0] > 40 && u32::from(p[0]) > u32::from(p[1]) + 30 {
+                    sum += (i % size) as f32;
+                    n += 1.0;
+                }
+            }
+            assert!(n > 100.0, "the cube is seen: {n} pixels");
+            sum / n
+        };
+        let still = centre(Wind::default());
+        let blown = centre(Wind {
+            direction: Vec3::new(1.0, 0.0, 0.0),
+            turbulence: 1.0,
+            spheres: Vec::new(),
+        });
+        let pushed = centre(Wind {
+            spheres: vec![WindSphere {
+                position: Vec3::new(1.0, 0.0, 0.0),
+                radius: 2.0,
+                strength: 2.0,
+                turbulence: 0.0,
+            }],
+            ..Wind::default()
+        });
+        let beyond = centre(Wind {
+            spheres: vec![WindSphere {
+                position: Vec3::new(5.0, 0.0, 0.0),
+                radius: 2.0,
+                strength: 2.0,
+                turbulence: 0.0,
+            }],
+            ..Wind::default()
+        });
+        assert!((still - size as f32 / 2.0).abs() < 2.0, "still: {still}");
+        assert!(blown > still + 8.0, "blown along +X: {still} -> {blown}");
+        assert!(
+            pushed < still - 8.0,
+            "pushed from the right: {still} -> {pushed}"
+        );
+        assert!(
+            (beyond - still).abs() < 0.5,
+            "out of reach: {still} -> {beyond}"
+        );
+    }
+
+    /// The Vegetation shader sways with the wind zones where they blow, its own wind where
+    /// none do, and its own always when told not to follow them.
+    #[test]
+    fn vegetation_sways_with_the_wind_zones() {
+        let Some((device, queue, _gpu)) = device() else {
+            return;
+        };
+        let Some((_, _, source)) = umbara_assets::shader::BUILTIN_SHADERS
+            .iter()
+            .find(|(r, _, _)| *r == "builtin:vegetation")
+        else {
+            unreachable!()
+        };
+        let mut renderer = Renderer::new(&device, &queue);
+        let size = 128usize;
+        let mut target = Target::new(&device, [size as u32, size as u32]);
+        let (mut view, items) = red_cube_view();
+        view.quality.anti_aliasing = AntiAliasing::None;
+        let tuned = source
+            .replace("height: Float = 5", "height: Float = 0.5")
+            .replace(
+                "wind_strength: Range(0, 2) = 0.15",
+                "wind_strength: Range(0, 2) = 1",
+            )
+            .replace("flutter: Range(0, 1) = 0.3", "flutter: Range(0, 1) = 0");
+        let plant = |key: &str, follow: bool| {
+            let src = if follow {
+                tuned.clone()
+            } else {
+                tuned.replace("wind_zones: Toggle = true", "wind_zones: Toggle = false")
+            };
+            let mut cube = items[0].clone();
+            cube.material = custom_material(key, &src, Surface::Cutout);
+            vec![cube]
+        };
+        let (follows, own) = (plant("follows", true), plant("own", false));
+        // The lit pixels' mean column.
+        let mut centre = |items: &[DrawItem], wind: Wind| -> f32 {
+            view.wind = wind;
+            renderer.render(&mut target, &view, items);
+            let Some(img) = renderer.read_pixels(&target) else {
+                unreachable!()
+            };
+            let (mut sum, mut n) = (0.0f32, 0.0f32);
+            for (i, p) in img.rgba.chunks(4).enumerate() {
+                if p[1] > 30 {
+                    sum += (i % size) as f32;
+                    n += 1.0;
+                }
+            }
+            assert!(n > 100.0, "the plant is seen: {n} pixels");
+            sum / n
+        };
+        let westerly = Wind {
+            direction: Vec3::new(-1.0, 0.0, 0.0),
+            ..Wind::default()
+        };
+        let calm = centre(&follows, Wind::default());
+        let blown = centre(&follows, westerly.clone());
+        let ignoring = centre(&own, westerly);
+        // Its own wind blows towards +X.
+        assert!(calm > size as f32 / 2.0 + 2.0, "its own wind: {calm}");
+        assert!(blown < size as f32 / 2.0 - 4.0, "the zones' wind: {blown}");
+        assert!(
+            (ignoring - calm).abs() < 0.5,
+            "not following: {calm} vs {ignoring}"
+        );
     }
 
     /// In the shadow passes a vertex function knows it (`in.shadow`) and `in.eye` is the
