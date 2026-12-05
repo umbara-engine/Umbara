@@ -1014,6 +1014,8 @@ declare Lighting: {
 	fog_density: number,
 	fog_start: number,
 	fog_end: number,
+	-- The scene's realtime global illumination, on or off.
+	realtime_gi: boolean,
 	[string]: any,
 }
 

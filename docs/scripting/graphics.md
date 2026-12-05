@@ -79,6 +79,7 @@ Its settings are the Lighting window's, by their names: `sky`, `sky_tint`, `grou
 `atmosphere`, `sun_size`, `gradient_top`, `gradient_horizon`, `gradient_bottom`, `hdri`,
 `hdri_rotation`, `hdri_exposure`, `sky_color`, `ambient` (`"Sky"`, `"Gradient"`, `"Color"`),
 `ambient_intensity`, `ambient_color`, `reflection_intensity`, `fog`, `fog_mode` (`"Linear"`,
-`"Exponential"`, `"ExponentialSquared"`), `fog_color`, `fog_density`, `fog_start` and
-`fog_end`. One it doesn't have, or a value it can't take, is an error. A scene loaded again
+`"Exponential"`, `"ExponentialSquared"`), `fog_color`, `fog_density`, `fog_start`,
+`fog_end` and `realtime_gi` (the scene's [realtime global illumination](../concepts/lighting.md#realtime-global-illumination),
+on or off: a cinematic leaving a lit hall for space). One it doesn't have, or a value it can't take, is an error. A scene loaded again
 starts with its own.

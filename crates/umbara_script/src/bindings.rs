@@ -1266,6 +1266,21 @@ pub(crate) fn register<'scope, 'env: 'scope>(
         scope.create_function(|lua, (op, key, v): (String, String, Value)| {
             use bevy_reflect::GetPath;
             let mut s = scene.borrow_mut();
+            // The scene's realtime global illumination, on or off (a cinematic going from a
+            // lit hall out into space).
+            if key == "realtime_gi" {
+                let gi = &mut s.settings.realtime_gi.enabled;
+                if op == "get" {
+                    return Ok(Value::Boolean(*gi));
+                }
+                return Ok(Value::Boolean(match v {
+                    Value::Boolean(b) => {
+                        *gi = b;
+                        true
+                    }
+                    _ => false,
+                }));
+            }
             let lighting = &mut s.settings.lighting;
             if op == "get" {
                 return match lighting.reflect_path(key.as_str()) {

@@ -7422,6 +7422,34 @@ return P
         assert!((l.ambient_color.g - 0.4).abs() < 1e-6);
     }
 
+    /// Scripts turn the scene's realtime GI off and on (a cinematic leaving a lit hall for
+    /// space); anything but a checkbox's value is an error.
+    #[test]
+    fn scripts_switch_the_scenes_realtime_gi() {
+        let (mut scene, _, mut rt) = probe(
+            "gi",
+            r#"local P = {}
+function P:start()
+    print(Lighting.realtime_gi)
+    Lighting.realtime_gi = false
+    print(Lighting.realtime_gi)
+    print(pcall(function() Lighting.realtime_gi = 1 end))
+end
+return P
+"#,
+        );
+        scene.settings.realtime_gi.enabled = true;
+        rt.update(&mut scene, 0.1, &Input::default());
+        let logs = texts(&mut rt);
+        assert_eq!(logs.first().map(String::as_str), Some("true"), "{logs:?}");
+        assert_eq!(logs.get(1).map(String::as_str), Some("false"), "{logs:?}");
+        assert!(
+            logs.get(2).is_some_and(|l| l.starts_with("false")),
+            "{logs:?}"
+        );
+        assert!(!scene.settings.realtime_gi.enabled);
+    }
+
     #[test]
     fn the_lifecycle_runs_in_order() {
         let (mut scene, e, mut rt) = probe(
