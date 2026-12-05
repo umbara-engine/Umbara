@@ -220,9 +220,19 @@ fn play(s: &mut Session, args: &Args, shot_only: bool) -> Result<i32, String> {
                     continue;
                 }
             }
-            let next = s
-                .scene_path(Some(&req.name))
-                .and_then(|p| s.load_scene(&p))?;
+            // A name the game wouldn't find is the script's error, as in the game.
+            let path = match s.scene_named(&req.name) {
+                Ok(p) => p,
+                Err(e) => {
+                    println!("[{:6.2}s] error: Scene.load: {e}", t + dt);
+                    failed += 1;
+                    if let Some(op) = req.op {
+                        r.finish_load(op, Some(e));
+                    }
+                    continue;
+                }
+            };
+            let next = s.load_scene(&path)?;
             let source = umbara_editor::project::ProjectSource(&s.db);
             if req.additive {
                 r.add_scene(&mut scene, &next, &req.name, &source);

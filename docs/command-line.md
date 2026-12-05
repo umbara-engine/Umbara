@@ -72,8 +72,9 @@ Actions bound to those keys and buttons follow, as they do in the game.
 `--dump` prints the scene's tree when the run ends, `--shot PNG` captures the game's view
 then (at `--size`, 1280 × 720 by default; particle systems with the particles they had,
 their last seconds replayed for the capture), and `--quiet` leaves out the scripts' info
-lines. A scene a script loads (`Scene.load`) takes over, as in the game. `run` exits with 1
-when a script failed. `--edit` changes a copy of the scene first, as for `shot`.
+lines. A scene a script loads (`Scene.load`) takes over, as in the game; it is found as the
+game finds it, by its file's name alone (`Level`, not `Scenes/Level.uscene`), and a name the
+game wouldn't find is an error. `run` exits with 1 when a script failed. `--edit` changes a copy of the scene first, as for `shot`.
 
 `--stats` with `--shot` prints what the captured frame drew, as the game draws it (static
 batches made): the objects in its cameras' views and their triangles, how many objects baked

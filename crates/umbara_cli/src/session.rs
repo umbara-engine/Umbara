@@ -157,6 +157,16 @@ impl Session {
             .ok_or_else(|| format!("no scene {name:?} in the project"))
     }
 
+    /// The scene `Scene.load` names: its file's name without `.uscene`, exactly, as the
+    /// editor and the game find it (not a path).
+    pub fn scene_named(&self, name: &str) -> Result<PathBuf, String> {
+        self.db
+            .of_kind(AssetKind::Scene)
+            .find(|a| a.name() == name)
+            .map(|a| a.path.clone())
+            .ok_or_else(|| format!("there is no scene \"{name}\""))
+    }
+
     /// A scene, its prefab and model instances brought up to date (as the editor opens it).
     pub fn load_scene(&mut self, path: &Path) -> Result<Scene, String> {
         let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", self.rel(path)))?;

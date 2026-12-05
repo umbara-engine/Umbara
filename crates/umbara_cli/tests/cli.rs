@@ -1295,6 +1295,44 @@ fn smoke_files_run_a_projects_own_tests() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn scenes_scripts_load_are_found_as_the_game_finds_them() {
+    let dir = std::env::temp_dir().join(format!("umbara-cli-load-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (code, out) = cli(&["new", &dir.to_string_lossy(), "Demo"]);
+    assert_eq!(code, 0, "{out}");
+    let project = dir.join("Demo").to_string_lossy().into_owned();
+    let (code, out) = cli(&["new-scene", &project, "Scenes/Other.uscene"]);
+    assert_eq!(code, 0, "{out}");
+    // A path and a name in the wrong case: the game finds neither. The name, exactly, it does.
+    // One a frame (the last a frame asks for is the one loaded).
+    let _ = std::fs::write(
+        dir.join("Demo/Assets/Scripts/Go.luau"),
+        "local G = GameScript()\nlocal names = { \"Scenes/Other.uscene\", \"other\", \"Other\" }\nlocal n = 0\nfunction G:update(dt: number)\n    n += 1\n    if names[n] then Scene.load(names[n]) end\nend\nreturn G\n",
+    );
+    let (code, out) = cli(&[
+        "set",
+        &project,
+        "Main",
+        "Cube",
+        "--component",
+        "Scripts((slots: [(script: \"path:Scripts/Go.luau\", enabled: true, fields: [])]))",
+    ]);
+    assert_eq!(code, 0, "{out}");
+    let (code, out) = cli(&["run", &project, "Main", "--seconds", "0.2"]);
+    assert_eq!(code, 1, "{out}");
+    assert!(
+        out.contains("error: Scene.load: there is no scene \"Scenes/Other.uscene\""),
+        "{out}"
+    );
+    assert!(
+        out.contains("error: Scene.load: there is no scene \"other\""),
+        "{out}"
+    );
+    assert!(out.contains("scene: Other"), "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A kit's tile as a glTF of its own (a 1 m square floor, 0.8 m wide, its mesh on its one
 /// node, beside a .bin of its data), as model packs come.
 fn tile_gltf(dir: &std::path::Path) {
