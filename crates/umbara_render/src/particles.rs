@@ -62,6 +62,9 @@ pub(crate) struct GpuSystem {
     key_params: wgpu::Buffer,
     steps: wgpu::Buffer,
     step_count: u32,
+    /// Sorted billboards' and trails' draws, with as many instances as are alive (counted
+    /// when sorted): two sets of [`wgpu::util::DrawIndirectArgs`].
+    draw_args: wgpu::Buffer,
     /// What the view has had of its emitter: births, seconds, generation.
     born: u64,
     time: f64,
@@ -212,6 +215,7 @@ impl ParticlePipelines {
                 storage_entry(1, false, c),
                 storage_entry(2, false, c),
                 uniform_entry(3, c, false),
+                storage_entry(4, false, c),
             ],
         });
         let step_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -521,6 +525,12 @@ impl ParticlePipelines {
                 if d.world_space { 1.0 } else { 0.0 },
             ]);
             queue.write_buffer(&s.key_params, 0, util::f32s(&kp));
+            let trail_vertices = s.trails.as_ref().map_or(0, |t| (t.1 - 1) * 6);
+            queue.write_buffer(
+                &s.draw_args,
+                0,
+                bytemuck::cast_slice(&[6u32, 0, 0, 0, trail_vertices, 0, 0, 0]),
+            );
             let g = util::bind(
                 device,
                 &self.sort_layout,
@@ -529,6 +539,7 @@ impl ParticlePipelines {
                     s.keys.as_entire_binding(),
                     s.order.as_entire_binding(),
                     s.key_params.as_entire_binding(),
+                    s.draw_args.as_entire_binding(),
                 ],
             );
             pass.set_pipeline(&self.keys);
@@ -640,12 +651,21 @@ impl ParticlePipelines {
                 }
                 _ => {
                     pass.set_pipeline(&self.billboard[blend]);
-                    pass.draw(0..6, 0..s.slots);
+                    if d.additive {
+                        pass.draw(0..6, 0..s.slots);
+                    } else {
+                        // Sorted: those alive first, as many as were counted.
+                        pass.draw_indirect(&s.draw_args, 0);
+                    }
                 }
             }
             if let Some((_, points)) = &s.trails {
                 pass.set_pipeline(&self.trail[blend]);
-                pass.draw(0..(points - 1) * 6, 0..s.slots);
+                if d.additive {
+                    pass.draw(0..(points - 1) * 6, 0..s.slots);
+                } else {
+                    pass.draw_indirect(&s.draw_args, 16);
+                }
             }
         }
     }
@@ -698,6 +718,15 @@ impl GpuSystem {
                 usage: wgpu::BufferUsages::UNIFORM,
             }),
             step_count: steps.len() as u32,
+            draw_args: buffer(
+                device,
+                "particle draw arguments",
+                32,
+                wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::INDIRECT
+                    | wgpu::BufferUsages::COPY_DST
+                    | wgpu::BufferUsages::COPY_SRC,
+            ),
             born: d.born,
             time: d.time,
             generation: d.generation,
@@ -952,7 +981,29 @@ mod tests {
 
     /// The lifetimes of a system's live particles, read back from the GPU.
     fn lifetimes(device: &wgpu::Device, queue: &wgpu::Queue, s: &GpuSystem) -> Vec<f32> {
-        let size = u64::from(s.slots) * PARTICLE_SIZE;
+        let words: Vec<f32> = bytemuck::cast_slice(&read(
+            device,
+            queue,
+            &s.particles,
+            u64::from(s.slots) * PARTICLE_SIZE,
+        ))
+        .to_vec();
+        words
+            .as_chunks::<16>()
+            .0
+            .iter()
+            .map(|p| p[7])
+            .filter(|&life| life > 0.0)
+            .collect()
+    }
+
+    /// `size` bytes of `buffer`, read back from the GPU (as words).
+    fn read(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        buffer: &wgpu::Buffer,
+        size: u64,
+    ) -> Vec<u32> {
         let read = device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
             size,
@@ -960,7 +1011,7 @@ mod tests {
             mapped_at_creation: false,
         });
         let mut e = device.create_command_encoder(&Default::default());
-        e.copy_buffer_to_buffer(&s.particles, 0, &read, 0, size);
+        e.copy_buffer_to_buffer(buffer, 0, &read, 0, size);
         queue.submit([e.finish()]);
         read.slice(..).map_async(wgpu::MapMode::Read, |_| {});
         let _ = device.poll(wgpu::PollType::Wait {
@@ -970,14 +1021,45 @@ mod tests {
         let Ok(data) = read.slice(..).get_mapped_range() else {
             return Vec::new();
         };
-        let words: &[f32] = bytemuck::cast_slice(&data);
-        words
-            .as_chunks::<16>()
-            .0
-            .iter()
-            .map(|p| p[7])
-            .filter(|&life| life > 0.0)
-            .collect()
+        bytemuck::cast_slice(&data).to_vec()
+    }
+
+    /// Sorted billboards and trails are drawn as many times as particles are alive (counted
+    /// on the GPU), not once a slot.
+    #[test]
+    fn sorted_particles_draw_only_those_alive() {
+        let Some((device, queue, _gpu)) = crate::tests::device() else {
+            return;
+        };
+        let mut renderer = crate::Renderer::new(&device, &queue);
+        let mut target = crate::Target::new(&device, [64, 64]);
+        let (mut view, _) = crate::tests::red_cube_view();
+        let mut d = draw();
+        d.additive = false;
+        d.trail = Some((4, 0.5, 0.5));
+        view.particles = vec![d.clone()];
+        renderer.render(&mut target, &view, &[]);
+        d.born = 20;
+        d.time = 0.1;
+        view.particles = vec![d.clone()];
+        renderer.render(&mut target, &view, &[]);
+        let Some(img) = renderer.read_pixels(&target) else {
+            unreachable!()
+        };
+        let at = |x: usize, y: usize| u32::from(img.rgba[(y * 64 + x) * 4]);
+        assert!(at(32, 32) > at(2, 2) + 40, "drawn");
+        let Some(s) = target.views[0]
+            .as_ref()
+            .and_then(|v| v.particles.systems.get(&42))
+        else {
+            unreachable!()
+        };
+        assert_eq!(s.slots, 64);
+        assert_eq!(
+            read(&device, &queue, &s.draw_args, 32),
+            vec![6, 20, 0, 0, 3 * 6, 20, 0, 0],
+            "20 of 64 slots"
+        );
     }
 
     /// What every slot holds, as words (position, age, velocity, life, size, …).
