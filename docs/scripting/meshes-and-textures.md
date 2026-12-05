@@ -224,7 +224,7 @@ takes:
 | `material` | A material of the project, by path (`"Materials/Tarmac.umat"`: the model's import settings put it in place), or the model's own: `{ name, color, alpha, metallic, roughness, emission }`. Parts with one material name share it. |
 | `collider` | `"mesh"` (its triangles: what doesn't move), `"convex"` or `"box"`: the Collider placing it adds. |
 | `physics_material`, `trigger` | The collider's physics material (a path) and whether it's a trigger. |
-| `hidden` | Placed switched off: a collider's shape alone, not drawn. |
+| `hidden` | Not drawn. With a `collider`, that collider alone (an invisible wall, a trigger); without one, placed switched off. |
 
 `mesh:save(path, part?)` saves a model of that one mesh. `texture:save(path, options?)` writes
 a PNG (`options.kind`: `"color"`, `"normal"` for a normal map, `"data"` for masks), its filter

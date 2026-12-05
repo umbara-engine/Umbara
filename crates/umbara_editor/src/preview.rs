@@ -748,10 +748,18 @@ pub fn spawn_model(scene: &mut Scene, guid: &str, model: &ModelData, root: Entit
             break;
         }
         let e = scene.spawn(&node.name, Some(parent));
-        // A part its import settings hide: placed switched off.
-        if node.hidden {
+        // A part its import settings hide: placed switched off. One saved hidden with a
+        // collider is that collider alone: placed on, its renderer off.
+        let collider_only = node.hidden && extras && node.collider.is_some();
+        if node.hidden && !collider_only {
             scene.set_active(e, false);
         }
+        let renderer = |i: usize| {
+            renderer(i).map(|mut r| {
+                r.enabled &= !collider_only;
+                r
+            })
+        };
         scene.set_transform(
             e,
             Transform {
@@ -1176,7 +1184,8 @@ mod tests {
         assert!(previewable(AssetKind::Audio) && !previewable(AssetKind::Scene));
     }
 
-    /// A model the engine saved places its parts' colliders (and its hidden parts off).
+    /// A model the engine saved places its parts' colliders; a hidden part with a collider is
+    /// that collider alone (on, not drawn), one without is switched off.
     #[test]
     fn saved_models_place_their_colliders() {
         use umbara_assets::model_file::{self, ColliderKind, ModelPart, NodeCollider};
@@ -1196,10 +1205,12 @@ mod tests {
             trigger: true,
         });
         gate.hidden = true;
+        let mut lid = ModelPart::new("Lid", umbara_assets::modeling::cuboid(Vec3::ONE, 0.0, 0));
+        lid.hidden = true;
         let path = dir.join("Piece.glb");
         let saved = model_file::save(
             &path,
-            &model_file::glb("Piece", &[road, gate]),
+            &model_file::glb("Piece", &[road, gate, lid]),
             &Default::default(),
         );
         assert!(saved.is_ok(), "{saved:?}");
@@ -1212,9 +1223,13 @@ mod tests {
             && c.material.0 == "ice"
             && !c.is_trigger));
         let gate = scene.find("Gate");
-        assert!(gate.is_some_and(|e| !scene.is_active(e)));
+        assert!(gate.is_some_and(|e| scene.is_active(e)));
+        let drawn = gate.and_then(|e| scene.get::<MeshRenderer>(e));
+        assert!(drawn.is_some_and(|r| !r.enabled));
         let gate = gate.and_then(|e| scene.get::<Collider>(e));
         assert!(gate.is_some_and(|c| c.shape == ColliderShape::Box && c.is_trigger));
+        let lid = scene.find("Lid");
+        assert!(lid.is_some_and(|e| !scene.is_active(e)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
