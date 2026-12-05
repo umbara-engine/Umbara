@@ -10,12 +10,19 @@ A clip is a list of **tracks**. Each track animates one value:
 
 - **Path**: which entity, by its names from the animated one: empty for the entity itself,
   `Arm` for its child *Arm*, `Arm/Hand` for *Arm*'s child *Hand*. The same clip works on any
-  entity with children of those names.
+  entity with children of those names. A model's clips name their paths from the model's top
+  node (`Robot/Arm/Hand`); played on an entity that is that node, under another name, a path
+  not found whole is found without its first name (`Arm/Hand`).
 - **Property**: which value, as `Component.field`: `Transform.position`,
   `Transform.rotation` (Euler angles in degrees, as the Inspector shows them),
   `Transform.scale`, `Mesh Renderer.color`, `Light.intensity`, `UI Image.color.a` (its
   opacity)… Any number, vector, colour, checkbox or asset field of a component works; **Add
-  Track** offers the usual ones.
+  Track** offers the usual ones. `Entity.active` switches the entity on and off (a checkbox,
+  as the Inspector's by its name): what's under it follows, as a cinematic shows and hides
+  its sets. `Material.` and a property of the mesh renderer's material (`Material.opacity`,
+  `Material.tint`, as its shader names them) changes it for that renderer alone, as
+  [scripts' `set_float`](../scripting/components.md) does: a screen fading out, a glow
+  pulsing.
 - **Keys**: values at given times (seconds). Between two keys the value goes from one to the
   next as the first key's **Curve** says: **Linear** (evenly), **Smooth** (easing in and out)
   or **Step** (holding until the next key). Before the first key the value is the first's;

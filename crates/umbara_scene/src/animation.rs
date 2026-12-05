@@ -406,7 +406,10 @@ pub struct Bindings {
 }
 
 impl Bindings {
-    /// The entity at `path` under `root` (see [`find_path`]).
+    /// The entity at `path` under `root` (see [`find_path`]). A model's clip names its paths
+    /// from the model's top node (`top/arm/hand`); where the entity it plays on is that top
+    /// node itself (a scene laid out by the reference engine names it after the instance),
+    /// the path is found without its first name (`arm/hand`), when it isn't found whole.
     pub fn find(&mut self, scene: &Scene, root: Entity, path: &str) -> Option<Entity> {
         if self.structure != scene.structure() || self.root != Some(root) {
             self.found.clear();
@@ -416,7 +419,10 @@ impl Bindings {
         if let Some(e) = self.found.get(path) {
             return *e;
         }
-        let e = find_path(scene, root, path);
+        let e = find_path(scene, root, path).or_else(|| {
+            let (_, rest) = path.split_once('/')?;
+            find_path(scene, root, rest)
+        });
         self.found.insert(path.to_owned(), e);
         e
     }
@@ -441,6 +447,21 @@ pub fn apply_bound(
         let Some(value) = track.sample(time) else {
             continue;
         };
+        if track.property == ACTIVE {
+            applied += usize::from(set_active(scene, root, &track.path, &value, bindings));
+            continue;
+        }
+        if let Some(name) = track.property.strip_prefix(MATERIAL) {
+            applied += usize::from(set_material(
+                scene,
+                root,
+                &track.path,
+                name,
+                &value,
+                bindings,
+            ));
+            continue;
+        }
         applied += usize::from(set_value(
             scene,
             root,
@@ -451,6 +472,71 @@ pub fn apply_bound(
         ));
     }
     applied
+}
+
+/// The property a track switches its entity on and off with (as the Inspector's checkbox by
+/// its name does): a checkbox, stepping from key to key. What's under it follows.
+pub const ACTIVE: &str = "Entity.active";
+
+/// Switches the entity at `path` under `root` on or off. False when it isn't there or the
+/// value isn't a checkbox's.
+fn set_active(
+    scene: &mut Scene,
+    root: Entity,
+    path: &str,
+    value: &KeyValue,
+    bindings: &mut Bindings,
+) -> bool {
+    let (Some(e), KeyValue::Bool(on)) = (bindings.find(scene, root, path), value) else {
+        return false;
+    };
+    if scene.is_active(e) != *on {
+        scene.set_active(e, *on);
+    }
+    true
+}
+
+/// What a track's property starts with to animate a property of its mesh renderer's
+/// material, for that renderer alone (`Material.opacity`, as scripts' `set_float` does): a
+/// screen fading, a glow pulsing, without a material of its own for each step.
+pub const MATERIAL: &str = "Material.";
+
+/// Sets material property `name` of the mesh renderer at `path` under `root` (its own
+/// [`MaterialOverrides`](crate::MaterialOverrides)). False when there's no mesh renderer there
+/// or the value isn't one a material takes.
+fn set_material(
+    scene: &mut Scene,
+    root: Entity,
+    path: &str,
+    name: &str,
+    value: &KeyValue,
+    bindings: &mut Bindings,
+) -> bool {
+    use crate::{MaterialOverrides, ShaderValue};
+    let Some(e) = bindings.find(scene, root, path) else {
+        return false;
+    };
+    let v = match value {
+        KeyValue::Number(n) => ShaderValue::Number(*n),
+        KeyValue::Bool(b) => ShaderValue::Number(if *b { 1.0 } else { 0.0 }),
+        KeyValue::Color(c) => ShaderValue::Color([c.r, c.g, c.b, 1.0]),
+        KeyValue::Vector(v) => ShaderValue::Vector([v.x, v.y, v.z, 0.0]),
+        KeyValue::Text(g) => ShaderValue::Texture(g.clone()),
+        KeyValue::Rotation(_) => return false,
+    };
+    if name.is_empty() || !scene.has::<crate::components::MeshRenderer>(e) {
+        return false;
+    }
+    if !scene.has::<MaterialOverrides>(e) {
+        scene.insert(e, MaterialOverrides::default());
+    }
+    let Ok(o) = scene.world_mut().query_one_mut::<&mut MaterialOverrides>(e) else {
+        return false;
+    };
+    if o.0.get(name) != Some(&v) {
+        o.0.insert(name.to_owned(), v);
+    }
+    true
 }
 
 /// Sets `property` (`Component.field`) of the entity at `path` under `root` to `value`.
@@ -624,6 +710,147 @@ mod tests {
         clip.tracks[0].keys[0].value = KeyValue::Number(5.0);
         assert_eq!(apply_bound(&mut scene, robot, &clip, 0.0, &mut b), 1);
         assert_eq!(scene.transform(other).position, Vec3::new(1.0, 5.0, 0.0));
+    }
+
+    /// A model's clip names its paths from the model's top node; played on an entity that is
+    /// that node (named otherwise), they're found without the top's name. A whole path that
+    /// is there comes first.
+    #[test]
+    fn model_clips_find_their_nodes_under_an_entity_that_is_the_top() {
+        let mut scene = Scene::new("t");
+        let pieces = scene.spawn("Floating Pieces", None);
+        let queen = scene.spawn("locator_queen", Some(pieces));
+        let clip = AnimationClip {
+            rest: Vec::new(),
+            events: Vec::new(),
+            tracks: vec![AnimationTrack {
+                path: "pieces_root/locator_queen".into(),
+                property: "Transform.position".into(),
+                keys: vec![key(0.0, KeyValue::Vector(Vec3::Y), Interpolation::Linear)],
+            }],
+        };
+        let mut b = Bindings::default();
+        assert_eq!(apply_bound(&mut scene, pieces, &clip, 0.0, &mut b), 1);
+        assert_eq!(scene.transform(queen).position, Vec3::Y);
+        // Laid out as placed models are (the top a child of the entity): the whole path.
+        let top = scene.spawn("pieces_root", Some(pieces));
+        let placed = scene.spawn("locator_queen", Some(top));
+        scene.set_transform(queen, Transform::default());
+        assert_eq!(apply_bound(&mut scene, pieces, &clip, 0.0, &mut b), 1);
+        assert_eq!(scene.transform(placed).position, Vec3::Y);
+        assert_eq!(
+            scene.transform(queen).position,
+            Vec3::ZERO,
+            "not the near miss"
+        );
+    }
+
+    /// `Entity.active` tracks switch their entity on and off, stepping (what's under it
+    /// follows); other values are left out.
+    #[test]
+    fn tracks_switch_entities_on_and_off() {
+        let mut scene = Scene::new("t");
+        let set = scene.spawn("Set", None);
+        let hall = scene.spawn("Hall", Some(set));
+        let wall = scene.spawn("Wall", Some(hall));
+        let clip = AnimationClip {
+            rest: Vec::new(),
+            events: Vec::new(),
+            tracks: vec![AnimationTrack {
+                path: "Hall".into(),
+                property: ACTIVE.into(),
+                keys: vec![
+                    key(0.0, KeyValue::Bool(true), Interpolation::Linear),
+                    key(1.0, KeyValue::Bool(false), Interpolation::Linear),
+                    key(2.0, KeyValue::Bool(true), Interpolation::Linear),
+                ],
+            }],
+        };
+        let mut b = Bindings::default();
+        assert_eq!(apply_bound(&mut scene, set, &clip, 0.5, &mut b), 1);
+        assert!(scene.is_active(hall), "it steps: on till the next key");
+        apply_bound(&mut scene, set, &clip, 1.5, &mut b);
+        assert!(!scene.is_active(hall));
+        assert!(!scene.active_in_hierarchy(wall), "what's under it follows");
+        assert!(scene.is_active(wall), "keeping its own flag");
+        apply_bound(&mut scene, set, &clip, 2.5, &mut b);
+        assert!(scene.active_in_hierarchy(wall));
+        // Switched off, it's still found to be switched on again.
+        apply_bound(&mut scene, set, &clip, 1.5, &mut b);
+        assert_eq!(apply_bound(&mut scene, set, &clip, 2.0, &mut b), 1);
+        assert!(scene.is_active(hall));
+        let mut clip = clip;
+        clip.tracks[0].keys = vec![key(0.0, KeyValue::Number(0.0), Interpolation::Step)];
+        assert_eq!(apply_bound(&mut scene, set, &clip, 0.0, &mut b), 0);
+        assert!(scene.is_active(hall));
+    }
+
+    /// `Material.` tracks set their renderer's own material properties (numbers, colours,
+    /// vectors, textures), as scripts do; not where there's no mesh renderer.
+    #[test]
+    fn tracks_animate_a_renderers_material() {
+        use crate::{MaterialOverrides, ShaderValue};
+        let mut scene = Scene::new("t");
+        let set = scene.spawn("Set", None);
+        let screen = scene.spawn("Screen", Some(set));
+        scene.insert(screen, MeshRenderer::default());
+        let empty = scene.spawn("Empty", Some(set));
+        let track = |path: &str, property: &str, keys: Vec<Keyframe>| AnimationTrack {
+            path: path.into(),
+            property: property.into(),
+            keys,
+        };
+        let clip = AnimationClip {
+            rest: Vec::new(),
+            events: Vec::new(),
+            tracks: vec![
+                track(
+                    "Screen",
+                    "Material.opacity",
+                    vec![
+                        key(0.0, KeyValue::Number(1.0), Interpolation::Linear),
+                        key(2.0, KeyValue::Number(0.0), Interpolation::Linear),
+                    ],
+                ),
+                track(
+                    "Screen",
+                    "Material.tint",
+                    vec![key(
+                        0.0,
+                        KeyValue::Color(Color::rgb(0.0, 1.0, 0.5)),
+                        Interpolation::Step,
+                    )],
+                ),
+                track(
+                    "Empty",
+                    "Material.opacity",
+                    vec![key(0.0, KeyValue::Number(1.0), Interpolation::Step)],
+                ),
+                track(
+                    "Screen",
+                    "Material.",
+                    vec![key(0.0, KeyValue::Number(1.0), Interpolation::Step)],
+                ),
+            ],
+        };
+        let mut b = Bindings::default();
+        assert_eq!(apply_bound(&mut scene, set, &clip, 0.5, &mut b), 2);
+        let get = |scene: &Scene, name: &str| {
+            scene
+                .get_ref::<MaterialOverrides>(screen)
+                .and_then(|o| o.0.get(name).cloned())
+        };
+        assert_eq!(get(&scene, "opacity"), Some(ShaderValue::Number(0.75)));
+        assert_eq!(
+            get(&scene, "tint"),
+            Some(ShaderValue::Color([0.0, 1.0, 0.5, 1.0]))
+        );
+        apply_bound(&mut scene, set, &clip, 2.0, &mut b);
+        assert_eq!(get(&scene, "opacity"), Some(ShaderValue::Number(0.0)));
+        assert!(
+            !scene.has::<MaterialOverrides>(empty),
+            "no renderer: nothing set"
+        );
     }
 
     /// An interface colour's opacity animates as `color.a`; its colour as a colour, keeping

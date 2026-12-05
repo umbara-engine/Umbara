@@ -19,6 +19,7 @@ fn common() -> Vec<(&'static str, KeyValue)> {
         ("Transform.position", KeyValue::Vector(Vec3::ZERO)),
         ("Transform.rotation", KeyValue::Vector(Vec3::ZERO)),
         ("Transform.scale", KeyValue::Vector(Vec3::ONE)),
+        (umbara_scene::animation::ACTIVE, KeyValue::Bool(true)),
         (
             "Mesh Renderer.color",
             KeyValue::Color(Color::rgb(1.0, 1.0, 1.0)),
