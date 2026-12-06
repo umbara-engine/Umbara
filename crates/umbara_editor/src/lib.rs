@@ -15,6 +15,7 @@ mod credits;
 mod curve_field;
 mod docs;
 pub mod gpu;
+mod graph_field;
 mod hierarchy;
 /// What Entity > Create makes (for tests and tools).
 pub use hierarchy::Create;

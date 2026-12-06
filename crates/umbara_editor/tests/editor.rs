@@ -1191,6 +1191,79 @@ return Rotator
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A script's Graph field is drawn in the inspector from the entity's values (its peak named
+/// above it, its caption under it), again when a value changes; the scene keeps no value for it.
+#[test]
+fn script_graphs_are_drawn_from_the_entitys_values() {
+    let (mut h, dir) = editor("graph-field");
+    let script = dir.join("Test/Assets/Scripts/Rotator.luau");
+    let _ = std::fs::write(
+        &script,
+        r#"--!strict
+local Rotator = GameScript()
+Rotator.power = Range(100, 10, 500)
+Rotator.curve = Graph(function(self)
+    local pts = {}
+    for i = 0, 10 do
+        table.insert(pts, { i * 1000, self.power * (1 - math.abs(i - 5) / 10) })
+    end
+    return { { name = "Power", unit = "kW", points = pts }, x_unit = "rpm", caption = "Peak in the middle" }
+end)
+return Rotator
+"#,
+    );
+    h.state_mut().refresh();
+    frames(&mut h, 3);
+    h.state_mut().drop_asset_on(&script, "Cube");
+    frames(&mut h, 2);
+    assert!(h.state_mut().select("Cube"));
+    frames(&mut h, 4);
+    assert!(
+        h.query_by_label("Power 100 kW at 5000 rpm").is_some(),
+        "the peak, named"
+    );
+    assert!(
+        h.query_by_label("Peak in the middle").is_some(),
+        "the caption"
+    );
+    // Another value: drawn again.
+    {
+        let s = h.state_mut().scene_mut();
+        let cube = s.find("Cube");
+        let scripts = cube.and_then(|c| s.get::<umbara_scene::components::Scripts>(c));
+        let (Some(cube), Some(mut scripts)) = (cube, scripts) else {
+            unreachable!("the cube has its script");
+        };
+        scripts.slots[0].set_field(
+            "power",
+            umbara_scene::components::ScriptValue::Number(300.0),
+        );
+        s.insert(cube, scripts);
+    }
+    frames(&mut h, 3);
+    assert!(
+        h.query_by_label("Power 300 kW at 5000 rpm").is_some(),
+        "drawn again"
+    );
+    let s = h.state().scene();
+    let kept = s
+        .find("Cube")
+        .and_then(|c| s.get::<umbara_scene::components::Scripts>(c))
+        .map(|sc| {
+            sc.slots[0]
+                .fields
+                .iter()
+                .map(|f| f.name.clone())
+                .collect::<Vec<_>>()
+        });
+    assert_eq!(
+        kept,
+        Some(vec!["power".to_owned()]),
+        "nothing kept for the graph"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Window > Lighting is a tab beside the Inspector; its edits are undone and redone, and
 /// leave the scene unsaved.
 #[test]

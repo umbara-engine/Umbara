@@ -1136,6 +1136,11 @@ end
 api.Gradient = function(keys)
 	return field("gradient", engine.make_gradient(keys))
 end
+-- A graph the Inspector draws (not a value): `draw(self)`, given the entity's fields, returns
+-- its lines; `height` in pixels.
+api.Graph = function(draw, height)
+	return field("graph", nil, { draw = draw, height = height })
+end
 -- Layers (a mask, as Layers.mask makes): every layer unless `default` says.
 api.LayerMask = function(default)
 	return field("layer_mask", default or 4294967295)

@@ -47,6 +47,16 @@ pub struct ScriptFields {
     /// When each file's date was last looked at: asking the file system every frame, for
     /// every script shown, costs more than the rest of the Inspector.
     looked: HashMap<PathBuf, (std::time::Instant, Option<SystemTime>)>,
+    /// Scripts loaded to draw their graphs, while their files stay the same.
+    previews: HashMap<
+        PathBuf,
+        (
+            Option<SystemTime>,
+            Result<umbara_script::ScriptPreview, String>,
+        ),
+    >,
+    /// Each graph as last drawn, and from what (its script's date and the values).
+    graphs: HashMap<(PathBuf, String), (u64, Result<umbara_script::Graph, String>)>,
 }
 
 impl ScriptFields {
@@ -74,6 +84,42 @@ impl ScriptFields {
         }
         static NONE: Fields = Ok(Vec::new());
         self.cache.get(path).map_or(&NONE, |(_, r)| r)
+    }
+
+    /// The graph field `field` of the script at `path` draws from `values`: drawn again only
+    /// when the file or the values change.
+    pub fn graph(
+        &mut self,
+        path: &Path,
+        field: &str,
+        values: &[(String, ScriptValue)],
+    ) -> Result<umbara_script::Graph, String> {
+        use std::hash::{Hash, Hasher};
+        let modified = self.modified(path);
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        modified.hash(&mut h);
+        format!("{values:?}").hash(&mut h);
+        let key = h.finish();
+        let at = (path.to_owned(), field.to_owned());
+        if let Some((k, g)) = self.graphs.get(&at)
+            && *k == key
+        {
+            return g.clone();
+        }
+        let stale = self.previews.get(path).is_none_or(|(m, _)| *m != modified);
+        if stale {
+            self.previews.insert(
+                path.to_owned(),
+                (modified, umbara_script::ScriptPreview::load(path)),
+            );
+        }
+        let g = match self.previews.get(path) {
+            Some((_, Ok(p))) => p.graph(field, values),
+            Some((_, Err(e))) => Err(e.clone()),
+            None => Err("not loaded".to_owned()),
+        };
+        self.graphs.insert(at, (key, g.clone()));
+        g
     }
 
     /// The functions of a script an interface event can call (none if it doesn't load).
@@ -1619,7 +1665,7 @@ fn scripts_ui(
                 let Some(path) = &path else {
                     return;
                 };
-                match ctx.scripts.get(path) {
+                match ctx.scripts.get(path).clone() {
                     Ok(fields) => {
                         // The fold the fields are in now, and whether it's open.
                         let mut group: Option<String> = None;
@@ -1640,6 +1686,29 @@ fn scripts_ui(
                             let inside = group.is_some();
                             let mut draw = |ui: &mut Ui| {
                                 field_decor(ui, &info, ctx, &t);
+                                // A graph: drawn from the other fields' values, nothing kept.
+                                if let FieldKind::Graph(height) = info.kind {
+                                    let values: Vec<(String, ScriptValue)> = fields
+                                        .iter()
+                                        .filter(|f| !matches!(f.kind, FieldKind::Graph(_)))
+                                        .map(|f| {
+                                            let v = slot
+                                                .field(&f.name)
+                                                .filter(|v| fits(v, &f.kind))
+                                                .cloned()
+                                                .unwrap_or_else(|| f.default.clone());
+                                            (f.name.clone(), v)
+                                        })
+                                        .collect();
+                                    let graph = ctx.scripts.graph(path, &info.name, &values);
+                                    crate::graph_field::show(
+                                        ui,
+                                        &field_label(&info.name),
+                                        &graph,
+                                        height,
+                                    );
+                                    return;
+                                }
                                 let mut value = slot
                                     .field(&info.name)
                                     .filter(|v| fits(v, &info.kind))

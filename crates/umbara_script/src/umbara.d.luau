@@ -1594,6 +1594,10 @@ declare function AnimatorController(): Asset?
 declare function Curve(keys: { { number } }?, smooth: boolean?): Curve
 -- A colour and opacity along a span: keys { {time, color, opacity?}, … }.
 declare Gradient: ((keys: { { any } }) -> Gradient) & (() -> Gradient)
+-- A graph the Inspector draws from the entity's fields: `draw(self)` returns its lines,
+-- { { name, unit, color, points = { {x, y}, … } }, …, x_unit, caption }. Not a value: an
+-- instance reads nil.
+declare function Graph(draw: (self: any) -> { [any]: any }, height: number?): any
 -- Layers, as a mask (Layers.mask): all of them unless `default` says.
 declare function LayerMask(default: number?): number
 declare function Color(r: number?, g: number?, b: number?): vector

@@ -314,7 +314,7 @@ const NOT_RUN: &[(&str, &str)] = &[
     ("docs/scripting/audio.md:140", "a Car script beside it"),
     ("docs/scripting/data.md:7", "the data file it reads"),
     (
-        "docs/scripting/game-script.md:221",
+        "docs/scripting/game-script.md:259",
         "the module it requires",
     ),
 ];

@@ -51,6 +51,7 @@ Declared fields give the Inspector more to work with:
 | `Material()`, `Mesh()`, `Font()`, `AnimatorController()` | A material, a mesh (a model's or a built-in one), a font, an animator controller: to give a renderer (`self.renderer.material = self.skin`), a UI text, an Animator. |
 | `Curve(keys?, smooth?)` | A number along a span, edited on a graph: keys `{ {time, value}, … }` (0 to 1 if none). The instance's `curve:evaluate(t)` gives its value at `t`. |
 | `Gradient(keys?)` | A colour and an opacity along a span: keys `{ {time, color, opacity?}, … }`. `gradient:evaluate(t)` gives both. |
+| `Graph(draw, height?)` | Not a value: a [graph](#graphs) the Inspector draws from the entity's fields, `height` pixels tall (150 if not said). An instance reads `nil`. |
 | `LayerMask(default?)` | Layers to pick (a number, as [`Layers.mask`](layers-and-log.md#layers) makes; all of them if no default): for `Physics` queries. |
 | `List(item)` | A list of the item's kind: `List(Entity())`, `List(0)`. |
 | `Field(value, { header, tooltip, min, max, hide })` | Any of the above, with a header above it, a tooltip, bounds, or hidden from the Inspector. |
@@ -86,6 +87,43 @@ end
 ```
 
 `Maths.curve(keys, smooth?)` and `Maths.gradient(keys)` make them in a script.
+
+### Graphs
+
+A graph shows what a few fields make: `draw(self)` gets the entity's values in the Inspector
+(the class's functions too, so the game's own maths draws it) and returns its lines, each a
+`name`, a `unit`, a `color` (the Inspector picks one if not) and its `points`, `{x, y}` in
+any order. `x_unit` names x, `caption` is a line of text under the graph. Each unit has its
+own scale, so a torque and a power share one graph, and lines in one unit (a car's gears)
+compare; their peaks are named above it, and the
+values under the pointer show while it's over it. It's drawn again when a value changes. There's
+no game while it draws: entity and asset fields are `nil`.
+
+```lua
+local Engine = GameScript()
+Engine.max_torque = Range(400, 50, 1000)
+Engine.redline = Range(7000, 3000, 12000)
+Engine.dyno = Field(Graph(function(self)
+    local torque, power = {}, {}
+    for rpm = 1000, self.redline, 250 do
+        local t = self:torque_at(rpm)
+        table.insert(torque, { rpm, t })
+        table.insert(power, { rpm, t * rpm / 9549 })
+    end
+    return {
+        { name = "Torque", unit = "N·m", points = torque },
+        { name = "Power", unit = "kW", points = power },
+        x_unit = "rpm",
+    }
+end), { header = "Engine" })
+
+function Engine:torque_at(rpm: number): number
+    local x = rpm / self.redline
+    return self.max_torque * (1 - (x - 0.6) ^ 2)
+end
+
+return Engine
+```
 
 ## The lifecycle
 

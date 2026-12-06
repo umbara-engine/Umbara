@@ -31,7 +31,10 @@ mod animation;
 pub mod app;
 mod bindings;
 pub mod curves;
+use graph::GRAPH_HEIGHT;
+pub use graph::{Graph, GraphLine, ScriptPreview};
 mod debug;
+mod graph;
 pub mod scenes;
 pub mod ui;
 pub use debug::DebugLine;
@@ -232,6 +235,9 @@ pub enum FieldKind {
     Gradient,
     /// Layers, as a mask (a number).
     LayerMask,
+    /// Not a value: a graph the Inspector draws from the other fields (`Graph(draw)`), this
+    /// many pixels tall. [`ScriptPreview::graph`] draws it.
+    Graph(f32),
 }
 
 /// A field a script shows in the inspector, and how (a range, a header,
@@ -281,6 +287,8 @@ impl FieldKind {
                 Color::WHITE,
             )),
             FieldKind::LayerMask => ScriptValue::Number(f64::from(u32::MAX)),
+            // Never kept: nothing to hold.
+            FieldKind::Graph(_) => ScriptValue::Bool(false),
         }
     }
 }
@@ -673,6 +681,7 @@ fn lua_to_value(v: &Value, kind: &FieldKind) -> Option<ScriptValue> {
                 .map(|g| ScriptValue::Gradient(g.0.clone())),
             _ => None,
         },
+        FieldKind::Graph(_) => None,
     }
 }
 
@@ -781,6 +790,13 @@ fn declared_kind(t: &Table) -> Option<FieldKind> {
         "curve" => FieldKind::Curve,
         "gradient" => FieldKind::Gradient,
         "layer_mask" => FieldKind::LayerMask,
+        "graph" => FieldKind::Graph(
+            t.get::<Option<f32>>("height")
+                .ok()
+                .flatten()
+                .unwrap_or(GRAPH_HEIGHT)
+                .clamp(60.0, 480.0),
+        ),
         "list" => {
             let item: Value = t.get("item").unwrap_or(Value::Nil);
             let kind = match &item {
@@ -968,6 +984,7 @@ fn new_state() -> mlua::Result<(Lua, Table, Table, ModuleSet)> {
         "Curve",
         "Gradient",
         "LayerMask",
+        "Graph",
         "Material",
         "Mesh",
         "Model",
