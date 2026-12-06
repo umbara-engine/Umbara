@@ -4,7 +4,8 @@
 //! (spherical harmonics) and how far it sees each way (an octahedral map of distances). Every
 //! pixel is lit by the eight probes round it, weighted so that light doesn't come through
 //! walls (`shaders/ddgi_sample.wgsl`). Light bounces once more each frame, through the grid
-//! itself. The grid covers the scene (its hierarchy's box), its probes `spacing` apart.
+//! itself. The grid covers the scene (its hierarchy's box) or a GI volume's box, its probes
+//! `spacing` apart.
 
 use glam::Vec3;
 
@@ -19,12 +20,15 @@ pub const MAX_PROBES: u32 = 32_768;
 /// What a view's realtime global illumination is: probes `spacing` meters apart, their light
 /// `intensity` strong, `keep` of each frame's light carried to the next (0 to 1: higher,
 /// smoother and slower to follow changes). `update`: this view traces them once more.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// `bounds`: the box the grid fills (a GI volume's: lowest and highest corners); none, the
+/// scene's.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct RealtimeGi {
     pub spacing: f32,
     pub intensity: f32,
     pub keep: f32,
     pub update: bool,
+    pub bounds: Option<(Vec3, Vec3)>,
 }
 
 /// The probes of a grid over a box: the first probe's place, and how many along each axis
@@ -108,7 +112,7 @@ impl Ddgi {
         &self.data[self.current]
     }
 
-    /// Traces the probes once more (the grid over `bvh`'s box, `gi.spacing` apart), their
+    /// Traces the probes once more (the grid over `bounds`, `gi.spacing` apart), their
     /// lights in `lights` (`count` of them).
     #[allow(clippy::too_many_arguments)]
     pub fn update(

@@ -10,10 +10,10 @@ use serde::{Deserialize, Serialize};
 use crate::components::{
     Animation, Animator, AudioListener, AudioSource, BlendShapes, Camera, CameraTarget, Canvas,
     CharacterController, Collider, ComponentOrder, Joint, Light, LightProbeGroup, LodGroup,
-    MeshRenderer, OcclusionArea, PlanarReflection, PrefabLink, ReflectionProbe, RigidBody, Scripts,
-    Skin, Terrain, Text3D, Transform, UiButton, UiDropdown, UiEffects, UiGroup, UiImage,
-    UiInputField, UiLayout, UiLine, UiMask, UiRect, UiScroll, UiSlider, UiText, UiToggle, Volume,
-    WindZone,
+    MeshRenderer, OcclusionArea, PlanarReflection, PrefabLink, RealtimeGiVolume, ReflectionProbe,
+    RigidBody, Scripts, Skin, Terrain, Text3D, Transform, UiButton, UiDropdown, UiEffects, UiGroup,
+    UiImage, UiInputField, UiLayout, UiLine, UiMask, UiRect, UiScroll, UiSlider, UiText, UiToggle,
+    Volume, WindZone,
 };
 use crate::decal::Decal;
 use crate::deform::{Cloth, SurfaceAttachment, VertexCache};
@@ -36,6 +36,7 @@ pub enum ComponentData {
     Volume(Volume),
     ReflectionProbe(ReflectionProbe),
     OcclusionArea(OcclusionArea),
+    RealtimeGiVolume(RealtimeGiVolume),
     LightProbeGroup(LightProbeGroup),
     PlanarReflection(PlanarReflection),
     LodGroup(LodGroup),
@@ -98,6 +99,7 @@ impl ComponentData {
             ComponentData::Volume(c) => world.insert_one(e, c),
             ComponentData::ReflectionProbe(c) => world.insert_one(e, c),
             ComponentData::OcclusionArea(c) => world.insert_one(e, c),
+            ComponentData::RealtimeGiVolume(c) => world.insert_one(e, c),
             ComponentData::LightProbeGroup(c) => world.insert_one(e, c),
             ComponentData::WindZone(c) => world.insert_one(e, c),
             ComponentData::PlanarReflection(c) => world.insert_one(e, c),
@@ -159,6 +161,7 @@ impl ComponentData {
             ComponentData::Volume(_) => "Volume",
             ComponentData::ReflectionProbe(_) => "Reflection Probe",
             ComponentData::OcclusionArea(_) => "Occlusion Area",
+            ComponentData::RealtimeGiVolume(_) => "Realtime GI Volume",
             ComponentData::LightProbeGroup(_) => "Light Probe Group",
             ComponentData::WindZone(_) => "Wind Zone",
             ComponentData::PlanarReflection(_) => "Planar Reflection",
@@ -341,6 +344,9 @@ pub fn components() -> &'static [ComponentInfo] {
             }),
             ComponentInfo::of::<OcclusionArea>("Occlusion Area", true, |w, e| {
                 get(w, e).map(ComponentData::OcclusionArea)
+            }),
+            ComponentInfo::of::<RealtimeGiVolume>("Realtime GI Volume", true, |w, e| {
+                get(w, e).map(ComponentData::RealtimeGiVolume)
             }),
             ComponentInfo::of::<LodGroup>("LOD Group", true, |w, e| {
                 get(w, e).map(ComponentData::LodGroup)

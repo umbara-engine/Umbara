@@ -195,9 +195,10 @@ out of its reflection, as the player's car out of the road's, or small props out
 
 Light bouncing round the scene, every frame, on every pixel: **Window > Lighting**, **Realtime
 Global Illumination**, **Enabled**. A grid of probes covers the scene (the box round what's
-opaque and not skinned), **Spacing** meters apart (wider in a big scene: 32 768 probes at
-most). Every frame each probe sends 64 rays into the scene, traced on the GPU against it (a
-hierarchy of its triangles, as the [path traced view](rendering.md#debug-views)'s); what a ray
+opaque and not skinned, or a [GI volume's](#realtime-gi-volumes)), **Spacing** meters apart
+(wider in a big scene: 32 768 probes at most). Every frame each probe sends 64 rays into the
+scene, traced on the GPU against it (a hierarchy of its triangles, as the
+[path traced view](rendering.md#debug-views)'s); what a ray
 meets is lit by every light through a shadow ray and by the grid itself as it was the frame
 before, so light bounces on, a bounce more each frame; a ray that leaves sees the sky blurred
 (a ray stands for a 64th of the sphere: one meeting the sun's small, bright disc would light
@@ -225,6 +226,16 @@ surfaces keep their lightmap.
 Screenshots (the editor's, `umbara-cli shot`, `--shot`) build the hierarchy in their first
 frame and draw a second and a half of frames before the one they keep, so the bounce is
 there and settled, as the game shows it after a while (the same with realtime light probes).
+
+### Realtime GI volumes
+
+In a big scene the probes end up far apart: a hall inside a world a kilometre wide would get
+one probe every 30 m or so, cutting through its walls. A **Realtime GI Volume**
+(**Entity > Light > Realtime GI Volume**) says where they go: the grid fills its **box**
+(centred on the entity, turned and scaled with it) instead of the scene's, **Spacing** apart,
+so the hall keeps its probes a metre or two apart. With several, the grid fills the box round
+them all. Outside it, surfaces are lit as without realtime GI (by light probes or the sky),
+while rays from the probes still meet the whole scene.
 
 ## Lightmaps
 

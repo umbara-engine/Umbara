@@ -43,6 +43,7 @@ pub enum Create {
     AreaLight,
     ReflectionProbe,
     LightProbeGroup,
+    RealtimeGiVolume,
     OcclusionArea,
     Spline,
     Road,
@@ -83,6 +84,7 @@ impl Create {
             Create::AreaLight => "Area Light",
             Create::ReflectionProbe => "Reflection Probe",
             Create::LightProbeGroup => "Light Probe Group",
+            Create::RealtimeGiVolume => "Realtime GI Volume",
             Create::OcclusionArea => "Occlusion Area",
             Create::Spline => "Spline",
             Create::Road => "Road",
@@ -262,6 +264,15 @@ impl Create {
                     Transform::from_position(origin + Vec3::new(0.0, group.size.y * 0.5, 0.0)),
                 );
                 scene.insert(e, group);
+            }
+            Create::RealtimeGiVolume => {
+                let volume = umbara_scene::components::RealtimeGiVolume::default();
+                // Standing on the ground.
+                scene.set_transform(
+                    e,
+                    Transform::from_position(origin + Vec3::new(0.0, volume.size.y * 0.5, 0.0)),
+                );
+                scene.insert(e, volume);
             }
             Create::OcclusionArea => {
                 let area = umbara_scene::components::OcclusionArea::default();
@@ -467,6 +478,7 @@ pub fn create_menu(ui: &mut Ui, picked: &mut Option<Create>) {
             Create::AreaLight,
             Create::ReflectionProbe,
             Create::LightProbeGroup,
+            Create::RealtimeGiVolume,
         ] {
             if ui.button(c.label()).clicked() {
                 *picked = Some(c);
@@ -542,6 +554,9 @@ mod icon_tests {
         let probe = scene.spawn("Probe", None);
         scene.insert(probe, umbara_scene::components::ReflectionProbe::default());
         assert_eq!(icon(&scene, "Probe"), "globe");
+        let gi = Create::RealtimeGiVolume.spawn(&mut scene, None, Vec3::ZERO);
+        scene.set_name(gi, "GI");
+        assert_eq!(icon(&scene, "GI"), "sparkles");
         // A probe, a camera, a light keep theirs whatever else they have.
         scene.insert(probe, MeshRenderer::default());
         assert_eq!(icon(&scene, "Probe"), "globe");
@@ -672,7 +687,7 @@ pub fn entity_icon(scene: &Scene, e: Entity, t: &Tokens) -> (&'static str, Color
 /// occlusion area, a spline, a canvas), shown whatever else it has.
 fn key_icon(scene: &Scene, e: Entity, t: &Tokens) -> Option<(&'static str, Color32)> {
     use umbara_scene::components::{
-        Canvas, LightProbeGroup, OcclusionArea, ReflectionProbe, Volume, WindZone,
+        Canvas, LightProbeGroup, OcclusionArea, RealtimeGiVolume, ReflectionProbe, Volume, WindZone,
     };
     Some(if scene.has::<Camera>(e) {
         ("video", t.icon)
@@ -687,6 +702,8 @@ fn key_icon(scene: &Scene, e: Entity, t: &Tokens) -> Option<(&'static str, Color
         ("globe", Color32::from_rgb(120, 190, 230))
     } else if scene.has::<LightProbeGroup>(e) {
         ("grid-3x3", Color32::from_rgb(232, 196, 92))
+    } else if scene.has::<RealtimeGiVolume>(e) {
+        ("sparkles", Color32::from_rgb(232, 196, 92))
     } else if scene.has::<Volume>(e) {
         ("sliders-horizontal", Color32::from_rgb(220, 160, 210))
     } else if scene.has::<WindZone>(e) {
@@ -1486,6 +1503,21 @@ mod tests {
         let parent = scene.spawn("World", None);
         let child = Create::Terrain.spawn(&mut scene, Some(parent), Vec3::new(10.0, 7.5, -4.0));
         assert_eq!(scene.transform(child).position, Vec3::ZERO);
+    }
+
+    /// A realtime GI volume is made standing on the ground, its box as big as its default.
+    #[test]
+    fn gi_volumes_are_made_on_the_ground() {
+        use umbara_scene::components::RealtimeGiVolume;
+        let mut scene = Scene::new("t");
+        let e = Create::RealtimeGiVolume.spawn(&mut scene, None, Vec3::new(3.0, 0.0, -2.0));
+        let v = scene.get::<RealtimeGiVolume>(e).unwrap_or_default();
+        assert!(v.enabled && v.size == RealtimeGiVolume::default().size);
+        assert_eq!(
+            scene.transform(e).position,
+            Vec3::new(3.0, v.size.y * 0.5, -2.0)
+        );
+        assert_eq!(scene.name(e), "Realtime GI Volume");
     }
 
     /// A ping opens the entity's parents, clears the search and flashes its row, leaving the

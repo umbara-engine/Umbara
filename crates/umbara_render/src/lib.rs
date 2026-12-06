@@ -2380,7 +2380,7 @@ impl Renderer {
                     &mut encoder,
                     &gi,
                     b,
-                    b.bounds,
+                    gi.bounds.unwrap_or(b.bounds),
                     (lights, plan.count),
                     (&self.environment.specular_view, &self.linear_clamp),
                 );
@@ -8599,10 +8599,27 @@ fn surface(in: SurfaceInput) -> Surface {{ return default_surface(); }}
             intensity: 1.0,
             keep: 0.5,
             update: true,
+            bounds: None,
         });
         let on = floor_red(&view, 40);
         assert!(on > off + 40, "{off} -> {on}");
         assert!(renderer.ddgi.as_ref().is_some_and(|d| d.shape.2[0] >= 2));
+        // A volume's box: the grid fills it rather than the scene's, as close as asked.
+        let lo = Vec3::new(1.0, 0.0, -1.0);
+        let hi = Vec3::new(3.0, 2.0, 1.0);
+        if let Some(g) = &mut view.realtime_gi {
+            g.bounds = Some((lo, hi));
+        }
+        renderer.render(&mut target, &view, &all);
+        let Some(d) = renderer.ddgi.as_ref() else {
+            unreachable!("traced above")
+        };
+        assert_eq!((d.shape.1, d.shape.2), (1.0, [4, 4, 4]));
+        let first = d.shape.0;
+        assert!(
+            (first - (lo + hi) * 0.5 + Vec3::splat(1.5)).length() < 1e-4,
+            "{first}"
+        );
         // Its lights' buffer is kept from frame to frame, not made each time.
         let kept = renderer.ddgi_lights.clone();
         assert!(kept.is_some());
@@ -9106,6 +9123,7 @@ fn surface(in: SurfaceInput) -> Surface {{ return default_surface(); }}
             intensity: 1.0,
             keep: 0.0,
             update: true,
+            bounds: None,
         });
         // Its first frames trace nothing (the hierarchy is built on another thread).
         let mut gi: Vec<f64> = floor_light(&view, 160)[10..]
@@ -9640,6 +9658,7 @@ fn surface(in: SurfaceInput) -> Surface {{ return default_surface(); }}
             intensity: 1.0,
             keep: 0.9,
             update: true,
+            bounds: None,
         });
         let mut more = items.clone();
         more[0].model = Mat4::from_translation(Vec3::new(0.0, -2.0, 0.0));

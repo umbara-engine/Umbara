@@ -1751,7 +1751,7 @@ fn apply_lightmaps(scene: &Scene, state: &mut FrameState, objects: &mut [Object]
 }
 
 /// The scene's realtime global illumination as a view takes it (`update`: that view traces
-/// its probes), when it's on.
+/// its probes), when it's on: over its GI volumes' boxes, when it has any.
 pub fn realtime_gi(scene: &Scene, update: bool) -> Option<umbara_render::RealtimeGi> {
     let g = &scene.settings.realtime_gi;
     g.enabled.then(|| umbara_render::RealtimeGi {
@@ -1759,7 +1759,31 @@ pub fn realtime_gi(scene: &Scene, update: bool) -> Option<umbara_render::Realtim
         intensity: g.intensity.max(0.0),
         keep: g.smoothing.clamp(0.0, 0.99),
         update,
+        bounds: gi_volumes(scene),
     })
+}
+
+/// The box round the scene's enabled, active GI volumes (each turned and scaled with its
+/// entity), if it has any.
+fn gi_volumes(scene: &Scene) -> Option<(Vec3, Vec3)> {
+    use umbara_scene::components::RealtimeGiVolume;
+    let mut b: Option<(Vec3, Vec3)> = None;
+    for e in scene.active_with::<RealtimeGiVolume>() {
+        let Some(v) = scene.get::<RealtimeGiVolume>(e).filter(|v| v.enabled) else {
+            continue;
+        };
+        let m = scene.global_matrix(e);
+        for i in 0..8 {
+            let corner = Vec3::new(
+                if i & 1 == 0 { -0.5 } else { 0.5 },
+                if i & 2 == 0 { -0.5 } else { 0.5 },
+                if i & 4 == 0 { -0.5 } else { 0.5 },
+            ) * v.size;
+            let p = m.transform_point3(corner);
+            b = Some(b.map_or((p, p), |(lo, hi)| (lo.min(p), hi.max(p))));
+        }
+    }
+    b
 }
 
 impl FrameState {
@@ -3838,6 +3862,56 @@ fn draw_cameras(
 mod tests {
     use super::*;
     use umbara_scene::components::Transform;
+
+    /// Realtime GI fills its volumes' box (turned and scaled with them, several together),
+    /// the scene's without one; a disabled or inactive volume doesn't count.
+    #[test]
+    fn realtime_gi_fills_its_volumes() {
+        use umbara_scene::components::RealtimeGiVolume;
+        let mut scene = Scene::new("t");
+        scene.settings.realtime_gi.enabled = true;
+        let bounds = |s: &Scene| realtime_gi(s, true).and_then(|g| g.bounds);
+        assert_eq!(bounds(&scene), None);
+        let hall = scene.spawn("Hall", None);
+        scene.set_transform(
+            hall,
+            Transform {
+                position: Vec3::new(0.0, 5.0, 0.0),
+                rotation: Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+                scale: Vec3::new(2.0, 1.0, 1.0),
+            },
+        );
+        scene.insert(
+            hall,
+            RealtimeGiVolume {
+                enabled: true,
+                size: Vec3::new(10.0, 4.0, 6.0),
+            },
+        );
+        // Scaled along its x (20 m), then turned: 20 m along z, 6 along x.
+        let Some((lo, hi)) = bounds(&scene) else {
+            unreachable!("a volume")
+        };
+        assert!((lo - Vec3::new(-3.0, 3.0, -10.0)).length() < 1e-4, "{lo}");
+        assert!((hi - Vec3::new(3.0, 7.0, 10.0)).length() < 1e-4, "{hi}");
+        let porch = scene.spawn("Porch", None);
+        scene.set_transform(porch, Transform::from_position(Vec3::new(10.0, 0.0, 0.0)));
+        scene.insert(porch, RealtimeGiVolume::default());
+        let Some((lo, hi)) = bounds(&scene) else {
+            unreachable!("two volumes")
+        };
+        assert!((lo - Vec3::new(-3.0, -4.0, -10.0)).length() < 1e-4, "{lo}");
+        assert!((hi - Vec3::new(20.0, 7.0, 10.0)).length() < 1e-4, "{hi}");
+        scene.insert(
+            porch,
+            RealtimeGiVolume {
+                enabled: false,
+                ..Default::default()
+            },
+        );
+        scene.set_active(hall, false);
+        assert_eq!(bounds(&scene), None);
+    }
 
     struct NoAssets;
 

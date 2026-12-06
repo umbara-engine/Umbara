@@ -2970,6 +2970,26 @@ impl Default for OcclusionArea {
     }
 }
 
+/// Where realtime global illumination's probes go: its box (its size, centred on the entity,
+/// turned and scaled with it) instead of the whole scene's, so a room in a big world keeps
+/// them close. With several, the box round them all; outside it, surfaces are lit as without
+/// realtime GI (light probes, the sky).
+#[derive(Clone, Copy, Debug, PartialEq, Reflect, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RealtimeGiVolume {
+    pub enabled: bool,
+    pub size: Vec3,
+}
+
+impl Default for RealtimeGiVolume {
+    fn default() -> Self {
+        RealtimeGiVolume {
+            enabled: true,
+            size: Vec3::new(20.0, 8.0, 20.0),
+        }
+    }
+}
+
 /// Where a reflection probe's image comes from.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Reflect, Serialize, Deserialize)]
 pub enum ProbeMode {

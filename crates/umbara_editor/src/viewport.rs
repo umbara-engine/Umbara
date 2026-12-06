@@ -1689,6 +1689,24 @@ impl SceneView {
             if !g.show {
                 break;
             }
+            // Realtime GI volumes: their box, turned and scaled with them.
+            if g.reflection_probes
+                && let Some(v) = scene.get::<umbara_scene::components::RealtimeGiVolume>(e)
+            {
+                let color = if selected {
+                    SELECTION
+                } else {
+                    Color32::from_rgb(232, 196, 92)
+                };
+                paint_box(
+                    ui,
+                    &view,
+                    m,
+                    Vec3::ZERO,
+                    v.size * 0.5,
+                    Stroke::new(1.2, color),
+                );
+            }
             // Occlusion Areas: their box, turned and scaled with them (as the bake reads it).
             if g.reflection_probes
                 && let Some(area) = scene.get::<umbara_scene::components::OcclusionArea>(e)
