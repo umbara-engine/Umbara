@@ -102,8 +102,8 @@ fn cs_trace(@builtin(global_invocation_id) gid: vec3<u32>) {
         textureStore(trace_out, p, vec4<f32>(0.0));
         return;
     }
-    let m = rt_material(hit.tri);
-    let hn = rt_normal(hit.tri, r);
+    let m = rt_material(hit);
+    let hn = rt_normal(hit, r);
     let hp = start + r * hit.t;
     var ambient = vec3<f32>(0.0);
     var lit_by_grid = false;

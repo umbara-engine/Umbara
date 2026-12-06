@@ -45,8 +45,8 @@ fn cs_trace(@builtin(global_invocation_id) id: vec3<u32>) {
             color = color + through * textureSampleLevel(sky_map, sky_sampler, d, 0.0).rgb * pt.sky.x;
             break;
         }
-        let m = rt_material(h.tri);
-        let n = rt_normal(h.tri, d);
+        let m = rt_material(h);
+        let n = rt_normal(h, d);
         let p = o + d * h.t;
         color = color + through * (m.glow.rgb + m.color.rgb / 3.14159265 * rt_direct(p, n, lights, nodes));
         through = through * m.color.rgb;

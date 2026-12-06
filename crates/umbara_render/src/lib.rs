@@ -1652,7 +1652,13 @@ impl Renderer {
     /// The scene's hierarchy for realtime light probes: built on another thread (in the
     /// browser, at once) when what it was built from changed, at most every 120 frames, so
     /// a big scene's build (a third of a second for a million triangles) doesn't stop frames.
+    /// With ray queries there's nothing to build on the CPU: the scene's objects are where
+    /// they are now, every frame something changed ([`hwrt`]).
     fn ensure_bvh_soon(&mut self, items: &[DrawItem]) {
+        if hwrt::enabled(&self.device) {
+            self.ensure_bvh(items);
+            return;
+        }
         let done = self.bvh_job.as_ref().and_then(|job| {
             job.lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -4729,18 +4735,14 @@ fn read_probe(
     })
 }
 
-/// `have` made (again) from `items` when they changed since it was built.
+/// `have` made (again) from `items` when they changed since it was made.
 fn fresh_bvh(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     have: &mut Option<pathtrace::GpuBvh>,
     items: &[DrawItem],
 ) {
-    let signature = bvh::signature(items);
-    if have.as_ref().is_none_or(|b| b.signature != signature) {
-        let built = bvh::build(items);
-        *have = Some(pathtrace::upload_bvh(device, queue, &built));
-    }
+    pathtrace::refresh(device, queue, have, items);
 }
 
 #[cfg(test)]

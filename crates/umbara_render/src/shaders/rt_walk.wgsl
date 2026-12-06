@@ -1,5 +1,10 @@
 // rt_trace by walking the scene's hierarchy (bvh.rs) in the shader: what every GPU (and the
 // browser) traces with. See rt.wgsl.
+//
+// Its triangles (bvh_tris) are in the world: v0.xyz a corner, v0.w its material (bits); e1.xyz
+// and e2.xyz its edges from it, e1.w a cut-out triangle's texture record (bits; 0: none). A
+// record (after the triangles): the corners' texture coordinates in v0.xy, v0.zw, e1.xy, and
+// where its picture's coverage starts among the materials in e1.z (bits).
 
 struct BvhNode {
     // xyz: the box's low corner, w: its first child or triangle (bits).
@@ -9,6 +14,18 @@ struct BvhNode {
 };
 
 @group(1) @binding(0) var<storage, read> bvh_nodes: array<BvhNode>;
+
+// Whether the triangle shows where the ray meets it (`w`: the weights of its second and third
+// corners): a cut-out one where its picture's coverage says so.
+fn rt_shows(t: BvhTri, w: vec2<f32>) -> bool {
+    let record = bitcast<u32>(t.e1.w);
+    if (record == 0u) {
+        return true;
+    }
+    let r = bvh_tris[record];
+    let uv = r.v0.xy * (1.0 - w.x - w.y) + r.v0.zw * w.x + r.e1.xy * w.y;
+    return rt_covered(bitcast<u32>(r.e1.z), uv);
+}
 
 // How far along the ray meets the triangle (x; -1: it doesn't), and where (yz: the weights of
 // its second and third corners).
@@ -51,6 +68,7 @@ fn rt_trace(o: vec3<f32>, d: vec3<f32>, tmax: f32, any: bool, nodes: u32) -> RtH
     if (nodes == 0u) {
         return hit;
     }
+    var met = 0u;
     let safe = select(d, sign(d) * 1e-9 + d, abs(d) < vec3<f32>(1e-9));
     let inv = 1.0 / safe;
     var stack: array<u32, 48>;
@@ -92,13 +110,21 @@ fn rt_trace(o: vec3<f32>, d: vec3<f32>, tmax: f32, any: bool, nodes: u32) -> RtH
             let t = m.x;
             if (t > 0.0 && t < hit.t && rt_shows(tri, m.yz)) {
                 hit.t = t;
-                hit.tri = k;
+                met = k;
                 hit.found = true;
                 if (any) {
-                    return hit;
+                    break;
                 }
             }
         }
+        if (any && hit.found) {
+            break;
+        }
+    }
+    if (hit.found) {
+        let t = bvh_tris[met];
+        hit.n = cross(t.e1.xyz, t.e2.xyz);
+        hit.material = bitcast<u32>(t.v0.w);
     }
     return hit;
 }

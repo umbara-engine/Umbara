@@ -60,8 +60,8 @@ fn cs_update(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_ind
             let blurred = f32(textureNumLevels(sky_map) - 1u) * 0.6;
             radiance = textureSampleLevel(sky_map, sky_sampler, d, blurred).rgb * ddgi_params.sky.x;
         } else {
-            let m = rt_material(h.tri);
-            let n = rt_normal(h.tri, d);
+            let m = rt_material(h);
+            let n = rt_normal(h, d);
             let p = o + d * h.t;
             let bounce = ddgi_irradiance(p, n);
             radiance = m.glow.rgb + m.color.rgb * (rt_direct(p, n, lights, nodes) / 3.14159265 + bounce.rgb * bounce.w);

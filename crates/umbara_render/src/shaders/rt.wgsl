@@ -1,15 +1,13 @@
-// Rays against a scene's triangles (see bvh.rs): what compute shaders that trace rays share.
-// `rt_trace` is the GPU's ray-tracing hardware's (rt_query.wgsl) where the device has ray
-// queries, else the hierarchy's walked here (rt_walk.wgsl); the shaders are made with one or
-// the other (hwrt.rs). The hierarchy's node count is given by the shader using it (0: nothing
-// to meet).
+// Rays against a scene's triangles: what compute shaders that trace rays share. `rt_trace` is
+// the GPU's ray-tracing hardware's (rt_query.wgsl, its meshes' triangles as hwrt.rs keeps
+// them) where the device has ray queries, else the hierarchy's (bvh.rs) walked in the shader
+// (rt_walk.wgsl); the shaders are made with one or the other (hwrt.rs). How many nodes (or
+// objects) there are is given by the shader using it (0: nothing to meet).
 
+// A triangle: the hierarchy's (rt_walk.wgsl) in the world, or a mesh's (rt_query.wgsl) in its
+// own space; each says how it keeps them.
 struct BvhTri {
-    // xyz: a corner, w: its material (bits).
     v0: vec4<f32>,
-    // xyz: an edge from it, w: a cut-out triangle's texture record (bits; 0: none). A record
-    // (after the triangles): the corners' texture coordinates in v0.xy, v0.zw, e1.xy, and
-    // where its picture's coverage starts among the materials in e1.z (bits).
     e1: vec4<f32>,
     e2: vec4<f32>,
 };
@@ -22,40 +20,35 @@ struct RtMaterial {
 @group(1) @binding(1) var<storage, read> bvh_tris: array<BvhTri>;
 @group(1) @binding(2) var<storage, read> bvh_materials: array<RtMaterial>;
 
+// What a ray met: how far along it, and the triangle (found): its normal in the world (not
+// normalised, either way round) and its material record.
 struct RtHit {
     t: f32,
-    tri: u32,
     found: bool,
+    n: vec3<f32>,
+    material: u32,
 };
 
-// Whether the triangle shows where the ray meets it (`w`: the weights of its second and third
-// corners): a cut-out one where its picture's coverage (512 cells a side, 16 a float, as
-// bvh.rs packs it) says so.
-fn rt_shows(t: BvhTri, w: vec2<f32>) -> bool {
-    let record = bitcast<u32>(t.e1.w);
-    if (record == 0u) {
-        return true;
-    }
-    let r = bvh_tris[record];
-    let uv = r.v0.xy * (1.0 - w.x - w.y) + r.v0.zw * w.x + r.e1.xy * w.y;
+// Whether a cut-out picture shows at `uv`: its coverage (512 cells a side, 16 a float, as
+// bvh.rs packs it, from `start` among the materials) says so.
+fn rt_covered(start: u32, uv: vec2<f32>) -> bool {
     let cell = min(vec2<u32>(fract(uv) * 512.0), vec2<u32>(511u));
     let bit = cell.y * 512u + cell.x;
     let word = bit / 16u;
-    let m = bvh_materials[bitcast<u32>(r.e1.z) + word / 8u];
+    let m = bvh_materials[start + word / 8u];
     let i = word % 8u;
     let bits = u32(select(m.glow, m.color, i < 4u)[i % 4u]);
     return ((bits >> (bit % 16u)) & 1u) == 1u;
 }
 
-// The triangle's normal, facing back along `d`.
-fn rt_normal(k: u32, d: vec3<f32>) -> vec3<f32> {
-    let t = bvh_tris[k];
-    let n = normalize(cross(t.e1.xyz, t.e2.xyz));
+// The triangle met's normal, facing back along `d`.
+fn rt_normal(h: RtHit, d: vec3<f32>) -> vec3<f32> {
+    let n = normalize(h.n);
     return select(n, -n, dot(n, d) > 0.0);
 }
 
-fn rt_material(k: u32) -> RtMaterial {
-    return bvh_materials[bitcast<u32>(bvh_tris[k].v0.w)];
+fn rt_material(h: RtHit) -> RtMaterial {
+    return bvh_materials[h.material];
 }
 
 // Random numbers (PCG), each invocation its own.

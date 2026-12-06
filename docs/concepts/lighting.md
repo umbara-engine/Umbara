@@ -214,8 +214,10 @@ games use instead of path tracing every pixel (DDGI): a few thousand probes' ray
 millions.
 
 Surfaces count by their colour and glow, as in the bake; what's skinned or transparent isn't
-traced (it's still lit). The scene's hierarchy is built again on another thread when
-something moves, at most every couple of seconds: what moves reaches the bounce that late.
+traced (it's still lit). Where the GPU traces rays in hardware (see
+[Rendering](rendering.md)), what moves is where it is in the very frame; elsewhere the scene's
+hierarchy is built again on another thread when something moves, at most every couple of
+seconds: what moves reaches the bounce that late.
 The editor, `umbara-cli` and built games ask the GPU for the biggest buffers it has; a
 hierarchy bigger still isn't traced at all, and the probes see only the sky. Lightmapped
 surfaces keep their lightmap.

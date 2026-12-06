@@ -34,7 +34,7 @@ pub const MASK_SIDE: usize = 512;
 /// unusual bit patterns).
 const MASK_BITS: usize = 16;
 /// Material records ([f32; 8]) one coverage takes.
-const MASK_RECORDS: usize = MASK_SIDE * MASK_SIDE / MASK_BITS / 8;
+pub(crate) const MASK_RECORDS: usize = MASK_SIDE * MASK_SIDE / MASK_BITS / 8;
 
 /// A built hierarchy, as the shaders read it.
 #[derive(Clone, Debug, Default)]
@@ -84,7 +84,7 @@ pub fn signature(items: &[DrawItem]) -> u64 {
 }
 
 /// Whether rays meet the item: opaque, not skinned, not only a shadow, not an impostor's card.
-fn traced(it: &DrawItem) -> bool {
+pub(crate) fn traced(it: &DrawItem) -> bool {
     !it.material.blended()
         && it.skin.is_none()
         && !it.shadow_only
@@ -101,7 +101,7 @@ struct Look {
 }
 
 /// A [`Cut`]'s picture, channel and alpha, as a key.
-type CutKey = (usize, usize, u32);
+pub(crate) type CutKey = (usize, usize, u32);
 
 /// Where a cut-out surface shows: where a picture's channel (alpha, or an outline's red)
 /// reaches `at` (from 0 to 1).
@@ -314,7 +314,76 @@ impl Aabb {
 }
 
 /// An item's material record, by its material, tint and light probes (as pointers and bits).
-type MaterialKey = (usize, [u32; 4], usize);
+pub(crate) type MaterialKey = (usize, [u32; 4], usize);
+
+/// What tells `it`'s material record apart: its material, tint and light probes.
+pub(crate) fn material_key(it: &DrawItem) -> MaterialKey {
+    let light = it.light.as_ref().map_or(0, |l| Arc::as_ptr(l) as usize);
+    (
+        Arc::as_ptr(&it.material) as usize,
+        it.tint.map(f32::to_bits),
+        light,
+    )
+}
+
+/// A cut-out picture's coverage, as [`SceneBvh::materials`] keeps it ([`MASK_RECORDS`]
+/// records).
+pub(crate) type Coverage = Arc<[[f32; 8]]>;
+
+/// A picture's average, by the picture and where it's cut out.
+type AverageKey = (usize, Option<CutKey>);
+
+/// What items' surfaces trace as, each picture's worked out once (its average, a cut-out one's
+/// coverage: slow over a big picture) and kept, with the picture (so no other is made where it
+/// was), until [`Surfaces::forget_before`].
+#[derive(Default)]
+pub(crate) struct Surfaces {
+    /// By picture and where it's cut out: the average, the picture, when it was last asked for.
+    averages: HashMap<AverageKey, (Vec3, Arc<ImageData>, u64)>,
+    coverages: HashMap<CutKey, (Coverage, Arc<ImageData>, u64)>,
+}
+
+/// An item's surface as rays read it: its material record, and where it's cut out its
+/// picture's coverage (and what tells that apart).
+pub(crate) struct Surface {
+    pub record: [f32; 8],
+    pub coverage: Option<(CutKey, Coverage)>,
+}
+
+impl Surfaces {
+    /// `it`'s surface (`tick`: now, for [`Surfaces::forget_before`]).
+    pub(crate) fn of(&mut self, it: &DrawItem, tick: u64) -> Surface {
+        let look = look(it);
+        let map = look.map.as_ref().map_or(Vec3::ONE, |img| {
+            let e = self
+                .averages
+                .entry((Arc::as_ptr(img) as usize, look.cut.as_ref().map(Cut::key)))
+                .or_insert_with(|| (average(img, look.cut.as_ref()), img.clone(), tick));
+            e.2 = tick;
+            e.0
+        });
+        let coverage = look.cut.as_ref().map(|cut| {
+            let e = self
+                .coverages
+                .entry(cut.key())
+                .or_insert_with(|| (coverage(cut).into(), cut.image.clone(), tick));
+            e.2 = tick;
+            (cut.key(), e.0.clone())
+        });
+        let c = look.color * map;
+        let (rg, b) = probe_ambient(it);
+        Surface {
+            record: [c.x, c.y, c.z, rg, look.glow.x, look.glow.y, look.glow.z, b],
+            coverage,
+        }
+    }
+
+    /// Forgets the pictures not asked for since `tick`.
+    pub(crate) fn forget_before(&mut self, tick: u64) {
+        self.averages.retain(|_, e| e.2 >= tick);
+        self.coverages.retain(|_, e| e.2 >= tick);
+    }
+}
 
 /// The hierarchy over `items`' triangles in the world.
 pub fn build(items: &[DrawItem]) -> SceneBvh {
@@ -322,31 +391,22 @@ pub fn build(items: &[DrawItem]) -> SceneBvh {
     // Each material (by its item's material, tint and light probes): its record and its
     // coverage.
     let mut by_material: HashMap<MaterialKey, (u32, Option<u32>)> = HashMap::new();
-    // By picture and where it's cut out.
-    let mut averages: HashMap<(usize, Option<CutKey>), Vec3> = HashMap::new();
+    let mut surfaces = Surfaces::default();
+    // Each coverage's place among the masks.
     let mut coverages: HashMap<CutKey, u32> = HashMap::new();
     let mut masks: Vec<[f32; 8]> = Vec::new();
     let mut tris: Vec<Tri> = Vec::new();
     for it in items.iter().filter(|i| traced(i)) {
         let m = &it.material;
-        let light = it.light.as_ref().map_or(0, |l| Arc::as_ptr(l) as usize);
-        let key = (Arc::as_ptr(m) as usize, it.tint.map(f32::to_bits), light);
-        let (material, mask) = *by_material.entry(key).or_insert_with(|| {
-            let look = look(it);
-            let map = look.map.as_ref().map_or(Vec3::ONE, |img| {
-                *averages
-                    .entry((Arc::as_ptr(img) as usize, look.cut.as_ref().map(Cut::key)))
-                    .or_insert_with(|| average(img, look.cut.as_ref()))
-            });
-            let mask = look.cut.as_ref().map(|cut| {
-                *coverages.entry(cut.key()).or_insert_with(|| {
-                    masks.extend(coverage(cut));
+        let (material, mask) = *by_material.entry(material_key(it)).or_insert_with(|| {
+            let surface = surfaces.of(it, 0);
+            let mask = surface.coverage.map(|(key, words)| {
+                *coverages.entry(key).or_insert_with(|| {
+                    masks.extend_from_slice(&words);
                     (masks.len() / MASK_RECORDS - 1) as u32
                 })
             });
-            let c = look.color * map;
-            let (rg, b) = probe_ambient(it);
-            materials.push([c.x, c.y, c.z, rg, look.glow.x, look.glow.y, look.glow.z, b]);
+            materials.push(surface.record);
             ((materials.len() - 1) as u32, mask)
         });
         // Cut out: its texture coordinates, as the material lays its picture.

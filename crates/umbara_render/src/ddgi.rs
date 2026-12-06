@@ -44,6 +44,19 @@ pub fn grid(lo: Vec3, hi: Vec3, spacing: f32) -> (Vec3, f32, [u32; 3]) {
     }
 }
 
+/// The grid to trace: `new` (over the scene's box now), or `old` where they're as many probes
+/// as far apart and it's moved less than half that: something at the scene's edge moving
+/// (where ray-tracing hardware has the scene up to date every frame), which made again
+/// would start the probes over from dark each time.
+fn settled(old: (Vec3, f32, [u32; 3]), new: (Vec3, f32, [u32; 3])) -> (Vec3, f32, [u32; 3]) {
+    let near = (new.0 - old.0).abs().max_element() < new.1 * 0.5;
+    if new.1 == old.1 && new.2 == old.2 && near {
+        old
+    } else {
+        new
+    }
+}
+
 pub(crate) struct Ddgi {
     update: wgpu::ComputePipeline,
     grid: wgpu::Buffer,
@@ -109,7 +122,7 @@ impl Ddgi {
         lights: (&wgpu::Buffer, u32),
         sky: (&wgpu::TextureView, &wgpu::Sampler),
     ) {
-        let shape = grid(bounds.0, bounds.1, gi.spacing);
+        let shape = settled(self.shape, grid(bounds.0, bounds.1, gi.spacing));
         let [nx, ny, nz] = shape.2;
         let total = nx * ny * nz;
         if shape != self.shape {
@@ -202,5 +215,21 @@ mod tests {
         assert!(origin.cmple(Vec3::ZERO).all() && far.cmpge(Vec3::new(10.0, 4.0, 10.0)).all());
         let (_, s, n) = grid(Vec3::ZERO, Vec3::splat(1000.0), 1.0);
         assert!(n[0] * n[1] * n[2] <= MAX_PROBES && s > 1.0, "{s} {n:?}");
+    }
+
+    /// A box that moves a little (something far off moving) keeps its grid, its probes'
+    /// light with it; one that moves further, or grows past it, has a new one.
+    #[test]
+    fn grids_stay_while_their_box_moves_a_little() {
+        let at = |lo: Vec3, hi: Vec3| grid(lo, hi, 2.0);
+        let old = at(Vec3::ZERO, Vec3::new(10.0, 4.0, 10.0));
+        let d = Vec3::new(0.3, -0.1, 0.2);
+        let nudged = at(d, Vec3::new(10.0, 4.0, 10.0) + d);
+        assert_ne!(nudged, old);
+        assert_eq!(settled(old, nudged), old);
+        let moved = at(Vec3::splat(3.0), Vec3::new(13.0, 7.0, 13.0));
+        assert_eq!(settled(old, moved), moved);
+        let grown = at(Vec3::ZERO, Vec3::new(14.0, 4.0, 10.0));
+        assert_eq!(settled(old, grown), grown);
     }
 }
