@@ -121,11 +121,12 @@ impl AnimationClip {
         ron::ser::to_string_pretty(self, ron::ser::PrettyConfig::default()).unwrap_or_default()
     }
 
-    /// Its length in seconds: its last key's time.
+    /// Its length in seconds: its last key's time (each track's keys in time order: its
+    /// last's, not every key's, a long recording's are many).
     pub fn length(&self) -> f32 {
         self.tracks
             .iter()
-            .flat_map(|t| &t.keys)
+            .filter_map(|t| t.keys.last())
             .map(|k| k.time)
             .fold(0.0, f32::max)
     }
@@ -173,20 +174,20 @@ impl AnimationTrack {
         if time <= first.time {
             return Some(first.value.clone());
         }
-        for w in self.keys.windows(2) {
-            let [a, b] = w else { continue };
-            if time < b.time {
-                let span = (b.time - a.time).max(1e-6);
-                let mut t = ((time - a.time) / span).clamp(0.0, 1.0);
-                match a.interpolation {
-                    Interpolation::Linear => {}
-                    Interpolation::Smooth => t = t * t * (3.0 - 2.0 * t),
-                    Interpolation::Step => t = 0.0,
-                }
-                return Some(a.value.lerp(&b.value, t));
-            }
+        // The first key after `time` (found by halves: a long recording has thousands), and
+        // the one before it.
+        let i = self.keys.partition_point(|k| k.time <= time);
+        let (Some(a), Some(b)) = (self.keys.get(i.wrapping_sub(1)), self.keys.get(i)) else {
+            return self.keys.last().map(|k| k.value.clone());
+        };
+        let span = (b.time - a.time).max(1e-6);
+        let mut t = ((time - a.time) / span).clamp(0.0, 1.0);
+        match a.interpolation {
+            Interpolation::Linear => {}
+            Interpolation::Smooth => t = t * t * (3.0 - 2.0 * t),
+            Interpolation::Step => t = 0.0,
         }
-        self.keys.last().map(|k| k.value.clone())
+        Some(a.value.lerp(&b.value, t))
     }
 
     /// Keeps its keys in time order.
@@ -657,6 +658,53 @@ mod tests {
             "step"
         );
         assert_eq!(track.sample(9.0), Some(KeyValue::Vector(Vec3::Y)), "held");
+    }
+
+    /// A long recording's track gives, anywhere in it, what its two keys around that time
+    /// give: at a key, that key; two keys at one time (a cut), the later one from then.
+    #[test]
+    fn long_tracks_sample_the_keys_around_the_time() {
+        let mut keys: Vec<Keyframe> = (0..3000)
+            .map(|i| {
+                let t = i as f32 / 30.0;
+                key(t, KeyValue::Number((t * 7.0).sin()), Interpolation::Linear)
+            })
+            .collect();
+        // A cut at 50 s: a second key at the same time.
+        keys.insert(
+            1501,
+            key(50.0, KeyValue::Number(9.0), Interpolation::Linear),
+        );
+        let track = AnimationTrack {
+            path: String::new(),
+            property: "Light.intensity".into(),
+            keys,
+        };
+        // Each key's own value at its time, and halfway to the next.
+        for w in track.keys.windows(2).step_by(37) {
+            let [a, b] = w else { unreachable!() };
+            if a.time == b.time {
+                continue;
+            }
+            assert_eq!(track.sample(a.time), Some(a.value.clone()), "at {}", a.time);
+            let mid = (a.time + b.time) / 2.0;
+            let (Some(KeyValue::Number(got)), KeyValue::Number(x), KeyValue::Number(y)) =
+                (track.sample(mid), &a.value, &b.value)
+            else {
+                unreachable!()
+            };
+            assert!((got - (x + y) / 2.0).abs() < 1e-4, "at {mid}: {got}");
+        }
+        assert_eq!(
+            track.sample(50.0),
+            Some(KeyValue::Number(9.0)),
+            "the cut's later key"
+        );
+        assert_eq!(
+            track.sample(500.0),
+            track.keys.last().map(|k| k.value.clone()),
+            "held after the last"
+        );
     }
 
     /// A morph target's weight is keyed by its index in Blend Shapes.

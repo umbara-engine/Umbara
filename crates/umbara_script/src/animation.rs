@@ -29,6 +29,9 @@ pub(crate) struct Playhead {
     pub fade_len: f32,
     /// Its clip has played a frame (its events at 0 played).
     pub started: bool,
+    /// The time its clip's pose was last put on its entities at: moved back there by a
+    /// script (a timeline holding it, every frame), there's nothing to apply again.
+    pub posed: Option<f32>,
 }
 
 /// Every Animation component's playhead, and the clips (as the host provides them).
@@ -131,6 +134,7 @@ impl Animations {
                 head.clip = a.clip.0.clone();
                 head.time = 0.0;
                 head.started = false;
+                head.posed = None;
             }
             let (playing, dirty, clip_ref) = (head.playing, head.dirty, head.clip.clone());
             let Some(clip) = self.clips.get(&clip_ref) else {
@@ -190,6 +194,7 @@ impl Animations {
             if playing || dirty || head.from.is_some() {
                 head.dirty = false;
                 let t = head.time;
+                head.posed = Some(t);
                 let b = self.bindings.entry(id).or_default();
                 let from = head
                     .from

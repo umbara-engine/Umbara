@@ -2517,7 +2517,8 @@ fn register_animation<'scope, 'env: 'scope>(
             let s = scene.borrow();
             if let Some(head) = anims.borrow_mut().head(&s, EntityId(id as u64)) {
                 head.time = t.max(0.0);
-                head.dirty = true;
+                // Where its pose already is: nothing to apply again.
+                head.dirty |= head.posed != Some(head.time);
             }
             Ok(())
         })?,

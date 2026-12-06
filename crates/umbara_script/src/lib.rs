@@ -4289,6 +4289,94 @@ return Director
         assert!((y(&scene) - 1.0).abs() < 1e-4, "paused");
     }
 
+    /// A script holding a paused clip at one time every frame (a timeline before its clip
+    /// starts) poses it once: the pose isn't put on again until the time moves.
+    #[test]
+    fn a_clip_held_at_one_time_is_posed_once() {
+        use umbara_scene::animation::{
+            AnimationClip, AnimationTrack, Interpolation, KeyValue, Keyframe,
+        };
+        use umbara_scene::components::{Animation, AnimationClipRef};
+        let dir = temp("anim-hold");
+        let path = write(
+            &dir,
+            "holder.luau",
+            r#"--!strict
+local Holder = GameScript()
+function Holder:start()
+    self.animation:play()
+    self.animation:pause()
+end
+function Holder:update()
+    self.animation.time = if Time.frame < 6 then 0.5 else 1.0
+end
+return Holder
+"#,
+        );
+        let mut scene = Scene::new("t");
+        let e = scene.spawn("Lift", None);
+        scene.insert(
+            e,
+            Animation {
+                clip: AnimationClipRef::new("lift"),
+                ..Default::default()
+            },
+        );
+        scene.insert(
+            e,
+            Scripts {
+                slots: vec![ScriptSlot::new(ScriptRef::new("h"))],
+            },
+        );
+        let source = |_: &str| ScriptCode::read(&path, &dir);
+        let rt = Runtime::new(&scene, &source);
+        let Ok(mut rt) = rt else {
+            unreachable!("{:?}", rt.err());
+        };
+        let y = |s: &Scene| s.transform(e).position.y;
+        let key = |time: f32, y: f32| Keyframe {
+            time,
+            value: KeyValue::Vector(Vec3::new(0.0, y, 0.0)),
+            interpolation: Interpolation::Linear,
+        };
+        rt.update(&mut scene, 0.1, &Input::default());
+        rt.provide_animation_clip(
+            "lift",
+            AnimationClip {
+                rest: Vec::new(),
+                events: Vec::new(),
+                tracks: vec![AnimationTrack {
+                    path: String::new(),
+                    property: "Transform.position".into(),
+                    keys: vec![key(0.0, 0.0), key(2.0, 4.0)],
+                }],
+            },
+        );
+        rt.update(&mut scene, 0.1, &Input::default());
+        assert!(
+            (y(&scene) - 1.0).abs() < 1e-4,
+            "posed at 0.5 s: {}",
+            y(&scene)
+        );
+        // Moved by hand: the clip held where it was leaves it there.
+        scene.set_transform(e, Transform::from_position(Vec3::new(0.0, 7.0, 0.0)));
+        for _ in 0..3 {
+            rt.update(&mut scene, 0.1, &Input::default());
+            assert!(
+                (y(&scene) - 7.0).abs() < 1e-4,
+                "not posed again: {}",
+                y(&scene)
+            );
+        }
+        // Frame 6: held at 1 s, posed there.
+        rt.update(&mut scene, 0.1, &Input::default());
+        assert!(
+            (y(&scene) - 2.0).abs() < 1e-4,
+            "posed at 1 s: {}",
+            y(&scene)
+        );
+    }
+
     /// A clip walking its hips forward moves the character instead (root motion), its hips
     /// kept over it; a head looks at its target after the animations.
     #[test]
