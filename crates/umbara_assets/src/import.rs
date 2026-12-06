@@ -529,9 +529,18 @@ impl ModelData {
     }
 
     /// The model with `settings` applied.
+    /// Its meshes' triangles in the order the GPU draws them fastest (big ones in meshlets):
+    /// see [`MeshData::optimize_triangles`].
+    fn optimize_triangles(&mut self) {
+        for m in &mut self.meshes {
+            Arc::make_mut(&mut m.data).optimize_triangles();
+        }
+    }
+
     pub fn with_import(mut self, settings: &ModelImport) -> ModelData {
         if *settings == ModelImport::default() {
             self.tell_opaque_cutouts();
+            self.optimize_triangles();
             return self;
         }
         // Turned to look along -Z: its top nodes, and their animation.
@@ -687,10 +696,7 @@ impl ModelData {
             };
             m.data = Arc::new(data);
         }
-        // Triangles in the order the GPU draws them fastest.
-        for m in &mut self.meshes {
-            Arc::make_mut(&mut m.data).optimize_triangles();
-        }
+        self.optimize_triangles();
         if !settings.materials {
             self.images.clear();
             self.image_kinds.clear();

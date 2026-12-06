@@ -456,6 +456,11 @@ fn pyramid_slopes(l: &Light) -> (f32, f32) {
     (up * aspect, up)
 }
 
+/// Draws a tile's casters (their indices in the frame's items) into a shadow pass: the
+/// cascade's number for a cascade's tile.
+pub(crate) type DrawCasters<'a> =
+    dyn FnMut(&mut wgpu::RenderPass<'_>, Option<usize>, &[usize]) + 'a;
+
 /// The shadow maps and what draws into them.
 pub(crate) struct Shadows {
     pub resolution: u32,
@@ -607,8 +612,8 @@ impl Shadows {
         }
     }
 
-    /// Uploads the tiles and draws every caster into its tiles. `draw` draws item `i`;
-    /// `key` fingerprints it (its mesh, material and place). Spot and point lights' tiles
+    /// Uploads the tiles and draws every caster into its tiles. `draw` draws a tile's casters
+    /// (told a cascade's tile by its number); `key` fingerprints it (its mesh, material and place). Spot and point lights' tiles
     /// whose light and casters are as when last drawn are kept.
     pub fn render(
         &mut self,
@@ -616,7 +621,7 @@ impl Shadows {
         encoder: &mut wgpu::CommandEncoder,
         plan: &LightPlan,
         time: f32,
-        draw: &mut dyn FnMut(&mut wgpu::RenderPass<'_>, &[usize]),
+        draw: &mut DrawCasters<'_>,
         key: &dyn Fn(usize) -> u64,
     ) {
         let mut data = Vec::with_capacity(MAX_TILES * TILE_SIZE);
@@ -658,7 +663,7 @@ impl Shadows {
             };
             let mut pass = encoder.begin_render_pass(&clear(view));
             pass.set_bind_group(0, &self.pass_group, &[(i as u64 * self.stride) as u32]);
-            draw(&mut pass, &t.casters);
+            draw(&mut pass, Some(i), &t.casters);
         }
         // The atlas: kept, each tile drawn again only when what it shows changed.
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -712,7 +717,7 @@ impl Shadows {
             pass.set_pipeline(&self.clear_tile);
             pass.draw(0..3, 0..1);
             pass.set_bind_group(0, &self.pass_group, &[(i as u64 * self.stride) as u32]);
-            draw(&mut pass, &t.casters);
+            draw(&mut pass, None, &t.casters);
         }
     }
 }

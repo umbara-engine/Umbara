@@ -93,7 +93,8 @@ pub fn wants_ray_query(adapter: &wgpu::Adapter) -> bool {
 /// Asks `d` for what the renderer uses where the adapter has it: starting indirect draws at
 /// any instance (draws sent as multi-draws), and ray queries ([`ask_ray_query`]).
 pub fn ask_features(adapter: &wgpu::Adapter, d: &mut wgpu::DeviceDescriptor<'_>) {
-    d.required_features |= adapter.features() & wgpu::Features::INDIRECT_FIRST_INSTANCE;
+    d.required_features |= adapter.features()
+        & (wgpu::Features::INDIRECT_FIRST_INSTANCE | wgpu::Features::MULTI_DRAW_INDIRECT_COUNT);
     ask_ray_query(adapter, d);
 }
 

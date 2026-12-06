@@ -33,6 +33,9 @@ pub(crate) struct GpuMesh {
     pub slot: crate::arena::Slot,
     /// Its indices (three a triangle).
     pub count: u32,
+    /// Its meshlets in the meshlet pool: a mesh whose vertices stay put (not skinned, no
+    /// morph targets, never changed in place) drawn in parts by the GPU's culling.
+    pub meshlets: Option<crate::meshlets::MeshletRange>,
     /// Its triangles' edges, each once (as lines), for the Wireframe debug view: made when
     /// it's first shown.
     pub edges: Option<(wgpu::Buffer, u32)>,
@@ -127,6 +130,7 @@ pub(crate) struct Caches {
     pub meshes: HashMap<String, GpuMesh>,
     /// Every mesh's vertices and indices, in shared buffers.
     pub arena: crate::arena::MeshArena,
+    pub meshlets: crate::meshlets::MeshletPool,
     textures: HashMap<String, GpuTexture>,
     pub materials: HashMap<String, GpuMaterial>,
     samplers: HashMap<(TextureFilter, TextureWrap, u8, bool), wgpu::Sampler>,
@@ -219,6 +223,7 @@ impl Caches {
         Caches {
             meshes: HashMap::new(),
             arena: crate::arena::MeshArena::new(device),
+            meshlets: crate::meshlets::MeshletPool::new(device),
             textures: HashMap::new(),
             materials: HashMap::new(),
             samplers: HashMap::new(),
@@ -238,11 +243,14 @@ impl Caches {
     /// Drops what hasn't been used for a while.
     pub fn sweep(&mut self) {
         let f = self.frame;
-        let arena = &mut self.arena;
+        let (arena, meshlets) = (&mut self.arena, &mut self.meshlets);
         self.meshes.retain(|_, m| {
             let keep = f - m.last_used < KEEP;
             if !keep {
                 arena.free(m.slot);
+                if let Some(r) = m.meshlets {
+                    meshlets.free(r);
+                }
             }
             keep
         });
@@ -280,6 +288,18 @@ impl Caches {
                 m.source = Same::of(mesh);
                 m.revision = mesh.revision;
                 m.last_used = frame;
+                // Moved: its meshlets' bounds no longer hold. (New ones for a mesh that stays
+                // put: a terrain tile sculpted, say.)
+                if let Some(r) = m.meshlets.take() {
+                    self.meshlets.free(r);
+                }
+                if mesh.revision == 0
+                    && !mesh.is_skinned()
+                    && !mesh.has_morphs()
+                    && mesh.meshlets_fit()
+                {
+                    m.meshlets = self.meshlets.add(device, queue, &mesh.meshlets);
+                }
                 return;
             }
         }
@@ -287,7 +307,14 @@ impl Caches {
         // Changed in size (or new): its old room given back, new room found.
         if let Some(old) = self.meshes.remove(key) {
             self.arena.free(old.slot);
+            if let Some(r) = old.meshlets {
+                self.meshlets.free(r);
+            }
         }
+        let meshlets =
+            (mesh.revision == 0 && !mesh.is_skinned() && !mesh.has_morphs() && mesh.meshlets_fit())
+                .then(|| self.meshlets.add(device, queue, &mesh.meshlets))
+                .flatten();
         let slot = self.arena.alloc(
             device,
             queue,
@@ -305,6 +332,7 @@ impl Caches {
                 triangles: triangles_hash(&mesh.indices),
                 slot,
                 count: mesh.indices.len() as u32,
+                meshlets,
                 edges: None,
                 last_used: frame,
             },

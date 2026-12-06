@@ -51,7 +51,7 @@ const VERSION: u32 = 3;
 const ZSTD_LEVEL: i32 = 12;
 const CODEC_NONE: u8 = 0;
 const CODEC_ZSTD: u8 = 1;
-pub const MODEL_VERSION: u32 = 12;
+pub const MODEL_VERSION: u32 = 14;
 /// The most vertices (or indices) a packed mesh may say it has: far past any real one.
 const MAX_PACKED_ELEMENTS: usize = 1 << 28;
 
@@ -729,6 +729,21 @@ fn encode_model_as(model: &ModelData, images: ModelImages) -> Result<Vec<u8>, St
         } else {
             d.indices.iter().for_each(|&i| put_u32(&mut out, i));
         }
+        // Its meshlets: each one's run of indices and bounds.
+        put_u32(&mut out, d.meshlets.len() as u32);
+        for m in &d.meshlets {
+            put_u32(&mut out, m.first);
+            put_u32(&mut out, m.count);
+            for f in m
+                .center
+                .into_iter()
+                .chain([m.radius])
+                .chain(m.axis)
+                .chain([m.cutoff])
+            {
+                put_f32(&mut out, f);
+            }
+        }
     }
     put_u32(&mut out, model.images.len() as u32);
     for (i, img) in model.images.iter().enumerate() {
@@ -896,6 +911,22 @@ pub fn decode_model(bytes: &[u8]) -> Result<ModelData, String> {
         if indices.iter().any(|&i| i as usize >= n) {
             return Err(damaged());
         }
+        let mut meshlets = Vec::new();
+        for _ in 0..r.count()? {
+            let (first, count) = (r.u32()?, r.u32()?);
+            let mut f = [0.0f32; 8];
+            for v in &mut f {
+                *v = r.f32()?;
+            }
+            meshlets.push(crate::mesh::Meshlet {
+                first,
+                count,
+                center: [f[0], f[1], f[2]],
+                radius: f[3],
+                axis: [f[4], f[5], f[6]],
+                cutoff: f[7],
+            });
+        }
         model.meshes.push(ModelMesh {
             name,
             data: Arc::new(
@@ -903,7 +934,8 @@ pub fn decode_model(bytes: &[u8]) -> Result<ModelData, String> {
                     .with_colors(colors)
                     .with_uv1(uvs1)
                     .with_skin(joints, weights)
-                    .with_morphs(morphs, morph_weights),
+                    .with_morphs(morphs, morph_weights)
+                    .with_meshlets(meshlets),
             ),
             color,
             texture: (texture != u32::MAX).then_some(texture as usize),
@@ -1549,6 +1581,52 @@ mod tests {
         let at = bad.len() / 2;
         bad.truncate(at);
         assert!(decode_model(&bad).is_err());
+    }
+
+    /// A model's meshlets come back as they went in, from the import cache and from a build.
+    #[test]
+    fn cooked_models_keep_their_meshlets() {
+        let n = 40u32;
+        let positions: Vec<[f32; 3]> = (0..n * n)
+            .map(|i| [(i % n) as f32, ((i % n) as f32 * 0.3).sin(), (i / n) as f32])
+            .collect();
+        let mut indices = Vec::new();
+        for y in 0..n - 1 {
+            for x in 0..n - 1 {
+                let i = y * n + x;
+                indices.extend([i, i + n + 1, i + 1, i, i + n, i + n + 1]);
+            }
+        }
+        let mut mesh = MeshData::new(positions, None, None, indices);
+        mesh.optimize_triangles();
+        assert!(!mesh.meshlets.is_empty());
+        let model = ModelData {
+            meshes: vec![ModelMesh {
+                name: "Ground".into(),
+                data: Arc::new(mesh.clone()),
+                color: [1.0; 4],
+                texture: None,
+                material: ModelMaterial::default(),
+            }],
+            ..Default::default()
+        };
+        for bytes in [encode_model(&model), encode_model_for_build(&model)] {
+            let Ok(back) = bytes.and_then(|b| decode_model(&b)) else {
+                unreachable!("encodes and decodes");
+            };
+            // The same triangles in the same places (the packing may start one at another
+            // corner, turned the same way).
+            let turned = |i: &[u32]| -> Vec<[u32; 3]> {
+                i.chunks(3)
+                    .map(|c| {
+                        let k = (0..3).min_by_key(|&k| c[k]).unwrap_or(0);
+                        [c[k], c[(k + 1) % 3], c[(k + 2) % 3]]
+                    })
+                    .collect()
+            };
+            assert_eq!(turned(&back.meshes[0].data.indices), turned(&mesh.indices));
+            assert_eq!(back.meshes[0].data.meshlets, mesh.meshlets);
+        }
     }
 
     /// A model's tangents are kept as they were worked out (reading it doesn't work them out

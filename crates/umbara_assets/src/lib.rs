@@ -53,7 +53,7 @@ pub use material::{
     MaterialData, RenderTextureData, SurfaceMode, TextureFilter, TextureImport, TextureKind,
     TextureWrap,
 };
-pub use mesh::{BcFormat, BcImage, ImageData, MeshData};
+pub use mesh::{BcFormat, BcImage, ImageData, MeshData, Meshlet};
 pub use shader::{PropertyDecl, PropertyKind, PropertyValue, ShaderDecl, ShaderError};
 
 /// What kind of asset a file is, from its extension.

@@ -1292,6 +1292,13 @@ pub struct DrawStats {
     pub occluded: u32,
     /// Objects' records written to the GPU (those new or changed; the rest kept from before).
     pub objects_written: u32,
+    /// Meshlets of the objects culling on the GPU tested (each instance's), and those it left
+    /// out (out of view, facing away or hidden), as last counted.
+    pub meshlets: u32,
+    pub meshlets_culled: u32,
+    /// The same for the shadow cascades' big casters.
+    pub shadow_meshlets: u32,
+    pub shadow_meshlets_culled: u32,
 }
 
 impl DrawStats {
@@ -1302,6 +1309,10 @@ impl DrawStats {
         self.material_groups += o.material_groups;
         self.occluded += o.occluded;
         self.objects_written += o.objects_written;
+        self.meshlets += o.meshlets;
+        self.meshlets_culled += o.meshlets_culled;
+        self.shadow_meshlets += o.shadow_meshlets;
+        self.shadow_meshlets_culled += o.shadow_meshlets_culled;
     }
 }
 

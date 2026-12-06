@@ -246,11 +246,16 @@ fn bench(s: &mut Session, args: &Args) -> Result<i32, String> {
     }
     let n = count;
     println!(
-        "Drawn a frame ({:.1} views, {:.1} pipeline-material groups, {:.1} occluded,          {:.1} object records written):",
+        "Drawn a frame ({:.1} views, {:.1} pipeline-material groups, {:.1} occluded, \
+         {:.1} object records written, {:.0} of {:.0} meshlets culled, {:.0} of {:.0} in shadows):",
         f64::from(draws.views) / f64::from(n),
         f64::from(draws.material_groups) / f64::from(n),
         f64::from(draws.occluded) / f64::from(n),
         f64::from(draws.objects_written) / f64::from(n),
+        f64::from(draws.meshlets_culled) / f64::from(n),
+        f64::from(draws.meshlets) / f64::from(n),
+        f64::from(draws.shadow_meshlets_culled) / f64::from(n),
+        f64::from(draws.shadow_meshlets) / f64::from(n),
     );
     println!("{}", pass_line("main", &draws.main, n));
     println!("{}", pass_line("shadows", &draws.shadows, n));
@@ -274,7 +279,7 @@ fn bench(s: &mut Session, args: &Args) -> Result<i32, String> {
              \"cpu\": {{\"update\": {}, \"build\": {}, \"draw\": {}, \"wait\": {}, \"frame\": {}}},\n  \
              \"gpu\": {{\"frame\": {gpu_mean:.4}, \"passes\": {{{}}}}},\n  \
              \"draws\": {{\"views\": {:.2}, \"material_groups\": {:.2}, \"occluded\": {:.2}, \"objects_written\": {:.2}, \
-             \"main\": {}, \"shadows\": {}}}\n}}\n",
+             \"meshlets\": {:.2}, \"meshlets_culled\": {:.2}, \"shadow_meshlets\": {:.2}, \"shadow_meshlets_culled\": {:.2}, \"main\": {}, \"shadows\": {}}}\n}}\n",
             size[0],
             size[1],
             part(&times.update),
@@ -287,6 +292,10 @@ fn bench(s: &mut Session, args: &Args) -> Result<i32, String> {
             f64::from(draws.material_groups) / f64::from(n),
             f64::from(draws.occluded) / f64::from(n),
             f64::from(draws.objects_written) / f64::from(n),
+            f64::from(draws.meshlets) / f64::from(n),
+            f64::from(draws.meshlets_culled) / f64::from(n),
+            f64::from(draws.shadow_meshlets) / f64::from(n),
+            f64::from(draws.shadow_meshlets_culled) / f64::from(n),
             pass_json(&draws.main, n),
             pass_json(&draws.shadows, n),
         );

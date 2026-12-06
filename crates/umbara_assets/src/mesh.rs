@@ -31,6 +31,60 @@ pub struct MeshData {
     pub morphs: Vec<MorphTarget>,
     /// The weights it has as made (one per morph target).
     pub morph_weights: Vec<f32>,
+    /// Its triangles in clusters, side by side in `indices` (big meshes whose vertices stay
+    /// put: see [`MeshData::optimize_triangles`]), each with what culling a part of a mesh
+    /// needs. Empty: drawn whole.
+    pub meshlets: Vec<Meshlet>,
+}
+
+/// Meshes with fewer triangles than this are drawn whole (no meshlets).
+pub const MESHLET_MIN_TRIANGLES: usize = 1024;
+/// The most vertices and triangles of a meshlet.
+pub const MESHLET_VERTICES: usize = 64;
+pub const MESHLET_TRIANGLES: usize = 124;
+
+/// `indices` in meshlets by meshoptimizer: each cluster's triangles side by side (the same
+/// triangles, each turned the same way), and the meshlets; `None` if they don't hold every
+/// triangle.
+fn clusters(
+    indices: &[u32],
+    adapter: &meshopt::VertexDataAdapter<'_>,
+) -> Option<(Vec<u32>, Vec<Meshlet>)> {
+    // (Some weight on the clusters' normals: tighter cones, more of them left out from
+    // behind.)
+    let built =
+        meshopt::build_meshlets(indices, adapter, MESHLET_VERTICES, MESHLET_TRIANGLES, 0.25);
+    let mut out = Vec::with_capacity(indices.len());
+    let mut meshlets = Vec::with_capacity(built.len());
+    for m in built.iter() {
+        let b = meshopt::compute_meshlet_bounds(m, adapter);
+        let first = out.len() as u32;
+        out.extend(m.triangles.iter().map(|&t| m.vertices[usize::from(t)]));
+        meshlets.push(Meshlet {
+            first,
+            count: out.len() as u32 - first,
+            center: b.center,
+            radius: b.radius,
+            axis: b.cone_axis,
+            cutoff: b.cone_cutoff,
+        });
+    }
+    (out.len() == indices.len()).then_some((out, meshlets))
+}
+
+/// A cluster of a mesh's triangles: its run of indices and its bounds (in the mesh's space).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Meshlet {
+    /// Its first index in the mesh's, and how many (three a triangle).
+    pub first: u32,
+    pub count: u32,
+    /// A sphere round its vertices.
+    pub center: [f32; 3],
+    pub radius: f32,
+    /// The cone its triangles face within: seen from where `dot(center - eye, axis) >=
+    /// cutoff * |center - eye| + radius`, every one faces away. A cutoff of 1: never.
+    pub axis: [f32; 3],
+    pub cutoff: f32,
 }
 
 /// A morph target: how far each vertex moves (and its normal turns) at full weight.
@@ -493,7 +547,12 @@ impl MeshData {
     /// little, those in front first (fewer pixels shaded and covered again). The same
     /// triangles, facing the same way; the vertices stay as they are (vertex caches and
     /// morph targets number them).
+    ///
+    /// Big meshes whose vertices stay put (not skinned, no morph targets) are then put in
+    /// [`Meshlet`]s: their triangles in clusters of nearby ones facing about the same way, a
+    /// cluster's side by side, so the GPU can leave out the parts it doesn't see.
     pub fn optimize_triangles(&mut self) {
+        self.meshlets.clear();
         if self.indices.len() < 6 || !self.indices.len().is_multiple_of(3) {
             return;
         }
@@ -503,10 +562,96 @@ impl MeshData {
         }
         meshopt::optimize_vertex_cache_in_place(&mut self.indices, n);
         let bytes = self.position_bytes();
-        if let Ok(adapter) = meshopt::VertexDataAdapter::new(&bytes, 12, 0) {
-            // Up to 5% more vertices shaded again for fewer pixels covered again.
-            meshopt::optimize_overdraw_in_place(&mut self.indices, &adapter, 1.05);
+        let Ok(adapter) = meshopt::VertexDataAdapter::new(&bytes, 12, 0) else {
+            return;
+        };
+        // Up to 5% more vertices shaded again for fewer pixels covered again.
+        meshopt::optimize_overdraw_in_place(&mut self.indices, &adapter, 1.05);
+        if self.indices.len() / 3 >= MESHLET_MIN_TRIANGLES
+            && !self.is_skinned()
+            && !self.has_morphs()
+        {
+            self.build_meshlets(&adapter);
         }
+    }
+
+    /// Its triangles in meshlets (see [`MeshData::optimize_triangles`]): each cluster's
+    /// triangles side by side, as meshoptimizer made them (the same triangles, each turned
+    /// the same way).
+    fn build_meshlets(&mut self, adapter: &meshopt::VertexDataAdapter<'_>) {
+        if let Some((indices, meshlets)) = clusters(&self.indices, adapter) {
+            self.indices = indices;
+            self.meshlets = meshlets;
+        }
+    }
+
+    /// Its triangles in meshlets, as they are or made now (for a mesh with none): its
+    /// indices in their order and the meshlets.
+    fn clustered(&self) -> Option<(Vec<u32>, Vec<Meshlet>)> {
+        if !self.meshlets.is_empty() && self.meshlets_fit() {
+            return Some((self.indices.clone(), self.meshlets.clone()));
+        }
+        if self.indices.is_empty() || !self.indices.len().is_multiple_of(3) {
+            return None;
+        }
+        let bytes = self.position_bytes();
+        let adapter = meshopt::VertexDataAdapter::new(&bytes, 12, 0).ok()?;
+        clusters(&self.indices, &adapter)
+    }
+
+    /// This mesh with `meshlets` (as a model's file keeps them), if they cover its triangles
+    /// side by side; drawn whole otherwise.
+    pub fn with_meshlets(mut self, meshlets: Vec<Meshlet>) -> Self {
+        self.meshlets = meshlets;
+        if !self.meshlets_fit() {
+            self.meshlets.clear();
+        }
+        self
+    }
+
+    /// Its triangles as they are, in runs of `runs` indices each (side by side, from the
+    /// first), made [`Meshlet`]s with their bounds measured: for meshes made while running
+    /// whose triangles already come in clusters (a grid's blocks), where meshoptimizer would
+    /// take too long. Each run no more than [`MESHLET_TRIANGLES`] triangles.
+    pub fn set_meshlets(&mut self, runs: &[u32]) {
+        self.meshlets.clear();
+        let bytes = self.position_bytes();
+        let Ok(adapter) = meshopt::VertexDataAdapter::new(&bytes, 12, 0) else {
+            return;
+        };
+        let mut first = 0u32;
+        for &count in runs {
+            let Some(ix) = self.indices.get(first as usize..(first + count) as usize) else {
+                break;
+            };
+            if count == 0 || count / 3 > MESHLET_TRIANGLES as u32 {
+                break;
+            }
+            let b = meshopt::compute_cluster_bounds(ix, &adapter);
+            self.meshlets.push(Meshlet {
+                first,
+                count,
+                center: b.center,
+                radius: b.radius,
+                axis: b.cone_axis,
+                cutoff: b.cone_cutoff,
+            });
+            first += count;
+        }
+        if !self.meshlets_fit() {
+            self.meshlets.clear();
+        }
+    }
+
+    /// Whether its meshlets (if any) still cover its triangles side by side: a mesh whose
+    /// triangles were changed after is drawn whole.
+    pub fn meshlets_fit(&self) -> bool {
+        let mut next = 0u32;
+        self.meshlets.iter().all(|m| {
+            let ok = m.first == next && m.count > 0 && m.count.is_multiple_of(3);
+            next = m.first.saturating_add(m.count);
+            ok
+        }) && next as usize == self.indices.len()
     }
 
     /// A mesh from its vertices and triangles. Missing normals are computed (smooth), missing
@@ -575,6 +720,7 @@ impl MeshData {
             max,
             morphs: Vec::new(),
             morph_weights: Vec::new(),
+            meshlets: Vec::new(),
         }
     }
 
@@ -614,11 +760,43 @@ impl MeshData {
             ..MeshData::default()
         };
         let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+        // Big enough together: in meshlets, each part's (as it has them, or made now) moved
+        // to where it is.
+        let triangles: usize = parts.iter().map(|(m, _)| m.indices.len() / 3).sum();
+        let mut meshlets = (triangles >= MESHLET_MIN_TRIANGLES).then(Vec::new);
         for (m, model) in parts {
             let base = out.positions.len() as u32;
             let linear = Mat3::from_mat4(*model);
             let normal_matrix = linear.inverse().transpose();
             let mirrored = linear.determinant() < 0.0;
+            let clustered = meshlets.as_ref().and_then(|_| m.clustered());
+            if clustered.is_none() {
+                meshlets = None;
+            }
+            let (indices, part_meshlets) = match &clustered {
+                Some((i, ml)) => (i.as_slice(), ml.as_slice()),
+                None => (m.indices.as_slice(), &[][..]),
+            };
+            if let Some(all) = &mut meshlets {
+                let scales = [linear.x_axis, linear.y_axis, linear.z_axis].map(Vec3::length);
+                let scale = scales[0].max(scales[1]).max(scales[2]);
+                // Turned (and evenly scaled) only, its cones still hold.
+                let even = scales.iter().all(|s| (s - scale).abs() <= scale * 1e-3);
+                let first = out.indices.len() as u32;
+                all.extend(part_meshlets.iter().map(|ml| {
+                    let axis = (normal_matrix * Vec3::from_array(ml.axis)).normalize_or(Vec3::Y);
+                    Meshlet {
+                        first: first + ml.first,
+                        count: ml.count,
+                        center: model
+                            .transform_point3(Vec3::from_array(ml.center))
+                            .to_array(),
+                        radius: ml.radius * scale,
+                        axis: axis.to_array(),
+                        cutoff: if even && !mirrored { ml.cutoff } else { 1.0 },
+                    }
+                }));
+            }
             for (i, p) in m.positions.iter().enumerate() {
                 let w = model.transform_point3(Vec3::from_array(*p));
                 lo = lo.min(w);
@@ -643,7 +821,7 @@ impl MeshData {
                     out.tangents.push([d.x, d.y, d.z, sign]);
                 }
             }
-            for [a, b, c] in m.indices.as_chunks::<3>().0 {
+            for [a, b, c] in indices.as_chunks::<3>().0 {
                 if mirrored {
                     out.indices.extend([base + a, base + c, base + b]);
                 } else {
@@ -656,6 +834,10 @@ impl MeshData {
         }
         out.min = lo;
         out.max = hi;
+        out.meshlets = meshlets.unwrap_or_default();
+        if !out.meshlets_fit() {
+            out.meshlets.clear();
+        }
         out
     }
 
@@ -1312,6 +1494,147 @@ mod tests {
         let mut again = lod.clone();
         again.optimize_triangles();
         assert_eq!(again.indices, lod.indices, "already in its best order");
+    }
+
+    /// A sphere of triangles, big enough for meshlets.
+    fn ball() -> MeshData {
+        let (rings, segments) = (40u32, 48u32);
+        let mut positions = Vec::new();
+        for r in 0..=rings {
+            let t = std::f32::consts::PI * r as f32 / rings as f32;
+            for s in 0..=segments {
+                let p = std::f32::consts::TAU * s as f32 / segments as f32;
+                positions.push([t.sin() * p.cos(), t.cos(), t.sin() * p.sin()]);
+            }
+        }
+        let mut indices = Vec::new();
+        let w = segments + 1;
+        for r in 0..rings {
+            for s in 0..segments {
+                let i = r * w + s;
+                indices.extend([i, i + 1, i + w + 1, i, i + w + 1, i + w]);
+            }
+        }
+        MeshData::new(positions, None, None, indices)
+    }
+
+    /// Checks `mesh`'s meshlets from eyes all round `at`, near and far: each holds no more
+    /// triangles than a meshlet may, its sphere holds its vertices, and its cone leaves it
+    /// out only where none of its triangles faces the eye. How many times one was left out.
+    fn meshlets_hold(mesh: &MeshData, at: Vec3) -> usize {
+        let p = |i: u32| Vec3::from(mesh.positions[i as usize]);
+        let eyes: Vec<Vec3> = (0..64)
+            .map(|k| {
+                let a = k as f32 * 2.4;
+                let y = (k as f32 / 32.0) - 1.0;
+                at + Vec3::new(a.cos(), y, a.sin()).normalize() * (1.2 + (k % 4) as f32 * 3.0)
+            })
+            .collect();
+        let mut culled = 0;
+        for m in &mesh.meshlets {
+            assert!(m.count / 3 <= MESHLET_TRIANGLES as u32);
+            let tris = &mesh.indices[m.first as usize..(m.first + m.count) as usize];
+            let center = Vec3::from(m.center);
+            for &i in tris {
+                assert!(p(i).distance(center) <= m.radius * 1.0001 + 1e-5);
+            }
+            let axis = Vec3::from(m.axis);
+            for &eye in &eyes {
+                let d = center - eye;
+                if d.dot(axis) >= m.cutoff * d.length() + m.radius {
+                    culled += 1;
+                    for t in tris.chunks(3) {
+                        let n = (p(t[1]) - p(t[0])).cross(p(t[2]) - p(t[0]));
+                        assert!(n.dot(eye - p(t[0])) <= 1e-5, "a triangle in sight culled");
+                    }
+                }
+            }
+        }
+        culled
+    }
+
+    /// Meshes merged (a static batch) keep their parts' meshlets where the parts are, and
+    /// parts without (small ones) get theirs: together they hold every triangle.
+    #[test]
+    fn merged_meshes_keep_their_parts_meshlets() {
+        let mut big = ball();
+        big.optimize_triangles();
+        let small = MeshData::new(
+            vec![[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 1.0, 0.0]],
+            None,
+            None,
+            vec![0, 1, 2, 2, 1, 3],
+        );
+        let turned = Mat4::from_translation(Vec3::new(5.0, 0.0, 0.0))
+            * Mat4::from_rotation_y(0.7)
+            * Mat4::from_scale(Vec3::splat(2.0));
+        let mirrored = Mat4::from_translation(Vec3::new(-5.0, 0.0, 0.0))
+            * Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0));
+        let squashed = Mat4::from_scale(Vec3::new(1.0, 0.3, 1.0));
+        let merged = MeshData::merged(&[
+            (&big, turned),
+            (&small, Mat4::IDENTITY),
+            (&big, mirrored),
+            (&big, squashed),
+        ]);
+        assert!(merged.meshlets_fit());
+        assert_eq!(
+            merged.meshlets.len(),
+            big.meshlets.len() * 3 + 1,
+            "the small part in one"
+        );
+        // Cones that still hold where turned; none where mirrored or squashed.
+        assert!(meshlets_hold(&merged, Vec3::new(5.0, 0.0, 0.0)) > 0);
+        meshlets_hold(&merged, Vec3::new(-5.0, 0.0, 0.0));
+        meshlets_hold(&merged, Vec3::ZERO);
+        let n = big.meshlets.len();
+        assert!(merged.meshlets[n + 1..].iter().all(|m| m.cutoff == 1.0));
+    }
+
+    /// Big meshes come out in meshlets: every triangle in exactly one (the same triangles,
+    /// turned the same way), each meshlet's sphere round its vertices, and its cone only
+    /// ever leaving out triangles that face away.
+    #[test]
+    fn meshlets_hold_every_triangle_once_and_never_cull_one_in_sight() {
+        let mut mesh = ball();
+        let triangles = |i: &[u32]| {
+            let mut t: Vec<[u32; 3]> = i
+                .chunks(3)
+                .map(|c| {
+                    let k = (0..3).min_by_key(|&k| c[k]).unwrap_or(0);
+                    [c[k], c[(k + 1) % 3], c[(k + 2) % 3]]
+                })
+                .collect();
+            t.sort_unstable();
+            t
+        };
+        let before = triangles(&mesh.indices);
+        assert!(before.len() >= MESHLET_MIN_TRIANGLES);
+        mesh.optimize_triangles();
+        assert!(mesh.meshlets.len() > 10, "{}", mesh.meshlets.len());
+        assert!(mesh.meshlets_fit());
+        assert_eq!(triangles(&mesh.indices), before);
+        assert!(
+            meshlets_hold(&mesh, Vec3::ZERO) > 0,
+            "some face away from some eyes"
+        );
+        // Small meshes, and skinned ones, are drawn whole.
+        let mut small = MeshData::new(
+            vec![[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 1.0, 0.0]],
+            None,
+            None,
+            vec![0, 1, 2, 2, 1, 3],
+        );
+        small.optimize_triangles();
+        assert!(small.meshlets.is_empty());
+        let mut skinned = ball();
+        let n = skinned.positions.len();
+        skinned = skinned.with_skin(Some(vec![[0; 4]; n]), Some(vec![[1.0, 0.0, 0.0, 0.0]; n]));
+        skinned.optimize_triangles();
+        assert!(skinned.meshlets.is_empty());
+        // Triangles changed after: they no longer fit.
+        mesh.indices.truncate(mesh.indices.len() - 3);
+        assert!(!mesh.meshlets_fit());
     }
 
     /// A compressed image's levels decode at their own sizes, to its colour (past its last

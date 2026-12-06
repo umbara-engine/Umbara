@@ -222,17 +222,30 @@ pub fn make_mesh(set: &TerrainSet, t: &Tile) -> MeshData {
             normals.push(n.to_array());
         }
     }
+    // In blocks of BLOCK × BLOCK squares, each a meshlet (64 vertices at most): the GPU
+    // leaves out the blocks out of view or hidden.
+    const BLOCK: usize = 7;
     let mut indices = Vec::with_capacity((r - 1) * (r - 1) * 6);
-    for z in 0..r - 1 {
-        for x in 0..r - 1 {
-            let i = (z * r + x) as u32;
-            let (right, up) = (i + 1, i + r as u32);
-            // Counter-clockwise seen from above.
-            indices.extend_from_slice(&[i, up, right, right, up, up + 1]);
+    let mut runs = Vec::new();
+    for bz in (0..r - 1).step_by(BLOCK) {
+        for bx in (0..r - 1).step_by(BLOCK) {
+            let first = indices.len();
+            for z in bz..(bz + BLOCK).min(r - 1) {
+                for x in bx..(bx + BLOCK).min(r - 1) {
+                    let i = (z * r + x) as u32;
+                    let (right, up) = (i + 1, i + r as u32);
+                    // Counter-clockwise seen from above.
+                    indices.extend_from_slice(&[i, up, right, right, up, up + 1]);
+                }
+            }
+            runs.push((indices.len() - first) as u32);
         }
     }
     let mut mesh = MeshData::new(positions, Some(normals), Some(uvs), indices);
     mesh.tangents = vec![[1.0, 0.0, 0.0, 1.0]; r * r];
+    if mesh.indices.len() / 3 >= umbara_assets::mesh::MESHLET_MIN_TRIANGLES {
+        mesh.set_meshlets(&runs);
+    }
     mesh
 }
 
@@ -363,5 +376,55 @@ mod tests {
             m.properties.get("projection"),
             Some(&PropertyValue::Choice("World".into()))
         );
+    }
+
+    /// A big tile comes in meshlets: blocks of the grid side by side, each 64 vertices at
+    /// most, together every triangle once, each block's sphere round its vertices.
+    #[test]
+    fn big_terrain_tiles_come_in_meshlets() {
+        let mut scene = Scene::new("t");
+        let g = "mesh-meshlets";
+        let e = scene.spawn(g, None);
+        scene.insert(
+            e,
+            Terrain {
+                data: TerrainDataRef::new(g),
+                ..Default::default()
+            },
+        );
+        let mut d = TerrainData::new(65, glam::Vec3::new(64.0, 10.0, 64.0), 8);
+        for (k, h) in d.heights.iter_mut().enumerate() {
+            *h = (k as f32 * 0.37).sin();
+        }
+        terrain::provide(g, d);
+        let set = TerrainSet::of(&scene);
+        let mesh = make_mesh(&set, &set.tiles[0]);
+        assert!(mesh.meshlets_fit() && !mesh.meshlets.is_empty());
+        assert_eq!(mesh.meshlets.len(), 10 * 10, "blocks of 7 × 7 squares");
+        for m in &mesh.meshlets {
+            let ix = &mesh.indices[m.first as usize..(m.first + m.count) as usize];
+            let mut vertices: Vec<u32> = ix.to_vec();
+            vertices.sort_unstable();
+            vertices.dedup();
+            assert!(vertices.len() <= umbara_assets::mesh::MESHLET_VERTICES);
+            for &v in &vertices {
+                let p = glam::Vec3::from(mesh.positions[v as usize]);
+                assert!(p.distance(glam::Vec3::from(m.center)) <= m.radius * 1.001 + 1e-4);
+            }
+        }
+        // A small one is drawn whole.
+        let mut small = Scene::new("s");
+        let g = "mesh-meshlets-small";
+        let e = small.spawn(g, None);
+        small.insert(
+            e,
+            Terrain {
+                data: TerrainDataRef::new(g),
+                ..Default::default()
+            },
+        );
+        terrain::provide(g, TerrainData::new(17, glam::Vec3::new(16.0, 1.0, 16.0), 8));
+        let set = TerrainSet::of(&small);
+        assert!(make_mesh(&set, &set.tiles[0]).meshlets.is_empty());
     }
 }

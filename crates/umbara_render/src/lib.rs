@@ -35,6 +35,7 @@ mod lens;
 pub mod light_probes;
 mod lighting;
 pub mod lightmap;
+mod meshlets;
 mod objects;
 mod occlusion;
 pub mod occlusion_bake;
@@ -298,6 +299,8 @@ struct ViewTextures {
     occlusion: occlusion::OcclusionState,
     /// Occlusion culling on the GPU: what the camera's last frame saw, and its buffers.
     cull: gpu_cull::CullState,
+    /// The shadow cascades' big casters drawn in meshlets: each cascade's culling.
+    shadow_cull: Vec<gpu_cull::CullState>,
     lens: lens::LensTextures,
     /// Post-processing shaders: two images they take turns drawing into, and a uniform each.
     fx: Option<([wgpu::TextureView; 2], [u32; 2])>,
@@ -374,6 +377,7 @@ impl ViewTextures {
             ditto: ditto.then(|| dittosr::DittoTextures::new(device, internal, output)),
             occlusion: occlusion::OcclusionState::default(),
             cull: gpu_cull::CullState::default(),
+            shadow_cull: Vec::new(),
             lens: lens::LensTextures::default(),
             fx: None,
             fx_params: Vec::new(),
@@ -543,6 +547,12 @@ pub struct Renderer {
     /// Occlusion culling on the GPU in two phases ([`gpu_cull`]), where draws are multi-draws,
     /// unless `UMBARA_GPU_CULLING=0`; otherwise tested on the GPU and read back.
     gpu_culling: bool,
+    /// Big meshes drawn in meshlets by the GPU's culling: in the camera's passes, in the
+    /// shadow cascades (`UMBARA_MESHLETS`: `0` neither, `main` or `shadows` one), for meshes
+    /// of `meshlet_triangles` triangles or more.
+    meshlets_main: bool,
+    meshlets_shadows: bool,
+    meshlet_triangles: u32,
     cull: gpu_cull::CullPipeline,
     lens: lens::LensPipeline,
     /// Objects the last frame left out because something hid them (occlusion culling).
@@ -748,7 +758,18 @@ struct CullGroup {
     batch: usize,
     start: u32,
     len: u32,
+    /// A record drawn in meshlets: its index (its tally holds how many of its `len` draws
+    /// were written).
+    parts: Option<u32>,
 }
+
+/// The most draws a batch's meshlets may take (instances × meshlets): more, and it's drawn
+/// whole.
+const MAX_PART_DRAWS: u32 = 1 << 18;
+
+/// The fewest triangles a mesh is drawn in meshlets with: smaller ones gain less on the GPU
+/// than their draws (a record and a draw call each instance) cost on the CPU.
+const MESHLET_DRAW_TRIANGLES: u32 = 65536;
 
 /// The opaque batches' draws as occlusion culling on the GPU left them (phase `phase`'s
 /// arguments and instances): one multi-draw a group.
@@ -800,7 +821,17 @@ fn draw_culled(
             page = Some(mesh.slot.page);
             stats.buffers += 2;
         }
-        pass.multi_draw_indexed_indirect(args, u64::from(g.start) * 20, g.len);
+        match (g.parts, &cull.tally[phase]) {
+            // As many as were written, where the device can take the count from a buffer.
+            (Some(r), Some(tally)) if cull.draw_count => pass.multi_draw_indexed_indirect_count(
+                args,
+                u64::from(g.start) * 20,
+                tally,
+                u64::from(r) * 16 + 4,
+                g.len,
+            ),
+            _ => pass.multi_draw_indexed_indirect(args, u64::from(g.start) * 20, g.len),
+        }
         stats.calls += 1;
         stats.draws += g.len;
     }
@@ -1156,6 +1187,12 @@ impl Renderer {
             occlusion: occlusion::OcclusionPipeline::new(device),
             gpu_culling: indirect::available(device)
                 && std::env::var("UMBARA_GPU_CULLING").map_or(true, |v| v != "0"),
+            meshlets_main: std::env::var("UMBARA_MESHLETS").map_or(true, |v| v == "main"),
+            meshlets_shadows: std::env::var("UMBARA_MESHLETS").map_or(true, |v| v == "shadows"),
+            meshlet_triangles: std::env::var("UMBARA_MESHLET_TRIANGLES")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(MESHLET_DRAW_TRIANGLES),
             cull: gpu_cull::CullPipeline::new(device),
             lens: lens::LensPipeline::new(device),
             occluded: 0,
@@ -2092,6 +2129,13 @@ impl Renderer {
             // (What a frame or two ago left out: its counts read back without waiting.)
             vt.cull.collect(&device);
             self.occluded = vt.cull.hidden as usize;
+            self.stats.meshlets += vt.cull.meshlets_tested;
+            self.stats.meshlets_culled += vt.cull.meshlets_hidden;
+        }
+        for c in &mut vt.shadow_cull {
+            c.collect(&device);
+            self.stats.shadow_meshlets += c.meshlets_tested;
+            self.stats.shadow_meshlets_culled += c.meshlets_hidden;
         }
         if occlusion_culling {
             vt.occlusion.collect(&device);
@@ -2486,23 +2530,20 @@ impl Renderer {
                 let p = pipelines.get(&(kind, it.material.double_sided, shader, 1))?;
                 Some((p, mat, mesh))
             };
-            // A tile's casters in slot order, drawn as runs of instances where neighbours share
-            // a mesh and a material; runs sharing a pipeline, a material and a mesh page as one
-            // multi-draw.
-            let mut list: Vec<usize> = Vec::new();
-            let shadow_stats = &mut self.stats.shadows;
-            let multi = self.multi_draw;
-            let pool = &mut self.indirect;
-            let mut draw = |pass: &mut wgpu::RenderPass<'_>, casters: &[usize]| {
+            // An encoder of their own, made apart with what came before them.
+            let mut cast = self.encode_apart.then(|| {
+                device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("umbara shadows"),
+                })
+            });
+            let into = cast.as_mut().unwrap_or(&mut encoder);
+            // A tile's casters in slot order, as runs of instances where neighbours share a
+            // mesh and a material: each run's first, and how many.
+            let runs = |list: &mut Vec<usize>, casters: &[usize]| -> Vec<(usize, u32)> {
                 list.clear();
                 list.extend_from_slice(casters);
                 list.sort_by_key(|&i| slot_of[i]);
-                let stats = &mut *shadow_stats;
-                let mut gather = indirect::Gather::new(multi.then_some((&device, &mut *pool)));
-                let mut pipeline: Option<&wgpu::RenderPipeline> = None;
-                let mut group: Option<&wgpu::BindGroup> = None;
-                let mut page = None;
-                let mut objects_set = false;
+                let mut runs = Vec::new();
                 let mut k = 0;
                 while k < list.len() {
                     let i = list[k];
@@ -2516,7 +2557,105 @@ impl Renderer {
                         }
                         n += 1;
                     }
+                    runs.push((i, n as u32));
                     k += n;
+                }
+                runs
+            };
+            let mut list: Vec<usize> = Vec::new();
+            // The cascades' runs of big meshes, drawn in meshlets: culled on the GPU first,
+            // against the cascade's sides and the light's way. Each: its first caster, its
+            // record, its draws' first and how many.
+            let mut shadow_parts: Vec<Vec<(usize, u32, u32, u32)>> = Vec::new();
+            if self.gpu_culling && self.multi_draw && self.meshlets_shadows {
+                let tiles = plan.tiles.len().min(lighting::MAX_CASCADES as usize);
+                vt.shadow_cull.resize_with(tiles, Default::default);
+                let candidate_count = slot_of.iter().filter(|&&s| s != u32::MAX).count() as u32;
+                for (ti, t) in plan.tiles.iter().take(tiles).enumerate() {
+                    let mut records = Vec::new();
+                    let mut parts = Vec::new();
+                    let mut arg_base = 0u32;
+                    for (i, n) in t
+                        .cascade
+                        .map_or_else(Vec::new, |_| runs(&mut list, &t.casters))
+                    {
+                        let it = &items[i];
+                        let Some(mesh) = caches.meshes.get(&*it.mesh_key) else {
+                            continue;
+                        };
+                        let Some(r) = mesh.meshlets.filter(|r| {
+                            mesh.count / 3 >= self.meshlet_triangles
+                                && n.saturating_mul(r.count) <= MAX_PART_DRAWS
+                        }) else {
+                            continue;
+                        };
+                        let margin = it.material.custom.as_ref().map_or(0.0, |c| c.shader.bounds);
+                        // A record an instance and a segment of its meshlets.
+                        for record in gpu_cull::part_records(
+                            slot_of[i],
+                            n,
+                            mesh.slot.indices(),
+                            mesh.slot.base_vertex(),
+                            &mut arg_base,
+                            gpu_cull::Parts {
+                                first: r.first,
+                                count: r.count,
+                                cones: !it.material.double_sided && margin == 0.0,
+                                counted: true,
+                            },
+                            margin,
+                        ) {
+                            let draws = gpu_cull::record_draws(&record);
+                            parts.push((i, records.len() as u32, record[5], draws));
+                            records.push(record);
+                        }
+                    }
+                    let st = &mut vt.shadow_cull[ti];
+                    if records.is_empty() {
+                        st.count = 0;
+                        st.meshlets_tested = 0;
+                        st.meshlets_hidden = 0;
+                    } else {
+                        let input = gpu_cull::CullInput {
+                            candidates: instances.clone(),
+                            candidate_count,
+                            objects: self.objects.buffer.clone(),
+                            meshlets: caches.meshlets.buffer.clone(),
+                            slots: self.objects.slots(),
+                            view_proj: t.view_proj,
+                            eye: Vec3::ZERO,
+                            near: 0.0,
+                            shadow: true,
+                        };
+                        st.begin(&device, &queue, &input, &records);
+                        st.phase_a(&device, &queue, into, &self.cull, &input);
+                        st.copy_back(&device, into);
+                    }
+                    shadow_parts.push(parts);
+                }
+            }
+            // Runs sharing a pipeline, a material and a mesh page as one multi-draw; then the
+            // cascade's runs in meshlets, as many draws as their culling wrote.
+            let shadow_stats = &mut self.stats.shadows;
+            let multi = self.multi_draw;
+            let pool = &mut self.indirect;
+            let shadow_cull = &vt.shadow_cull;
+            let mut draw = |pass: &mut wgpu::RenderPass<'_>,
+                            tile: Option<usize>,
+                            casters: &[usize]| {
+                let parts: &[(usize, u32, u32, u32)] = tile
+                    .and_then(|t| shadow_parts.get(t))
+                    .map_or(&[], Vec::as_slice);
+                let stats = &mut *shadow_stats;
+                let mut gather = indirect::Gather::new(multi.then_some((&device, &mut *pool)));
+                let mut pipeline: Option<&wgpu::RenderPipeline> = None;
+                let mut group: Option<&wgpu::BindGroup> = None;
+                let mut page = None;
+                let mut objects_set = false;
+                for (i, n) in runs(&mut list, casters) {
+                    if parts.iter().any(|p| p.0 == i) {
+                        continue;
+                    }
                     let Some((p, mat, mesh)) = caster(i) else {
                         continue;
                     };
@@ -2549,14 +2688,59 @@ impl Renderer {
                         stats.buffers += 2;
                     }
                     let s = slot_of[i];
-                    let a = indirect::args(
-                        mesh.slot.indices(),
-                        mesh.slot.base_vertex(),
-                        s..s + n as u32,
-                    );
+                    let a = indirect::args(mesh.slot.indices(), mesh.slot.base_vertex(), s..s + n);
                     gather.draw(pass, a, stats);
                 }
                 gather.flush(pass, stats);
+                let cull = tile.and_then(|t| shadow_cull.get(t));
+                let Some((Some(args), Some(tally), Some(out))) =
+                    cull.map(|c| (&c.args[0], &c.tally[0], &c.instances))
+                else {
+                    return;
+                };
+                if parts.is_empty() {
+                    return;
+                }
+                let draw_count = cull.is_some_and(|c| c.draw_count);
+                if !objects_set {
+                    pass.set_bind_group(1, object_group, &[]);
+                    stats.bind_groups += 1;
+                }
+                pass.set_vertex_buffer(1, out.slice(..));
+                stats.buffers += 1;
+                for &(i, r, start, len) in parts {
+                    let Some((p, mat, mesh)) = caster(i) else {
+                        continue;
+                    };
+                    if !pipeline.is_some_and(|q| std::ptr::eq(q, p)) {
+                        pass.set_pipeline(p);
+                        pipeline = Some(p);
+                        stats.pipelines += 1;
+                    }
+                    if !group.is_some_and(|g| std::ptr::eq(g, &mat.group)) {
+                        pass.set_bind_group(2, &mat.group, &[]);
+                        group = Some(&mat.group);
+                        stats.bind_groups += 1;
+                    }
+                    if page != Some(mesh.slot.page) {
+                        caches.arena.bind(pass, mesh.slot);
+                        page = Some(mesh.slot.page);
+                        stats.buffers += 2;
+                    }
+                    if draw_count {
+                        pass.multi_draw_indexed_indirect_count(
+                            args,
+                            u64::from(start) * 20,
+                            tally,
+                            u64::from(r) * 16 + 4,
+                            len,
+                        );
+                    } else {
+                        pass.multi_draw_indexed_indirect(args, u64::from(start) * 20, len);
+                    }
+                    stats.calls += 1;
+                    stats.draws += len;
+                }
             };
             // What a caster looks like to a shadow map: its mesh (as posed: a skinned mesh
             // changes in place, its revision goes up; one imported again under its key starts
@@ -2595,13 +2779,6 @@ impl Renderer {
                 .map(|_| std::cell::OnceCell::new())
                 .collect();
             let key = |i: usize| *memo[i].get_or_init(|| raw_key(i));
-            // An encoder of their own, made apart with what came before them.
-            let mut cast = self.encode_apart.then(|| {
-                device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("umbara shadows"),
-                })
-            });
-            let into = cast.as_mut().unwrap_or(&mut encoder);
             self.shadows
                 .render(&queue, into, &plan, view.time, &mut draw, &key);
             self.mark(into, "Shadows");
@@ -2643,15 +2820,18 @@ impl Renderer {
             candidates: self.instances.clone(),
             candidate_count: slot_of.iter().filter(|&&s| s != u32::MAX).count() as u32,
             objects: self.objects.buffer.clone(),
+            meshlets: self.caches.meshlets.buffer.clone(),
             slots: self.objects.slots(),
             view_proj,
             eye: view.eye,
             near: view.near,
+            shadow: false,
         };
         let culled: Option<Vec<CullGroup>> = (gpu_culling && debug_kind.is_none()).then(|| {
             let mut records: Vec<gpu_cull::Record> = Vec::new();
             let mut groups: Vec<CullGroup> = Vec::new();
             let mut last: Option<(&str, bool, Option<u64>, u32)> = None;
+            let mut arg_base = 0u32;
             for (k, b) in opaque_batches.iter().enumerate() {
                 let Some(mesh) = self.caches.meshes.get(&*b.mesh).filter(|m| m.count > 0) else {
                     continue;
@@ -2665,22 +2845,71 @@ impl Renderer {
                     pipeline_key(b.shader.as_deref()),
                     mesh.slot.page,
                 );
-                let n = records.len() as u32;
-                match groups.last_mut() {
-                    Some(g) if last == Some(key) => g.len += 1,
-                    _ => groups.push(CullGroup {
-                        batch: k,
-                        start: n,
-                        len: 1,
-                    }),
+                // As far as its shader may move its vertices.
+                let margin = b
+                    .shader
+                    .as_ref()
+                    .and_then(|m| m.custom.as_ref())
+                    .map_or(0.0, |c| c.shader.bounds);
+                // Big meshes in meshlets (not too many instances of them).
+                let parts = mesh
+                    .meshlets
+                    .filter(|r| {
+                        self.meshlets_main
+                            && mesh.count / 3 >= self.meshlet_triangles
+                            && b.count.saturating_mul(r.count) <= MAX_PART_DRAWS
+                    })
+                    .map(|r| gpu_cull::Parts {
+                        first: r.first,
+                        count: r.count,
+                        cones: !b.double_sided && margin == 0.0,
+                        counted: true,
+                    });
+                if let Some(parts) = parts {
+                    // A record an instance and a segment of its meshlets: a group each.
+                    for record in gpu_cull::part_records(
+                        b.first,
+                        b.count,
+                        mesh.slot.indices(),
+                        mesh.slot.base_vertex(),
+                        &mut arg_base,
+                        parts,
+                        margin,
+                    ) {
+                        let draws = gpu_cull::record_draws(&record);
+                        groups.push(CullGroup {
+                            batch: k,
+                            start: record[5],
+                            len: draws,
+                            parts: Some(records.len() as u32),
+                        });
+                        records.push(record);
+                    }
+                    // (The next record starts a group of its own.)
+                    last = None;
+                    continue;
                 }
-                last = Some(key);
-                records.push(gpu_cull::record(
+                let record = gpu_cull::record(
                     b.first,
                     b.count,
                     mesh.slot.indices(),
                     mesh.slot.base_vertex(),
-                ));
+                    arg_base,
+                    gpu_cull::Parts::default(),
+                    margin,
+                );
+                match groups.last_mut() {
+                    Some(g) if last == Some(key) && g.parts.is_none() => g.len += 1,
+                    _ => groups.push(CullGroup {
+                        batch: k,
+                        start: arg_base,
+                        len: 1,
+                        parts: None,
+                    }),
+                }
+                last = Some(key);
+                arg_base += 1;
+                records.push(record);
             }
             vt.cull.begin(&device, &queue, &cull_input, &records);
             vt.cull
@@ -3521,6 +3750,9 @@ impl Renderer {
         }
         vt.occlusion.after_submit();
         vt.cull.after_submit();
+        for c in &mut vt.shadow_cull {
+            c.after_submit();
+        }
         if let Some(g) = &mut self.gi {
             g.after_submit();
         }
@@ -4571,7 +4803,9 @@ pub(crate) mod tests {
                 // As the engine asks for its devices: the adapter's bigger limits.
                 let limits = gpu::limits(&adapter.limits());
                 // And its features: multi-draws (their CPU fallback tested apart).
-                let features = adapter.features() & wgpu::Features::INDIRECT_FIRST_INSTANCE;
+                let features = adapter.features()
+                    & (wgpu::Features::INDIRECT_FIRST_INSTANCE
+                        | wgpu::Features::MULTI_DRAW_INDIRECT_COUNT);
                 pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
                     required_limits: limits,
                     required_features: features,
@@ -6571,6 +6805,224 @@ fn surface(in: SurfaceInput) -> Surface { return default_surface(); }
         // And seen since: drawn in phase A.
         renderer.render(&mut target, &view, &items);
         assert_eq!(drawn(&target), vec![(1, 0)]);
+    }
+
+    /// A big mesh drawn in meshlets by the GPU's culling: those out of view or facing away
+    /// are left out (of an instance mirrored too: its own way), and the picture is the one
+    /// drawing it whole makes.
+    #[test]
+    fn meshlets_out_of_view_or_facing_away_are_left_out() {
+        let Some((device, queue, _gpu)) = device() else {
+            return;
+        };
+        let mut renderer = Renderer::new(&device, &queue);
+        if !renderer.gpu_culling || !renderer.multi_draw {
+            return;
+        }
+        // (Small for meshlets, but drawn in them here.)
+        renderer.meshlet_triangles = 0;
+        let (view, items) = red_cube_view();
+        let (rings, segments) = (48u32, 64u32);
+        let mut positions = Vec::new();
+        for r in 0..=rings {
+            let t = std::f32::consts::PI * r as f32 / rings as f32;
+            for s in 0..=segments {
+                let p = std::f32::consts::TAU * s as f32 / segments as f32;
+                positions.push([t.sin() * p.cos(), t.cos(), t.sin() * p.sin()]);
+            }
+        }
+        let w = segments + 1;
+        let mut indices = Vec::new();
+        for r in 0..rings {
+            for s in 0..segments {
+                let i = r * w + s;
+                indices.extend([i, i + 1, i + w + 1, i, i + w + 1, i + w]);
+            }
+        }
+        let mut ball = umbara_assets::MeshData::new(positions, None, None, indices);
+        ball.optimize_triangles();
+        assert!(!ball.meshlets.is_empty());
+        let ball = Arc::new(ball);
+        // Half out of view on the right, and a mirrored one on the left.
+        let mut right = items[0].clone();
+        right.mesh_key = "test:ball".into();
+        right.mesh = ball.clone();
+        right.id = 5;
+        right.model = Mat4::from_translation(Vec3::new(1.3, 0.0, 0.0));
+        right.prev_model = right.model;
+        let mut left = right.clone();
+        left.id = 6;
+        left.model = Mat4::from_translation(Vec3::new(-1.3, 0.0, 0.0))
+            * Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0));
+        left.prev_model = left.model;
+        let balls = vec![right, left];
+        let mut target = Target::new(&device, [64, 64]);
+        for _ in 0..3 {
+            renderer.render(&mut target, &view, &balls);
+        }
+        let culled = renderer.read_pixels(&target).map(|i| i.rgba);
+        for _ in 0..10 {
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            renderer.render(&mut target, &view, &balls);
+            if target.views[0]
+                .as_ref()
+                .is_some_and(|v| v.cull.meshlets_tested > 0)
+            {
+                break;
+            }
+        }
+        let Some(cull) = target.views[0].as_ref().map(|v| &v.cull) else {
+            unreachable!()
+        };
+        let each = ball.meshlets.len() as u32;
+        // Both phases' meshlets: the instances in A (seen) and none in B.
+        assert_eq!(cull.meshlets_tested, 2 * each);
+        // (Of the mirrored one, only those out of view: its cones aren't used.)
+        assert!(
+            cull.meshlets_hidden > each / 4 && cull.meshlets_hidden < each,
+            "some left out (behind, or out of view), not all: {} of {}",
+            cull.meshlets_hidden,
+            2 * each
+        );
+        // Drawn whole: the same picture.
+        let mut all = Renderer::new(&device, &queue);
+        let mut all_target = Target::new(&device, [64, 64]);
+        let mut plain = view.clone();
+        plain.quality.occlusion_culling = false;
+        for _ in 0..3 {
+            all.render(&mut all_target, &plain, &balls);
+        }
+        let whole = all.read_pixels(&all_target).map(|i| i.rgba);
+        assert!(whole == culled, "the picture meshlets leave");
+        // (It shows: red at the right ball's near side.)
+        let Some(img) = whole else { unreachable!() };
+        let i = (32 * 64 + 50) * 4;
+        assert!(img[i] > 60, "{:?}", &img[i..i + 4]);
+        // With fewer triangles than meshlets are drawn with: drawn whole.
+        let mut fewer = Renderer::new(&device, &queue);
+        fewer.meshlet_triangles = ball.indices.len() as u32 / 3 + 1;
+        let mut fewer_target = Target::new(&device, [64, 64]);
+        fewer.render(&mut fewer_target, &view, &balls);
+        assert_eq!(
+            fewer_target.views[0].as_ref().map(|v| v.cull.meshlets),
+            Some(0)
+        );
+    }
+
+    /// A big ball's shadow, its meshlets culled on the GPU against each cascade (out of its
+    /// sides, or facing away from the sun): the picture drawing it whole into them makes.
+    #[test]
+    fn shadow_cascades_draw_big_casters_in_meshlets() {
+        let Some((device, queue, _gpu)) = device() else {
+            return;
+        };
+        let mut culled = Renderer::new(&device, &queue);
+        if !culled.gpu_culling || !culled.multi_draw {
+            return;
+        }
+        culled.meshlet_triangles = 0;
+        let mut whole = Renderer::new(&device, &queue);
+        whole.gpu_culling = false;
+        let (mut view, items) = red_cube_view();
+        view.lights[0].direction = Vec3::new(0.4, -1.0, -0.3).normalize();
+        view.lights[0].shadow = Some(LightShadow {
+            contact: 0.0,
+            filter: ShadowFilter::Hard,
+            strength: 1.0,
+            bias: 0.02,
+            normal_bias: 0.2,
+            size: 0.1,
+        });
+        let mut ball = umbara_assets::mesh::builtin("sphere")
+            .map(|m| (*m).clone())
+            .unwrap_or_default();
+        // (Made finer: big enough for meshlets.)
+        while ball.indices.len() / 3 < umbara_assets::mesh::MESHLET_MIN_TRIANGLES * 4 {
+            ball = subdivided(&ball);
+        }
+        ball.optimize_triangles();
+        assert!(!ball.meshlets.is_empty());
+        let Some(plane) = umbara_assets::mesh::builtin("plane") else {
+            unreachable!()
+        };
+        let mut ground = items[0].clone();
+        ground.id = 3;
+        ground.mesh = plane;
+        ground.mesh_key = "builtin:plane".into();
+        ground.model =
+            Mat4::from_translation(Vec3::new(0.0, -1.2, 0.0)) * Mat4::from_scale(Vec3::splat(20.0));
+        ground.prev_model = ground.model;
+        let mut balls = vec![ground];
+        let ball = Arc::new(ball);
+        for (k, x) in [-0.9f32, 0.9].into_iter().enumerate() {
+            let mut b = items[0].clone();
+            b.id = 10 + k as u32;
+            b.mesh = ball.clone();
+            b.mesh_key = "test:fine ball".into();
+            b.model = Mat4::from_translation(Vec3::new(x, -0.4, -0.5))
+                * Mat4::from_scale(Vec3::splat(0.6));
+            b.prev_model = b.model;
+            balls.push(b);
+        }
+        let picture = |r: &mut Renderer| {
+            let mut target = Target::new(&device, [64, 64]);
+            for _ in 0..3 {
+                r.render(&mut target, &view, &balls);
+            }
+            let img = r.read_pixels(&target).map(|i| i.rgba);
+            (target, img)
+        };
+        let (mut target, a) = picture(&mut culled);
+        let (_, b) = picture(&mut whole);
+        assert!(a == b, "the picture drawing them whole makes");
+        // Shadowed ground (the light's way blocked): darker than lit ground.
+        let Some(img) = b else { unreachable!() };
+        let lum = |x: usize, y: usize| u32::from(img[(y * 64 + x) * 4 + 1]);
+        assert!(lum(2, 62) > 0 || lum(62, 62) > 0, "the ground is lit");
+        for _ in 0..10 {
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            culled.render(&mut target, &view, &balls);
+            if target.views[0]
+                .as_ref()
+                .is_some_and(|v| v.shadow_cull.iter().any(|c| c.meshlets_tested > 0))
+            {
+                break;
+            }
+        }
+        let Some(vt) = target.views[0].as_ref() else {
+            unreachable!()
+        };
+        let tested: u32 = vt.shadow_cull.iter().map(|c| c.meshlets_tested).sum();
+        let hidden: u32 = vt.shadow_cull.iter().map(|c| c.meshlets_hidden).sum();
+        assert!(
+            tested > 0 && hidden > 0 && hidden < tested,
+            "{hidden} of {tested}"
+        );
+    }
+
+    /// `m` with each triangle split in four (its vertices' midpoints pushed to the unit
+    /// sphere: a finer ball).
+    fn subdivided(m: &umbara_assets::MeshData) -> umbara_assets::MeshData {
+        let mut positions = m.positions.clone();
+        let mut mid = std::collections::HashMap::new();
+        let mut at = |a: u32, b: u32, positions: &mut Vec<[f32; 3]>| -> u32 {
+            *mid.entry((a.min(b), a.max(b))).or_insert_with(|| {
+                let p = (Vec3::from(positions[a as usize]) + Vec3::from(positions[b as usize]))
+                    .normalize()
+                    * Vec3::from(positions[a as usize]).length();
+                positions.push(p.to_array());
+                positions.len() as u32 - 1
+            })
+        };
+        let mut indices = Vec::new();
+        for t in m.indices.chunks(3) {
+            let (a, b, c) = (t[0], t[1], t[2]);
+            let ab = at(a, b, &mut positions);
+            let bc = at(b, c, &mut positions);
+            let ca = at(c, a, &mut positions);
+            indices.extend([a, ab, ca, ab, b, bc, ca, bc, c, ab, bc, ca]);
+        }
+        umbara_assets::MeshData::new(positions, None, None, indices)
     }
 
     /// A wall in front of the cube: after the queries come back the cube isn't drawn; with
