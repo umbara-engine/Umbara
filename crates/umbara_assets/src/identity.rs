@@ -19,6 +19,11 @@ impl<T> Same<T> {
     pub fn is(&self, a: &Arc<T>) -> bool {
         std::ptr::eq(self.0.as_ptr(), Arc::as_ptr(a))
     }
+
+    /// The `Arc` this was made from, if it's still kept somewhere.
+    pub fn get(&self) -> Option<Arc<T>> {
+        self.0.upgrade()
+    }
 }
 
 impl<T> Clone for Same<T> {

@@ -249,6 +249,47 @@ impl MeshArena {
         }
     }
 
+    /// Room for `indices` indices drawing the vertices of `shared` (another mesh's): on its
+    /// page (its index buffer grown if it must be and can be), a slot with no vertices of its
+    /// own. None if the page can't hold them.
+    pub fn alloc_indices(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        shared: Slot,
+        indices: u32,
+    ) -> Option<Slot> {
+        let n = shared.page as usize;
+        let p = self.pages.get_mut(n)?;
+        let first = match p.ifree.alloc(indices) {
+            Some(i) => i,
+            None => {
+                if p.own {
+                    return None;
+                }
+                let have = u64::from(p.ifree.cap()) * INDEX_BYTES;
+                let need = have + u64::from(indices) * INDEX_BYTES;
+                if need > self.max_bytes {
+                    return None;
+                }
+                let mut bytes = have.max(START_BYTES);
+                while bytes < need {
+                    bytes *= 2;
+                }
+                let vbytes = u64::from(p.vfree.cap()) * VERTEX_STRIDE;
+                self.grow(device, queue, n, vbytes, bytes.min(self.max_bytes));
+                self.pages[n].ifree.alloc(indices)?
+            }
+        };
+        Some(Slot {
+            page: shared.page,
+            first_vertex: shared.first_vertex,
+            vertex_count: 0,
+            first_index: first,
+            index_count: indices,
+        })
+    }
+
     /// Page `n` made `vbytes` and `ibytes` big, what it held copied into the new buffers.
     fn grow(
         &mut self,

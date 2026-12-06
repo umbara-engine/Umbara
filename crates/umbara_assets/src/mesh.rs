@@ -532,6 +532,19 @@ impl MeshData {
         lod
     }
 
+    /// Whether `other` has the same vertices (every attribute of every one; its triangles
+    /// may differ), as a level of detail ([`MeshData::lod`]) has its mesh's.
+    pub fn same_vertices(&self, other: &MeshData) -> bool {
+        self.positions == other.positions
+            && self.normals == other.normals
+            && self.uvs == other.uvs
+            && self.tangents == other.tangents
+            && self.colors == other.colors
+            && self.uvs1 == other.uvs1
+            && self.joints == other.joints
+            && self.weights == other.weights
+    }
+
     /// Its positions as bytes, for meshoptimizer.
     fn position_bytes(&self) -> Vec<u8> {
         // A float at a time (a byte at a time took long for big meshes).

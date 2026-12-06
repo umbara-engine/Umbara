@@ -40,6 +40,18 @@ pub(crate) struct GpuMesh {
     /// it's first shown.
     pub edges: Option<(wgpu::Buffer, u32)>,
     last_used: u64,
+    /// A level of detail (`key@L`) drawing its mesh's vertices (`key`'s, the same ones):
+    /// only its indices are its own.
+    shares: bool,
+    /// Levels of detail drawing its vertices.
+    sharers: u32,
+}
+
+/// The mesh a level of detail's key (`key@L`) simplifies.
+fn lod_base(key: &str) -> Option<&str> {
+    key.rsplit_once('@')
+        .filter(|(_, l)| !l.is_empty() && l.bytes().all(|b| b.is_ascii_digit()))
+        .map(|(b, _)| b)
 }
 
 struct GpuTexture {
@@ -63,13 +75,15 @@ pub(crate) struct GpuMaterial {
     last_used: u64,
 }
 
-/// Position, normal, UV, tangent, colour (8 bits a channel, linear), second UV, and the
-/// skin's four joints and their weights (8 bits each; zero without a skin).
-pub(crate) const VERTEX_STRIDE: u64 = 72;
+/// Position, normal (16 bits a component, signed and normalised), UV, tangent (as the
+/// normal, its sign in the fourth), colour (8 bits a channel, linear), second UV, and the
+/// skin's four joints and their weights (8 bits each; zero without a skin). The shaders read
+/// the normal as three floats: the fourth component is left.
+pub(crate) const VERTEX_STRIDE: u64 = 60;
 
 pub(crate) fn vertex_layout() -> wgpu::VertexBufferLayout<'static> {
     const ATTRS: [wgpu::VertexAttribute; 8] = wgpu::vertex_attr_array![
-        0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Float32x4, 4 => Unorm8x4,
+        0 => Float32x3, 1 => Snorm16x4, 2 => Float32x2, 3 => Snorm16x4, 4 => Unorm8x4,
         5 => Float32x2, 6 => Uint16x4, 7 => Unorm8x4
     ];
     wgpu::VertexBufferLayout {
@@ -100,11 +114,22 @@ pub(crate) fn pack_vertices(mesh: &MeshData) -> Vec<u8> {
             v.extend_from_slice(&x.to_le_bytes());
         }
     };
+    let snorm = |v: &mut Vec<u8>, f: &[f32]| {
+        for k in 0..4 {
+            let x = f.get(k).copied().unwrap_or(0.0);
+            let x = if x.is_finite() {
+                x.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
+            v.extend_from_slice(&((x * 32767.0).round() as i16).to_le_bytes());
+        }
+    };
     for i in 0..mesh.positions.len() {
         floats(&mut v, &mesh.positions[i]);
-        floats(&mut v, mesh.normals.get(i).unwrap_or(&[0.0, 1.0, 0.0]));
+        snorm(&mut v, mesh.normals.get(i).unwrap_or(&[0.0, 1.0, 0.0]));
         floats(&mut v, mesh.uvs.get(i).unwrap_or(&[0.0, 0.0]));
-        floats(
+        snorm(
             &mut v,
             mesh.tangents.get(i).unwrap_or(&[1.0, 0.0, 0.0, 1.0]),
         );
@@ -240,22 +265,69 @@ impl Caches {
         self.frame = frame;
     }
 
-    /// Drops what hasn't been used for a while.
+    /// Drops what hasn't been used for a while. (A mesh is used whenever a level of detail
+    /// drawing its vertices is, so it's never dropped before them.)
     pub fn sweep(&mut self) {
         let f = self.frame;
-        let (arena, meshlets) = (&mut self.arena, &mut self.meshlets);
-        self.meshes.retain(|_, m| {
-            let keep = f - m.last_used < KEEP;
-            if !keep {
-                arena.free(m.slot);
-                if let Some(r) = m.meshlets {
-                    meshlets.free(r);
-                }
-            }
-            keep
-        });
+        let old: Vec<String> = self
+            .meshes
+            .iter()
+            .filter(|(_, m)| f - m.last_used >= KEEP)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in old {
+            self.drop_mesh(&k);
+        }
         self.textures.retain(|_, t| f - t.last_used < KEEP);
         self.materials.retain(|_, m| f - m.last_used < KEEP);
+    }
+
+    /// A mesh let go: its room given back, and the levels of detail drawing its vertices
+    /// with it.
+    fn drop_mesh(&mut self, key: &str) {
+        let Some(m) = self.meshes.remove(key) else {
+            return;
+        };
+        self.arena.free(m.slot);
+        if let Some(r) = m.meshlets {
+            self.meshlets.free(r);
+        }
+        if m.shares
+            && let Some(b) = lod_base(key).and_then(|b| self.meshes.get_mut(b))
+        {
+            b.sharers = b.sharers.saturating_sub(1);
+        }
+        if m.sharers > 0 {
+            self.drop_sharers(key);
+        }
+    }
+
+    /// The levels of detail drawing `key`'s vertices let go (they're written again when next
+    /// drawn).
+    fn drop_sharers(&mut self, key: &str) {
+        let lods: Vec<String> = self
+            .meshes
+            .iter()
+            .filter(|(k, m)| m.shares && lod_base(k) == Some(key))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in lods {
+            self.drop_mesh(&k);
+        }
+        if let Some(m) = self.meshes.get_mut(key) {
+            m.sharers = 0;
+        }
+    }
+
+    /// Where a level of detail (`key@L`) can draw its mesh's vertices: that mesh uploaded
+    /// (as it is, put) with the same vertices.
+    fn shared_slot(&self, key: &str, mesh: &MeshData) -> Option<crate::arena::Slot> {
+        let b = self.meshes.get(lod_base(key)?)?;
+        if b.shares || b.revision != 0 || mesh.revision != 0 || !mesh.morphs.is_empty() {
+            return None;
+        }
+        let base = b.source.get()?;
+        (b.vertex_count == mesh.positions.len() && base.same_vertices(mesh)).then_some(b.slot)
     }
 
     pub fn mesh(
@@ -269,10 +341,17 @@ impl Caches {
         if let Some(m) = self.meshes.get_mut(key) {
             if m.source.is(mesh) && m.revision == mesh.revision {
                 m.last_used = frame;
+                // Its vertices' mesh kept while it's drawn.
+                if m.shares
+                    && let Some(b) = lod_base(key).and_then(|b| self.meshes.get_mut(b))
+                {
+                    b.last_used = frame;
+                }
                 return;
             }
             // The same vertices moved (a skinned mesh posed again): written over.
-            if m.vertex_count == mesh.positions.len()
+            if !m.shares
+                && m.vertex_count == mesh.positions.len()
                 && m.count as usize == mesh.indices.len()
                 && !mesh.positions.is_empty()
             {
@@ -300,29 +379,43 @@ impl Caches {
                 {
                     m.meshlets = self.meshlets.add(device, queue, &mesh.meshlets);
                 }
+                // Its levels of detail drew the old vertices.
+                if m.sharers > 0 {
+                    self.drop_sharers(key);
+                }
                 return;
             }
         }
-        let v = pack_vertices(mesh);
         // Changed in size (or new): its old room given back, new room found.
-        if let Some(old) = self.meshes.remove(key) {
-            self.arena.free(old.slot);
-            if let Some(r) = old.meshlets {
-                self.meshlets.free(r);
-            }
-        }
+        self.drop_mesh(key);
         let meshlets =
             (mesh.revision == 0 && !mesh.is_skinned() && !mesh.has_morphs() && mesh.meshlets_fit())
                 .then(|| self.meshlets.add(device, queue, &mesh.meshlets))
                 .flatten();
-        let slot = self.arena.alloc(
-            device,
-            queue,
-            mesh.positions.len() as u32,
-            mesh.indices.len() as u32,
-        );
-        self.arena
-            .write(queue, slot, &v, Some(bytemuck::cast_slice(&mesh.indices)));
+        let indices = mesh.indices.len() as u32;
+        // A level of detail: its mesh's vertices drawn, if they can be.
+        let shared = self
+            .shared_slot(key, mesh)
+            .and_then(|s| self.arena.alloc_indices(device, queue, s, indices));
+        let slot = match shared {
+            Some(slot) => {
+                self.arena
+                    .write(queue, slot, &[], Some(bytemuck::cast_slice(&mesh.indices)));
+                if let Some(b) = lod_base(key).and_then(|b| self.meshes.get_mut(b)) {
+                    b.sharers += 1;
+                }
+                slot
+            }
+            None => {
+                let slot = self
+                    .arena
+                    .alloc(device, queue, mesh.positions.len() as u32, indices);
+                let v = pack_vertices(mesh);
+                self.arena
+                    .write(queue, slot, &v, Some(bytemuck::cast_slice(&mesh.indices)));
+                slot
+            }
+        };
         self.meshes.insert(
             key.to_owned(),
             GpuMesh {
@@ -335,6 +428,8 @@ impl Caches {
                 meshlets,
                 edges: None,
                 last_used: frame,
+                shares: shared.is_some(),
+                sharers: 0,
             },
         );
     }
@@ -1029,6 +1124,77 @@ mod tests {
         caches.sweep();
         assert!(!caches.meshes.contains_key("a"));
         assert_eq!(caches.arena.used(), (20, 54));
+    }
+
+    /// A vertex in 60 bytes: its normal and tangent 16 bits a component, as near as that
+    /// holds them (the tangent's sign exactly).
+    #[test]
+    fn vertices_keep_normals_in_sixteen_bits() {
+        let len = (0.3f32 * 0.3 + 0.5 * 0.5 + 0.81 * 0.81).sqrt();
+        let n = [0.3 / len, -0.5 / len, 0.81 / len];
+        let mut mesh = MeshData::new(vec![[1.0, 2.0, 3.0]], Some(vec![n]), None, Vec::new());
+        mesh.tangents = vec![[0.0, 0.0, 1.0, -1.0]];
+        let v = pack_vertices(&mesh);
+        assert_eq!(v.len() as u64, VERTEX_STRIDE);
+        let snorm = |at: usize| -> Vec<f32> {
+            (0..4)
+                .map(|k| {
+                    f32::from(i16::from_le_bytes([v[at + 2 * k], v[at + 2 * k + 1]])) / 32767.0
+                })
+                .collect()
+        };
+        let normal = snorm(12);
+        for k in 0..3 {
+            assert!((normal[k] - n[k]).abs() < 1e-4, "{normal:?}");
+        }
+        assert_eq!(snorm(28), vec![0.0, 0.0, 1.0, -1.0]);
+    }
+
+    /// A level of detail draws its mesh's vertices: only its indices take room. Its mesh is
+    /// kept while it's drawn; a mesh changed lets its levels go (written again when drawn),
+    /// and a level with other vertices has its own.
+    #[test]
+    fn levels_of_detail_draw_their_mesh_vertices() {
+        let Some((device, queue, _gpu)) = crate::tests::device() else {
+            return;
+        };
+        let mut caches = Caches::new(&device, &queue);
+        let Some(ball) = umbara_assets::mesh::builtin("sphere") else {
+            unreachable!("a built-in sphere")
+        };
+        let lod = Arc::new(ball.lod(1));
+        let (v, i) = (ball.positions.len() as u32, ball.indices.len() as u32);
+        caches.mesh(&device, &queue, "ball", &ball);
+        caches.mesh(&device, &queue, "ball@1", &lod);
+        let (b, l) = (caches.meshes["ball"].slot, caches.meshes["ball@1"].slot);
+        assert_eq!(
+            (l.page, l.first_vertex),
+            (b.page, b.first_vertex),
+            "its vertices"
+        );
+        assert_eq!(
+            caches.arena.used(),
+            (u64::from(v), u64::from(i) + lod.indices.len() as u64),
+            "only its indices added"
+        );
+        assert_eq!(caches.meshes["ball"].sharers, 1);
+        // Only the level drawn for a while: its mesh kept with it.
+        caches.begin_frame(KEEP + 1);
+        caches.mesh(&device, &queue, "ball@1", &lod);
+        caches.sweep();
+        assert!(caches.meshes.contains_key("ball"));
+        // The mesh changed: the level let go with its old vertices, then drawn again.
+        let mut moved = (*ball).clone();
+        moved.positions.push([0.0; 3]);
+        caches.mesh(&device, &queue, "ball", &Arc::new(moved));
+        assert!(!caches.meshes.contains_key("ball@1"));
+        caches.mesh(&device, &queue, "ball@1", &lod);
+        let l = caches.meshes["ball@1"].slot;
+        assert_eq!(l.vertex_count, v, "other vertices: its own");
+        // Both gone: all the room back.
+        caches.begin_frame(3 * KEEP);
+        caches.sweep();
+        assert_eq!(caches.arena.used(), (0, 0));
     }
 
     /// A compressed texture without mips (pixel art, an interface's) is uploaded without
