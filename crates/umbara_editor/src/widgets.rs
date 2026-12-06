@@ -407,15 +407,28 @@ pub fn fill(ui: &mut Ui) {
     ui.set_min_size(size);
 }
 
-/// An enum variant as the inspector shows it: as [`field_label`] does, with the version of
-/// what's built in where it has one ("DittoSR (0.7.1)").
+/// An enum variant as the inspector shows it: its words apart ("RayTraced" → "Ray Traced"),
+/// as [`field_label`] spells them, with the version of what's built in where it has one
+/// ("DittoSR (0.7.1)").
 pub fn variant_label(name: &str) -> String {
     match name {
         "DittoSr" => format!("DittoSR ({})", umbara_render::DITTOSR_VERSION),
         "X2" => "2x".to_owned(),
         "X4" => "4x".to_owned(),
         "X8" => "8x".to_owned(),
-        _ => field_label(name),
+        _ => {
+            // A capital after a small letter starts a word.
+            let mut words = String::with_capacity(name.len() + 4);
+            let mut last_small = false;
+            for c in name.chars() {
+                if c.is_uppercase() && last_small {
+                    words.push('_');
+                }
+                last_small = c.is_lowercase();
+                words.push(c);
+            }
+            field_label(&words)
+        }
     }
 }
 
@@ -435,6 +448,7 @@ pub fn field_label(name: &str) -> String {
             "hdri" => "HDRI".to_owned(),
             "pcss" => "PCSS".to_owned(),
             "agx" => "AgX".to_owned(),
+            "ik" => "IK".to_owned(),
             "aces" => "ACES".to_owned(),
             "ev" => "EV".to_owned(),
             "lod1" => "LOD 1".to_owned(),
@@ -792,6 +806,17 @@ mod tests {
         assert_eq!(field_label("DittoSr"), "DittoSR");
         assert_eq!(variant_label("DittoSr"), "DittoSR (0.7.1)");
         assert_eq!(variant_label("Bilinear"), "Bilinear");
+        // Variants' words apart, acronyms and numbers kept.
+        assert_eq!(variant_label("RayTraced"), "Ray Traced");
+        assert_eq!(variant_label("ScreenSpace"), "Screen Space");
+        assert_eq!(
+            variant_label("ScaleWithScreenSize"),
+            "Scale With Screen Size"
+        );
+        assert_eq!(variant_label("TwoBoneIk"), "Two Bone IK");
+        assert_eq!(variant_label("Pcss"), "PCSS");
+        assert_eq!(variant_label("Text3D"), "Text3D");
+        assert_eq!(variant_label("NegX"), "Neg X");
         assert_eq!(field_label("dittosr_sharpness"), "DittoSR Sharpness");
         assert_eq!(field_label("Smaa"), "SMAA");
     }

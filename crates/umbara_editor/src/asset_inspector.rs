@@ -1864,10 +1864,49 @@ pub fn graphics_ui(ui: &mut Ui, guid: &str, ctx: &mut Context) -> Option<String>
         umbara_scene::settings::GraphicsSettings::from_ron,
         umbara_scene::settings::GraphicsSettings::to_ron,
         |ui, g, ctx| {
-            inspector::settings_ui(ui, g, egui::Id::new(("graphics", guid.to_owned())), ctx)
+            let id = egui::Id::new(("graphics", guid.to_owned()));
+            inspector::sectioned_settings_ui(ui, g, id, GRAPHICS_SECTIONS, ctx)
         },
     )
 }
+
+/// The graphics settings' sections, each field in one (a test checks none is missing).
+const GRAPHICS_SECTIONS: &[inspector::Section] = &[
+    (
+        "Resolution",
+        "scan",
+        &["render_scale", "upscaler", "dittosr_sharpness", "vsync"],
+    ),
+    (
+        "Shadows",
+        "sun",
+        &[
+            "shadows",
+            "shadow_distance",
+            "shadow_cascades",
+            "cascade_split",
+            "shadow_filtering",
+            "shadow_softness",
+        ],
+    ),
+    (
+        "Lighting",
+        "lightbulb",
+        &[
+            "ray_tracing",
+            "reflection_probes",
+            "subsurface_scattering",
+            "light_layers",
+            "light_layer_names",
+        ],
+    ),
+    (
+        "Rendering",
+        "box",
+        &["occlusion_culling", "order_independent_transparency"],
+    ),
+    ("Post-processing", "image", &["post_profile"]),
+];
 
 /// A physics settings asset's fields and layer matrix (also Project Settings > Physics).
 pub fn physics_ui(ui: &mut Ui, guid: &str, ctx: &mut Context) -> Option<String> {
@@ -1969,7 +2008,7 @@ macro_rules! post_effects {
         $m!("Chromatic Aberration", "scan", chromatic_aberration);
         $m!("Ambient Occlusion", "box", ambient_occlusion);
         $m!("Global Illumination", "sun", global_illumination);
-        $m!("Screen Space Reflections", "image", reflections);
+        $m!("Reflections", "image", reflections);
         $m!("Depth of Field", "scan", depth_of_field);
         $m!("Motion Blur", "move", motion_blur);
         $m!("Sharpening (CAS)", "scan", sharpening);
@@ -2200,6 +2239,22 @@ mod tests {
             .collect();
         assert!(effects.contains(&"local_exposure"), "{effects:?}");
         assert_eq!(listed, effects);
+    }
+
+    /// Every graphics setting is in one of the Inspector's sections, once (one left out
+    /// couldn't be set there).
+    #[test]
+    fn every_graphics_setting_has_a_section() {
+        use bevy_reflect::structs::Struct;
+        let g = umbara_scene::settings::GraphicsSettings::default();
+        let mut fields: Vec<&str> = (0..g.field_len()).filter_map(|i| g.name_at(i)).collect();
+        let mut sectioned: Vec<&str> = GRAPHICS_SECTIONS
+            .iter()
+            .flat_map(|s| s.2.iter().copied())
+            .collect();
+        fields.sort_unstable();
+        sectioned.sort_unstable();
+        assert_eq!(sectioned, fields);
     }
 
     /// Create > Shader's template reads and compiles, and new materials use Standard.

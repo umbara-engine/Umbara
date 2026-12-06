@@ -251,6 +251,34 @@ fn components_are_switched_off_in_their_header() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A profile's reflections are one section, screen-space or traced: its Tracing picks which,
+/// and the screen's march's own settings show only for the screen's.
+#[test]
+fn reflections_offer_tracing() {
+    use umbara_scene::components::PostProfile;
+    use umbara_scene::settings::ReflectionTracing;
+    let (mut h, dir) = editor("reflections");
+    let file = root(&dir).join("Assets/Settings/Post Process.upost");
+    let mut p = PostProfile::default();
+    p.set_effect("reflections", true);
+    let _ = std::fs::write(&file, p.to_ron());
+    frames(&mut h, 4);
+    assert!(h.state_mut().select("Post Process Volume"));
+    frames(&mut h, 4);
+    assert!(shows(&h, "Reflections") && !shows(&h, "Screen Space Reflections"));
+    assert!(shows(&h, "Tracing") && shows(&h, "Thickness"));
+    // The drop-down just right of its "Tracing" label: Ray Traced.
+    let at_tracing = in_inspector(&h, "Tracing") + vec2(110.0, 0.0);
+    click(&mut h, at_tracing);
+    let q = at(&h, "Ray Traced");
+    click(&mut h, q);
+    frames(&mut h, 4);
+    let saved = PostProfile::from_ron(&std::fs::read_to_string(&file).unwrap_or_default());
+    assert!(saved.is_ok_and(|s| s.reflections.tracing == ReflectionTracing::RayTraced));
+    assert!(!shows(&h, "Thickness"), "traced: no march");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// The Tag drop-down tags the entity.
 #[test]
 fn entities_are_tagged_from_the_inspector() {

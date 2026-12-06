@@ -2744,6 +2744,19 @@ fn reflected_struct(
     defaults: Option<&dyn Reflect>,
     ctx: &mut Context,
 ) -> Option<FieldRequest> {
+    reflected_fields(ui, value, id, overrides, defaults, None, ctx)
+}
+
+/// [`reflected_struct`], its fields among `only` alone (all: `None`).
+fn reflected_fields(
+    ui: &mut Ui,
+    value: &mut dyn Reflect,
+    id: egui::Id,
+    overrides: &[&str],
+    defaults: Option<&dyn Reflect>,
+    only: Option<&[&str]>,
+    ctx: &mut Context,
+) -> Option<FieldRequest> {
     // Fields the other fields make meaningless (an orthographic camera's field of view…), and
     // an LOD group's levels (its bar edits them).
     let lod = value
@@ -2779,7 +2792,10 @@ fn reflected_struct(
     for i in 0..s.field_len() {
         let name = s.name_at(i).unwrap_or_default().to_owned();
         // In the title bar instead.
-        if name == "enabled" || hidden.contains(&name) {
+        if name == "enabled"
+            || hidden.contains(&name)
+            || only.is_some_and(|o| !o.contains(&name.as_str()))
+        {
             continue;
         }
         if aligned && name == "vertical_align" {
@@ -3398,6 +3414,27 @@ pub fn settings_ui<T: Reflect + Clone + PartialEq>(
     reflected_struct(ui, value, id, &[], None, ctx);
     *value != before
 }
+
+/// Settings' fields in titled sections, each folding: its title, icon and fields. True when
+/// any changed.
+pub fn sectioned_settings_ui<T: Reflect + Clone + PartialEq>(
+    ui: &mut Ui,
+    value: &mut T,
+    id: egui::Id,
+    sections: &[Section],
+    ctx: &mut Context,
+) -> bool {
+    let before = value.clone();
+    for (title, icon, fields) in sections {
+        tab_section(ui, title, icon, |ui| {
+            reflected_fields(ui, value, id, &[], None, Some(fields), ctx);
+        });
+    }
+    *value != before
+}
+
+/// A section of settings: its title, icon and fields.
+pub type Section = (&'static str, &'static str, &'static [&'static str]);
 
 /// A light layers mask: which of the 8 light layers are in, picked from their names.
 fn light_layers_ui(ui: &mut Ui, mask: &mut u8, id: egui::Id, names: &[String]) {

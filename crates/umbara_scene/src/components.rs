@@ -3767,6 +3767,15 @@ pub fn field_applies(value: &dyn bevy_reflect::PartialReflect, field: &str) -> b
             _ => true,
         };
     }
+    if let Some(r) = value.try_downcast_ref::<ReflectionsEffect>() {
+        // Steps, thickness and blur are the screen's march's: traced rays have none.
+        return match field {
+            "quality" | "thickness" | "blur" => {
+                r.tracing == crate::settings::ReflectionTracing::ScreenSpace
+            }
+            _ => true,
+        };
+    }
     if let Some(a) = value.try_downcast_ref::<AmbientOcclusionEffect>() {
         return match field {
             "quality" | "intensity" | "radius" => a.mode != AmbientOcclusion::Off,
@@ -3862,6 +3871,13 @@ mod field_tests {
 
         let j = Joint::default();
         assert!(!field_applies(&j, "axis") && !field_applies(&j, "stiffness"));
+
+        let mut r = ReflectionsEffect::default();
+        assert!(field_applies(&r, "quality") && field_applies(&r, "blur"));
+        r.tracing = crate::settings::ReflectionTracing::RayTraced;
+        assert!(!field_applies(&r, "quality") && !field_applies(&r, "thickness"));
+        assert!(!field_applies(&r, "blur"));
+        assert!(field_applies(&r, "tracing") && field_applies(&r, "max_roughness"));
 
         // Anything else shows every field.
         assert!(field_applies(&MeshRenderer::default(), "color"));

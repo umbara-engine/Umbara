@@ -48,8 +48,9 @@ always draws the game as it looks.
 
 The game's quality is a **graphics settings asset** (`Assets/Settings/Graphics.ugraphics` in a
 new project), edited in **Edit > Project Settings > Graphics**, which also chooses which one
-the project uses, or in the Inspector when selected. Built games carry these settings, and
-scripts can change them while the game runs (an options menu, see
+the project uses, or in the Inspector when selected, in sections: **Resolution**, **Shadows**,
+**Lighting** (Ray Tracing among them), **Rendering** and **Post-processing**. Built games
+carry these settings, and scripts can change them while the game runs (an options menu, see
 [`Graphics`](../scripting/graphics.md)).
 
 | Setting | What it does |

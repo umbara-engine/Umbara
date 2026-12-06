@@ -119,6 +119,28 @@ fn tags_are_added_in_project_settings() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Project Settings > Graphics: the settings in titled sections, Ray Tracing among the
+/// lighting's.
+#[test]
+fn graphics_settings_are_in_sections() {
+    let (mut h, dir) = editor("graphics-sections");
+    // Graphics: the page it opens on.
+    menu(&mut h, &["Edit", "Project Settings…"]);
+    for title in [
+        "Resolution",
+        "Shadows",
+        "Lighting",
+        "Rendering",
+        "Post-processing",
+        "Ray Tracing",
+        "Render Scale",
+    ] {
+        // (Shadows: the section, and its first setting.)
+        assert!(!positions(&h, title).is_empty(), "{title}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Window > Profiler shows the Profiler tab; playing records frames; Clear forgets them.
 #[test]
 fn the_profiler_records_while_playing() {

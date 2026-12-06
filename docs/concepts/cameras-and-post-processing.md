@@ -288,7 +288,8 @@ how they find it:
   where the camera keeps still and neighbouring pixels are averaged, so a rough reflection
   is soft rather than grainy. Skinned and transparent objects aren't reflected.
 
-An intensity of 0 skips the pass.
+An intensity of 0 skips the pass. The Inspector shows the screen-space settings only while
+*Tracing* is Screen Space.
 
 - *Intensity*, and *Distance*: how far rays go (meters).
 - *Quality* (screen space): steps along each ray (Low 16, Medium 32, High 64, never more
