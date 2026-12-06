@@ -54,7 +54,7 @@ Declared fields give the Inspector more to work with:
 | `Graph(draw, height?)` | Not a value: a [graph](#graphs) the Inspector draws from the entity's fields, `height` pixels tall (150 if not said). An instance reads `nil`. |
 | `LayerMask(default?)` | Layers to pick (a number, as [`Layers.mask`](layers-and-log.md#layers) makes; all of them if no default): for `Physics` queries. |
 | `List(item)` | A list of the item's kind: `List(Entity())`, `List(0)`. |
-| `Field(value, { header, tooltip, min, max, hide })` | Any of the above, with a header above it, a tooltip, bounds, or hidden from the Inspector. |
+| `Field(value, { header, tooltip, min, max, integer, hide })` | Any of the above, with a header above it, a tooltip, bounds, whole numbers only (`integer = true`: the Inspector steps by one, the game reads them rounded), or hidden from the Inspector. |
 | `Field(value, { group, space, separator, image, note })` | Laid out in the Inspector: `group` puts it in a fold with the fields after it that name the same group (open until closed); `space` leaves that many pixels above it, `separator` a line; `image` shows a picture above it (its path under `Assets/`, `image_height` pixels tall, 64 if not said); `note` a line of help. |
 
 ```lua
@@ -65,6 +65,7 @@ Turret.target = Entity("Health")   -- only entities with a Health script
 Turret.bullet = Prefab()
 Turret.waypoints = List(Entity())
 Turret.fire_rate = Field(2.0, { header = "Shooting", tooltip = "Shots per second", min = 0.1 })
+Turret.burst = Field(Range(3, 1, 6), { integer = true })
 Turret.damage = Field(10, { group = "Advanced", note = "Per bullet, before armour." })
 Turret.spread = Field(Range(2, 0, 15), { group = "Advanced", separator = true })
 Turret._cooldown = 0            -- names starting with _ aren't fields

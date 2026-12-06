@@ -248,6 +248,9 @@ pub struct FieldInfo {
     pub kind: FieldKind,
     pub default: ScriptValue,
     pub range: Option<(f64, f64)>,
+    /// Whole numbers only (`Field(3, { integer = true })`): the Inspector steps by one and
+    /// the game reads them rounded.
+    pub integer: bool,
     pub header: Option<String>,
     pub tooltip: Option<String>,
     /// What's drawn above it besides its header.
@@ -706,6 +709,7 @@ fn field_from_lua(name: &str, v: &Value) -> Option<FieldInfo> {
             kind,
             default,
             range: None,
+            integer: false,
             header: None,
             tooltip: None,
             decor: FieldDecor::default(),
@@ -740,11 +744,21 @@ fn field_from_lua(name: &str, v: &Value) -> Option<FieldInfo> {
     };
     let min = t.get::<Option<f64>>("min").ok().flatten();
     let max = t.get::<Option<f64>>("max").ok().flatten();
+    let integer = kind == FieldKind::Number
+        && t.get::<Option<bool>>("integer")
+            .ok()
+            .flatten()
+            .unwrap_or(false);
+    let default = match default {
+        ScriptValue::Number(n) if integer => ScriptValue::Number(n.round()),
+        other => other,
+    };
     Some(FieldInfo {
         name: name.to_owned(),
         kind,
         default,
         range: min.zip(max),
+        integer,
         header: t.get::<Option<String>>("header").ok().flatten(),
         tooltip: t.get::<Option<String>>("tooltip").ok().flatten(),
         decor: FieldDecor {
@@ -5118,6 +5132,55 @@ return Walker
     /// While playing, a script's fields are read as it has them (what it changed: its own
     /// numbers, a vector, an entity it found), and a field given a value from outside (the
     /// Inspector) is what the script reads in its next update.
+    /// `integer = true`: the field says so to the Inspector, and the game reads whole numbers,
+    /// its default's and the scene's alike; other numbers keep their fractions.
+    #[test]
+    fn integer_fields_read_whole_numbers() {
+        let dir = temp("integer");
+        let path = write(
+            &dir,
+            "aids.luau",
+            r#"--!strict
+local Aids = GameScript()
+Aids.abs = Field(Range(3, 0, 5), { integer = true })
+Aids.tc = Field(2.6, { integer = true })
+Aids.grip = Field(1.65, { min = 0 })
+function Aids:start()
+    Log.info(string.format("%s %s %s", tostring(self.abs), tostring(self.tc), tostring(self.grip)))
+end
+return Aids
+"#,
+        );
+        let fields = script_fields(&path);
+        let Ok(fields) = fields else {
+            unreachable!("{:?}", fields.err());
+        };
+        let of = |n: &str| fields.iter().find(|f| f.name == n);
+        assert_eq!(
+            of("abs").map(|f| (f.integer, f.range)),
+            Some((true, Some((0.0, 5.0))))
+        );
+        assert_eq!(
+            of("tc").map(|f| (f.integer, f.default.clone())),
+            Some((true, ScriptValue::Number(3.0))),
+            "its default, rounded"
+        );
+        assert_eq!(of("grip").map(|f| f.integer), Some(false));
+        let mut scene = Scene::new("t");
+        let e = scene.spawn("Car", None);
+        let mut slot = ScriptSlot::new(ScriptRef::new("a"));
+        slot.set_field("abs", ScriptValue::Number(4.4));
+        scene.insert(e, Scripts { slots: vec![slot] });
+        let source = |_: &str| ScriptCode::read(&path, &dir);
+        let rt = Runtime::new(&scene, &source);
+        let Ok(mut rt) = rt else {
+            unreachable!("{:?}", rt.err());
+        };
+        rt.update(&mut scene, 1.0 / 60.0, &Input::default());
+        let texts: Vec<String> = rt.take_logs().into_iter().map(|l| l.text).collect();
+        assert_eq!(texts, ["4 3 1.65"]);
+    }
+
     #[test]
     fn instance_fields_are_read_and_given_while_playing() {
         let dir = temp("livefields");

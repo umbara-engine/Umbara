@@ -1200,7 +1200,7 @@ end
 api.List = function(item)
 	return field("list", nil, { item = item })
 end
--- Any value or declaration with options: header, tooltip, min and max, hide; and what the
+-- Any value or declaration with options: header, tooltip, min and max, integer, hide; and what the
 -- Inspector draws: group (a fold), space, separator, image (a path under Assets/, and
 -- image_height), note.
 api.Field = function(value, options)
@@ -1220,6 +1220,9 @@ end
 local function default_of(f)
 	if f.kind == "list" then
 		return {}
+	end
+	if f.integer and type(f.default) == "number" then
+		return math.round(f.default)
 	end
 	return f.default
 end
@@ -2456,6 +2459,11 @@ function api.instance(class, id, fields, slot, name)
 		end
 	end
 	for k, v in pairs(fields) do
+		-- A whole number's field (`integer = true`) reads whole, whatever the scene kept.
+		local f = rawget(class, k)
+		if type(v) == "number" and is_field(f) and f.integer then
+			v = math.round(v)
+		end
 		inst[k] = v
 	end
 	rawset(inst, "__slot", slot or 0)

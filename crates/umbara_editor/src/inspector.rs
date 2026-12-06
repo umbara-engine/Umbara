@@ -1911,6 +1911,7 @@ fn script_field_ui(
                 kind: (**item_kind).clone(),
                 default: item_kind.empty(),
                 range: info.range,
+                integer: info.integer,
                 header: None,
                 tooltip: None,
                 decor: Default::default(),
@@ -1961,10 +1962,16 @@ fn script_field_ui(
             (ScriptValue::Curve(c), _) => changed = crate::curve_field::curve(ui, c),
             (ScriptValue::Gradient(g), _) => changed = crate::curve_field::gradient(ui, g),
             (ScriptValue::Number(n), _) => {
+                // Whole numbers: shown and stepped as such (a value kept from before, rounded).
+                let decimals = if info.integer { 0 } else { 2 };
+                if info.integer && n.fract() != 0.0 {
+                    *n = n.round();
+                }
                 changed = match info.range {
                     Some((lo, hi)) => {
                         let mut x = *n as f32;
-                        let c = widgets::slider(ui, &mut x, lo as f32..=hi as f32, 2).changed();
+                        let c =
+                            widgets::slider(ui, &mut x, lo as f32..=hi as f32, decimals).changed();
                         if c {
                             *n = f64::from(x);
                         }
@@ -1974,12 +1981,16 @@ fn script_field_ui(
                         ui,
                         n,
                         crate::number::NumberOpts {
-                            speed: 0.05,
+                            speed: if info.integer { 0.1 } else { 0.05 },
+                            decimals: if info.integer { 0 } else { 3 },
                             ..Default::default()
                         },
                     )
                     .changed(),
                 };
+                if info.integer && changed {
+                    *n = n.round();
+                }
             }
             (ScriptValue::Bool(b), _) => changed = widgets::checkbox(ui, b, 20.0).changed(),
             (ScriptValue::Text(s), FieldKind::Enum(options)) => {

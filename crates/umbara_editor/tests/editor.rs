@@ -1264,6 +1264,55 @@ return Rotator
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A whole number's slider (`integer = true`) sets whole numbers where another sets
+/// fractions: both clicked at the same place along their tracks.
+#[test]
+fn integer_sliders_set_whole_numbers() {
+    let (mut h, dir) = editor("integer-field");
+    let script = dir.join("Test/Assets/Scripts/Rotator.luau");
+    let _ = std::fs::write(
+        &script,
+        r#"--!strict
+local Rotator = GameScript()
+Rotator.level = Field(Range(3, 0, 5), { integer = true })
+Rotator.share = Range(3, 0, 5)
+return Rotator
+"#,
+    );
+    h.state_mut().refresh();
+    frames(&mut h, 3);
+    h.state_mut().drop_asset_on(&script, "Cube");
+    frames(&mut h, 2);
+    assert!(h.state_mut().select("Cube"));
+    frames(&mut h, 4);
+    let mut sliders: Vec<egui::Rect> = h
+        .get_all_by_role(egui::accesskit::Role::Slider)
+        .map(|n| n.rect())
+        .collect();
+    sliders.sort_by(|a, b| a.top().total_cmp(&b.top()));
+    assert_eq!(sliders.len(), 2, "level and share");
+    // The same place along each track (it ends before the value's box).
+    for r in &sliders {
+        let track = r.width() - 62.0;
+        click(&mut h, r.left() + 6.0 + 0.43 * (track - 12.0), r.center().y);
+        frames(&mut h, 2);
+    }
+    let field = |h: &Harness<'static, App>, name: &str| {
+        let s = h.state().scene();
+        s.find("Cube")
+            .and_then(|c| s.get::<umbara_scene::components::Scripts>(c))
+            .and_then(|sc| sc.slots[0].field(name).cloned())
+    };
+    use umbara_scene::components::ScriptValue::Number;
+    let (Some(Number(level)), Some(Number(share))) = (field(&h, "level"), field(&h, "share"))
+    else {
+        unreachable!("both set");
+    };
+    assert!(share.fract() != 0.0 && share != 3.0, "a fraction: {share}");
+    assert_eq!(level, share.round(), "the same place, whole");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Window > Lighting is a tab beside the Inspector; its edits are undone and redone, and
 /// leave the scene unsaved.
 #[test]

@@ -1604,4 +1604,4 @@ declare function Color(r: number?, g: number?, b: number?): vector
 declare function Range(default: number, min: number, max: number): number
 declare function Enum(default: string, options: { string }): string
 declare function List<T>(item: T): { T }
-declare function Field<T>(value: T, options: { header: string?, tooltip: string?, min: number?, max: number?, hide: boolean?, group: string?, space: number?, separator: boolean?, image: string?, image_height: number?, note: string? }?): T
+declare function Field<T>(value: T, options: { header: string?, tooltip: string?, min: number?, max: number?, integer: boolean?, hide: boolean?, group: string?, space: number?, separator: boolean?, image: string?, image_height: number?, note: string? }?): T
