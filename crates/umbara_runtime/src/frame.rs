@@ -173,7 +173,9 @@ struct BakedOcclusion {
 /// Static batching: the meshes of entities marked Static (batching) merged, by material,
 /// layer, how they take shadows and decals and where they are (cells of [`BATCH_CELL`]
 /// meters, so what's out of view is still left out). Made on the first frame and again when
-/// one of them changes (moved, switched off: they promised not to).
+/// one of them changes (switched off, its renderer changed: they promised not to). One that
+/// moves is left out from then on, drawn alone: merged again wherever it went, it would have
+/// its batch made and sent to the GPU again every frame it moves.
 #[derive(Default)]
 struct StaticBatches {
     on: bool,
@@ -189,8 +191,8 @@ struct StaticBatches {
     generated: GeneratedRead,
     /// The shaders' globals they were made with (their number, see `FrameState::globals`).
     globals: u64,
-    /// Batches made so far: their meshes' keys.
-    made_count: u64,
+    /// Marked for batching but moved since they were merged: left out, drawn alone.
+    moved: EntitySet,
 }
 
 /// The side of the cells static batches are made by, in meters.
@@ -1355,6 +1357,12 @@ fn objects(
     let globals = state.globals.1;
     if state.batches.on {
         let _s = umbara_assets::profile::scope("Frame: Static Batches");
+        let b = &mut state.batches;
+        for (&e, (_, model)) in &b.members {
+            if pass.active(e) && pass.matrix(e) != *model {
+                b.moved.insert(e);
+            }
+        }
         if !state.batches.made || !batches_hold(scene, pass, cache, state, hidden) {
             make_batches(scene, pass, src, cache, state, hidden);
         }
@@ -1895,6 +1903,7 @@ fn make_batches(
             umbara_scene::spline::renderer_mesh(scene, e).unwrap_or_else(|| mr.mesh.0.clone());
         let part = (|| {
             if !mr.enabled
+                || state.batches.moved.contains(&e)
                 || in_lods.contains(&e)
                 || mr.probe_anchor != umbara_scene::components::EntityId(0)
                 || scene.has::<umbara_scene::MaterialOverrides>(e)
@@ -1956,11 +1965,13 @@ fn make_batches(
     {
         let meshes: Vec<(&MeshData, Mat4)> =
             parts.iter().map(|(e, m)| (&**m, pass.matrix(*e))).collect();
-        state.batches.made_count += 1;
+        // By its place among them: made again, each takes the room of the one before it
+        // there (a new key each time would leave the old ones on the GPU until let go).
+        let mesh_key = format!("static-batch:{}", batches.len());
         batches.push((
             layer,
             DrawItem {
-                mesh_key: format!("static-batch:{}", state.batches.made_count).into(),
+                mesh_key: mesh_key.into(),
                 mesh: Arc::new(MeshData::merged(&meshes)),
                 material,
                 model: Mat4::IDENTITY,
@@ -5189,11 +5200,12 @@ mod tests {
             );
             cams.into_iter().flat_map(|c| c.items).collect::<Vec<_>>()
         };
+        // The batch's mesh, by address (its key stays when it's made again).
         let batch = |items: &[DrawItem]| {
             items
                 .iter()
                 .find(|i| i.mesh_key.starts_with("static-batch:"))
-                .map(|i| i.mesh_key.clone())
+                .map(|i| Arc::as_ptr(&i.mesh) as usize)
         };
         let of =
             |items: &[DrawItem], e: Entity| items.iter().find(|i| i.id == entity_id(e)).cloned();
@@ -5306,35 +5318,39 @@ mod tests {
         assert_eq!(state.static_batches(), (1, 4));
         // Steady: the same batch.
         let again = draw(&scene, &mut state);
-        let key = |items: &[DrawItem]| {
+        let mesh = |items: &[DrawItem]| {
             items
                 .iter()
                 .find(|i| i.mesh_key.starts_with("static-batch:"))
-                .map(|i| i.mesh_key.clone())
+                .map(|i| i.mesh.clone())
         };
-        assert_eq!(key(&again), key(&items));
+        let (Some(a), Some(b)) = (mesh(&again), mesh(&items)) else {
+            unreachable!("batched")
+        };
+        assert!(Arc::ptr_eq(&a, &b), "not made again");
         // One switched off: the batch made again without it.
         scene.set_active(cubes[3], false);
         let items = draw(&scene, &mut state);
         assert_eq!(batch_vertices(&items), vec![72]);
-        // One moved: made again, where it is now.
+        // One moved: made again without it, drawn alone where it is now.
         let mut t = scene.transform(cubes[1]);
         t.position.y = 5.0;
         scene.set_transform(cubes[1], t);
         let items = draw(&scene, &mut state);
-        let Some(b) = items
-            .iter()
-            .find(|i| i.mesh_key.starts_with("static-batch:"))
-        else {
-            unreachable!("a batch")
-        };
-        assert!(b.mesh.max.y > 5.0, "{}", b.mesh.max);
+        assert_eq!(batch_vertices(&items), vec![48]);
+        assert_eq!(alone(&items), 1);
+        let moved = items.iter().find(|i| i.id == entity_id(cubes[1]));
+        assert!(
+            moved.is_some_and(|i| i.model.w_axis.y == 5.0),
+            "{:?}",
+            moved.map(|i| i.model)
+        );
         // One no longer marked: drawn alone, out of the batch.
         scene.set_statics(cubes[2], StaticFlags::default());
         draw(&scene, &mut state);
         let items = draw(&scene, &mut state);
-        assert_eq!(alone(&items), 1);
-        assert_eq!(batch_vertices(&items), vec![48]);
+        assert_eq!(alone(&items), 2);
+        assert_eq!(batch_vertices(&items), vec![24]);
         // The shaders' globals: still batched, the batch made again with them.
         let smoothness = |items: &[DrawItem]| {
             items
@@ -5346,7 +5362,7 @@ mod tests {
             .shader_globals
             .insert("smoothness".into(), umbara_scene::ShaderValue::Number(0.9));
         let items = draw(&scene, &mut state);
-        assert_eq!(batch_vertices(&items), vec![48]);
+        assert_eq!(batch_vertices(&items), vec![24]);
         assert!(smoothness(&items).is_some_and(|s| (s - 0.9).abs() < 1e-6));
         // Values of its own: out of the batch, drawn alone with them.
         let mut own = umbara_scene::MaterialOverrides::default();
@@ -5355,13 +5371,105 @@ mod tests {
         scene.insert(cubes[0], own);
         draw(&scene, &mut state);
         let items = draw(&scene, &mut state);
-        assert_eq!(alone(&items), 2);
-        assert_eq!(batch_vertices(&items), vec![24]);
+        assert_eq!(alone(&items), 3);
+        assert!(batch_vertices(&items).is_empty());
         let own = items
             .iter()
             .find(|i| i.id == entity_id(cubes[0]))
             .map(|i| i.material.smoothness);
         assert!(own.is_some_and(|s| (s - 0.2).abs() < 1e-6), "{own:?}");
+    }
+
+    /// Static entities under something that moves (a rig a timeline plays): the batch is
+    /// made once more without them, then holds while they go on moving, drawn alone; made
+    /// again (one switched off), it keeps its key, so the GPU writes it where the old one was.
+    #[test]
+    fn statics_that_move_leave_their_batch_once() {
+        use umbara_scene::components::StaticFlags;
+        let mut scene = Scene::default_3d("t");
+        let rig = scene.spawn("Rig", None);
+        let batching = StaticFlags {
+            batching: true,
+            ..StaticFlags::default()
+        };
+        let mut still = Vec::new();
+        let mut moving = Vec::new();
+        for i in 0..6 {
+            let parent = (i % 2 == 0).then_some(rig);
+            let c = scene.spawn(&format!("Cube {i}"), parent);
+            scene.insert(c, MeshRenderer::with_mesh("builtin:cube"));
+            scene.set_transform(c, Transform::from_position(Vec3::new(i as f32, 0.0, 0.0)));
+            scene.set_statics(c, batching);
+            if parent.is_some() {
+                moving.push(c);
+            } else {
+                still.push(c);
+            }
+        }
+        let src = NoAssets;
+        let mut cache = AssetCache::default();
+        let mut state = FrameState::default();
+        state.set_static_batching(true);
+        let mut draw = |scene: &Scene, state: &mut FrameState| {
+            let cams = cameras(
+                scene,
+                &src,
+                &mut cache,
+                state,
+                &GraphicsSettings::default(),
+                FrameInput {
+                    size: [64, 64],
+                    dt: 0.1,
+                },
+                &|_| false,
+            );
+            cams.into_iter().flat_map(|c| c.items).collect::<Vec<_>>()
+        };
+        let batched = |items: &[DrawItem]| {
+            items
+                .iter()
+                .filter(|i| i.mesh_key.starts_with("static-batch:"))
+                .map(|i| (i.mesh_key.clone(), i.mesh.clone()))
+                .collect::<Vec<_>>()
+        };
+        let alone = |items: &[DrawItem], of: &[Entity]| {
+            of.iter()
+                .filter(|&&e| items.iter().any(|i| i.id == entity_id(e)))
+                .count()
+        };
+        // Still: the six merged.
+        let items = draw(&scene, &mut state);
+        assert_eq!(alone(&items, &moving), 0);
+        assert_eq!(state.static_batches().1, 6);
+        // The rig moves, frame after frame.
+        let mut first: Option<Arc<MeshData>> = None;
+        for frame in 1..6 {
+            scene.set_transform(rig, Transform::from_position(Vec3::Y * frame as f32));
+            let items = draw(&scene, &mut state);
+            assert_eq!(alone(&items, &moving), 3, "frame {frame}");
+            assert_eq!(alone(&items, &still), 0, "frame {frame}");
+            assert_eq!(state.static_batches().1, 3, "frame {frame}");
+            let b = batched(&items);
+            assert_eq!(b.len(), 1);
+            match &first {
+                None => first = Some(b[0].1.clone()),
+                Some(f) => assert!(Arc::ptr_eq(f, &b[0].1), "made again on frame {frame}"),
+            }
+            let top = items
+                .iter()
+                .filter(|i| moving.iter().any(|&e| i.id == entity_id(e)))
+                .map(|i| i.model.w_axis.y)
+                .fold(f32::MIN, f32::max);
+            assert_eq!(top, frame as f32, "where the rig has them");
+        }
+        // Made again (one switched off): under the same key, the mesh a new one.
+        let key = batched(&draw(&scene, &mut state))[0].0.clone();
+        scene.set_active(still[0], false);
+        let b = batched(&draw(&scene, &mut state));
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].0, key);
+        assert!(first.is_some_and(|f| !Arc::ptr_eq(&f, &b[0].1)));
+        assert_eq!(state.static_batches().1, 2);
     }
 
     /// What's inside a baked light probe group takes its light from the probes round it,

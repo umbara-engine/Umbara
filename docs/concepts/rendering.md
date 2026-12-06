@@ -185,8 +185,10 @@ animation) and emission aren't. The command line does the same:
 While the game plays, the meshes of the entities marked **Static** (*Batching*) are merged
 when it starts: one mesh for each material, layer, way of taking shadows and decals, colour,
 and cell of 64 meters (so what's out of view is still left out), drawn as one thing. The
-batches are made again when one of their entities moves, is switched off or changes its Mesh
-Renderer. In the editor's views, while editing, each is drawn as it is.
+batches are made again when one of their entities is switched off or changes its Mesh
+Renderer. One that moves (or whose parent moves: a rig an animation plays) leaves its batch
+then and is drawn alone from then on. In the editor's views, while editing, each is drawn as
+it is.
 
 Left out, and drawn alone: blended materials (they're sorted object by object), LOD Groups'
 levels (chosen object by object), skinned meshes and blend shapes, renderers whose material
