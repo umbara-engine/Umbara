@@ -2089,7 +2089,7 @@ impl Physics {
         for e in gone {
             self.cloths.remove(&e);
             if scene.contains(e) {
-                let _ = scene.world_mut().remove_one::<ClothPose>(e);
+                let _ = scene.remove::<ClothPose>(e);
             }
         }
         self.pose_cloths(scene, 1.0);

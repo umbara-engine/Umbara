@@ -645,7 +645,7 @@ pub fn step_all(scene: &mut Scene, dt: f32, gravity: Vec3) -> Vec<Entity> {
         .filter(|e| scene.get_ref::<ParticleSystem>(*e).is_none())
         .collect();
     for e in stale {
-        let _ = scene.world_mut().remove_one::<Particles>(e);
+        let _ = scene.remove::<Particles>(e);
     }
     for (e, s) in systems {
         let mut state = scene

@@ -2665,9 +2665,7 @@ impl Runtime {
                     .map(|(e, d)| (e, d.0))
                     .collect();
                 for (e, motion) in walked {
-                    let _ = s
-                        .world_mut()
-                        .remove_one::<umbara_scene::rig::RootMotionDelta>(e);
+                    let _ = s.remove::<umbara_scene::rig::RootMotionDelta>(e);
                     frame
                         .physics
                         .borrow_mut()
@@ -6173,7 +6171,8 @@ return P
         assert!(texts(&mut rt).is_empty());
     }
 
-    /// A renderer's own material values, and every material's, as scripts set them.
+    /// A renderer's own material values, and every material's, as scripts set them (the
+    /// hierarchy left as it is).
     #[test]
     fn scripts_set_material_properties_on_a_renderer_and_for_all() {
         use umbara_scene::{MaterialOverrides, ShaderValue};
@@ -6193,6 +6192,9 @@ function P:start()
     Shader.set_global_float("wind", 2)
     Shader.set_global_vector("sun_dir", vector.create(0, 1, 0), 1)
     Log.info("globals", Shader.get_global("wind"), r.exists, Scene.spawn("Empty").renderer.exists)
+end
+function P:update()
+    self.renderer:set_float("glow", 1)
 end
 return P
 "#,
@@ -6215,6 +6217,16 @@ return P
         assert_eq!(
             scene.shader_globals.get("sun_dir"),
             Some(&ShaderValue::Vector([0.0, 1.0, 0.0, 1.0]))
+        );
+        // Set every frame, the hierarchy unchanged: what's found by path stays found.
+        let structure = scene.structure();
+        rt.update(&mut scene, 0.1, &Input::default());
+        assert_eq!(scene.structure(), structure);
+        assert_eq!(
+            scene
+                .get_ref::<MaterialOverrides>(e)
+                .and_then(|o| o.0.get("glow").cloned()),
+            Some(ShaderValue::Number(1.0))
         );
     }
 

@@ -530,7 +530,9 @@ fn set_material(
     if !scene.has::<MaterialOverrides>(e) {
         scene.insert(e, MaterialOverrides::default());
     }
-    let Ok(o) = scene.world_mut().query_one_mut::<&mut MaterialOverrides>(e) else {
+    // Through the world as it is: the hierarchy doesn't change (what's found by path stays
+    // found, every animation's and skin's).
+    let Ok(mut o) = scene.world().get::<&mut MaterialOverrides>(e) else {
         return false;
     };
     if o.0.get(name) != Some(&v) {
@@ -786,7 +788,8 @@ mod tests {
     }
 
     /// `Material.` tracks set their renderer's own material properties (numbers, colours,
-    /// vectors, textures), as scripts do; not where there's no mesh renderer.
+    /// vectors, textures), as scripts do, the hierarchy left as it is; not where there's no
+    /// mesh renderer.
     #[test]
     fn tracks_animate_a_renderers_material() {
         use crate::{MaterialOverrides, ShaderValue};
@@ -845,8 +848,11 @@ mod tests {
             get(&scene, "tint"),
             Some(ShaderValue::Color([0.0, 1.0, 0.5, 1.0]))
         );
+        // Set again, the hierarchy unchanged: what's found by path stays found.
+        let structure = scene.structure();
         apply_bound(&mut scene, set, &clip, 2.0, &mut b);
         assert_eq!(get(&scene, "opacity"), Some(ShaderValue::Number(0.0)));
+        assert_eq!(scene.structure(), structure);
         assert!(
             !scene.has::<MaterialOverrides>(empty),
             "no renderer: nothing set"

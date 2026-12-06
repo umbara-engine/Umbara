@@ -697,6 +697,12 @@ impl Scene {
         let _ = self.world.insert_one(e, component);
     }
 
+    /// `e`'s component `T` taken off. Like [`Scene::insert`], not a change of
+    /// [`Scene::structure`] (what's found by path stays found), as [`Scene::world_mut`] is.
+    pub fn remove<T: hecs::Component>(&mut self, e: Entity) -> Option<T> {
+        self.world.remove_one::<T>(e).ok()
+    }
+
     pub fn has<T: hecs::Component>(&self, e: Entity) -> bool {
         self.world.satisfies::<&T>(e)
     }
@@ -1598,7 +1604,14 @@ mod tests {
         changed(&s, "despawned");
         s.set_transform(a, Transform::default());
         s.set_active(a, true);
-        assert_eq!(s.structure(), last, "moves and switches keep it");
+        s.insert(a, crate::components::Light::default());
+        assert!(s.remove::<crate::components::Light>(a).is_some());
+        assert!(s.remove::<crate::components::Light>(a).is_none());
+        assert_eq!(
+            s.structure(),
+            last,
+            "moves, switches and components keep it"
+        );
         assert_ne!(Scene::new("x").structure(), Scene::new("y").structure());
     }
 

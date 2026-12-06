@@ -1335,6 +1335,9 @@ pub(crate) fn register<'scope, 'env: 'scope>(
                     })),
                     _ => None,
                 };
+                // An entity's through the world as it is: the hierarchy doesn't change (what's
+                // found by path stays found).
+                let mut own;
                 let map = match e {
                     Some(e) => {
                         if !s.has::<MaterialOverrides>(e) {
@@ -1343,10 +1346,11 @@ pub(crate) fn register<'scope, 'env: 'scope>(
                             }
                             s.insert(e, MaterialOverrides::default());
                         }
-                        let Ok(o) = s.world_mut().query_one_mut::<&mut MaterialOverrides>(e) else {
+                        let Ok(o) = s.world().get::<&mut MaterialOverrides>(e) else {
                             return Ok(mlua::MultiValue::new());
                         };
-                        &mut o.0
+                        own = o;
+                        &mut own.0
                     }
                     None => &mut s.shader_globals,
                 };
