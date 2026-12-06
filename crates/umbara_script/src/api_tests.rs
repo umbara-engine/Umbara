@@ -1397,3 +1397,254 @@ return M
     let guid = tarmac.split('"').nth(1).unwrap_or("none");
     assert!(meta.contains(&format!("Tarmac = \"{guid}\"")), "{meta}");
 }
+
+/// A Nav Agent sent across a navmesh baked from the scene's colliders: round a wall, over a
+/// Nav Link to another floor (its scripts told), stopping there; warped; and the
+/// navmesh's queries.
+#[test]
+fn nav_agents_walk_baked_navmeshes() {
+    use umbara_scene::components::Collider;
+    use umbara_scene::navigation::{NavAgent, NavLink};
+    let mut p = Probe::new(
+        "navigation",
+        r#"local P = {}
+P.crossed = 0
+local function v(x, z) return vector.create(x, 0, z) end
+function P:start()
+    print(Navigation.is_ready())
+    local path, complete = Navigation.path(v(1, 1), v(1, 9))
+    print(path ~= nil and #path >= 4, complete)
+    local near = Navigation.nearest(vector.create(3, 2, 3), 5) :: vector
+    print(math.abs(near.y) < 0.3)
+    local hit = Navigation.raycast(v(1, 1), v(1, 9))
+    print(hit ~= nil and hit.normal.z < -0.5 and hit.distance > 3 and hit.distance < 4.5)
+    print(Navigation.raycast(v(1, 1), v(3, 2)) == nil)
+    local r = Navigation.random_point(v(2, 2), 1) :: vector
+    print(vector.magnitude(vector.create(r.x - 2, 0, r.z - 2)) <= 1.01)
+    print(Navigation.random_point() ~= nil)
+    self.agent.destination = v(16, 8)
+end
+function P:on_nav_link_start(link: Entity)
+    print("on the link", link.name, self.agent.on_link)
+end
+function P:on_nav_link_end(link: Entity)
+    self.crossed += 1
+    print("off the link", link.name)
+end
+function P:update(dt: number)
+    if self.agent.arrived and self.crossed > 0 and not self.done then
+        self.done = true
+        local at = self.transform.world_position
+        print("arrived", math.floor(at.x + 0.5), math.floor(at.z + 0.5), self.agent.reachable)
+        self.agent:warp(v(15, 2))
+        self.agent.destination = v(18, 2)
+        self.agent:stop()
+        print(self.agent.destination == nil, self.agent.remaining_distance)
+    end
+end
+return P
+"#,
+        |scene, e| {
+            // Two floors (x 0..8 and 10..20, z 0..10), their tops at 0, a wall across the first
+            // (z 5, x 0..6), and a link over the gap.
+            let solid = |scene: &mut Scene, name: &str, at: Vec3, size: Vec3| {
+                let f = scene.spawn(name, None);
+                scene.set_transform(
+                    f,
+                    Transform {
+                        position: at,
+                        scale: size,
+                        ..Default::default()
+                    },
+                );
+                scene.insert(f, Collider::default());
+            };
+            solid(
+                scene,
+                "Floor A",
+                Vec3::new(4.0, -0.5, 5.0),
+                Vec3::new(8.0, 1.0, 10.0),
+            );
+            solid(
+                scene,
+                "Floor B",
+                Vec3::new(15.0, -0.5, 5.0),
+                Vec3::new(10.0, 1.0, 10.0),
+            );
+            solid(
+                scene,
+                "Wall",
+                Vec3::new(2.5, 1.0, 5.0),
+                Vec3::new(7.0, 2.0, 1.0),
+            );
+            let link = scene.spawn("Jump", None);
+            scene.set_transform(link, Transform::from_position(Vec3::new(7.4, 0.0, 8.0)));
+            scene.insert(
+                link,
+                NavLink {
+                    end: Vec3::new(3.2, 0.0, 0.0),
+                    ..Default::default()
+                },
+            );
+            scene.set_transform(e, Transform::from_position(Vec3::new(1.0, 0.0, 1.0)));
+            scene.insert(e, NavAgent::default());
+        },
+    );
+    let mut physics = umbara_physics::Physics::default();
+    physics.sync(&p.scene);
+    let Ok(mesh) = crate::navigation::bake(&p.scene, &physics) else {
+        unreachable!("a navmesh")
+    };
+    p.rt.set_navmesh(Some(mesh));
+    let mut logs = Vec::new();
+    for _ in 0..50 * 15 {
+        logs.extend(p.frame(1.0 / 50.0, &Input::default()));
+        if logs.iter().any(|l| l.starts_with("true  ")) && logs.len() > 10 {
+            break;
+        }
+    }
+    assert_eq!(
+        logs[..7],
+        ["true", "true  true", "true", "true", "true", "true", "true"],
+        "{logs:?}"
+    );
+    assert_eq!(logs[7], "on the link  Jump  true", "{logs:?}");
+    assert_eq!(logs[8], "off the link  Jump");
+    assert_eq!(logs[9], "arrived  16  8  true");
+    assert_eq!(logs[10], "true  0");
+    p.frame(1.0 / 50.0, &Input::default());
+    let at = p.scene.global_matrix(p.e).w_axis;
+    assert!(
+        (at.x - 15.0).abs() < 0.05 && (at.z - 2.0).abs() < 0.05,
+        "warped: {at}"
+    );
+}
+
+/// Agents with nowhere to walk say so once: a scene with no navmesh, an agent off it.
+#[test]
+fn nav_agents_without_a_navmesh_are_warned_about() {
+    use umbara_scene::components::Collider;
+    use umbara_scene::navigation::NavAgent;
+    let mut p = Probe::new(
+        "navigation-warn",
+        "local P = {}
+return P
+",
+        |scene, e| {
+            let f = scene.spawn("Floor", None);
+            scene.set_transform(
+                f,
+                Transform {
+                    position: Vec3::new(0.0, -0.5, 0.0),
+                    scale: Vec3::new(10.0, 1.0, 10.0),
+                    ..Default::default()
+                },
+            );
+            scene.insert(f, Collider::default());
+            scene.set_transform(e, Transform::from_position(Vec3::new(40.0, 0.0, 0.0)));
+            scene.insert(e, NavAgent::default());
+        },
+    );
+    let mut logs = Vec::new();
+    for _ in 0..5 {
+        logs.extend(p.frame(1.0 / 50.0, &Input::default()));
+    }
+    let warned = |logs: &[String], what: &str| logs.iter().filter(|l| l.contains(what)).count();
+    assert_eq!(warned(&logs, "no navmesh"), 1, "{logs:?}");
+    let mut physics = umbara_physics::Physics::default();
+    physics.sync(&p.scene);
+    let Ok(mesh) = crate::navigation::bake(&p.scene, &physics) else {
+        unreachable!("a navmesh")
+    };
+    p.rt.set_navmesh(Some(mesh));
+    let mut logs = Vec::new();
+    for _ in 0..5 {
+        logs.extend(p.frame(1.0 / 50.0, &Input::default()));
+    }
+    assert_eq!(
+        warned(&logs, "Box is nowhere near the navmesh"),
+        1,
+        "{logs:?}"
+    );
+    assert!(logs.iter().all(|l| l.starts_with("warn: ")), "{logs:?}");
+}
+
+/// A Nav Agent with a Character Controller walks through it; a Nav Obstacle moved out of
+/// the way stops cutting the navmesh once it's still (its tiles baked again).
+#[test]
+fn nav_agents_walk_through_character_controllers_and_obstacles_carve() {
+    use umbara_scene::components::{CharacterController, Collider};
+    use umbara_scene::navigation::{NavAgent, NavObstacle};
+    let mut p = Probe::new(
+        "navigation-cc",
+        r#"local P = {}
+local function v(x, z) return vector.create(x, 0, z) end
+local function corners() return #(Navigation.path(v(1, 5), v(19, 5)) :: { vector }) end
+function P:start()
+    print("around the crate", corners() > 2)
+end
+function P:update(dt: number)
+    if Time.time > 0.5 and not self.moved then
+        self.moved = Time.time
+        local crate = Scene.find("Crate") :: Entity
+        crate.transform.world_position = vector.create(10, 0.5, 40)
+    end
+    if self.moved and Time.time > self.moved + 0.6 and not self.cleared then
+        self.cleared = true
+        print("straight", corners())
+        self.agent.destination = v(19, 5)
+    end
+    if self.cleared and self.agent.arrived and not self.done then
+        self.done = true
+        local at = self.transform.world_position
+        print("arrived", math.floor(at.x + 0.5), math.floor(at.z + 0.5))
+    end
+end
+return P
+"#,
+        |scene, e| {
+            let floor = scene.spawn("Floor", None);
+            scene.set_transform(
+                floor,
+                Transform {
+                    position: Vec3::new(10.0, -0.5, 5.0),
+                    scale: Vec3::new(20.0, 1.0, 10.0),
+                    ..Default::default()
+                },
+            );
+            scene.insert(floor, Collider::default());
+            let crate_ = scene.spawn("Crate", None);
+            scene.set_transform(crate_, Transform::from_position(Vec3::new(10.0, 0.5, 5.0)));
+            scene.insert(
+                crate_,
+                NavObstacle {
+                    size: Vec3::new(2.0, 1.0, 4.0),
+                    ..Default::default()
+                },
+            );
+            scene.set_transform(e, Transform::from_position(Vec3::new(1.0, 0.0, 5.0)));
+            scene.insert(e, NavAgent::default());
+            scene.insert(e, CharacterController::default());
+        },
+    );
+    let mut physics = umbara_physics::Physics::default();
+    physics.sync(&p.scene);
+    let Ok(mesh) = crate::navigation::bake(&p.scene, &physics) else {
+        unreachable!("a navmesh")
+    };
+    p.rt.set_navmesh(Some(mesh));
+    let mut logs = Vec::new();
+    for _ in 0..50 * 12 {
+        logs.extend(p.frame(1.0 / 50.0, &Input::default()));
+        if logs.iter().any(|l| l.starts_with("arrived")) {
+            break;
+        }
+    }
+    assert_eq!(
+        logs,
+        ["around the crate  true", "straight  2", "arrived  19  5"]
+    );
+    // On the floor all the way (the controller kept it there).
+    let at = p.scene.global_matrix(p.e).w_axis;
+    assert!(at.y.abs() < 0.1, "{at}");
+}

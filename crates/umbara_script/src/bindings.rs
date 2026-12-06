@@ -47,6 +47,8 @@ pub(crate) struct Frame<'s, 'a> {
     pub post: &'a crate::PostProfiles,
     /// Animation components' playheads.
     pub anims: &'a RefCell<crate::animation::Animations>,
+    /// The scene's navmesh and agents.
+    pub nav: &'a RefCell<crate::navigation::Navigation>,
     /// The seconds of the step running (for character moves): the fixed step inside
     /// `physics_update`, the frame's otherwise.
     pub dt: std::cell::Cell<f32>,
@@ -1772,6 +1774,7 @@ pub(crate) fn register<'scope, 'env: 'scope>(
     register_audio(scope, engine, f)?;
     register_animation(scope, engine, f)?;
     register_particles(scope, engine, f)?;
+    register_navigation(scope, engine, f)?;
     let logs = f.logs.clone();
     engine.set(
         "log",
@@ -1784,6 +1787,177 @@ pub(crate) fn register<'scope, 'env: 'scope>(
             logs.borrow_mut().push(LogLine { level, text });
             Ok(())
         })?,
+    )?;
+    Ok(())
+}
+
+/// Navigation for scripts: the navmesh (`Navigation`) and agents (`self.agent`).
+fn register_navigation<'scope, 'env: 'scope>(
+    scope: &'scope Scope<'scope, 'env>,
+    engine: &Table,
+    f: &'scope Frame<'_, '_>,
+) -> mlua::Result<()> {
+    let scene = &f.scene;
+    let nav = f.nav;
+    let points = |lua: &Lua, pts: &mut dyn Iterator<Item = Vec3>| -> mlua::Result<Value> {
+        let t = lua.create_table()?;
+        for (k, p) in pts.enumerate() {
+            t.set(k + 1, to_lua_vec(p))?;
+        }
+        Ok(Value::Table(t))
+    };
+    engine.set(
+        "nav_agent_get",
+        scope.create_function(move |lua, (id, key): (f64, String)| {
+            let s = scene.borrow();
+            let Some(e) = entity_of(&s, id) else {
+                return Ok(Value::Nil);
+            };
+            let n = nav.borrow();
+            let a = n.agent(e);
+            Ok(match key.as_str() {
+                "destination" => a
+                    .and_then(|a| a.destination())
+                    .or_else(|| n.pending_destination(e))
+                    .map_or(Value::Nil, to_lua_vec),
+                "arrived" => Value::Boolean(a.is_none_or(|a| a.arrived)),
+                "reachable" => Value::Boolean(a.is_none_or(|a| a.reachable)),
+                "velocity" => to_lua_vec(a.map_or(Vec3::ZERO, |a| a.vel)),
+                "desired_velocity" => to_lua_vec(a.map_or(Vec3::ZERO, |a| a.desired)),
+                "remaining_distance" => Value::Number(f64::from(
+                    a.filter(|a| !a.arrived).map_or(0.0, |a| a.remaining()),
+                )),
+                "path" => match a {
+                    Some(a) => points(lua, &mut a.corners().iter().map(|w| w.pos))?,
+                    None => Value::Table(lua.create_table()?),
+                },
+                "on_navmesh" => Value::Boolean(a.is_some_and(|a| a.is_on_mesh())),
+                "on_link" => Value::Boolean(
+                    a.is_some_and(|a| matches!(a.state, umbara_nav::AgentState::OnLink { .. })),
+                ),
+                "link_progress" => Value::Number(match a.map(|a| a.state) {
+                    Some(umbara_nav::AgentState::OnLink { t, .. }) => f64::from(t),
+                    _ => 0.0,
+                }),
+                other => {
+                    return Err(mlua::Error::runtime(format!("NavAgent has no \"{other}\"")));
+                }
+            })
+        })?,
+    )?;
+    engine.set(
+        "nav_agent_set_destination",
+        scope.create_function(move |_, (id, to): (f64, Value)| {
+            let s = scene.borrow();
+            let Some(e) = entity_of(&s, id) else {
+                return Ok(());
+            };
+            let to = match to {
+                Value::Nil => None,
+                v => Some(need_vec(&v, "destination")?),
+            };
+            nav.borrow_mut().set_destination(&s, e, to);
+            Ok(())
+        })?,
+    )?;
+    engine.set(
+        "nav_agent_warp",
+        scope.create_function(move |_, (id, to): (f64, Value)| {
+            let to = need_vec(&to, "warp")?;
+            let mut s = scene.borrow_mut();
+            let Some(e) = entity_of(&s, id) else {
+                return Ok(());
+            };
+            nav.borrow_mut().warp(&mut s, e, to);
+            Ok(())
+        })?,
+    )?;
+    let reach_of = |nav: &crate::navigation::Navigation, r: Option<f64>| {
+        let s = nav.mesh().map(|m| m.settings).unwrap_or_default();
+        let across = r.map_or(s.agent_radius * 4.0 + 1.0, |r| r as f32);
+        Vec3::new(
+            across,
+            r.map_or(s.agent_height + s.max_climb, |r| r as f32),
+            across,
+        )
+    };
+    engine.set(
+        "nav_ready",
+        scope.create_function(move |_, ()| Ok(nav.borrow().mesh().is_some()))?,
+    )?;
+    engine.set(
+        "nav_path",
+        scope.create_function(move |lua, (from, to): (Value, Value)| {
+            let from = need_vec(&from, "Navigation.path")?;
+            let to = need_vec(&to, "Navigation.path")?;
+            let n = nav.borrow();
+            let Some(m) = n.mesh() else {
+                return Ok(mlua::MultiValue::new());
+            };
+            let Some(p) = m.find_path(from, to, reach_of(&n, None)) else {
+                return Ok(mlua::MultiValue::new());
+            };
+            Ok(mlua::MultiValue::from_iter([
+                points(lua, &mut p.points.iter().map(|w| w.pos))?,
+                Value::Boolean(p.complete),
+            ]))
+        })?,
+    )?;
+    engine.set(
+        "nav_nearest",
+        scope.create_function(move |_, (p, reach): (Value, Option<f64>)| {
+            let p = need_vec(&p, "Navigation.nearest")?;
+            let n = nav.borrow();
+            Ok(n.mesh()
+                .and_then(|m| m.nearest(p, reach_of(&n, reach)))
+                .map_or(Value::Nil, |(_, q)| to_lua_vec(q)))
+        })?,
+    )?;
+    engine.set(
+        "nav_raycast",
+        scope.create_function(move |lua, (from, to): (Value, Value)| {
+            let from = need_vec(&from, "Navigation.raycast")?;
+            let to = need_vec(&to, "Navigation.raycast")?;
+            let n = nav.borrow();
+            let Some((t, normal)) = n
+                .mesh()
+                .and_then(|m| m.raycast(from, to, reach_of(&n, None)))
+            else {
+                return Ok(Value::Nil);
+            };
+            let hit = lua.create_table()?;
+            let p = from.lerp(to, t);
+            let y = n.mesh().and_then(|m| m.height_at(p, 2.0)).unwrap_or(p.y);
+            hit.set("position", to_lua_vec(Vec3::new(p.x, y, p.z)))?;
+            hit.set("normal", to_lua_vec(normal))?;
+            hit.set("distance", f64::from(from.distance(to) * t))?;
+            Ok(Value::Table(hit))
+        })?,
+    )?;
+    engine.set(
+        "nav_random_point",
+        scope.create_function(
+            move |_, (around, radius, seed): (Value, Option<f64>, f64)| {
+                let around = match around {
+                    Value::Nil => None,
+                    v => Some((
+                        need_vec(&v, "Navigation.random_point")?,
+                        radius.unwrap_or(10.0) as f32,
+                    )),
+                };
+                let n = nav.borrow();
+                let mut state = (seed.to_bits() ^ 0x9e37_79b9_7f4a_7c15).max(1);
+                let rand = move || {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    (state >> 40) as f32 / (1u64 << 24) as f32
+                };
+                Ok(n.mesh()
+                    .and_then(|m| m.random_point(around, rand))
+                    .map_or(Value::Nil, to_lua_vec))
+            },
+        )?,
     )?;
     Ok(())
 }

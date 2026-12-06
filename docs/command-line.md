@@ -399,6 +399,18 @@ Occlusion.uocc` beside the scene, and points the scene at it. `--cell` (meters) 
 `--plan` only says what would be baked (occluders, occludees, cells). It needs a GPU. See
 [Occlusion culling](concepts/rendering.md#occlusion-culling).
 
+## navmesh
+
+```text
+umbara-cli navmesh <project> <scene> [--radius M] [--height M] [--climb M] [--slope DEG] [--cell M] [--clear]
+```
+
+Bakes the scene's navmesh as *Window > Navigation* does, into `<Scene> NavMesh.unav` beside
+the scene, and points the scene at it. `--radius`, `--height`, `--climb` (the highest step),
+`--slope` (degrees) and `--cell` (the cell's width, meters) change the scene's settings and
+are kept; `--clear` takes the navmesh away. It says how many tiles and polygons it made and
+how long it took. See [Navigation](concepts/navigation.md).
+
 ## probes
 
 ```text

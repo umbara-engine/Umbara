@@ -31,6 +31,7 @@ mod flicker;
 mod frames;
 mod generate;
 mod impostor;
+mod navmesh;
 mod occlusion;
 mod package;
 mod probes;
@@ -199,6 +200,14 @@ umbara-cli: Umbara projects without the editor.
       and --resolution change and keep the scene's settings; --clear stops culling; --plan
       only says what would be baked.
 
+  navmesh <project> <scene> [--radius M] [--height M] [--climb M] [--slope DEG] [--cell M] [--clear]
+      Bakes the scene's navmesh (as Window > Navigation does): where Nav Agents can walk,
+      from the colliders that don't move (no Rigid Body, or a static one) on the scene's
+      navigation layers, its Nav Areas, Nav Links and the Nav Obstacles that carve. Writes
+      \"<Scene> NavMesh.unav\" beside the scene and points the scene at it; the flags
+      change and keep the scene's settings (the agent's radius and height, the highest step,
+      the steepest slope, the cell size); --clear leaves agents nowhere to walk.
+
   probes <project> <scene> [--clear]
       Bakes the scene's reflection probes and light probe groups (as Lighting > Bake
       Reflection Probes and Bake Light Probes do), the scene as it's saved: each enabled,
@@ -255,6 +264,7 @@ fn main() {
         Some("generate") => generate::main(&all[1..]),
         Some("impostor") => impostor::main(&all[1..]),
         Some("occlusion") => occlusion::main(&all[1..]),
+        Some("navmesh") => navmesh::main(&all[1..]),
         Some("probes") => probes::main(&all[1..]),
         Some("package") => package::main(&all[1..]),
         Some("check") => check::main(&all[1..]),

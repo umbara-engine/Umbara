@@ -1,0 +1,19 @@
+[package]
+name = "umbara_nav"
+description = "Umbara's navigation: navmeshes baked from a scene's ground, paths across them and agents that walk them"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+glam.workspace = true
+
+# Tiles baked over the CPU's cores: not in the browser, which bakes them one after another.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rayon = "1.12"
+
+[lints]
+workspace = true

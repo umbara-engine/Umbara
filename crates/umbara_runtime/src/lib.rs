@@ -9,6 +9,7 @@ pub mod game;
 pub mod gamepad;
 pub mod loading;
 pub mod locale;
+pub mod navigation;
 pub mod occlusion;
 pub mod splash;
 pub mod splines;

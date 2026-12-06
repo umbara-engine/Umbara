@@ -17,6 +17,7 @@ path = "src/main.rs"
 # Where new projects go: the system's Documents folder.
 dirs = "6"
 umbara_scene.workspace = true
+umbara_nav.workspace = true
 umbara_assets = { workspace = true, features = ["import"] }
 umbara_render.workspace = true
 umbara_script.workspace = true

@@ -344,6 +344,10 @@ impl Game {
                 self.runtime.provide_physics_material(&r, m);
             }
         }
+        if let Some(g) = self.runtime.wanted_navmesh(&self.scene) {
+            self.runtime
+                .provide_navmesh(&g, umbara_assets::AssetSource::load_navmesh(&*self.pak, &g));
+        }
         // The interface first: what happened to its elements reaches their scripts this frame,
         // and the game doesn't see what the interface took.
         let screen = [self.screen[0] as f32, self.screen[1] as f32];

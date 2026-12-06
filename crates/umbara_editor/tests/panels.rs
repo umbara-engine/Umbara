@@ -1,5 +1,6 @@
 //! More panels driven as a person would: the Animator's graph, the terrain's layers and
-//! paint, the PKG Manager (a tab from the start) and the Occlusion Culling tab. (Nothing
+//! paint, the PKG Manager (a tab from the start), the Occlusion Culling tab and the
+//! Navigation tab. (Nothing
 //! here plays the game: stopping forgets every terrain's unsaved strokes, and tests run side
 //! by side.)
 
@@ -189,5 +190,65 @@ fn occlusion_settings_are_edited_and_baking_needs_a_gpu() {
             .exists()
     );
     assert!(h.state().scene_occlusion().is_none());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The Navigation tab: a setting edited, the ground baked into a navmesh beside the scene
+/// (the scene pointed at it, undone and redone), then cleared.
+#[test]
+fn the_navmesh_is_baked_undone_and_cleared() {
+    let (mut h, dir) = editor("navigation");
+    menu(&mut h, &["Window", "Navigation"]);
+    frames(&mut h, 2);
+    assert!(
+        h.query_by_label("Not yet: agents have nowhere to walk")
+            .is_some()
+    );
+    let row = at(&h, "Radius");
+    let r = h.state().inspector_rect().unwrap_or_else(|| unreachable!());
+    click(&mut h, egui::pos2(r.left() + r.width() * 0.6, row.y));
+    keys(&mut h, Modifiers::COMMAND, Key::A);
+    type_text(&mut h, "0.5");
+    press(&mut h, Key::Enter);
+    assert_eq!(h.state().scene().settings.navigation.agent_radius, 0.5);
+    let bake = h
+        .query_all_by_label("Bake")
+        .map(|n| n.rect().center())
+        .max_by(|a, b| a.y.total_cmp(&b.y))
+        .unwrap_or_else(|| unreachable!());
+    click(&mut h, bake);
+    frames(&mut h, 3);
+    let file = root(&dir).join("Assets/Scenes/Main NavMesh.unav");
+    assert!(file.exists(), "{:?}", h.state().console_errors());
+    let mesh = h
+        .state_mut()
+        .scene_navmesh()
+        .unwrap_or_else(|| unreachable!());
+    assert!(mesh.poly_count() > 0);
+    // The ground is a 10 m plane: walked up to half a metre from its rim.
+    let near = mesh.nearest(glam::Vec3::new(4.9, 0.0, 0.0), glam::Vec3::splat(1.0));
+    let near = near.unwrap_or_else(|| unreachable!()).1;
+    assert!((near.x - 4.5).abs() < 0.15, "{near}");
+    assert!(h.query_by_label_contains("polygons)").is_some());
+    h.event(egui::Event::PointerMoved(point(100.0, 400.0)));
+    ctrl(&mut h, Key::Z);
+    assert!(
+        h.state().scene().settings.navigation.data.is_none(),
+        "undone"
+    );
+    ctrl(&mut h, Key::Y);
+    assert!(
+        !h.state().scene().settings.navigation.data.is_none(),
+        "redone"
+    );
+    let clear = h
+        .query_all_by_label("Clear")
+        .map(|n| n.rect().center())
+        .max_by(|a, b| a.y.total_cmp(&b.y))
+        .unwrap_or_else(|| unreachable!());
+    click(&mut h, clear);
+    frames(&mut h, 2);
+    assert!(h.state().scene().settings.navigation.data.is_none());
+    assert!(h.state_mut().scene_navmesh().is_none());
     let _ = std::fs::remove_dir_all(dir);
 }

@@ -314,9 +314,11 @@ const NOT_RUN: &[(&str, &str)] = &[
     ("docs/scripting/audio.md:140", "a Car script beside it"),
     ("docs/scripting/data.md:7", "the data file it reads"),
     (
-        "docs/scripting/game-script.md:260",
+        "docs/scripting/game-script.md:262",
         "the module it requires",
     ),
+    ("docs/scripting/navigation.md:37", "the entity it chases"),
+    ("docs/scripting/navigation.md:59", "its route's entity"),
 ];
 
 /// The components whole scripts use on their entity: added before they run.

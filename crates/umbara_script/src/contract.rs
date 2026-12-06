@@ -84,7 +84,13 @@ fn on_component(
         unreachable!("{:?}", rt.err());
     };
     rt.update(&mut scene, 1.0 / 60.0, &Input::default());
-    let logs = rt.take_logs().into_iter().map(|l| l.text).collect();
+    // (A Nav Agent alone is warned to have no navmesh: not what's tested.)
+    let logs = rt
+        .take_logs()
+        .into_iter()
+        .filter(|l| !(l.level == crate::Level::Warning && l.text.starts_with("Navigation: ")))
+        .map(|l| l.text)
+        .collect();
     let mut after = info.default_value();
     info.edit(scene.world(), e, &mut |c| {
         after.apply(c.as_partial_reflect())
@@ -283,6 +289,7 @@ const HANDLE_TYPES: &[(&str, &str)] = &[
     ("Spline", "Spline"),
     ("PostVolume", "Volume"),
     ("WheelCollider", "Wheel Collider"),
+    ("NavAgent", "Nav Agent"),
     ("LineRenderer", "Line Renderer"),
     ("TrailRenderer", "Trail Renderer"),
     ("AnimationPlayer", "Animation"),

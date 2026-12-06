@@ -66,6 +66,7 @@ const SOURCES: &[(&str, &str)] = icons![
     "plus",
     "refresh-cw",
     "rotate-cw",
+    "route",
     "save",
     "scale",
     "scan",

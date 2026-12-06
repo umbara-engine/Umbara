@@ -430,6 +430,7 @@ fn component_icon(name: &str) -> &'static str {
         "3D Text" => "type",
         "Terrain" => "mountain",
         "UI Effects" => "sparkles",
+        "Nav Agent" | "Nav Area" | "Nav Link" | "Nav Obstacle" => "route",
         _ => "file-code",
     }
 }
@@ -2459,6 +2460,7 @@ Alt: position too",
 const CATEGORIES: &[&str] = &[
     "Rendering",
     "Physics",
+    "Navigation",
     "Audio",
     "UI",
     "Animation",
@@ -2481,6 +2483,7 @@ fn component_category(name: &str) -> &'static str {
         | "Wheel Collider"
         | "Anti-Roll Bar"
         | "Cloth" => "Physics",
+        "Nav Agent" | "Nav Area" | "Nav Link" | "Nav Obstacle" => "Navigation",
         "Audio Source" | "Audio Listener" => "Audio",
         "Canvas" | "UI Rect" | "UI Image" | "UI Text" | "UI Button" | "UI Toggle" | "UI Slider"
         | "UI Input Field" | "UI Layout" | "UI Scroll" | "UI Mask" | "UI Group" | "UI Dropdown"
@@ -3556,8 +3559,17 @@ fn light_layers_ui(ui: &mut Ui, mask: &mut u8, id: egui::Id, names: &[String]) {
 
 /// A layer mask: which of the 32 layers are in, picked from their names.
 fn layer_mask_ui(ui: &mut Ui, mask: &mut u32, id: egui::Id, ctx: &Context) {
-    let named: Vec<(usize, String)> = ctx
-        .tags
+    layer_mask_combo(ui, mask, id, ctx.tags);
+}
+
+/// A layer mask picked from the project's layers' names.
+pub(crate) fn layer_mask_combo(
+    ui: &mut Ui,
+    mask: &mut u32,
+    id: egui::Id,
+    tags: &umbara_scene::tags::TagsAndLayers,
+) {
+    let named: Vec<(usize, String)> = tags
         .named_layers()
         .into_iter()
         .map(|(i, n)| (usize::from(i), n))

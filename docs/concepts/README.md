@@ -19,6 +19,7 @@ it does, the settings it has and how to get good results from it.
 | [Particles](particles.md) | Particle systems: how particles are born, live and look; driving them from scripts. |
 | [Lines and trails](lines-and-trails.md) | Ribbons through points, and ribbons left behind moving entities. |
 | [Terrain](terrain.md) | Ground shaped and painted with brushes, terrains side by side as one, heightmaps, its collider. |
+| [Navigation](navigation.md) | Navmeshes baked from the scene, Nav Agents that walk them round each other, areas, links and obstacles. |
 | [Splines](splines.md) | Curves through points; roads and meshes laid along them; following them from scripts. |
 | [Decals](decals.md) | Pictures laid on surfaces: bullet holes, stains, markings. |
 | [Audio](audio.md) | Audio clips, Audio Sources (spatial or not), the Audio Listener. |

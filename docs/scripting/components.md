@@ -217,6 +217,15 @@ volume's `profile` for those.
 `height`, `radius`, `center`, `step_offset`, `slope_limit`, `skin_width`, `snap_to_ground`,
 `enabled`. Moving is on [`self.character`](physics.md#charactercontroller).
 
+### Nav Agent, Nav Area, Nav Link, Nav Obstacle
+
+Nav Agent: `speed`, `acceleration`, `angular_speed`, `stopping_distance`, `radius`, `height`,
+`avoidance`, `update_rotation`, `base_offset`, `enabled`; where it goes is on
+[`self.agent`](navigation.md#navagent). Nav Area: `size`, `walkable`, `cost`, `enabled`. Nav
+Link: `end`, `bidirectional`, `cost`, `enabled`. Nav Obstacle: `center`, `size`, `carve`,
+`enabled`. Areas and links are baked into the navmesh: changing them while the game runs
+does nothing until it's baked again; obstacles are read every frame.
+
 ### Joint
 
 `kind` (`"Fixed"`, `"Hinge"`, `"Ball"`, `"Slider"`, `"Spring"`), `connected`, `anchor`,

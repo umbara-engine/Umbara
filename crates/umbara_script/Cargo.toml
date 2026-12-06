@@ -11,6 +11,7 @@ publish.workspace = true
 [dependencies]
 web-time.workspace = true
 umbara_scene.workspace = true
+umbara_nav.workspace = true
 umbara_physics.workspace = true
 umbara_assets.workspace = true
 bevy_reflect.workspace = true

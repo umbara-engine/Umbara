@@ -18,6 +18,7 @@ use crate::components::{
 use crate::decal::Decal;
 use crate::deform::{Cloth, SurfaceAttachment, VertexCache};
 use crate::lines::{LineRenderer, TrailRenderer};
+use crate::navigation::{NavAgent, NavArea, NavLink, NavObstacle};
 use crate::particles::ParticleSystem;
 use crate::rig::{LookAt, TwoBoneIk};
 use crate::spline::{Spline, SplineMesh};
@@ -76,6 +77,10 @@ pub enum ComponentData {
     Decal(Decal),
     LineRenderer(Box<LineRenderer>),
     WheelCollider(WheelCollider),
+    NavAgent(NavAgent),
+    NavArea(NavArea),
+    NavLink(NavLink),
+    NavObstacle(NavObstacle),
     AntiRollBar(AntiRollBar),
     Spline(Box<Spline>),
     SplineMesh(Box<SplineMesh>),
@@ -128,6 +133,10 @@ impl ComponentData {
             ComponentData::Decal(c) => world.insert_one(e, c),
             ComponentData::LineRenderer(c) => world.insert_one(e, *c),
             ComponentData::WheelCollider(c) => world.insert_one(e, c),
+            ComponentData::NavAgent(c) => world.insert_one(e, c),
+            ComponentData::NavArea(c) => world.insert_one(e, c),
+            ComponentData::NavLink(c) => world.insert_one(e, c),
+            ComponentData::NavObstacle(c) => world.insert_one(e, c),
             ComponentData::AntiRollBar(c) => world.insert_one(e, c),
             ComponentData::Spline(c) => world.insert_one(e, *c),
             ComponentData::SplineMesh(c) => world.insert_one(e, *c),
@@ -190,6 +199,10 @@ impl ComponentData {
             ComponentData::Decal(_) => "Decal",
             ComponentData::LineRenderer(_) => "Line Renderer",
             ComponentData::WheelCollider(_) => "Wheel Collider",
+            ComponentData::NavAgent(_) => "Nav Agent",
+            ComponentData::NavArea(_) => "Nav Area",
+            ComponentData::NavLink(_) => "Nav Link",
+            ComponentData::NavObstacle(_) => "Nav Obstacle",
             ComponentData::AntiRollBar(_) => "Anti-Roll Bar",
             ComponentData::Spline(_) => "Spline",
             ComponentData::SplineMesh(_) => "Spline Mesh",
@@ -452,6 +465,18 @@ pub fn components() -> &'static [ComponentInfo] {
             }),
             ComponentInfo::of::<AntiRollBar>("Anti-Roll Bar", true, |w, e| {
                 get(w, e).map(ComponentData::AntiRollBar)
+            }),
+            ComponentInfo::of::<NavAgent>("Nav Agent", true, |w, e| {
+                get(w, e).map(ComponentData::NavAgent)
+            }),
+            ComponentInfo::of::<NavArea>("Nav Area", true, |w, e| {
+                get(w, e).map(ComponentData::NavArea)
+            }),
+            ComponentInfo::of::<NavLink>("Nav Link", true, |w, e| {
+                get(w, e).map(ComponentData::NavLink)
+            }),
+            ComponentInfo::of::<NavObstacle>("Nav Obstacle", true, |w, e| {
+                get(w, e).map(ComponentData::NavObstacle)
             }),
             ComponentInfo::of::<Spline>("Spline", true, |w, e| {
                 get(w, e).map(|c| ComponentData::Spline(Box::new(c)))

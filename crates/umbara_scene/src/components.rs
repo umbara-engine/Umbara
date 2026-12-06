@@ -320,6 +320,10 @@ asset_ref!(
     LightmapRef
 );
 asset_ref!(
+    /// A scene's baked navmesh (`.unav`): where agents can walk.
+    NavMeshRef
+);
+asset_ref!(
     /// A post-processing profile (`.upost`).
     PostProfileRef
 );

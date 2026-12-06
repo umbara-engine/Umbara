@@ -5349,6 +5349,7 @@ dependencies = [
  "umbara_assets",
  "umbara_audio",
  "umbara_editor",
+ "umbara_nav",
  "umbara_render",
  "umbara_runtime",
  "umbara_scene",
@@ -5377,6 +5378,7 @@ dependencies = [
  "trash",
  "umbara_assets",
  "umbara_audio",
+ "umbara_nav",
  "umbara_physics",
  "umbara_render",
  "umbara_runtime",
@@ -5384,6 +5386,14 @@ dependencies = [
  "umbara_script",
  "ureq",
  "winresource",
+]
+
+[[package]]
+name = "umbara_nav"
+version = "0.1.1"
+dependencies = [
+ "glam 0.33.12",
+ "rayon",
 ]
 
 [[package]]
@@ -5449,6 +5459,7 @@ dependencies = [
  "ttf-parser",
  "umbara_assets",
  "umbara_audio",
+ "umbara_nav",
  "umbara_physics",
  "umbara_render",
  "umbara_scene",
@@ -5487,6 +5498,7 @@ dependencies = [
  "serde",
  "serde_json",
  "umbara_assets",
+ "umbara_nav",
  "umbara_physics",
  "umbara_scene",
  "ureq",

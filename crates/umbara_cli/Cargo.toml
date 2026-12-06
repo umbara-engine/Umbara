@@ -15,6 +15,7 @@ path = "src/main.rs"
 [dependencies]
 umbara_editor = { path = "../umbara_editor" }
 umbara_scene.workspace = true
+umbara_nav.workspace = true
 umbara_assets = { workspace = true, features = ["import"] }
 umbara_render.workspace = true
 umbara_script.workspace = true

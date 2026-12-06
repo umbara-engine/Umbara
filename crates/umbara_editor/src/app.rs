@@ -106,6 +106,8 @@ enum RightTab {
     Lighting,
     /// How the scene's occlusion culling is baked (Window > Occlusion Culling).
     Occlusion,
+    /// How the scene's navmesh is baked (Window > Navigation).
+    Navigation,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -227,6 +229,8 @@ pub struct App {
     lighting_tab: bool,
     /// Window > Occlusion Culling opened its tab beside the Inspector.
     occlusion_tab: bool,
+    /// Window > Navigation opened its tab beside the Inspector.
+    navigation_tab: bool,
     /// Window > Profiler and Window > Animation opened their tabs beside the Project's.
     profiler_tab: bool,
     animation_tab: bool,
@@ -257,6 +261,8 @@ pub struct App {
     impostor_window: crate::impostor::ImpostorWindow,
     /// Window > Occlusion Culling's tab.
     occlusion: crate::occlusion::OcclusionPanel,
+    /// Window > Navigation's tab.
+    navigation: crate::navigation::NavigationPanel,
     /// Where web builds run (Build And Run): started by the first.
     web_server: Option<crate::web_server::WebServer>,
     /// What Quick Open searches while it's open, and for which assets and entities.
@@ -502,6 +508,7 @@ impl App {
             loading: None,
             lighting_tab: false,
             occlusion_tab: false,
+            navigation_tab: false,
             profiler_tab: false,
             animation_tab: false,
             right_tab: RightTab::Inspector,
@@ -520,6 +527,7 @@ impl App {
             build_job: None,
             impostor_window: Default::default(),
             occlusion: Default::default(),
+            navigation: Default::default(),
             web_server: None,
             quick_open_entries: None,
             references: None,
@@ -1123,6 +1131,7 @@ impl App {
         self.lighting_tab = false;
         self.occlusion_tab = false;
         self.occlusion.visualize = true;
+        self.navigation_tab = false;
         self.profiler_tab = false;
         self.animation_tab = false;
         self.console.info("Layout reset");
@@ -2972,6 +2981,9 @@ impl App {
                     rt.provide_physics_material(&r, m);
                 }
             }
+            if let Some(g) = rt.wanted_navmesh(&self.scene) {
+                rt.provide_navmesh(&g, umbara_assets::AssetSource::load_navmesh(&self.db, &g));
+            }
             // The Game view is the game's window.
             rt.set_window(umbara_script::app::WindowInfo {
                 fullscreen: self.maximized.is_some(),
@@ -4707,6 +4719,9 @@ impl App {
                     if item(ui, "Occlusion Culling", "") {
                         self.open_occlusion();
                     }
+                    if item(ui, "Navigation", "") {
+                        self.open_navigation();
+                    }
                     if item(ui, "Impostor Generator", "") {
                         self.open_impostor_generator();
                     }
@@ -4855,6 +4870,9 @@ impl App {
         if self.occlusion_tab {
             shown.push((RightTab::Occlusion, "eye-off", "Occlusion Culling"));
         }
+        if self.navigation_tab {
+            shown.push((RightTab::Navigation, "route", "Navigation"));
+        }
         let active = match shown.iter().position(|(tab, ..)| *tab == self.right_tab) {
             Some(i) => i,
             None => {
@@ -4879,6 +4897,9 @@ impl App {
             RightTab::Occlusion => {
                 close = icons::small_button(ui, "x", "Close the Occlusion Culling tab").clicked();
             }
+            RightTab::Navigation => {
+                close = icons::small_button(ui, "x", "Close the Navigation tab").clicked();
+            }
         });
         if let Some(&(tab, ..)) = clicked.and_then(|i| shown.get(i)) {
             self.right_tab = tab;
@@ -4888,6 +4909,9 @@ impl App {
                 RightTab::Lighting => self.lighting_tab = false,
                 RightTab::Occlusion => {
                     self.occlusion_tab = false;
+                }
+                RightTab::Navigation => {
+                    self.navigation_tab = false;
                 }
                 RightTab::Inspector => {}
             }
@@ -4900,6 +4924,10 @@ impl App {
             }
             RightTab::Occlusion => {
                 self.occlusion_panel(ui);
+                return;
+            }
+            RightTab::Navigation => {
+                self.navigation_panel(ui);
                 return;
             }
             RightTab::Inspector => {}
@@ -5199,6 +5227,15 @@ impl App {
         ui.ctx().data_mut(|d| {
             d.insert_temp(viewport::debug_lines_id(), std::sync::Arc::new(lines));
         });
+        self.scene_view.navmesh = if self.navigation_tab && self.navigation.show {
+            self.scene_navmesh()
+        } else {
+            None
+        };
+        self.scene_view.nav_paths = match self.playing.as_ref().and_then(|p| p.runtime.as_ref()) {
+            Some(rt) if self.navigation_tab && self.navigation.show => rt.navigation().paths(),
+            _ => Vec::new(),
+        };
         let mut assets = Assets {
             db: &self.db,
             cache: &mut self.cache,
@@ -6587,6 +6624,119 @@ impl App {
         Ok(text)
     }
 
+    /// Window > Navigation's tab: its settings (undoable), and baking.
+    fn navigation_panel(&mut self, ui: &mut Ui) {
+        use crate::navigation::Action;
+        if self.playing.is_none() && !self.timeline.previewing() {
+            self.history.touch_settings(&self.scene);
+        }
+        let data = &self.scene.settings.navigation.data;
+        let baked = (!data.is_none()).then(|| {
+            self.db.path(data.guid()).map_or_else(
+                || "missing".to_owned(),
+                |p| {
+                    p.strip_prefix(self.db.root())
+                        .unwrap_or(p)
+                        .display()
+                        .to_string()
+                },
+            )
+        });
+        self.scene_navmesh();
+        let tags = self.tags_and_layers();
+        match self
+            .navigation
+            .ui(ui, &mut self.scene, baked.as_deref(), &tags)
+        {
+            Some(Action::Bake) => {
+                let result = self.bake_navmesh();
+                if let Err(e) = &result {
+                    self.console.error(format!("Navigation: {e}"));
+                }
+                self.navigation.last = Some(result);
+            }
+            Some(Action::Clear) => {
+                self.scene.settings.navigation.data = Default::default();
+                self.history.label("Clear Navigation");
+                self.navigation.last = None;
+                self.navigation.mesh = None;
+            }
+            None => {}
+        }
+    }
+
+    /// The scene's baked navmesh, read again when it changed (for the Scene view to draw).
+    pub fn scene_navmesh(&mut self) -> Option<std::sync::Arc<umbara_nav::NavMesh>> {
+        let guid = self.scene.settings.navigation.data.guid().to_owned();
+        if guid.is_empty() {
+            self.navigation.mesh = None;
+            return None;
+        }
+        let modified = self
+            .db
+            .path(&guid)
+            .and_then(|p| std::fs::metadata(p).ok())
+            .and_then(|m| m.modified().ok());
+        let fresh = self
+            .navigation
+            .mesh
+            .as_ref()
+            .is_some_and(|(g, t, _)| *g == guid && *t == modified);
+        if !fresh {
+            if self.navigation.failed == Some((guid.clone(), modified)) {
+                return None;
+            }
+            let mesh = umbara_assets::AssetSource::load_navmesh(&self.db, &guid)
+                .and_then(|b| umbara_nav::NavMesh::from_bytes(&b));
+            match mesh {
+                Ok(m) => self.navigation.mesh = Some((guid, modified, std::sync::Arc::new(m))),
+                Err(e) => {
+                    self.navigation.mesh = None;
+                    self.navigation.failed = Some((guid, modified));
+                    self.console.warn(format!("Navigation: {e}"));
+                    return None;
+                }
+            }
+        }
+        self.navigation.mesh.as_ref().map(|(.., m)| m.clone())
+    }
+
+    /// The scene's navmesh baked into "<scene> NavMesh.unav" beside it, and the scene
+    /// pointed at it: what it says, done.
+    fn bake_navmesh(&mut self) -> Result<String, String> {
+        if self.playing.is_some() {
+            return Err(PLAYING_BAKE.to_owned());
+        }
+        if self.cache.import_progress().is_some() {
+            return Err("Assets are still importing: bake once they're done".to_owned());
+        }
+        let Some(scene_path) = self.scene_path.clone() else {
+            return Err("Save the scene before baking its navmesh".to_owned());
+        };
+        let started = std::time::Instant::now();
+        let mesh = umbara_runtime::navigation::bake(&self.scene, &self.db, &mut self.cache)?;
+        let file = umbara_runtime::navigation::file_for(&scene_path);
+        let bytes = mesh.to_bytes();
+        std::fs::write(&file, &bytes).map_err(|e| format!("{}: {e}", file.display()))?;
+        self.refresh_assets();
+        let guid = self
+            .db
+            .guid(&file)
+            .map(str::to_owned)
+            .ok_or_else(|| format!("{}: not an asset", file.display()))?;
+        self.history.touch_settings(&self.scene);
+        self.scene.settings.navigation.data = umbara_scene::components::NavMeshRef::new(guid);
+        self.history.label("Bake Navigation");
+        let text = format!(
+            "Baked in {:.2} s: {} ({} KB)",
+            started.elapsed().as_secs_f64(),
+            umbara_runtime::navigation::summary(&mesh),
+            bytes.len() / 1024
+        );
+        self.console.info(text.clone());
+        Ok(text)
+    }
+
     /// Window > Impostor Generator, shown.
     /// Window > Animator.
     pub fn open_animator_tab(&mut self) {
@@ -6816,6 +6966,13 @@ impl App {
     pub fn open_occlusion(&mut self) {
         self.occlusion_tab = true;
         self.right_tab = RightTab::Occlusion;
+        self.show_area(Area::Inspector);
+    }
+
+    /// Window > Navigation: its tab beside the Inspector, shown.
+    pub fn open_navigation(&mut self) {
+        self.navigation_tab = true;
+        self.right_tab = RightTab::Navigation;
         self.show_area(Area::Inspector);
     }
 

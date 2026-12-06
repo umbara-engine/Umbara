@@ -18,6 +18,7 @@ umbara_assets = { path = "crates/umbara_assets", default-features = false }
 umbara_render = { path = "crates/umbara_render" }
 umbara_script = { path = "crates/umbara_script" }
 umbara_physics = { path = "crates/umbara_physics" }
+umbara_nav = { path = "crates/umbara_nav" }
 umbara_audio = { path = "crates/umbara_audio" }
 umbara_runtime = { path = "crates/umbara_runtime" }
 

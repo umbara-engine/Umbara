@@ -21,7 +21,8 @@ What every instance has:
 | `self.enabled` | Whether this script runs (its checkbox in the Inspector). |
 
 Its other components have a name too: `self.renderer`, `self.audio`, `self.animation`,
-`self.animator`, `self.particles`, `self.line`, `self.trail`, `self.wheel` and `self.spline`.
+`self.animator`, `self.particles`, `self.line`, `self.trail`, `self.wheel`, `self.spline` and
+`self.agent` (its [Nav Agent](navigation.md#navagent)).
 A name the script sets itself wins: with `Timer.spline = DataFile()`, `self.spline` is that
 file, not the entity's Spline (name the field otherwise to keep both).
 
@@ -146,6 +147,7 @@ The engine calls these functions when they exist. All take `self`; `dt` is in se
 | `on_pointer_enter(p)`, `on_pointer_exit(p)`, `on_pointer_down(p)`, `on_pointer_up(p)`, `on_pointer_click(p)`, `on_begin_drag(p)`, `on_drag(p)`, `on_end_drag(p)` | What the pointer did to the entity's UI element, or to one under it whose scripts don't hear it ([Game UI](../concepts/ui.md#pointer-events)). |
 | `on_particle_system_stopped()` | The entity's Particle System stopped and its last particle died ([Particles](../concepts/particles.md#from-scripts)). |
 | `on_controller_hit(hit)` | The entity's Character Controller ran into something while moving ([Physics](physics.md#charactercontroller)). |
+| `on_nav_link_start(link)`, `on_nav_link_end(link)` | The entity's Nav Agent stepped onto, or off, a Nav Link (`link`, its entity): [Navigation](navigation.md#crossing-links). |
 | `on_click()` | The entity's [UI Button](../concepts/ui.md#ui-button) was clicked (before this frame's `update`). |
 | `on_value_changed(value)` | Its [UI Toggle, Slider or Input Field](../concepts/ui.md#ui-toggle-ui-slider-ui-input-field) changed: a boolean, a number or the text. |
 | `on_submit(text)` | Enter in its UI Input Field. |

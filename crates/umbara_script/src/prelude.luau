@@ -652,6 +652,54 @@ local function make_wheel(id)
 	})
 end
 
+-- A Nav Agent (self.agent): where it's going (destination, set to send it; nil stops it),
+-- how it's doing (arrived, velocity, path…), and its fields (speed, stopping_distance…).
+local function make_agent(id)
+	local methods = {}
+	function methods:stop()
+		engine.nav_agent_set_destination(id, nil)
+	end
+	function methods:warp(position)
+		engine.nav_agent_warp(id, position)
+	end
+	local live = {
+		destination = true,
+		arrived = true,
+		reachable = true,
+		velocity = true,
+		desired_velocity = true,
+		remaining_distance = true,
+		path = true,
+		on_navmesh = true,
+		on_link = true,
+		link_progress = true,
+	}
+	return setmetatable({}, {
+		__index = function(_, k)
+			if methods[k] then
+				return methods[k]
+			elseif live[k] then
+				return engine.nav_agent_get(id, k)
+			elseif k == "exists" then
+				return engine.has_component(id, "Nav Agent")
+			end
+			return engine.component_get(id, "Nav Agent", k)
+		end,
+		__newindex = function(_, k, v)
+			if k == "destination" then
+				engine.nav_agent_set_destination(id, v)
+			elseif live[k] then
+				error("agent." .. k .. " can't be set", 2)
+			else
+				engine.component_set(id, "Nav Agent", k, v)
+			end
+		end,
+		__tostring = function()
+			return "NavAgent(" .. engine.get_name(id) .. ")"
+		end,
+	})
+end
+
 -- A post-processing Volume (self.post_volume: not a sound's volume): its fields (weight,
 -- priority, profile…) read and set by name, and its profile's effects as it has them
 -- (post_volume.bloom.intensity), changed for it alone; reset takes them back to its profile's.
@@ -821,6 +869,7 @@ local component_handles = {
 	trailrenderer = make_trail,
 	spline = make_spline,
 	wheelcollider = make_wheel,
+	navagent = make_agent,
 	volume = make_volume,
 	charactercontroller = make_character,
 	audiosource = make_audio,
@@ -1002,6 +1051,8 @@ make_entity = function(id)
 				return make_line(id)
 			elseif k == "wheel" then
 				return make_wheel(id)
+			elseif k == "agent" then
+				return make_agent(id)
 			elseif k == "post_volume" then
 				return make_volume(id)
 			elseif k == "spline" then
@@ -2138,6 +2189,33 @@ api.Terrain = table.freeze({
 	end,
 })
 
+-- The scene's navmesh: paths across it, points on it.
+api.Navigation = table.freeze({
+	-- Whether the scene has a navmesh (loaded).
+	is_ready = function()
+		return engine.nav_ready()
+	end,
+	-- The corners of the shortest path from one point to another (both taken to the
+	-- navmesh), and whether it gets there; nil if either is nowhere near it.
+	path = function(from, to)
+		return engine.nav_path(from, to)
+	end,
+	-- The point of the navmesh nearest a point (within `reach` of it), or nil.
+	nearest = function(point, reach)
+		return engine.nav_nearest(point, reach)
+	end,
+	-- Whether a straight walk along the ground from one point to another is clear: nil if
+	-- it is, else where it meets the edge of the walkable ground ({position, normal,
+	-- distance}).
+	raycast = function(from, to)
+		return engine.nav_raycast(from, to)
+	end,
+	-- A random point of the navmesh (within `radius` of `around`, when given).
+	random_point = function(around, radius)
+		return engine.nav_random_point(around, radius, math.random())
+	end,
+})
+
 api.Physics = setmetatable({
 	raycast = function(origin, direction, max_distance, mask, hit_triggers)
 		return as_hit(engine.physics_raycast(origin, direction, max_distance, mask, hit_triggers, false))
@@ -2432,6 +2510,7 @@ local handles = {
 	renderer = make_renderer,
 	line = make_line,
 	wheel = make_wheel,
+	agent = make_agent,
 	post_volume = make_volume,
 	spline = make_spline,
 	trail = make_trail,

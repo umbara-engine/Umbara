@@ -193,7 +193,7 @@ fn play(s: &mut Session, args: &Args, shot_only: bool) -> Result<i32, String> {
         spline_meshes.update(&scene, &s.db, &mut s.cache);
         // The terrains' data (their colliders and scripts read it).
         umbara_runtime::terrain::ensure(&scene, &s.db);
-        provide(s, r);
+        provide(s, r, &scene);
         let pointer = egui_pos(input.mouse);
         let events = umbara_runtime::ui::interact(
             &mut scene,
@@ -323,8 +323,11 @@ pub(crate) fn start(s: &mut Session, scene: &Scene) -> Result<Runtime, String> {
 }
 
 /// What the runtime waits for (meshes for colliders, clips, controllers, physics
-/// materials), from the project.
-pub(crate) fn provide(s: &mut Session, rt: &mut Runtime) {
+/// materials, the scene's navmesh), from the project.
+pub(crate) fn provide(s: &mut Session, rt: &mut Runtime, scene: &Scene) {
+    if let Some(g) = rt.wanted_navmesh(scene) {
+        rt.provide_navmesh(&g, umbara_assets::AssetSource::load_navmesh(&s.db, &g));
+    }
     for r in rt.wanted_meshes() {
         if let Some(m) = s.cache.mesh(&s.db, &r) {
             rt.provide_mesh(&r, m);

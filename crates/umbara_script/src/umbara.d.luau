@@ -584,6 +584,43 @@ declare extern type PostVolume with
 	}
 end
 
+-- A Nav Agent (self.agent): it walks the scene's navmesh to its destination.
+declare extern type NavAgent with
+	-- Where it's going: set it to send it there (nil stops it where it is).
+	destination: vector?
+	-- It has no destination, or it's there (or as near as it can get).
+	arrived: boolean
+	-- Its destination can be reached (when it can't, it goes as near as it can).
+	reachable: boolean
+	-- How it's moving, and how it wants to (before steering round others).
+	velocity: vector
+	desired_velocity: vector
+	-- How far it still has to go, and the corners of the way there (from where it is).
+	remaining_distance: number
+	path: { vector }
+	-- It's on the navmesh (not lost off it).
+	on_navmesh: boolean
+	-- Crossing a Nav Link, and how far across (0 to 1).
+	on_link: boolean
+	link_progress: number
+	-- Stops where it is (its destination nil).
+	function stop(self): ()
+	-- Puts it somewhere else at once (its way there worked out again from there).
+	function warp(self, position: vector): ()
+	-- Its component's fields.
+	enabled: boolean
+	speed: number
+	acceleration: number
+	angular_speed: number
+	stopping_distance: number
+	radius: number
+	height: number
+	avoidance: boolean
+	update_rotation: boolean
+	base_offset: number
+	exists: boolean
+end
+
 declare extern type WheelCollider with
 	enabled: boolean
 	radius: number
@@ -757,6 +794,7 @@ declare extern type Entity with
 	line: LineRenderer
 	trail: TrailRenderer
 	wheel: WheelCollider
+	agent: NavAgent
 	-- Its post-processing Volume (not a sound's volume: that's audio.volume).
 	post_volume: PostVolume
 	spline: Spline
@@ -812,6 +850,7 @@ export type GameScript = {
 	line: LineRenderer,
 	trail: TrailRenderer,
 	wheel: WheelCollider,
+	agent: NavAgent,
 	post_volume: PostVolume,
 	spline: Spline,
 	character: CharacterController,
@@ -849,6 +888,9 @@ export type GameScript = {
 	on_application_quit: (self: GameScript) -> (),
 	-- The entity's Character Controller ran into something while moving.
 	on_controller_hit: (self: GameScript, hit: ControllerHit) -> (),
+	-- The entity's Nav Agent began or ended crossing a Nav Link (the link's entity).
+	on_nav_link_start: (self: GameScript, link: Entity) -> (),
+	on_nav_link_end: (self: GameScript, link: Entity) -> (),
 	-- A clip of the entity's Animation or Animator played past one of its events.
 	on_animation_event: (self: GameScript, name: string, value: string) -> (),
 	-- The entity's Animator started or left a state (`layer` 0 is the base one).
@@ -1237,6 +1279,22 @@ declare Terrain: {
 	noise: (position: vector, radius: number, amount: number, scale: number?, falloff: number?) -> boolean,
 	-- A layer (its number from 1, or its name) up by a share (1 when nil), the others down.
 	paint: (position: vector, radius: number, layer: number | string, strength: number?, falloff: number?) -> boolean,
+}
+
+declare Navigation: {
+	-- Whether the scene has a navmesh (baked, loaded).
+	is_ready: () -> boolean,
+	-- The corners of the shortest walk from one point to another (both taken to the
+	-- navmesh), and whether it gets there (else it goes as near as it can); nil if either
+	-- point is nowhere near the navmesh.
+	path: (from: vector, to: vector) -> ({ vector }?, boolean?),
+	-- The point of the navmesh nearest a point (within `reach` of it), or nil.
+	nearest: (point: vector, reach: number?) -> vector?,
+	-- Whether walking straight along the ground from one point to another is clear: nil if
+	-- it is, else where it meets the edge of the walkable ground.
+	raycast: (from: vector, to: vector) -> { position: vector, normal: vector, distance: number }?,
+	-- A random point of the navmesh (within `radius` of `around`, when given; 10 m if not).
+	random_point: (around: vector?, radius: number?) -> vector?,
 }
 
 declare Physics: {

@@ -113,6 +113,7 @@ impl Default for Lighting {
 pub struct SceneSettings {
     pub lighting: Lighting,
     pub occlusion: OcclusionSettings,
+    pub navigation: NavigationSettings,
     pub lightmaps: LightmapSettings,
     pub realtime_gi: RealtimeGiSettings,
     pub light_probes: LightProbeSettings,
@@ -208,6 +209,51 @@ impl Default for OcclusionSettings {
         OcclusionSettings {
             cell_size: 8.0,
             resolution: 128,
+            data: Default::default(),
+        }
+    }
+}
+
+/// How a scene's navmesh is baked, and the bake (Window > Navigation): from the colliders
+/// that don't move (on these layers), for agents of this size.
+#[derive(Clone, Debug, PartialEq, Reflect, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NavigationSettings {
+    /// How far agents keep from walls (meters).
+    pub agent_radius: f32,
+    /// The room agents need above the ground.
+    pub agent_height: f32,
+    /// The highest step agents climb.
+    pub max_climb: f32,
+    /// The steepest ground they walk (degrees).
+    pub max_slope: f32,
+    /// The ground is sampled in cells this wide: smaller follows walls more closely (a
+    /// longer bake); about half the agent's radius is a good start.
+    pub cell_size: f32,
+    /// And this tall.
+    pub cell_height: f32,
+    /// Cells along a tile's side: an obstacle that moves bakes its tiles again.
+    pub tile_size: u32,
+    /// Islands smaller than this (square meters) are left out.
+    pub min_region_area: f32,
+    /// The collider layers walked on (and in the way): a bit for each.
+    pub layers: u32,
+    /// The bake (none: agents have nowhere to walk).
+    pub data: crate::components::NavMeshRef,
+}
+
+impl Default for NavigationSettings {
+    fn default() -> Self {
+        NavigationSettings {
+            agent_radius: 0.4,
+            agent_height: 1.8,
+            max_climb: 0.4,
+            max_slope: 45.0,
+            cell_size: 0.2,
+            cell_height: 0.1,
+            tile_size: 64,
+            min_region_area: 0.6,
+            layers: u32::MAX,
             data: Default::default(),
         }
     }

@@ -461,6 +461,11 @@ impl AssetSource for Pak {
             .ok_or_else(|| format!("no occlusion data {guid} in the pak"))
     }
 
+    fn load_navmesh(&self, guid: &str) -> Result<Vec<u8>, String> {
+        self.get(&format!("navmesh/{guid}"))
+            .ok_or_else(|| format!("no navmesh {guid} in the pak"))
+    }
+
     fn load_lightmap(&self, guid: &str) -> Result<Vec<u8>, String> {
         self.get(&format!("lightmap/{guid}"))
             .ok_or_else(|| format!("no lightmap {guid} in the pak"))

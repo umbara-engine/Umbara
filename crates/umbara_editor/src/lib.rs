@@ -25,6 +25,7 @@ pub mod impostor;
 mod input_editor;
 mod inspector;
 mod lod_bar;
+pub mod navigation;
 mod number;
 pub mod occlusion;
 mod packages;

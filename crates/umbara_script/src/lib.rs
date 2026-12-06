@@ -49,6 +49,7 @@ mod docs_examples;
 pub mod input;
 pub mod maths;
 pub mod modules;
+pub mod navigation;
 pub mod net;
 pub mod page;
 mod procedural;
@@ -495,6 +496,8 @@ pub struct Runtime {
     ui_events: Vec<(EntityId, &'static str, UiArg)>,
     /// Animation components' playheads and clips.
     anims: RefCell<animation::Animations>,
+    /// The scene's navmesh and its agents.
+    nav: RefCell<navigation::Navigation>,
     /// What `Save` reads and writes; the host moves it from scene to scene.
     saves: Rc<RefCell<save::Saves>>,
     /// `Http` and `Net`: requests and connections, and where they go.
@@ -983,6 +986,7 @@ fn new_state() -> mlua::Result<(Lua, Table, Table, ModuleSet)> {
         "Graphics",
         "Lighting",
         "Physics",
+        "Navigation",
         "Terrain",
         "Screen",
         "Camera",
@@ -1226,6 +1230,7 @@ impl Runtime {
             post: PostProfiles::default(),
             ui_events: Vec::new(),
             anims: RefCell::new(animation::Animations::default()),
+            nav: RefCell::new(navigation::Navigation::default()),
             saves: Rc::new(RefCell::new(save::Saves::in_memory())),
             net: Rc::new(RefCell::new(net::NetState::new(net::default_host()))),
             page: Rc::new(RefCell::new(page::PageState::new(Box::new(
@@ -1375,6 +1380,7 @@ impl Runtime {
         // A new world for the new scene, as the game has its physics now.
         let settings = self.physics.borrow().settings().clone();
         *self.physics.borrow_mut() = umbara_physics::Physics::new(settings);
+        *self.nav.borrow_mut() = navigation::Navigation::default();
         self.physics.borrow_mut().ask_meshes(scene);
         // Only what lived on keeps its playheads and its pending destroys: the next scene's
         // entities may have the ids of the last one's (the same scene loaded again).
@@ -1727,6 +1733,27 @@ impl Runtime {
         self.physics.borrow_mut().provide_mesh(r, mesh);
     }
 
+    /// The navmesh the scene points at, if it isn't loaded yet (once): the host provides it
+    /// with [`Runtime::provide_navmesh`].
+    pub fn wanted_navmesh(&mut self, scene: &Scene) -> Option<String> {
+        self.nav.borrow_mut().wanted(scene)
+    }
+
+    /// The navmesh's file's bytes (or why there are none).
+    pub fn provide_navmesh(&mut self, guid: &str, bytes: Result<Vec<u8>, String>) {
+        self.nav.borrow_mut().provide(guid, bytes);
+    }
+
+    /// The navigation as it plays (its mesh, its agents' paths), for the editor to draw.
+    pub fn navigation(&self) -> std::cell::Ref<'_, navigation::Navigation> {
+        self.nav.borrow()
+    }
+
+    /// Uses this navmesh (instead of the scene's bake).
+    pub fn set_navmesh(&mut self, mesh: Option<umbara_nav::NavMesh>) {
+        self.nav.borrow_mut().set_mesh(mesh);
+    }
+
     /// The physics materials colliders name: the host provides them with
     /// [`Runtime::provide_physics_material`].
     pub fn wanted_physics_materials(&mut self) -> Vec<String> {
@@ -1910,6 +1937,7 @@ impl Runtime {
             warned: &self.warned,
             post: &self.post,
             anims: &self.anims,
+            nav: &self.nav,
             dt: std::cell::Cell::new(0.0),
             api: &self.api,
             removed: RefCell::new(Vec::new()),
@@ -2245,6 +2273,7 @@ impl Runtime {
             warned: &self.warned,
             post: &self.post,
             anims: &self.anims,
+            nav: &self.nav,
             dt: std::cell::Cell::new(dt as f32),
             api: &self.api,
             removed: RefCell::new(Vec::new()),
@@ -2653,6 +2682,53 @@ impl Runtime {
                 }
             }
             drop(updating);
+            // Navigation: agents walk where scripts sent them this frame.
+            {
+                let _s = profile::scope("Navigation");
+                let mut nav = frame.nav.borrow_mut();
+                nav.step(
+                    &mut frame.scene.borrow_mut(),
+                    &mut frame.physics.borrow_mut(),
+                    dt as f32,
+                );
+                let problems = std::mem::take(&mut nav.problems);
+                let events = std::mem::take(&mut nav.events);
+                drop(nav);
+                for text in problems {
+                    logs.borrow_mut().push(LogLine {
+                        level: Level::Warning,
+                        text,
+                    });
+                }
+                for ev in events {
+                    let (agent, link, name) = match ev {
+                        navigation::LinkEvent::Start { agent, link } => {
+                            (agent, link, "on_nav_link_start")
+                        }
+                        navigation::LinkEvent::End { agent, link } => {
+                            (agent, link, "on_nav_link_end")
+                        }
+                    };
+                    let id = frame.scene.borrow().id(agent);
+                    let entity_ref: Function = api.get("entity_ref")?;
+                    for inst in instances
+                        .iter_mut()
+                        .filter(|i| i.enabled && !i.failed && i.entity == id)
+                    {
+                        let run = || -> mlua::Result<()> {
+                            if let Some(func) = callback(inst, name)? {
+                                let arg: Value = entity_ref.call(link as f64)?;
+                                arm();
+                                func.call::<()>((inst.table.clone(), arg))?;
+                            }
+                            Ok(())
+                        };
+                        if let Err(e) = run() {
+                            fail(inst, e);
+                        }
+                    }
+                }
+            }
             // Particles, the frame on.
             {
                 let _s = profile::scope("Particles");

@@ -596,6 +596,11 @@ fn cook(
                 .map_err(|e| format!("{rel}: {e}"))?;
             ("occlusion", bytes)
         }
+        AssetKind::NavMesh => {
+            let bytes = read()?;
+            umbara_nav::NavMesh::from_bytes(&bytes).map_err(|e| format!("{rel}: {e}"))?;
+            ("navmesh", bytes)
+        }
         AssetKind::Lightmap => {
             let bytes = read()?;
             umbara_assets::lightmap::LightmapData::from_bytes(&bytes)

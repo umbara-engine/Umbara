@@ -1125,6 +1125,10 @@ pub struct SceneView {
     speed_shown: Option<f64>,
     /// Where it was drawn last, on screen.
     pub rect: Option<Rect>,
+    /// The scene's navmesh, drawn over it (Window > Navigation open), and the paths agents
+    /// are walking (playing).
+    pub navmesh: Option<std::sync::Arc<umbara_nav::NavMesh>>,
+    pub nav_paths: Vec<Vec<Vec3>>,
 }
 
 fn dist_to_segment(p: Pos2, a: Pos2, b: Pos2) -> f32 {
@@ -1682,6 +1686,18 @@ impl SceneView {
                 paint_capsule(ui, &view, m, c.center, r, h * 0.5 - r, color);
             }
         }
+        if let Some(mesh) = &self.navmesh {
+            paint_navmesh(ui, &view, mesh);
+        }
+        for path in &self.nav_paths {
+            for w in path.windows(2) {
+                let up = Vec3::Y * 0.1;
+                if let Some((a, b)) = view.segment(w[0] + up, w[1] + up) {
+                    ui.painter()
+                        .line_segment([a, b], Stroke::new(2.0, Color32::from_rgb(250, 220, 60)));
+                }
+            }
+        }
         for &e in &shown {
             let m = scene.global_matrix(e);
             let pos = m.transform_point3(Vec3::ZERO);
@@ -1706,6 +1722,51 @@ impl SceneView {
                     v.size * 0.5,
                     Stroke::new(1.2, color),
                 );
+            }
+            // Navigation: areas' and obstacles' boxes, links' arcs.
+            if g.volumes {
+                use umbara_scene::navigation::{NavArea, NavLink, NavObstacle};
+                if let Some(a) = scene.get::<NavArea>(e).filter(|a| a.enabled) {
+                    let color = if selected {
+                        SELECTION
+                    } else if a.walkable {
+                        Color32::from_rgb(230, 150, 60)
+                    } else {
+                        Color32::from_rgb(220, 70, 70)
+                    };
+                    paint_box(
+                        ui,
+                        &view,
+                        m,
+                        Vec3::ZERO,
+                        a.size * 0.5,
+                        Stroke::new(1.2, color),
+                    );
+                }
+                if let Some(o) = scene.get::<NavObstacle>(e).filter(|o| o.enabled) {
+                    let color = if selected {
+                        SELECTION
+                    } else {
+                        Color32::from_rgb(220, 90, 140)
+                    };
+                    paint_box(
+                        ui,
+                        &view,
+                        m,
+                        o.center,
+                        o.size * 0.5,
+                        Stroke::new(1.2, color),
+                    );
+                }
+                if let Some(l) = scene.get::<NavLink>(e).filter(|l| l.enabled) {
+                    let color = if selected {
+                        SELECTION
+                    } else {
+                        Color32::from_rgb(250, 220, 60)
+                    };
+                    let (a, b) = (pos, m.transform_point3(l.end));
+                    paint_nav_link(ui, &view, a, b, l.bidirectional, Stroke::new(2.0, color));
+                }
             }
             // Occlusion Areas: their box, turned and scaled with them (as the bake reads it).
             if g.reflection_probes
@@ -2891,6 +2952,75 @@ fn paint_box(ui: &Ui, view: &Proj, m: Mat4, c: Vec3, h: Vec3, s: Stroke) {
             if i & bit == 0 {
                 polyline(ui, view, m, &[corner(i), corner(i | bit)], s);
             }
+        }
+    }
+}
+
+/// A navmesh over the ground: its polygons filled faintly (higher ones lighter), the edges
+/// against walls bright, those between polygons faint; a little above the ground so it
+/// isn't hidden in it.
+fn paint_navmesh(ui: &Ui, view: &Proj, mesh: &umbara_nav::NavMesh) {
+    let up = Vec3::Y * 0.04;
+    let fill = Color32::from_rgba_unmultiplied(60, 170, 235, 70);
+    let wall = Stroke::new(1.4, Color32::from_rgb(90, 200, 255));
+    let inner = Stroke::new(0.6, Color32::from_rgba_unmultiplied(90, 200, 255, 70));
+    let painter = ui.painter();
+    for k in 0..mesh.tile_count() {
+        let Some(t) = mesh.tile(k) else {
+            continue;
+        };
+        for p in &t.polys {
+            let pts: Vec<Vec3> = p.verts.iter().map(|&v| t.verts[v as usize] + up).collect();
+            let screen: Option<Vec<Pos2>> = pts.iter().map(|&q| view.project(q)).collect();
+            if let Some(screen) = screen {
+                painter.add(egui::Shape::convex_polygon(screen, fill, Stroke::NONE));
+            }
+            let n = pts.len();
+            for (i, e) in p.edges.iter().enumerate() {
+                let stroke = if matches!(e, umbara_nav::PolyEdge::Wall) {
+                    wall
+                } else {
+                    inner
+                };
+                if let Some((a, b)) = view.segment(pts[i], pts[(i + 1) % n]) {
+                    painter.line_segment([a, b], stroke);
+                }
+            }
+        }
+    }
+    for l in mesh.offmesh_links() {
+        paint_nav_link(
+            ui,
+            view,
+            l.start,
+            l.end,
+            l.bidirectional,
+            Stroke::new(2.0, Color32::from_rgb(250, 220, 60)),
+        );
+    }
+}
+
+/// A Nav Link: an arc from its start to its end, an arrowhead at the end (and the start,
+/// both ways).
+fn paint_nav_link(ui: &Ui, view: &Proj, a: Vec3, b: Vec3, both: bool, s: Stroke) {
+    let len = a.distance(b);
+    let h = (len * 0.25).clamp(0.2, 1.5);
+    let pts: Vec<Vec3> = (0..=16)
+        .map(|i| {
+            let t = i as f32 / 16.0;
+            a.lerp(b, t) + Vec3::Y * h * 4.0 * t * (1.0 - t)
+        })
+        .collect();
+    polyline(ui, view, Mat4::IDENTITY, &pts, s);
+    for (end, before) in [(b, pts[15])]
+        .into_iter()
+        .chain(both.then_some((a, pts[1])))
+    {
+        if let (Some(e), Some(p)) = (view.project(end), view.project(before)) {
+            let d = (p - e).normalized() * 9.0;
+            let side = egui::vec2(-d.y, d.x) * 0.5;
+            ui.painter().line_segment([e, e + d + side], s);
+            ui.painter().line_segment([e, e + d - side], s);
         }
     }
 }

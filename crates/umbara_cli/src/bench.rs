@@ -150,7 +150,7 @@ fn bench(s: &mut Session, args: &Args) -> Result<i32, String> {
             let _s = umbara_assets::profile::scope("Game: Update");
             spline_meshes.update(&scene, &s.db, &mut s.cache);
             umbara_runtime::terrain::ensure(&scene, &s.db);
-            provide(s, &mut rt);
+            provide(s, &mut rt, &scene);
             rt.update(&mut scene, dt, &input);
         }
         let _ = rt.take_audio_commands();

@@ -18,6 +18,7 @@ about nine times), with the same results. In the browser they're interpreted.
 | [Time](time.md) | Frame time, game time, time scale, the fixed step. |
 | [Input](input.md) | Actions, bindings and rebinding, keys, mouse and gamepads, local multiplayer; the screen and cameras (rays under the pointer). |
 | [Physics](physics.md) | Rays, shape casts and overlaps; rigid bodies; the character controller; collisions and triggers. |
+| [Navigation](navigation.md) | Sending Nav Agents somewhere; paths, the nearest walkable point, clear ways and random points on the navmesh. |
 | [Terrain](terrain.md) | The ground's height, slope and layers anywhere; raising, flattening and painting it while playing. |
 | [Animation](animation.md) | Playing, pausing and scrubbing an entity's animation. |
 | [Particles](../concepts/particles.md#from-scripts) | Playing, stopping and emitting an entity's particle system. |

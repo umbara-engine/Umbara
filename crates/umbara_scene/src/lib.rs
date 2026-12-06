@@ -18,6 +18,7 @@ pub mod deform;
 pub mod history;
 pub mod lines;
 pub mod merge;
+pub mod navigation;
 pub mod par;
 pub mod particles;
 pub mod prefab;

@@ -2137,6 +2137,30 @@ impl Physics {
         self.world.bodies.get_mut(h)
     }
 
+    /// The triangles of the colliders that don't move (no rigid body, or a static one; not
+    /// triggers) on these layers (a bit for each), in the world: terrains' too. What a
+    /// navmesh is baked from; `skip` leaves out some entities' colliders.
+    pub fn static_triangles(&self, layers: u32, skip: &dyn Fn(Entity) -> bool) -> Vec<[Vec3; 3]> {
+        let mut out = Vec::new();
+        for (h, c) in self.world.colliders.iter() {
+            if c.is_sensor() || !c.is_enabled() {
+                continue;
+            }
+            if c.collision_groups().memberships.bits() & layers == 0 {
+                continue;
+            }
+            let fixed = c
+                .parent()
+                .and_then(|b| self.world.bodies.get(b))
+                .is_none_or(|b| b.body_type() == RigidBodyType::Fixed);
+            if !fixed || self.owners.get(&h).is_some_and(|&e| skip(e)) {
+                continue;
+            }
+            shape_triangles(c.shape(), c.position(), &mut out);
+        }
+        out
+    }
+
     pub fn has_body(&self, e: Entity) -> bool {
         self.bodies.contains_key(&e)
     }
@@ -2812,6 +2836,45 @@ pub fn mesh_collider_edges(shape: ColliderShape, mesh: &MeshData, max: usize) ->
         _ => vec![(points.into_iter().map(gv).collect(), tris)],
     };
     edges_of(&meshes, max)
+}
+
+/// A shape's triangles, placed at `at`, added to `out` (round shapes as a few sides).
+fn shape_triangles(
+    shape: &dyn rapier3d::parry::shape::Shape,
+    at: &RPose,
+    out: &mut Vec<[Vec3; 3]>,
+) {
+    use rapier3d::parry::shape::TypedShape;
+    let mut add = |verts: &[RVec], idx: &[[u32; 3]], at: &RPose| {
+        for t in idx {
+            let p = |i: u32| gv(at.transform_point(verts[i as usize]));
+            out.push([p(t[0]), p(t[1]), p(t[2])]);
+        }
+    };
+    let (v, i) = match shape.as_typed_shape() {
+        TypedShape::Ball(b) => b.to_trimesh(8, 12),
+        TypedShape::Cuboid(c) => c.to_trimesh(),
+        TypedShape::Capsule(c) => c.to_trimesh(8, 12),
+        TypedShape::Cylinder(c) => c.to_trimesh(16),
+        TypedShape::Cone(c) => c.to_trimesh(16),
+        TypedShape::ConvexPolyhedron(c) => c.to_trimesh(),
+        TypedShape::HeightField(h) => h.to_trimesh(),
+        TypedShape::Voxels(v) => v.to_trimesh(),
+        TypedShape::Triangle(t) => (vec![t.a, t.b, t.c], vec![[0, 1, 2]]),
+        TypedShape::TriMesh(m) => (m.vertices().to_vec(), m.indices().to_vec()),
+        TypedShape::Compound(c) => {
+            for (pose, part) in c.shapes() {
+                shape_triangles(&**part, &(*at * *pose), out);
+            }
+            return;
+        }
+        TypedShape::RoundCuboid(c) => c.inner_shape.to_trimesh(),
+        TypedShape::RoundCylinder(c) => c.inner_shape.to_trimesh(16),
+        TypedShape::RoundCone(c) => c.inner_shape.to_trimesh(16),
+        TypedShape::RoundConvexPolyhedron(c) => c.inner_shape.to_trimesh(),
+        _ => return,
+    };
+    add(&v, &i, at);
 }
 
 /// Whether two colliders were made from the same values (floats compared exactly: any edit

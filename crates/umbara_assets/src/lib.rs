@@ -77,6 +77,8 @@ pub enum AssetKind {
     Occlusion,
     /// A scene's baked lightmaps (`.ulmap`): light that bounced round it.
     Lightmap,
+    /// A scene's baked navmesh (`.unav`): where agents can walk.
+    NavMesh,
     /// A project's graphics settings (`.ugraphics`).
     GraphicsSettings,
     /// A project's physics settings (`.uphysics`).
@@ -125,6 +127,7 @@ impl AssetKind {
             "uprobe" => AssetKind::Probe,
             "uocc" => AssetKind::Occlusion,
             "ulmap" => AssetKind::Lightmap,
+            "unav" => AssetKind::NavMesh,
             "ugraphics" => AssetKind::GraphicsSettings,
             "uphysics" => AssetKind::PhysicsSettings,
             "upost" => AssetKind::PostProfile,
@@ -205,17 +208,21 @@ pub trait AssetSource {
     fn load_vector(&self, guid: &str) -> Result<Vec<u8>, String> {
         Err(format!("no SVG image {guid}"))
     }
-    /// A scene's baked occlusion culling, as its file holds it.
     /// A vertex cache's file (`.pc2`).
     fn load_vertex_cache(&self, guid: &str) -> Result<Vec<u8>, String> {
         Err(format!("no vertex cache {guid}"))
     }
+    /// A scene's baked occlusion culling, as its file holds it.
     fn load_occlusion(&self, guid: &str) -> Result<Vec<u8>, String> {
         Err(format!("no occlusion data {guid}"))
     }
     /// A scene's baked lightmaps' bytes (`.ulmap`).
     fn load_lightmap(&self, guid: &str) -> Result<Vec<u8>, String> {
         Err(format!("no lightmap {guid}"))
+    }
+    /// A scene's baked navmesh's bytes (`.unav`).
+    fn load_navmesh(&self, guid: &str) -> Result<Vec<u8>, String> {
+        Err(format!("no navmesh {guid}"))
     }
     /// A terrain's data's bytes (`.uterrain`).
     fn load_terrain(&self, guid: &str) -> Result<Vec<u8>, String> {
@@ -307,6 +314,15 @@ impl AssetSource for AssetDb {
                 std::fs::read(&a.path).map_err(|e| e.to_string())
             }
             _ => Err(format!("no occlusion data {guid}")),
+        }
+    }
+
+    fn load_navmesh(&self, guid: &str) -> Result<Vec<u8>, String> {
+        match self.get(guid) {
+            Some(a) if a.kind == AssetKind::NavMesh => {
+                std::fs::read(&a.path).map_err(|e| e.to_string())
+            }
+            _ => Err(format!("no navmesh {guid}")),
         }
     }
 
