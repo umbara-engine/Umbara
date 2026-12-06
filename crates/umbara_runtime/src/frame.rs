@@ -3076,7 +3076,9 @@ fn skinning(
 }
 
 /// The path of a model's node from the model's top (names, `/`-separated), as entities placed
-/// from the model are named.
+/// from the model are named. A node with an earlier sibling of the same name is named with
+/// which one it is (`Box#1` the second `Box`), as [`umbara_scene::animation::find_path`]
+/// finds it: each one's tracks move its own entity.
 pub fn node_path(model: &umbara_assets::ModelData, node: usize) -> String {
     let mut parent = vec![None; model.nodes.len()];
     for (i, n) in model.nodes.iter().enumerate() {
@@ -3093,7 +3095,23 @@ pub fn node_path(model: &umbara_assets::ModelData, node: usize) -> String {
         let Some(n) = model.nodes.get(i) else {
             break;
         };
-        names.push(n.name.clone());
+        let siblings = match parent[i] {
+            Some(p) => model
+                .nodes
+                .get(p)
+                .map_or(&[][..], |p| p.children.as_slice()),
+            None => model.roots.as_slice(),
+        };
+        let before = siblings
+            .iter()
+            .take_while(|&&s| s != i)
+            .filter(|&&s| model.nodes.get(s).is_some_and(|s| s.name == n.name))
+            .count();
+        names.push(if before == 0 {
+            n.name.clone()
+        } else {
+            format!("{}#{before}", n.name)
+        });
         at = parent[i];
         guard += 1;
         if guard > model.nodes.len() {
@@ -4599,6 +4617,76 @@ mod tests {
                 .rotation
                 .abs_diff_eq(Quat::from_rotation_y(1.0), 1e-6)
         );
+    }
+
+    /// Siblings of one name in a model (as some files have): each one's tracks move its own
+    /// entity, not the first of that name twice (the second's last, standing as the first).
+    #[test]
+    fn model_siblings_of_one_name_keep_their_own_tracks() {
+        use umbara_assets::{ChannelProperty, ModelAnimation, ModelChannel, ModelData, ModelNode};
+        let node = |name: &str, children: Vec<usize>| ModelNode {
+            name: name.into(),
+            position: Vec3::ZERO,
+            rotation: Quat::IDENTITY,
+            scale: Vec3::ONE,
+            meshes: Vec::new(),
+            children,
+            light: None,
+            camera: None,
+            skin: None,
+            hidden: false,
+            collider: None,
+        };
+        let moves = |n: usize, y: f32| ModelChannel {
+            node: n,
+            property: ChannelProperty::Translation,
+            times: vec![0.0],
+            values: vec![[0.0, y, 0.0, 0.0]],
+            step: false,
+        };
+        let model = ModelData {
+            nodes: vec![
+                node("Top", vec![1, 2, 3]),
+                node("Box", vec![4]),
+                node("Box", Vec::new()),
+                node("Lid", Vec::new()),
+                node("Pin", Vec::new()),
+            ],
+            roots: vec![0],
+            animations: vec![ModelAnimation {
+                name: "Open".into(),
+                channels: vec![moves(1, 1.0), moves(2, 2.0), moves(4, 3.0)],
+            }],
+            ..Default::default()
+        };
+        assert_eq!(node_path(&model, 1), "Top/Box");
+        assert_eq!(node_path(&model, 2), "Top/Box#1");
+        assert_eq!(node_path(&model, 3), "Top/Lid");
+        assert_eq!(node_path(&model, 4), "Top/Box/Pin");
+        let Some(clip) = model_clip(&model, 0) else {
+            unreachable!()
+        };
+        // Placed as the model has it: the top's children in order.
+        let mut scene = Scene::default_3d("t");
+        let top = scene.spawn("Top", None);
+        let first = scene.spawn("Box", Some(top));
+        let second = scene.spawn("Box", Some(top));
+        let pin = scene.spawn("Pin", Some(first));
+        assert_eq!(
+            umbara_scene::animation::apply(&mut scene, top, &clip, 0.0),
+            3
+        );
+        let y = |s: &Scene, e| s.transform(e).position.y;
+        assert_eq!(y(&scene, first), 1.0);
+        assert_eq!(y(&scene, second), 2.0);
+        assert_eq!(y(&scene, pin), 3.0);
+        // With the second left out (a scene that keeps one of them): the first keeps its
+        // own track, the other's moves nothing.
+        let mut one = Scene::default_3d("t");
+        let top = one.spawn("Top", None);
+        let only = one.spawn("Box", Some(top));
+        assert_eq!(umbara_scene::animation::apply(&mut one, top, &clip, 0.0), 1);
+        assert_eq!(y(&one, only), 1.0);
     }
 
     /// A decal goes to the renderer as its box (turned, placed and sized), with its colour

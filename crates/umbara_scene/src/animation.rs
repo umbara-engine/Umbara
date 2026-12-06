@@ -316,14 +316,24 @@ pub fn continuous(prev: Option<&KeyValue>, now: KeyValue) -> KeyValue {
     }
 }
 
-/// The entity at `path` (names, `/`-separated) under `root`; `""` is `root`.
+/// The entity at `path` (names, `/`-separated) under `root`; `""` is `root`. A name ending
+/// in `#k` that no child has is the one after k others of that name (`Box#1` the second
+/// `Box`): a model's siblings may share a name.
 pub fn find_path(scene: &Scene, root: Entity, path: &str) -> Option<Entity> {
     let mut at = root;
     for name in path.split('/').filter(|n| !n.is_empty()) {
-        at = scene
-            .children(at)
-            .into_iter()
-            .find(|&c| scene.name(c) == name)?;
+        let children = scene.children(at);
+        at = match children.iter().copied().find(|&c| scene.name(c) == name) {
+            Some(c) => c,
+            None => {
+                let (base, k) = name.rsplit_once('#')?;
+                let k: usize = k.parse().ok()?;
+                children
+                    .into_iter()
+                    .filter(|&c| scene.name(c) == base)
+                    .nth(k)?
+            }
+        };
     }
     Some(at)
 }
@@ -745,6 +755,28 @@ mod tests {
             Vec3::ZERO,
             "not the near miss"
         );
+    }
+
+    /// A path tells siblings of one name apart by `#k` (the one after k others); a child
+    /// named so itself comes first.
+    #[test]
+    fn paths_find_siblings_of_one_name_by_their_place() {
+        let mut scene = Scene::new("t");
+        let top = scene.spawn("Top", None);
+        let first = scene.spawn("Box", Some(top));
+        let lid = scene.spawn("Lid", Some(top));
+        let second = scene.spawn("Box", Some(top));
+        let pin = scene.spawn("Pin", Some(second));
+        assert_eq!(find_path(&scene, top, "Box"), Some(first));
+        assert_eq!(find_path(&scene, top, "Box#0"), Some(first));
+        assert_eq!(find_path(&scene, top, "Box#1"), Some(second));
+        assert_eq!(find_path(&scene, top, "Box#1/Pin"), Some(pin));
+        assert_eq!(find_path(&scene, top, "Lid"), Some(lid));
+        assert_eq!(find_path(&scene, top, "Box#2"), None);
+        assert_eq!(find_path(&scene, top, "Box#x"), None);
+        assert_eq!(find_path(&scene, top, "Lid#1"), None);
+        let named = scene.spawn("Box#1", Some(top));
+        assert_eq!(find_path(&scene, top, "Box#1"), Some(named));
     }
 
     /// `Entity.active` tracks switch their entity on and off, stepping (what's under it

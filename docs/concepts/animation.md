@@ -12,7 +12,9 @@ A clip is a list of **tracks**. Each track animates one value:
   `Arm` for its child *Arm*, `Arm/Hand` for *Arm*'s child *Hand*. The same clip works on any
   entity with children of those names. A model's clips name their paths from the model's top
   node (`Robot/Arm/Hand`); played on an entity that is that node, under another name, a path
-  not found whole is found without its first name (`Arm/Hand`).
+  not found whole is found without its first name (`Arm/Hand`). Siblings that share a name
+  are told apart by their place: `Box#1` is the second *Box* (when no child is named
+  `Box#1` itself), so each of a model's same-named nodes keeps its own tracks.
 - **Property**: which value, as `Component.field`: `Transform.position`,
   `Transform.rotation` (Euler angles in degrees, as the Inspector shows them),
   `Transform.scale`, `Mesh Renderer.color`, `Light.intensity`, `UI Image.color.a` (its
