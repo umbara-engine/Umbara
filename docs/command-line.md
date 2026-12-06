@@ -411,6 +411,20 @@ the scene, and points the scene at it. `--radius`, `--height`, `--climb` (the hi
 are kept; `--clear` takes the navmesh away. It says how many tiles and polygons it made and
 how long it took. See [Navigation](concepts/navigation.md).
 
+## visual
+
+```text
+umbara-cli visual convert <script.luau> [--out <file.uscriptgraph>] [--force]
+umbara-cli visual luau <script.uscriptgraph>
+```
+
+`convert` turns a Luau game script into a visual script, as **Convert to Visual Script** in
+the Project panel does: `<Script>.uscriptgraph` beside it (or `--out`), never over a file
+that's there unless `--force`. It's written only if the Luau it makes compiles, and it says
+how many nodes, links and fields it has and how much was kept as Code nodes. The script is
+left as it is. `luau` prints the Luau a visual script is compiled to: what runs, and what
+the line numbers of its errors count. See [Visual scripting](scripting/visual-scripting.md).
+
 ## probes
 
 ```text

@@ -11,6 +11,7 @@ about nine times), with the same results. In the browser they're interpreted.
 | Page | What it covers |
 |---|---|
 | [Game scripts](game-script.md) | A script's shape, its fields, the lifecycle functions, coroutines. |
+| [Visual scripting](visual-scripting.md) | Scripts made of nodes and links, compiled to Luau; converting a script into one. |
 | [Entity and Transform](entity-and-transform.md) | `self.entity`, `self.transform`: names, tags, layers, the hierarchy, moving and turning. |
 | [Components](components.md) | Reading and changing built-in components (lights, cameras, mesh renderers…) and other scripts. |
 | [Scene](scene.md) | Finding, spawning, instantiating and destroying entities; loading scenes. |

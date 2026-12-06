@@ -73,6 +73,7 @@ impl ScriptPreview {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         let code = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let code = crate::visual::source_of(path, code).map_err(|e| format!("{name}: {e}"))?;
         if wasm::is_module(&code) {
             return Err(format!("{name}: a WebAssembly module draws no graphs"));
         }

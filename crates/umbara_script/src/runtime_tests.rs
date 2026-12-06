@@ -627,3 +627,76 @@ fn lifecycle_calls_are_measured() {
     println!("{:?} a frame", started.elapsed() / 200);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A visual script runs as its Luau; edited while playing, it's read again (compiled again);
+/// broken, it says so and the game goes on with what it had.
+#[test]
+fn visual_scripts_run_and_reload() {
+    let dir = temp("visual");
+    let graph = |word: &str| {
+        let src = format!(
+            "local V = GameScript()\nfunction V:update(dt: number)\n    print(\"{word}\")\nend\nreturn V\n"
+        );
+        match crate::visual::convert::convert(&src).and_then(|c| c.graph.to_ron()) {
+            Ok(t) => t,
+            Err(e) => unreachable!("{e}"),
+        }
+    };
+    let path = write(&dir, "v.uscriptgraph", &graph("one"));
+    let mut scene = Scene::new("t");
+    with_script(&mut scene, "Visual", "v");
+    let d = dir.clone();
+    let source = move |guid: &str| ScriptCode::read(&d.join(format!("{guid}.uscriptgraph")), &d);
+    let rt = Runtime::new(&scene, &source);
+    let Ok(mut rt) = rt else {
+        unreachable!("{:?}", rt.err());
+    };
+    rt.update(&mut scene, 0.1, &Input::default());
+    assert_eq!(texts(&mut rt), ["one"]);
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    write(&dir, "v.uscriptgraph", &graph("two"));
+    assert_eq!(rt.hot_reload(), std::slice::from_ref(&path));
+    rt.update(&mut scene, 0.1, &Input::default());
+    assert_eq!(texts(&mut rt), ["two"]);
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    write(&dir, "v.uscriptgraph", "(nodes: [ broken");
+    assert!(rt.hot_reload().is_empty());
+    let logs = rt.take_logs();
+    assert!(
+        logs.iter()
+            .any(|l| l.level == Level::Error && l.text.contains("v.uscriptgraph")),
+        "{logs:?}"
+    );
+    rt.update(&mut scene, 0.1, &Input::default());
+    assert_eq!(texts(&mut rt), ["two"], "goes on as it was");
+    // A mistake while it runs names the file and a line of its Luau (the editor shows the
+    // node that made it).
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    let broken = graph("three")
+        .replace("call:print", "callany")
+        .replace("\"arg1\":", "\"name\": \"error\", \"arg1\":");
+    write(&dir, "v.uscriptgraph", &broken);
+    assert_eq!(rt.hot_reload(), std::slice::from_ref(&path));
+    rt.update(&mut scene, 0.1, &Input::default());
+    let logs = rt.take_logs();
+    let Some(e) = logs.iter().find(|l| l.level == Level::Error) else {
+        unreachable!("{logs:?}")
+    };
+    let line: String = e
+        .text
+        .split_once("v.uscriptgraph:")
+        .map(|(_, r)| r.chars().take_while(char::is_ascii_digit).collect())
+        .unwrap_or_default();
+    let Ok(line) = line.parse::<usize>() else {
+        unreachable!("{}", e.text)
+    };
+    let Ok(g) = crate::visual::ScriptGraph::from_ron(&broken) else {
+        unreachable!()
+    };
+    let Ok(c) = g.compile("v") else {
+        unreachable!()
+    };
+    let node = c.lines.get(line - 1).and_then(|id| g.node(*id));
+    assert_eq!(node.map(|n| n.kind.as_str()), Some("callany"), "{}", e.text);
+    let _ = std::fs::remove_dir_all(&dir);
+}

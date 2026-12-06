@@ -134,7 +134,8 @@ impl AssetKind {
             "uphysmat" => AssetKind::PhysicsMaterial,
             "uanim" => AssetKind::AnimationClip,
             "uanimator" => AssetKind::Animator,
-            "luau" | "lua" => AssetKind::Script,
+            // A visual script is compiled to Luau as it's read: a script like any other.
+            "luau" | "lua" | "uscriptgraph" => AssetKind::Script,
             "wasm" => AssetKind::WasmModule,
             "uterrain" => AssetKind::TerrainData,
             "pc2" => AssetKind::VertexCache,

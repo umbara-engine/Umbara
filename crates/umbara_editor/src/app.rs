@@ -243,6 +243,7 @@ pub struct App {
     input_editor: crate::input_editor::InputEditor,
     /// The shader graph editor window.
     graph_editor: crate::shader_graph::GraphEditor,
+    script_graph: crate::script_graph::ScriptGraphEditor,
     /// The Animator tab: a controller's states and transitions as a graph.
     animator_graph: crate::animator_graph::AnimatorGraph,
     /// The PKG Manager tab (shown beside Game while open), and the package windows.
@@ -516,6 +517,7 @@ impl App {
             new_tag: String::new(),
             input_editor: crate::input_editor::InputEditor::default(),
             graph_editor: crate::shader_graph::GraphEditor::default(),
+            script_graph: crate::script_graph::ScriptGraphEditor::default(),
             animator_graph: crate::animator_graph::AnimatorGraph::default(),
             // Open beside Game from the start (closable).
             packages_tab: true,
@@ -1934,6 +1936,7 @@ impl App {
         self.inspected_asset = None;
         self.input_editor = crate::input_editor::InputEditor::default();
         self.graph_editor = crate::shader_graph::GraphEditor::default();
+        self.script_graph = crate::script_graph::ScriptGraphEditor::default();
         self.animator_graph.clear();
         self.animator_followed = None;
         self.prefab_return = None;
@@ -2547,6 +2550,14 @@ impl App {
             .path()
             .is_some_and(|p| written.iter().any(|w| w == p))
             && let Err(e) = self.graph_editor.reload()
+        {
+            self.console.error(e);
+        }
+        if self
+            .script_graph
+            .path()
+            .is_some_and(|p| written.iter().any(|w| w == p))
+            && let Err(e) = self.script_graph.reload()
         {
             self.console.error(e);
         }
@@ -5790,6 +5801,11 @@ impl App {
                     Some(project_browser::Action::OpenShaderGraph(path)) => {
                         self.open_shader_graph(&path);
                     }
+                    Some(project_browser::Action::Converted(path, message)) => {
+                        self.console.info(message);
+                        self.refresh_assets();
+                        self.open_script(&path, None);
+                    }
                     Some(project_browser::Action::OpenAnimator(path)) => {
                         self.open_animator(&path);
                     }
@@ -5917,6 +5933,18 @@ impl App {
 
     /// Opens a script in the editor Preferences name, at `line` if given.
     fn open_script(&mut self, path: &Path, line: Option<u32>) {
+        // A visual script: in its window, at the node that made the line.
+        if path.extension().is_some_and(|e| e == "uscriptgraph") {
+            match self.script_graph.open(path) {
+                Ok(()) => {
+                    if let Some(l) = line {
+                        self.script_graph.show_line(l as usize);
+                    }
+                }
+                Err(e) => self.console.error(e),
+            }
+            return;
+        }
         if let Err(e) = self.prefs.open_script(path, line) {
             self.console.error(e);
         }
@@ -6121,6 +6149,20 @@ impl App {
     }
 
     /// The shader graph window; a saved graph is read again (its materials change at once).
+    /// The visual script window; a saved script is read again (a playing game takes it).
+    fn script_graph_ui(&mut self, ctx: &egui::Context) {
+        let (saved, error) = self.script_graph.ui(ctx);
+        for (path, before) in std::mem::take(&mut self.script_graph.written) {
+            self.history.touch_file(&path, before);
+        }
+        if let Some(e) = error {
+            self.console.error(e);
+        }
+        if saved.is_some() {
+            self.refresh_assets();
+        }
+    }
+
     fn graph_editor_ui(&mut self, ctx: &egui::Context) {
         let (saved, error) = self.graph_editor.ui(ctx);
         for (path, before) in std::mem::take(&mut self.graph_editor.written) {
@@ -8421,6 +8463,7 @@ impl eframe::App for App {
         }
         self.input_editor_ui(&ctx);
         self.graph_editor_ui(&ctx);
+        self.script_graph_ui(&ctx);
         self.unsaved_ui(&ctx);
         self.new_project_ui(&ctx);
         self.about_ui(&ctx);

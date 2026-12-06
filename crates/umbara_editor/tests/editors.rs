@@ -293,3 +293,98 @@ fn packages_take_every_file_selected() {
     }
     let _ = std::fs::remove_dir_all(dir);
 }
+
+fn script_graph(path: &Path) -> umbara_script::visual::ScriptGraph {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|t| umbara_script::visual::ScriptGraph::from_ron(&t).ok())
+        .unwrap_or_default()
+}
+
+/// The Luau a visual script file is compiled to.
+fn luau_of(path: &Path) -> String {
+    std::fs::read(path)
+        .ok()
+        .and_then(|b| umbara_script::visual::source_of(path, b).ok())
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default()
+}
+
+/// A script converted from the Project panel opens as a visual script; a node found by
+/// searching is linked into its update, as a person drags the links; a link dropped on the
+/// canvas offers the nodes it can go into and links the one picked; undo takes it back.
+#[test]
+fn visual_scripts_are_converted_and_edited() {
+    let (mut h, dir) = editor("visual-script");
+    let script = root(&dir).join("Assets/Mover.luau");
+    let _ = std::fs::write(
+        &script,
+        "local Mover = GameScript()\nMover.speed = 2\n\nfunction Mover:update(dt: number)\nend\n\nreturn Mover\n",
+    );
+    ctrl(&mut h, Key::R);
+    frames(&mut h, 2);
+    let item = project_item(&h, "Mover.luau");
+    right_click(&mut h, item);
+    click_label(&mut h, "Convert to Visual Script");
+    frames(&mut h, 3);
+    let file = root(&dir).join("Assets/Mover.uscriptgraph");
+    assert!(file.exists(), "{:?}", h.state().console_errors());
+    assert!(shows(&h, "Visual Script · Mover"), "opened");
+    assert!(shows(&h, "Compiles"));
+    assert_eq!(script_graph(&file).fields.len(), 1, "its field");
+    // Space over the canvas: the search; Enter adds the first node found.
+    let event = at(&h, "Event update");
+    let canvas = event + vec2(260.0, 180.0);
+    h.event(egui::Event::PointerMoved(canvas));
+    frames(&mut h, 2);
+    press(&mut h, Key::Space);
+    frames(&mut h, 2);
+    type_text(&mut h, "call:print");
+    press(&mut h, Key::Enter);
+    frames(&mut h, 3);
+    let g = script_graph(&file);
+    assert!(
+        g.nodes.iter().any(|n| n.kind == "call:print"),
+        "added and saved"
+    );
+    // The update's flow into it, its dt into its first argument.
+    let from = at(&h, "Event update › out");
+    let to = at(&h, "print ‹ in");
+    drag(&mut h, from, to);
+    let from = at(&h, "Event update › dt");
+    let to = at(&h, "print ‹ arg1");
+    drag(&mut h, from, to);
+    frames(&mut h, 3);
+    let code = luau_of(&file);
+    assert!(code.contains("print(dt)"), "{code}");
+    // dt dropped on the empty canvas: only what takes a number; math.abs, picked, is linked.
+    let from = at(&h, "Event update › dt");
+    drag(&mut h, from, canvas + vec2(0.0, 140.0));
+    frames(&mut h, 2);
+    type_text(&mut h, "math.abs");
+    press(&mut h, Key::Enter);
+    frames(&mut h, 3);
+    let g = script_graph(&file);
+    let Some(abs) = g.nodes.iter().find(|n| n.kind == "call:math.abs") else {
+        unreachable!("{:?}", g.nodes)
+    };
+    assert!(
+        g.links.iter().any(|l| l.to == abs.id && l.out == "dt"),
+        "{:?}",
+        g.links
+    );
+    // Undo, as many steps: the print's links go too.
+    h.event(egui::Event::PointerMoved(point(100.0, 400.0)));
+    for _ in 0..3 {
+        ctrl(&mut h, Key::Z);
+        frames(&mut h, 2);
+    }
+    let code = luau_of(&file);
+    assert!(!code.contains("print(dt)"), "{code}");
+    assert!(
+        h.state().console_errors().is_empty(),
+        "{:?}",
+        h.state().console_errors()
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}

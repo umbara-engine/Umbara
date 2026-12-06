@@ -429,14 +429,19 @@ impl Console {
 /// `Shaders/Water Ripples.ushader:8: …` (shaders' messages start with their path, which may
 /// have spaces).
 pub fn script_location(text: &str) -> Option<(String, u32)> {
-    if let Some(i) = text.find(".ushader:") {
-        let file = text[..i].rsplit('\n').next().unwrap_or_default().trim();
-        let digits: String = text[i + ".ushader:".len()..]
-            .chars()
-            .take_while(char::is_ascii_digit)
-            .collect();
-        if let Ok(line) = digits.parse() {
-            return Some((format!("{file}.ushader"), line));
+    // Shaders and visual scripts (their line is of the Luau they make: the editor shows the
+    // node that made it).
+    for ext in [".ushader:", ".uscriptgraph:"] {
+        if let Some(i) = text.find(ext) {
+            let file = text[..i].rsplit('\n').next().unwrap_or_default().trim();
+            let file = file.trim_start_matches('@');
+            let digits: String = text[i + ext.len()..]
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect();
+            if let Ok(line) = digits.parse() {
+                return Some((format!("{file}{}", ext.trim_end_matches(':')), line));
+            }
         }
     }
     text.split(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == '(' || c == ')')
@@ -459,6 +464,10 @@ mod tests {
             Some(("Scripts/Bad.luau".to_owned(), 4))
         );
         assert_eq!(script_location("nothing here"), None);
+        assert_eq!(
+            script_location("Scripts/Enemy AI.uscriptgraph:12: attempt to index nil"),
+            Some(("Scripts/Enemy AI.uscriptgraph".to_owned(), 12))
+        );
         assert_eq!(
             script_location("Shaders/Water Ripples.ushader:8: unknown identifier"),
             Some(("Shaders/Water Ripples.ushader".to_owned(), 8))

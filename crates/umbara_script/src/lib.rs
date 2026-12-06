@@ -37,6 +37,7 @@ mod debug;
 mod graph;
 pub mod scenes;
 pub mod ui;
+pub mod visual;
 pub use debug::DebugLine;
 pub use scenes::{LoadOp, SceneRequest};
 #[cfg(test)]
@@ -155,6 +156,9 @@ impl ScriptCode {
     /// A script file, named by its path from `root`.
     pub fn read(path: &Path, root: &Path) -> Result<ScriptCode, String> {
         let code = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        // A visual script: its Luau.
+        let code = visual::source_of(path, code)
+            .map_err(|e| format!("{}: {e}", chunk_name(path, root)))?;
         Ok(ScriptCode {
             name: chunk_name(path, root),
             code,
@@ -2108,9 +2112,11 @@ impl Runtime {
                 continue;
             }
             let name = class.name.clone();
-            let code = std::fs::read(&path).unwrap_or_default();
+            // A visual script: its Luau (or what's wrong with it, as a script's error).
+            let code = visual::source_of(&path, std::fs::read(&path).unwrap_or_default())
+                .map_err(|e| format!("{name}: {e}"));
             self.arm();
-            match load_class(&self.lua, &self.api, &code, &name) {
+            match code.and_then(|code| load_class(&self.lua, &self.api, &code, &name)) {
                 Ok(table) => {
                     self.register_class(&guid, &name, &table);
                     for w in lifecycle_taken(&table, &name) {

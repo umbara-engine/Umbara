@@ -299,6 +299,11 @@ pub fn used_assets_of(
             ))
             && let Ok(text) = std::fs::read_to_string(path)
         {
+            // A visual script requires what its Luau does.
+            let text = match umbara_script::visual::source_of(path, text.as_bytes().to_vec()) {
+                Ok(code) if *kind == AssetKind::Script => String::from_utf8(code).unwrap_or(text),
+                _ => text,
+            };
             for (other, _, _) in &all {
                 if !used.contains(other) && text.contains(other.as_str()) {
                     todo.push(other.clone());
@@ -528,7 +533,9 @@ fn cook(
             ("prefab", bytes)
         }
         AssetKind::Script | AssetKind::WasmModule => {
-            ("script", umbara_script::compile(&read()?, &rel)?)
+            let source = umbara_script::visual::source_of(&asset.path, read()?)
+                .map_err(|e| format!("{rel}: {e}"))?;
+            ("script", umbara_script::compile(&source, &rel)?)
         }
         AssetKind::Model => {
             // Its images block-compressed (once, then from the cooked results).

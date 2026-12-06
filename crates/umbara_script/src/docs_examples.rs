@@ -16,7 +16,7 @@ pub(crate) struct Block {
 }
 
 impl Block {
-    fn at(&self) -> String {
+    pub(crate) fn at(&self) -> String {
         format!("docs/{}:{}", self.file, self.line)
     }
 
@@ -35,7 +35,7 @@ impl Block {
     }
 
     /// A script as a file holds one: it returns its class.
-    fn is_whole(&self) -> bool {
+    pub(crate) fn is_whole(&self) -> bool {
         self.code.lines().any(|l| {
             l.strip_prefix("return ").is_some_and(|n| {
                 !n.is_empty() && n.trim().chars().all(|c| c.is_alphanumeric() || c == '_')
@@ -306,7 +306,7 @@ fn docs_examples_type_check() {
 
 /// Whole scripts that need their scene (an entity field set, another script, a module or a
 /// data file beside them): type-checked above, not run.
-const NOT_RUN: &[(&str, &str)] = &[
+pub(crate) const NOT_RUN: &[(&str, &str)] = &[
     (
         "docs/concepts/splines.md:55",
         "its track: an entity with a spline",
@@ -322,7 +322,7 @@ const NOT_RUN: &[(&str, &str)] = &[
 ];
 
 /// The components whole scripts use on their entity: added before they run.
-const ON_THEIR_ENTITY: &[(&str, &str)] = &[
+pub(crate) const ON_THEIR_ENTITY: &[(&str, &str)] = &[
     ("docs/scripting/components.md:124", "Volume"),
     ("docs/scripting/layers-and-log.md:80", "Light"),
     ("docs/scripting/meshes-and-textures.md:13", "Mesh Renderer"),

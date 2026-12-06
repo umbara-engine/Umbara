@@ -35,6 +35,7 @@ pub mod preview;
 mod profiler;
 pub mod project;
 mod project_browser;
+mod script_graph;
 pub mod selection;
 mod shader_graph;
 mod shortcuts;

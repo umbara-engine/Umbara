@@ -99,7 +99,9 @@ pub fn main(all: &[String]) -> i32 {
         check_asset(&mut s, &mut r, guid, *kind, path, &file);
         // Types only for scripts that compile (luau-lsp would repeat the syntax errors).
         let compiled = r.problems[before..].iter().all(|p| p.level != Level::Error);
-        if *kind == AssetKind::Script && compiled {
+        // (A visual script's Luau is made by the engine: its nodes are checked as it compiles.)
+        let graph = path.extension().is_some_and(|e| e == "uscriptgraph");
+        if *kind == AssetKind::Script && compiled && !graph {
             scripts.push(path.clone());
         }
     }
@@ -287,6 +289,13 @@ fn check_asset(
                 }
                 None
             }
+            AssetKind::Script if path.extension().is_some_and(|e| e == "uscriptgraph") => {
+                match text() {
+                    Ok(t) => check_graph(r, file, &t),
+                    Err(e) => r.add(Level::Error, file, None, e.to_string()),
+                }
+                None
+            }
             AssetKind::Script => {
                 match text() {
                     Ok(t) => {
@@ -378,6 +387,49 @@ fn shader_decl(s: &Session, shader: &str) -> Option<umbara_assets::shader::Shade
 }
 
 /// A shader (or a graph's) parsed and validated as the renderer would.
+/// A visual script: it reads, each node has what it needs, and the Luau it makes compiles
+/// (a mistake in it is told by the node it came from: a Code node's text).
+fn check_graph(r: &mut Report, file: &str, text: &str) {
+    use umbara_script::visual::ScriptGraph;
+    let g = match ScriptGraph::from_ron(text) {
+        Ok(g) => g,
+        Err(e) => return r.parse_error(file, &e),
+    };
+    let name = Path::new(file)
+        .file_stem()
+        .map_or_else(|| "Script".to_owned(), |s| s.to_string_lossy().into_owned());
+    let compiled = match g.compile(&name) {
+        Ok(c) => c,
+        Err(errors) => {
+            for e in errors {
+                let at = g.node(e.node).map(|n| n.title());
+                let message = match at {
+                    Some(t) => format!("node {} ({t}): {}", e.node, e.message),
+                    None => e.message,
+                };
+                r.add(Level::Error, file, None, message);
+            }
+            return;
+        }
+    };
+    if let Err(e) = umbara_script::compile(compiled.code.as_bytes(), file) {
+        // `…: 12: message`: line 12 of the Luau, made by a node.
+        let line = e
+            .split(':')
+            .filter_map(|p| p.trim().parse::<usize>().ok())
+            .next();
+        let node = line
+            .and_then(|l| compiled.lines.get(l.wrapping_sub(1)))
+            .and_then(|&id| g.node(id));
+        let message = e.rsplit(": ").next().unwrap_or(&e).trim().to_owned();
+        let message = match node {
+            Some(n) => format!("node {} ({}): {message}", n.id, n.title()),
+            None => message,
+        };
+        r.add(Level::Error, file, None, message);
+    }
+}
+
 fn check_shader(r: &mut Report, kind: AssetKind, path: &Path, file: &str) {
     let Ok(text) = std::fs::read_to_string(path) else {
         r.add(Level::Error, file, None, "can't be read");

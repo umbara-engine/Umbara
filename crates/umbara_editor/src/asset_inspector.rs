@@ -196,6 +196,9 @@ pub fn ui(ui: &mut Ui, path: &Path, ctx: &mut Context) -> Option<AssetAction> {
         AssetKind::Font => "Font",
         AssetKind::TextStyle => "Text Style Sheet",
         AssetKind::Data => "Data File",
+        AssetKind::Script if path.extension().is_some_and(|e| e == "uscriptgraph") => {
+            "Visual Script"
+        }
         AssetKind::Script => "Luau Script",
         AssetKind::WasmModule => "WebAssembly Module",
         AssetKind::TerrainData => "Terrain Data",

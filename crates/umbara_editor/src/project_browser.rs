@@ -37,6 +37,8 @@ pub enum Action {
     OpenScript(PathBuf),
     /// A shader graph was double-clicked: edit it.
     OpenShaderGraph(PathBuf),
+    /// A script was made into a visual script (its file, what to tell): open it.
+    Converted(PathBuf, String),
     OpenAnimator(PathBuf),
     /// A prefab's Create Prefab Variant.
     CreateVariant(PathBuf),
@@ -186,6 +188,7 @@ pub fn file_icon(name: &str, t: &Tokens) -> (&'static str, Color32) {
     let rgb = Color32::from_rgb;
     match ext {
         "luau" | "lua" => ("scroll-text", rgb(96, 160, 240)),
+        "uscriptgraph" => ("workflow", rgb(96, 160, 240)),
         "wasm" => ("file-code", rgb(130, 110, 220)),
         "uterrain" => ("mountain", rgb(120, 180, 110)),
         "uscene" => ("clapperboard", rgb(220, 170, 90)),
@@ -398,6 +401,8 @@ enum Menu {
     ImportPackage,
     NewFolder(PathBuf),
     NewScript(PathBuf),
+    /// Convert to Visual Script: a `.uscriptgraph` beside the script.
+    ToVisual(PathBuf),
     NewScene(PathBuf),
     NewInputActions(PathBuf),
     NewMaterial(PathBuf),
@@ -911,6 +916,49 @@ impl ProjectBrowser {
                         Some(Action::Changed)
                     }
                     Err(e) => error(format!("{}: {e}", path.display())),
+                }
+            }
+            Menu::ToVisual(script) => {
+                let converted = std::fs::read_to_string(&script)
+                    .map_err(|e| e.to_string())
+                    .and_then(|src| umbara_script::visual::convert::convert(&src));
+                match converted {
+                    Ok(c) => {
+                        let dir = script.parent().map(Path::to_path_buf).unwrap_or_default();
+                        let stem = script
+                            .file_stem()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        let path = unique(&dir, &stem, "uscriptgraph");
+                        let written = c
+                            .graph
+                            .to_ron()
+                            .and_then(|t| std::fs::write(&path, t).map_err(|e| e.to_string()));
+                        match written {
+                            Ok(()) => {
+                                self.selected = Some(path.clone());
+                                let kept = if c.as_code == 0 {
+                                    String::new()
+                                } else {
+                                    format!(", {} kept as Code nodes", c.as_code)
+                                };
+                                let message = format!(
+                                    "{} made from {}: {} nodes{kept}. The script is as it was;                                      entities using it go on using it.",
+                                    path.file_name()
+                                        .map(|n| n.to_string_lossy())
+                                        .unwrap_or_default(),
+                                    script
+                                        .file_name()
+                                        .map(|n| n.to_string_lossy())
+                                        .unwrap_or_default(),
+                                    c.graph.nodes.len(),
+                                );
+                                Some(Action::Converted(path, message))
+                            }
+                            Err(e) => error(format!("{}: {e}", path.display())),
+                        }
+                    }
+                    Err(e) => error(format!("{}: {e}", script.display())),
                 }
             }
             Menu::NewText(dir, name, ext, text) => {
@@ -1427,6 +1475,16 @@ impl ProjectBrowser {
                 if entry(ui, "Open", "") {
                     *menu = Some(Menu::Open(path.clone()));
                 }
+                if path.extension().is_some_and(|e| e == "luau")
+                    && ui
+                        .button("Convert to Visual Script")
+                        .on_hover_text(
+                            "A visual script made from it, beside it (the script stays as it is)",
+                        )
+                        .clicked()
+                {
+                    *menu = Some(Menu::ToVisual(path.clone()));
+                }
                 if AssetKind::of(&path) == AssetKind::Prefab
                     && ui.button("Create Prefab Variant").clicked()
                 {
@@ -1488,6 +1546,18 @@ fn folder_menu(ui: &mut Ui, dir: &Path, menu: &mut Option<Menu>) {
         ui.separator();
         if ui.button("Luau Script").clicked() {
             *menu = Some(Menu::NewScript(dir.to_owned()));
+        }
+        if ui
+            .button("Visual Script")
+            .on_hover_text("A script made of nodes (compiled to Luau as the game reads it)")
+            .clicked()
+        {
+            *menu = Some(Menu::NewText(
+                dir.to_owned(),
+                "NewVisualScript",
+                "uscriptgraph",
+                crate::script_graph::new_graph_text,
+            ));
         }
         if ui.button("Scene").clicked() {
             *menu = Some(Menu::NewScene(dir.to_owned()));

@@ -101,7 +101,8 @@ fn loads(path: &Path) -> Result<(), String> {
                 .map_err(|e| format!("{e:?}"))
         }),
         AssetKind::Script => text().and_then(|t| {
-            umbara_script::compile(t.as_bytes(), "s")
+            let t = umbara_script::visual::source_of(path, t.into_bytes())?;
+            umbara_script::compile(&t, "s")
                 .map(|_| ())
                 .map_err(|e| e.to_string())
         }),
@@ -134,6 +135,7 @@ fn every_create_item_makes_an_asset_that_loads() {
     let assets = root(&dir).join("Assets/Materials");
     let items: &[&[&str]] = &[
         &["Luau Script"],
+        &["Visual Script"],
         &["Scene"],
         &["Input Actions"],
         &["Material"],

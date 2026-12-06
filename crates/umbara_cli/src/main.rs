@@ -39,6 +39,7 @@ mod refs;
 mod run;
 mod session;
 mod smoke;
+mod visual;
 
 const USAGE: &str = "\
 umbara-cli: Umbara projects without the editor.
@@ -208,6 +209,14 @@ umbara-cli: Umbara projects without the editor.
       change and keep the scene's settings (the agent's radius and height, the highest step,
       the steepest slope, the cell size); --clear leaves agents nowhere to walk.
 
+  visual convert <script.luau> [--out <file.uscriptgraph>] [--force]
+      Turns a Luau game script into a visual script (\"<Script>.uscriptgraph\" beside it):
+      its fields, its events and functions as flows of nodes; what has no node (a table,
+      a function written inline) kept as Code nodes, its comments as the nodes' notes. The
+      script itself is left as it is.
+  visual luau <script.uscriptgraph>
+      Prints the Luau a visual script is compiled to (what runs, and what errors' lines are).
+
   probes <project> <scene> [--clear]
       Bakes the scene's reflection probes and light probe groups (as Lighting > Bake
       Reflection Probes and Bake Light Probes do), the scene as it's saved: each enabled,
@@ -265,6 +274,7 @@ fn main() {
         Some("impostor") => impostor::main(&all[1..]),
         Some("occlusion") => occlusion::main(&all[1..]),
         Some("navmesh") => navmesh::main(&all[1..]),
+        Some("visual") => visual::main(&all[1..]),
         Some("probes") => probes::main(&all[1..]),
         Some("package") => package::main(&all[1..]),
         Some("check") => check::main(&all[1..]),
