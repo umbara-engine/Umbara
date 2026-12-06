@@ -786,6 +786,20 @@ impl NavMesh {
             }
         }
         polys.retain(|(_, a)| *a > 0.0);
+        // Round a point: a point in the circle, kept if it's on one of them (the polygons
+        // can be far bigger than the circle: picked by their area, most points would be out).
+        if let Some((c, rad)) = around {
+            for _ in 0..32 {
+                let (a, d) = (rand() * std::f32::consts::TAU, rad * rand().sqrt());
+                let p = c + Vec3::new(a.cos() * d, 0.0, a.sin() * d);
+                let on = polys
+                    .iter()
+                    .find(|(r, _)| xz(closest_in(p, &self.poly_verts(*r))).distance(xz(p)) < 1e-4);
+                if let Some(&(r, _)) = on {
+                    return Some(Vec3::new(p.x, self.ground_y(r, p), p.z));
+                }
+            }
+        }
         let total: f32 = polys.iter().map(|(_, a)| a).sum();
         for _ in 0..16 {
             let mut pick = rand() * total;
@@ -826,6 +840,12 @@ impl NavMesh {
                 _ => return Some(Vec3::new(p.x, self.ground_y(r, p), p.z)),
             }
         }
-        None
+        // Still none (a sliver of mesh in the circle): its point nearest the centre.
+        let (c, _) = around?;
+        polys
+            .iter()
+            .map(|(r, _)| (*r, closest_in(c, &self.poly_verts(*r))))
+            .min_by(|a, b| xz(a.1).distance(xz(c)).total_cmp(&xz(b.1).distance(xz(c))))
+            .map(|(r, q)| Vec3::new(q.x, self.ground_y(r, q), q.z))
     }
 }

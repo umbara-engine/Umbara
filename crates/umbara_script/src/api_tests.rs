@@ -1503,6 +1503,7 @@ return P
             break;
         }
     }
+    assert!(logs.len() > 10, "{logs:?}");
     assert_eq!(
         logs[..7],
         ["true", "true  true", "true", "true", "true", "true", "true"],

@@ -529,6 +529,31 @@ fn random_points_are_on_the_mesh() {
     }
 }
 
+/// A small circle on a big floor (a few polygons, each far bigger than it): a point is
+/// always found, in it, and spread over it.
+#[test]
+fn random_points_round_a_small_circle_are_always_found() {
+    let src = Source {
+        tris: floor((0.0, 0.0), (80.0, 80.0), 0.0),
+        volumes: Vec::new(),
+    };
+    let mesh = NavMesh::bake(&src, settings(), Vec::new(), Vec::new()).must();
+    let mut seed = 7u32;
+    let mut rand = move || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (seed >> 8) as f32 / (1u32 << 24) as f32
+    };
+    let c = Vec3::new(30.0, 0.0, 41.0);
+    let mut sum = Vec2::ZERO;
+    for _ in 0..2000 {
+        let q = mesh.random_point(Some((c, 0.5)), &mut rand).must();
+        let d = Vec2::new(q.x - c.x, q.z - c.z);
+        assert!(d.length() <= 0.5 + 1e-3 && q.y.abs() < 0.3, "{q}");
+        sum += d;
+    }
+    assert!((sum / 2000.0).length() < 0.05, "spread round it: {sum}");
+}
+
 use glam::Vec2;
 
 #[test]
