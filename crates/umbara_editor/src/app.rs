@@ -3974,6 +3974,10 @@ impl App {
 
     /// Shift+Space: the area under the pointer alone, or everything again.
     fn toggle_maximize(&mut self, ctx: &egui::Context) {
+        // Over a graph editor's window: it fills the editor, or goes back.
+        if self.script_graph.toggle_maximized(ctx) || self.graph_editor.toggle_maximized(ctx) {
+            return;
+        }
         if self.maximized.is_some() {
             self.maximized = None;
             return;
@@ -6292,10 +6296,23 @@ impl App {
         }
     }
 
-    /// The shader graph window; a saved graph is read again (its materials change at once).
+    /// What a graph editor's window fills maximized: the editor's panels, all of them.
+    fn graph_work_rect(&self, ctx: &egui::Context) -> egui::Rect {
+        let r = self
+            .areas
+            .iter()
+            .fold(egui::Rect::NOTHING, |all, (_, r)| all.union(*r));
+        if r.is_positive() {
+            r
+        } else {
+            ctx.content_rect()
+        }
+    }
+
     /// The visual script window; a saved script is read again (a playing game takes it).
     fn script_graph_ui(&mut self, ctx: &egui::Context) {
-        let (saved, error) = self.script_graph.ui(ctx);
+        let work = self.graph_work_rect(ctx);
+        let (saved, error) = self.script_graph.ui(ctx, work);
         for (path, before) in std::mem::take(&mut self.script_graph.written) {
             self.history.touch_file(&path, before);
         }
@@ -6307,8 +6324,10 @@ impl App {
         }
     }
 
+    /// The shader graph window; a saved graph is read again (its materials change at once).
     fn graph_editor_ui(&mut self, ctx: &egui::Context) {
-        let (saved, error) = self.graph_editor.ui(ctx);
+        let work = self.graph_work_rect(ctx);
+        let (saved, error) = self.graph_editor.ui(ctx, work);
         for (path, before) in std::mem::take(&mut self.graph_editor.written) {
             self.history.touch_file(&path, before);
         }

@@ -163,6 +163,24 @@ pub fn click(h: &mut H, pos: Pos2) {
     click_with(h, pos, Modifiers::NONE);
 }
 
+/// A left click at `pos` pressed and let go within one frame, as a quick hand (or a touchpad's
+/// tap) gives it.
+pub fn quick_click(h: &mut H, pos: Pos2) {
+    h.event(egui::Event::PointerMoved(pos));
+    step(h);
+    // Straight into the next frame's input: the harness gives each queued event a frame.
+    for pressed in [true, false] {
+        h.input_mut().events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        });
+    }
+    step(h);
+    frames(h, 2);
+}
+
 /// A right click at `pos` (a context menu).
 pub fn right_click(h: &mut H, pos: Pos2) {
     h.event(egui::Event::PointerMoved(pos));

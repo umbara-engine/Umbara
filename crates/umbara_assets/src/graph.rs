@@ -268,6 +268,85 @@ pub const CATEGORIES: &[(&str, &[&str])] = &[
     ("Custom", &["Custom Function"]),
 ];
 
+/// What a node of the menu (by its title) does, in a line.
+pub fn node_doc(title: &str) -> &'static str {
+    match title {
+        "UV" => "The mesh's texture coordinates.",
+        "UV1" => "The mesh's second texture coordinates (lightmaps, details).",
+        "Vertex Color" => "The colour painted on the mesh's vertices.",
+        "Time" => "Seconds since the game started: for things that move.",
+        "World Position" => "Where the point is in the world, in meters.",
+        "Normal" => "The way the surface faces, in the world.",
+        "View Direction" => "From the point towards the camera.",
+        "Scene Color" => {
+            "Post-processing: the image at a point (the screen's UV when nothing's linked)."
+        }
+        "Scene Depth" => {
+            "Post-processing: how far from the camera the image is at a point, in meters."
+        }
+        "Number" => "A number, set on the node.",
+        "Color" => "A colour, set on the node.",
+        "Vector" => "Four numbers, set on the node.",
+        "Float Property" => "A number each material using the shader sets.",
+        "Range Property" => "A number between two others, each material setting it with a slider.",
+        "Color Property" => "A colour each material using the shader sets.",
+        "HDR Color Property" => "A colour brighter than white (for glows), set by each material.",
+        "Vector Property" => "Four numbers each material using the shader sets.",
+        "Texture Property" => {
+            "A texture each material sets, read at UV: its colour, channels and normal."
+        }
+        "Add" => "A + B, component by component.",
+        "Subtract" => "A − B, component by component.",
+        "Multiply" => "A × B, component by component (a colour by a number tints it).",
+        "Divide" => "A ÷ B, component by component.",
+        "Lerp" => "From A to B as T goes from 0 to 1.",
+        "One Minus" => "1 − In: 0 becomes 1 and 1 becomes 0.",
+        "Negate" => "−In.",
+        "Abs" => "In without its sign.",
+        "Fract" => "What's after the point: In − Floor(In).",
+        "Floor" => "In rounded down.",
+        "Sin" => "The sine of In (radians): waves between −1 and 1.",
+        "Cos" => "The cosine of In (radians).",
+        "Power" => "Base to the power of Exponent.",
+        "Min" => "The smaller of A and B.",
+        "Max" => "The larger of A and B.",
+        "Saturate" => "In kept between 0 and 1.",
+        "Step" => "0 below Edge, 1 from it on.",
+        "Smoothstep" => "0 below Edge 0, 1 above Edge 1, smoothly between.",
+        "Clamp" => "In kept between Min and Max.",
+        "Remap" => "In, from one range (From Min to From Max) to another (To Min to To Max).",
+        "Sqrt" => "The square root of In.",
+        "Modulo" => "What's left dividing A by B (wrapping round, also below 0).",
+        "Round" => "In rounded to the nearest whole number.",
+        "Sign" => "−1, 0 or 1: the sign of In.",
+        "Exp" => "e to the power of In.",
+        "Log" => "The natural logarithm of In.",
+        "Tan" => "The tangent of In (radians).",
+        "Atan2" => "The angle of (X, Y), in radians.",
+        "Dot" => "A · B: how much two directions agree (1 the same, 0 square, −1 opposite).",
+        "Length" => "How long the vector In is.",
+        "Normalize" => "In made one long, keeping its direction.",
+        "Split" => "A vector's X, Y, Z and W apart.",
+        "Combine" => "A vector from X, Y, Z and W.",
+        "Fresnel" => "How much a surface faces away from the camera: rims, glass.",
+        "Distance" => "How far A is from B.",
+        "Cross" => "A × B: the direction square to both.",
+        "Reflect" => "In bounced off a surface facing Normal.",
+        "Compare" => "1 where A compares to B as asked (set on the node), 0 elsewhere.",
+        "Branch" => "True where Predicate is over 0.5, False elsewhere.",
+        "Tiling And Offset" => "UV repeated (Tiling) and moved (Offset).",
+        "Rotate UV" => "UV turned by Angle (radians) about Center.",
+        "Polar Coordinates" => "UV as a distance from Center and an angle round it.",
+        "Value Noise" => "Blocky random values over UV, Scale cells across.",
+        "Gradient Noise" => "Smooth random values over UV (Perlin), Scale cells across.",
+        "Voronoi" => {
+            "Cells over UV: the distance to the nearest cell's point, and a value per cell."
+        }
+        "Custom Function" => "WGSL of your own, from A, B, C and D.",
+        _ => "",
+    }
+}
+
 impl NodeKind {
     /// A new node from its menu title.
     pub fn from_title(title: &str) -> Option<NodeKind> {
@@ -1284,6 +1363,17 @@ mod tests {
             kind,
             pos: [0.0, 0.0],
             values: BTreeMap::new(),
+        }
+    }
+
+    /// Every node of the menu is made from its title, and says what it does.
+    #[test]
+    fn every_menu_node_is_made_and_described() {
+        for (_, titles) in CATEGORIES {
+            for title in *titles {
+                assert!(NodeKind::from_title(title).is_some(), "{title}");
+                assert!(!node_doc(title).is_empty(), "{title} has no description");
+            }
         }
     }
 

@@ -1,13 +1,18 @@
-//! The visual script editor: a window with a canvas of nodes, the script's fields, its code
-//! before and after them, whether it compiles, and the selected node's settings.
+//! The visual script editor: a window with a canvas of nodes; at its left the script's fields,
+//! the selected node's settings and the script's code before and after them; at its right
+//! (the toolbar's Luau) the Luau it makes; at its bottom whether it compiles and the zoom.
 //!
 //! - White links are the flow (what runs next, from an event), coloured ones carry values.
 //! - Drag from an output to an input to link them (a flow output to a node's flow input);
 //!   drag a linked input away to unlink it; Alt-click a pin to unlink everything on it.
 //! - Right-click the canvas, press Space, or drop a link on the empty canvas to add a node:
-//!   type to search (dropping a link offers only the nodes it can go into, and links it).
-//! - Drag a node's title to move it, click to select it; Delete removes it, F frames them all.
-//! - Drag the empty canvas (or with the middle button) to pan; scroll to zoom.
+//!   type to search, or browse its categories (dropping a link offers only the nodes it can
+//!   go into, and links it).
+//! - Drag a field from the side panel onto the canvas to read it (with Alt, to set it).
+//! - Drag a node's title to move it, click to select it; Delete removes it. F frames the
+//!   selected node, Home all of them; + and − zoom, as the status bar's zoom does.
+//! - Drag the empty canvas (or with the middle button) to pan; scroll to zoom. Shift+Space (or
+//!   the toolbar's button, or a double-click on the title) fills the editor with the window.
 //!
 //! Changes are saved when the mouse is released; the script is compiled to Luau as the game
 //! reads it, so a playing game takes the change at once.
@@ -19,32 +24,43 @@ use umbara_script::visual::catalog::{Builtin, NodeDef, Shape as DefShape, catalo
 use umbara_script::visual::layout::{CHAR, HEADER, LINE, ROW, code_lines, note_height, size};
 use umbara_script::visual::{Field, Node, ScriptGraph, fits};
 
+use crate::graph_ui::{self, Mark, PickItem, Picked, Picker, Shell, ViewOp};
 use crate::theme::{self, Tokens};
 use crate::widgets;
 
 const PORT_R: f32 = 5.0;
+/// What names the window (and its panels).
+const KEY: &str = "script-graph";
 
-/// The node search: where it adds, what it's filtered by, and the link it was opened from.
-struct Palette {
-    /// Where the node goes (graph space).
-    at: Pos2,
-    /// Where it's shown (screen).
-    screen: Pos2,
-    filter: String,
-    /// A link dropped on the canvas: the node's output (or flow) it comes from.
-    from: Option<(u32, String)>,
-    focused: bool,
-}
-
-/// A node the search offers: its title, its kind, its category, and settings it starts with
-/// (a field's name).
-type Entry = (String, String, String, Vec<(String, String)>);
+/// Settings a node the picker offers starts with (a field's name and type).
+type Preset = Vec<(String, String)>;
 
 /// What compiling the graph said: its Luau, or what's wrong (by node; 0 for the graph).
 #[derive(Clone)]
 struct Status {
     code: String,
     errors: Vec<(u32, String)>,
+}
+
+/// A field of the script carried from the side panel to the canvas: its index.
+#[derive(Clone, Copy, Debug)]
+struct FieldDrag(usize);
+
+/// The types a field is usually given (another can be typed).
+const FIELD_TYPES: &[&str] = &[
+    "number", "string", "boolean", "vector", "Entity", "Asset", "Curve",
+];
+
+/// A field's default when it's made of type `ty`, as Luau writes it.
+fn default_for(ty: &str) -> Option<&'static str> {
+    Some(match ty {
+        "number" => "0",
+        "string" => "\"\"",
+        "boolean" => "false",
+        "vector" => "vector.create(0, 0, 0)",
+        "Entity" => "Entity()",
+        _ => return None,
+    })
 }
 
 #[derive(Default)]
@@ -55,12 +71,20 @@ pub struct ScriptGraphEditor {
     pan: Vec2,
     zoom: f32,
     selected: Option<u32>,
+    /// The field selected in the side panel (its settings show under the list).
+    field: Option<usize>,
     /// A link being drawn from an output: its node and output.
     wire: Option<(u32, String)>,
-    palette: Option<Palette>,
+    picker: Option<Picker>,
+    /// The link the picker was opened from (dropped on the canvas): its node and output.
+    pick_from: Option<(u32, String)>,
+    /// The nodes picked last, latest first (their titles).
+    recent: Vec<String>,
+    shell: Shell,
     dirty: bool,
-    show_code: bool,
     status: Option<Status>,
+    /// The problem the status bar showed last (a click shows the next).
+    problem: usize,
     /// Why the last link wasn't made.
     refused: Option<String>,
     /// Frame the nodes when the canvas is next drawn (just opened).
@@ -159,6 +183,64 @@ fn settings_of(n: &Node) -> Vec<(&'static str, &'static str)> {
     v
 }
 
+/// The basic categories, in the order the picker lists them.
+const BASICS: &[&str] = &[
+    "Events",
+    "Flow",
+    "Logic",
+    "Maths",
+    "Values",
+    "Variables",
+    "Script",
+    "Code",
+];
+
+/// Where the picker lists a catalog category: the basics, Luau's library (its lowercase
+/// libraries and global functions) or the engine's API.
+fn group_of(category: &str) -> &'static str {
+    if BASICS.contains(&category) {
+        "Basics"
+    } else if category == "Functions" || category.starts_with(|c: char| c.is_lowercase()) {
+        "Luau"
+    } else {
+        "Engine"
+    }
+}
+
+/// A catalog node as the picker lists it.
+fn pick_item(d: &NodeDef) -> PickItem {
+    let pins = |pins: &[umbara_script::visual::catalog::Pin]| {
+        pins.iter()
+            .map(|p| {
+                if p.ty.is_empty() {
+                    p.name.clone()
+                } else {
+                    format!("{}: {}", p.name, p.ty)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let sig = match (d.inputs.is_empty(), d.outputs.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => format!("({})", pins(&d.inputs)),
+        _ => format!("({}) → {}", pins(&d.inputs), pins(&d.outputs)),
+    };
+    PickItem {
+        title: d.title.clone(),
+        group: group_of(&d.category).to_owned(),
+        category: d.category.clone(),
+        keywords: d.key.clone(),
+        doc: d.doc.clone(),
+        sig,
+        mark: match (&d.shape, d.exec) {
+            (DefShape::Event { .. }, _) => Mark::Event,
+            (_, true) => Mark::Flow,
+            _ => Mark::Value(type_color(d.outputs.first().map_or("", |o| o.ty.as_str()))),
+        },
+    }
+}
+
 impl ScriptGraphEditor {
     /// Opens the visual script in `path`.
     pub fn open(&mut self, path: &Path) -> Result<(), String> {
@@ -169,8 +251,9 @@ impl ScriptGraphEditor {
         self.pan = Vec2::ZERO;
         self.zoom = 1.0;
         self.selected = None;
+        self.field = None;
         self.wire = None;
-        self.palette = None;
+        self.picker = None;
         self.status = None;
         self.refused = None;
         self.frame = true;
@@ -193,9 +276,15 @@ impl ScriptGraphEditor {
         self.graph =
             ScriptGraph::from_ron(&text).map_err(|e| format!("{}: {e}", path.display()))?;
         self.selected = None;
+        self.field = self.field.filter(|&i| i < self.graph.fields.len());
         self.wire = None;
         self.status = None;
         Ok(())
+    }
+
+    /// Shift+Space over the window: it fills the editor, or goes back. Whether it was over it.
+    pub fn toggle_maximized(&mut self, ctx: &egui::Context) -> bool {
+        self.open && self.shell.toggle_under_pointer(ctx)
     }
 
     /// Selects the node that made line `line` of the script's Luau (an error's), and shows
@@ -208,11 +297,25 @@ impl ScriptGraphEditor {
         if let Some(&id) = c.lines.get(line.wrapping_sub(1))
             && id != 0
         {
-            self.selected = Some(id);
-            if let Some(n) = self.graph.node(id) {
-                self.pan = vec2(300.0 - n.pos[0], 200.0 - n.pos[1]);
-            }
+            self.show_node(id);
         }
+    }
+
+    /// Selects node `id` and pans to put it in the canvas's middle.
+    fn show_node(&mut self, id: u32) {
+        self.selected = Some(id);
+        let Some(n) = self.graph.node(id) else {
+            return;
+        };
+        let [w, h] = size(n);
+        let middle = vec2(n.pos[0] + w / 2.0, n.pos[1] + h / 2.0);
+        let canvas = self.shell.canvas;
+        let half = if canvas.is_positive() {
+            canvas.size() / 2.0
+        } else {
+            vec2(400.0, 250.0)
+        };
+        self.pan = half / self.zoom.max(0.01) - middle;
     }
 
     fn name(&self) -> String {
@@ -222,39 +325,96 @@ impl ScriptGraphEditor {
             .map_or_else(|| "Script".to_owned(), |n| n.to_string_lossy().into_owned())
     }
 
-    /// The window. Returns the script's path when it was saved (the project should look at it
-    /// again), and an error for the console.
-    pub fn ui(&mut self, ctx: &egui::Context) -> (Option<PathBuf>, Option<String>) {
+    /// The window (`work`: what it fills maximized). Returns the script's path when it was
+    /// saved (the project should look at it again), and an error for the console.
+    pub fn ui(&mut self, ctx: &egui::Context, work: Rect) -> (Option<PathBuf>, Option<String>) {
         if !self.open {
             return (None, None);
         }
         let title = self.name();
         let mut open = true;
         let mut changed = false;
-        egui::Window::new(format!("Visual Script · {title}"))
-            .id(egui::Id::new("script-graph"))
-            .pivot(egui::Align2::CENTER_CENTER)
-            .default_pos(ctx.content_rect().center())
-            .open(&mut open)
-            .default_size(vec2(1200.0, 700.0))
-            .collapsible(false)
-            .show(ctx, |ui| {
-                ui.set_min_size(vec2(820.0, 480.0));
-                ui.horizontal_top(|ui| {
-                    ui.vertical(|ui| {
-                        ui.set_width(270.0);
-                        egui::ScrollArea::vertical()
-                            .id_salt("script-graph-side")
-                            .show(ui, |ui| changed |= self.side_ui(ui));
-                    });
-                    ui.separator();
-                    changed |= self.canvas_ui(ui);
+        let mut shell = std::mem::take(&mut self.shell);
+        graph_ui::window(
+            ctx,
+            KEY,
+            format!("Visual Script · {title}"),
+            &mut shell,
+            work,
+            &mut open,
+            |ui, shell| {
+                let mut op = graph_ui::toolbar(ui, KEY, shell, "Luau");
+                let status = self.status();
+                let problems: Vec<String> = status
+                    .errors
+                    .iter()
+                    .map(|(node, message)| match self.graph.node(*node) {
+                        Some(n) => format!("{}: {message}", n.title()),
+                        None => message.clone(),
+                    })
+                    .collect();
+                let count = self.graph.nodes.len();
+                let mut info = vec![format!("{count} node{}", if count == 1 { "" } else { "s" })];
+                if let Some(n) = self.selected.and_then(|id| self.graph.node(id)) {
+                    info.insert(0, format!("Selected: {}", n.title()));
+                }
+                let mut show_problem = false;
+                let hint = if self.wire.is_some() {
+                    "Let go on an input to link it, or on the canvas to pick a node for it"
+                } else {
+                    "Space or right-click: add a node · Del: delete · F: frame · Alt-click a pin: \
+                     unlink"
+                };
+                let refused = self.refused.clone();
+                op = graph_ui::status_bar(ui, KEY, self.zoom, &info, |ui| {
+                    show_problem = graph_ui::compile_status(ui, &problems);
+                    let t = Tokens::get(ui.ctx());
+                    ui.add_space(10.0);
+                    match &refused {
+                        Some(why) => {
+                            ui.add(
+                                egui::Label::new(RichText::new(why).size(11.5).color(t.warning))
+                                    .truncate(),
+                            );
+                        }
+                        None => graph_ui::hint(ui, hint),
+                    }
+                })
+                .or(op);
+                if show_problem {
+                    let nodes: Vec<u32> = status
+                        .errors
+                        .iter()
+                        .map(|e| e.0)
+                        .filter(|&n| n != 0)
+                        .collect();
+                    if !nodes.is_empty() {
+                        self.problem = (self.problem + 1) % nodes.len();
+                        self.shell.canvas = shell.canvas;
+                        self.show_node(nodes[self.problem]);
+                    }
+                }
+                if !shell.hide_side {
+                    graph_ui::side_panel(ui, KEY, |ui| changed |= self.side_ui(ui, &status));
+                }
+                if shell.show_code {
+                    let code = if status.code.is_empty() {
+                        "-- It doesn't compile: see the problems at the bottom."
+                    } else {
+                        status.code.as_str()
+                    };
+                    graph_ui::code_panel(ui, KEY, "The Luau it makes", code, true);
+                }
+                egui::CentralPanel::no_frame().show(ui, |ui| {
+                    changed |= self.canvas_ui(ui, shell, op);
                 });
-            });
-        crate::widgets::close_hover(ctx, egui::Id::new("script-graph"));
+            },
+        );
+        self.shell = shell;
         if !open {
             self.open = false;
-            self.palette = None;
+            self.picker = None;
+            self.shell.closed();
         }
         if changed {
             self.dirty = true;
@@ -319,69 +479,49 @@ impl ScriptGraphEditor {
         s
     }
 
-    /// The script's fields, its code, whether it compiles, and the selected node.
-    fn side_ui(&mut self, ui: &mut Ui) -> bool {
+    /// The side panel: the script's fields (a row each; the selected one's settings under
+    /// them), the selected node, what's wrong, and the code before and after the class.
+    fn side_ui(&mut self, ui: &mut Ui, status: &Status) -> bool {
         let t = Tokens::get(ui.ctx());
         let mut changed = false;
-        ui.label(RichText::new("Fields").font(theme::semibold(12.5)));
-        ui.label(
-            RichText::new("Shown in the Inspector, where each entity sets its own.")
-                .size(11.0)
-                .color(t.text_faint),
-        );
-        let mut remove = None;
-        egui::Grid::new("script-graph-fields")
-            .num_columns(4)
-            .spacing(vec2(4.0, 3.0))
+        graph_ui::section(ui, "script-graph-fields", "Fields", true, |ui| {
+            changed |= self.fields_ui(ui, &t);
+        });
+        let title = self
+            .selected
+            .and_then(|id| self.graph.node(id))
+            .map_or_else(|| "Node".to_owned(), |n| format!("Node · {}", n.title()));
+        egui::CollapsingHeader::new(RichText::new(title).font(theme::semibold(12.5)))
+            .id_salt("script-graph-node")
+            .default_open(true)
             .show(ui, |ui| {
-                for (i, f) in self.graph.fields.iter_mut().enumerate() {
-                    changed |= ui
-                        .add(widgets::text_field(&mut f.name).desired_width(78.0))
-                        .on_hover_text("Its name")
-                        .changed();
-                    changed |= ui
-                        .add(widgets::text_field(&mut f.ty).desired_width(58.0))
-                        .on_hover_text("Its type: number, string, boolean, vector, Entity…")
-                        .changed();
-                    changed |= ui
-                        .add(
-                            widgets::text_field(&mut f.default)
-                                .desired_width(70.0)
-                                .font(egui::FontId::monospace(11.0)),
-                        )
-                        .on_hover_text("Its default, as Luau writes it: 5, \"text\", Entity…")
-                        .changed();
-                    if ui.small_button("✕").on_hover_text("Remove it").clicked() {
-                        remove = Some(i);
+                changed |= self.node_ui(ui, &t);
+                ui.add_space(6.0);
+            });
+        if !status.errors.is_empty() {
+            graph_ui::section(ui, "script-graph-problems", "Problems", true, |ui| {
+                for (node, message) in &status.errors {
+                    let title = self.graph.node(*node).map(Node::title);
+                    let text = match &title {
+                        Some(tt) => format!("{tt}: {message}"),
+                        None => message.clone(),
+                    };
+                    let r = ui.add(
+                        egui::Label::new(RichText::new(text).size(11.5).color(t.danger))
+                            .sense(Sense::click()),
+                    );
+                    if *node != 0 && r.on_hover_text("Show the node").clicked() {
+                        self.show_node(*node);
                     }
-                    ui.end_row();
                 }
             });
-        if let Some(i) = remove {
-            self.graph.fields.remove(i);
-            changed = true;
         }
-        if ui.button("Add Field").clicked() {
-            let mut k = self.graph.fields.len() + 1;
-            while self
-                .graph
-                .fields
-                .iter()
-                .any(|f| f.name == format!("field{k}"))
-            {
-                k += 1;
-            }
-            self.graph.fields.push(Field {
-                name: format!("field{k}"),
-                ty: "number".to_owned(),
-                default: "0".to_owned(),
-            });
-            changed = true;
-        }
-        ui.add_space(6.0);
-        egui::CollapsingHeader::new("Code before and after")
-            .id_salt("script-graph-code")
-            .show(ui, |ui| {
+        graph_ui::section(
+            ui,
+            "script-graph-code",
+            "Code before and after",
+            false,
+            |ui| {
                 ui.label(
                     RichText::new("Before the class (requires, helpers):")
                         .size(11.0)
@@ -408,52 +548,173 @@ impl ScriptGraphEditor {
                             .desired_width(f32::INFINITY),
                     )
                     .changed();
-            });
-        ui.add_space(6.0);
-        let status = self.status();
-        if status.errors.is_empty() {
-            ui.label(RichText::new("Compiles").size(11.5).color(t.success));
-        } else {
-            for (node, message) in &status.errors {
-                let title = self.graph.node(*node).map(Node::title);
-                let text = match &title {
-                    Some(tt) => format!("{tt}: {message}"),
-                    None => message.clone(),
-                };
-                let r = ui.add(
-                    egui::Label::new(RichText::new(text).size(11.5).color(t.danger))
-                        .sense(Sense::click()),
-                );
-                if *node != 0 && r.on_hover_text("Show the node").clicked() {
-                    self.selected = Some(*node);
-                    if let Some(n) = self.graph.node(*node) {
-                        self.pan = vec2(300.0 - n.pos[0], 200.0 - n.pos[1]);
-                    }
+            },
+        );
+        changed
+    }
+
+    /// The fields: a row each (its type's colour, its name, its type), Add Field, and the
+    /// selected one's name, type and default.
+    fn fields_ui(&mut self, ui: &mut Ui, t: &Tokens) -> bool {
+        let mut changed = false;
+        ui.label(
+            RichText::new(
+                "Shown in the Inspector, where each entity sets its own. Drag one onto the \
+                 canvas to read it (with Alt, to set it).",
+            )
+            .size(11.0)
+            .color(t.text_faint),
+        );
+        ui.add_space(2.0);
+        for (i, f) in self.graph.fields.iter().enumerate() {
+            let selected = self.field == Some(i);
+            let resp = field_row(ui, f, selected, t);
+            if resp.clicked() || resp.drag_started() {
+                self.field = Some(i);
+            }
+            resp.dnd_set_drag_payload(FieldDrag(i));
+            if resp.dragged() {
+                // What's carried, beside the pointer.
+                if let Some(p) = ui.ctx().pointer_hover_pos() {
+                    let alt = ui.input(|i| i.modifiers.alt);
+                    let text = format!("{} self.{}", if alt { "Set" } else { "Get" }, f.name);
+                    let painter = ui.ctx().layer_painter(egui::LayerId::new(
+                        egui::Order::Tooltip,
+                        egui::Id::new("script-graph-field-drag"),
+                    ));
+                    let g = painter.layout_no_wrap(text, egui::FontId::proportional(12.0), t.text);
+                    let r = Rect::from_min_size(p + vec2(14.0, 8.0), g.size() + vec2(12.0, 6.0));
+                    painter.rect_filled(r, t.radius, t.card);
+                    painter.rect_stroke(
+                        r,
+                        t.radius,
+                        Stroke::new(1.0, t.field_border),
+                        egui::StrokeKind::Inside,
+                    );
+                    painter.galley(r.min + vec2(6.0, 3.0), g, t.text);
                 }
             }
         }
-        if let Some(why) = &self.refused {
-            ui.label(RichText::new(why).size(11.0).color(t.warning));
+        if self.graph.fields.is_empty() {
+            ui.label(RichText::new("None yet.").size(11.5).color(t.text_faint));
         }
-        ui.checkbox(&mut self.show_code, "Show the Luau it makes");
-        if self.show_code {
-            egui::ScrollArea::both()
-                .id_salt("script-graph-luau")
-                .max_height(260.0)
-                .show(ui, |ui| {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(&status.code)
-                                .font(egui::FontId::monospace(10.5))
-                                .color(t.text_dim),
-                        )
-                        .extend(),
-                    );
-                });
+        ui.add_space(2.0);
+        if widgets::icon_text_button(
+            ui,
+            "plus",
+            "Add Field",
+            "A field the Inspector shows, where each entity sets its own",
+        )
+        .clicked()
+        {
+            let mut k = self.graph.fields.len() + 1;
+            while self
+                .graph
+                .fields
+                .iter()
+                .any(|f| f.name == format!("field{k}"))
+            {
+                k += 1;
+            }
+            self.graph.fields.push(Field {
+                name: format!("field{k}"),
+                ty: "number".to_owned(),
+                default: "0".to_owned(),
+            });
+            self.field = Some(self.graph.fields.len() - 1);
+            changed = true;
         }
-        ui.add_space(8.0);
-        ui.separator();
-        changed |= self.node_ui(ui, &t);
+        // The selected field's settings.
+        let Some(i) = self.field.filter(|&i| i < self.graph.fields.len()) else {
+            return changed;
+        };
+        let mut remove = false;
+        ui.add_space(4.0);
+        egui::Frame::new()
+            .fill(t.section)
+            .corner_radius(t.radius)
+            .inner_margin(egui::Margin::same(8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let f = &mut self.graph.fields[i];
+                // The fields as wide as the panel, beside their labels.
+                let w = (ui.available_width() - 64.0).max(100.0);
+                egui::Grid::new("script-graph-field")
+                    .num_columns(2)
+                    .spacing(vec2(8.0, 6.0))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("Name").color(t.text_dim));
+                        changed |= ui
+                            .add(widgets::text_field(&mut f.name).desired_width(w))
+                            .changed();
+                        ui.end_row();
+                        ui.label(RichText::new("Type").color(t.text_dim));
+                        let before = f.ty.clone();
+                        widgets::combo("script-graph-field-type")
+                            .width(w)
+                            .selected_text(&f.ty)
+                            .show_ui(ui, |ui| {
+                                for ty in FIELD_TYPES {
+                                    if widgets::dropdown_item(ui, f.ty == *ty, ty).clicked() {
+                                        f.ty = (*ty).to_owned();
+                                    }
+                                }
+                                ui.separator();
+                                ui.add(
+                                    widgets::text_field(&mut f.ty)
+                                        .hint_text("Another type")
+                                        .desired_width(160.0),
+                                );
+                            })
+                            .response
+                            .on_hover_text("Its Luau type: what the pins reading it carry")
+                            .widget_info(|| {
+                                egui::WidgetInfo::labeled(
+                                    egui::WidgetType::ComboBox,
+                                    true,
+                                    "Field type",
+                                )
+                            });
+                        if f.ty != before {
+                            // A value of the old type doesn't fit the new one: the new
+                            // one's default instead (another type's default is kept, its
+                            // own to write).
+                            let known = default_for(&before).is_some();
+                            if (known || f.default.trim().is_empty())
+                                && let Some(d) = default_for(&f.ty)
+                            {
+                                f.default = d.to_owned();
+                            }
+                            changed = true;
+                        }
+                        ui.end_row();
+                        ui.label(RichText::new("Default").color(t.text_dim));
+                        changed |= ui
+                            .add(
+                                widgets::text_field(&mut f.default)
+                                    .desired_width(w)
+                                    .font(egui::FontId::monospace(11.0)),
+                            )
+                            .on_hover_text(
+                                "As Luau writes it: 5, \"text\", Entity(), Color(1, 0, 0)",
+                            )
+                            .changed();
+                        ui.end_row();
+                    });
+                ui.add_space(2.0);
+                remove = widgets::icon_text_button(
+                    ui,
+                    "trash-2",
+                    "Remove Field",
+                    "Take the field away (the nodes reading it stay)",
+                )
+                .clicked();
+            });
+        if remove {
+            self.graph.fields.remove(i);
+            self.field = None;
+            changed = true;
+        }
         changed
     }
 
@@ -464,8 +725,8 @@ impl ScriptGraphEditor {
         let Some(id) = self.selected else {
             ui.label(
                 RichText::new(
-                    "Right-click the canvas (or press Space) to add a node; select one to set \
-                     it up.",
+                    "Select a node to set it up. Right-click the canvas (or press Space) to \
+                     add one.",
                 )
                 .size(11.5)
                 .color(t.text_faint),
@@ -476,11 +737,11 @@ impl ScriptGraphEditor {
             return false;
         };
         let def = catalog().get(&n.kind);
-        ui.label(RichText::new(n.title()).font(theme::semibold(12.5)));
         if let Some(d) = def
             && !d.doc.is_empty()
         {
             ui.label(RichText::new(&d.doc).size(11.0).color(t.text_dim));
+            ui.add_space(2.0);
         }
         let settings = settings_of(n);
         let code = matches!(
@@ -489,13 +750,15 @@ impl ScriptGraphEditor {
                 Builtin::CodeStatement | Builtin::CodeExpression
             ))
         );
+        let w = (ui.available_width() - 110.0).max(100.0);
         egui::Grid::new("script-graph-node")
             .num_columns(2)
+            .spacing(vec2(8.0, 6.0))
             .show(ui, |ui| {
                 for (key, label) in settings {
-                    ui.label(label);
+                    ui.label(RichText::new(label).color(t.text_dim));
                     let mut v = n.value(key).unwrap_or("").to_owned();
-                    let r = ui.add(widgets::text_field(&mut v).desired_width(150.0));
+                    let r = ui.add(widgets::text_field(&mut v).desired_width(w));
                     // A field's name: the script's fields to pick from.
                     if key == "name"
                         && matches!(n.kind.as_str(), "getfield" | "setfield")
@@ -541,6 +804,7 @@ impl ScriptGraphEditor {
         changed |= ui
             .add(
                 egui::TextEdit::multiline(&mut n.comment)
+                    .hint_text("Shown above the node")
                     .desired_rows(2)
                     .desired_width(f32::INFINITY),
             )
@@ -556,38 +820,84 @@ impl ScriptGraphEditor {
         ((p - origin) / self.zoom - self.pan).to_pos2()
     }
 
-    /// Pans and zooms so every node is in `area`.
-    fn frame_all(&mut self, area: Rect) {
-        let mut min = vec2(f32::MAX, f32::MAX);
-        let mut max = vec2(f32::MIN, f32::MIN);
+    /// Where node `n` is (graph space), with its note above it.
+    fn bounds_of(n: &Node) -> Rect {
+        let [w, h] = size(n);
+        Rect::from_min_max(
+            pos2(n.pos[0], n.pos[1] - note_height(n)),
+            pos2(n.pos[0] + w, n.pos[1] + h),
+        )
+    }
+
+    /// Pans and zooms so the selected node (`only_selected`) or every node is in `area`;
+    /// `opening`, readable (see [`graph_ui::opening`]).
+    fn frame_nodes(&mut self, area: Rect, only_selected: bool, opening: bool) {
+        let mut bounds = Rect::NOTHING;
         for n in &self.graph.nodes {
-            let [w, h] = size(n);
-            min = min.min(vec2(n.pos[0], n.pos[1] - note_height(n)));
-            max = max.max(vec2(n.pos[0] + w, n.pos[1] + h));
+            if !only_selected || self.selected == Some(n.id) {
+                bounds = bounds.union(Self::bounds_of(n));
+            }
         }
-        if min.x > max.x {
+        if !bounds.is_positive() {
+            if only_selected {
+                return self.frame_nodes(area, false, opening);
+            }
             self.pan = vec2(40.0, 40.0);
             self.zoom = 1.0;
             return;
         }
-        let span = (max - min) + vec2(80.0, 80.0);
-        self.zoom = (area.width() / span.x)
-            .min(area.height() / span.y)
-            .clamp(0.25, 1.0);
-        self.pan = -min + vec2(40.0, 40.0);
+        (self.pan, self.zoom) = if opening {
+            graph_ui::opening(bounds, area)
+        } else {
+            graph_ui::framed(bounds, area)
+        };
+    }
+
+    /// What the toolbar, the status bar or a key asked of the view.
+    fn view(&mut self, op: ViewOp, area: Rect) {
+        let middle = area.center();
+        match op {
+            ViewOp::Zoom(z) => {
+                graph_ui::zoom_about(&mut self.pan, &mut self.zoom, z, area.min, middle);
+            }
+            ViewOp::ZoomIn | ViewOp::ZoomOut => {
+                let z = graph_ui::stepped(self.zoom, op == ViewOp::ZoomIn);
+                graph_ui::zoom_about(&mut self.pan, &mut self.zoom, z, area.min, middle);
+            }
+            ViewOp::FrameAll => self.frame_nodes(area, false, false),
+            ViewOp::FrameSelected => self.frame_nodes(area, true, false),
+            ViewOp::AddNode => {
+                self.picker = Some(Picker::new(
+                    self.to_graph(area.min, middle),
+                    middle - vec2(280.0, 200.0),
+                    None,
+                ));
+                self.pick_from = None;
+            }
+        }
     }
 
     /// The canvas: links, nodes, and what the pointer does to them.
-    fn canvas_ui(&mut self, ui: &mut Ui) -> bool {
+    fn canvas_ui(&mut self, ui: &mut Ui, shell: &mut Shell, op: Option<ViewOp>) -> bool {
         let t = Tokens::get(ui.ctx());
         let mut changed = false;
         if self.zoom <= 0.0 {
             self.zoom = 1.0;
         }
         let (area, bg) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+        shell.canvas = area;
         if self.frame {
             self.frame = false;
-            self.frame_all(area);
+            self.frame_nodes(area, false, true);
+        }
+        let typing = ui.memory(|m| m.focused().is_some());
+        let keys = if bg.hovered() && !typing {
+            graph_ui::view_keys(ui)
+        } else {
+            None
+        };
+        if let Some(op) = op.or(keys) {
+            self.view(op, area);
         }
         let painter = ui.painter_at(area);
         painter.rect_filled(area, 0.0, t.dock);
@@ -621,7 +931,8 @@ impl ScriptGraphEditor {
                 && let Some(p) = ui.input(|i| i.pointer.hover_pos())
             {
                 let before = self.to_graph(origin, p);
-                self.zoom = (self.zoom * (1.0 + scroll * 0.0015)).clamp(0.2, 2.5);
+                self.zoom = (self.zoom * (1.0 + scroll * 0.0015))
+                    .clamp(graph_ui::MIN_ZOOM, graph_ui::MAX_ZOOM);
                 let after = self.to_graph(origin, p);
                 self.pan += after - before;
             }
@@ -629,27 +940,34 @@ impl ScriptGraphEditor {
         let z = self.zoom;
         if bg.clicked() {
             self.selected = None;
-            self.palette = None;
+            self.picker = None;
         }
         let pointer = ui.input(|i| i.pointer.hover_pos());
-        let typing = ui.memory(|m| m.focused().is_some());
-        if (bg.secondary_clicked()
-            || (!typing
-                && bg.hovered()
-                && ui.input(|i| i.key_pressed(egui::Key::Space))
-                && self.palette.is_none()))
+        // Space alone (Shift+Space maximizes the window).
+        let space = ui.input(|i| i.key_pressed(egui::Key::Space) && i.modifiers.is_none());
+        if (bg.secondary_clicked() || (!typing && bg.hovered() && space && self.picker.is_none()))
             && let Some(p) = pointer.or_else(|| ui.input(|i| i.pointer.interact_pos()))
         {
-            self.palette = Some(Palette {
-                at: self.to_graph(origin, p),
-                screen: p,
-                filter: String::new(),
-                from: None,
-                focused: false,
-            });
+            self.picker = Some(Picker::new(self.to_graph(origin, p), p, None));
+            self.pick_from = None;
         }
-        if !typing && bg.hovered() && ui.input(|i| i.key_pressed(egui::Key::F)) {
-            self.frame_all(area);
+        // A field dragged from the side panel: read where it's let go (with Alt, set).
+        if let Some(drag) = widgets::dropped::<FieldDrag>(&bg)
+            && let Some(p) = pointer
+            && let Some(f) = self.graph.fields.get(drag.0).cloned()
+        {
+            let alt = ui.input(|i| i.modifiers.alt);
+            let at = self.to_graph(origin, p);
+            let kind = if alt { "setfield" } else { "getfield" };
+            let id = self.graph.add(kind, [at.x, at.y]);
+            if let Some(n) = self.graph.node_mut(id) {
+                n.values.insert("name".to_owned(), f.name);
+                if !f.ty.is_empty() && f.ty != "any" {
+                    n.values.insert("type".to_owned(), f.ty);
+                }
+            }
+            self.selected = Some(id);
+            changed = true;
         }
         let released = ui.input(|i| i.pointer.primary_released());
         let alt = ui.input(|i| i.modifiers.alt);
@@ -815,10 +1133,16 @@ impl ScriptGraphEditor {
             if h.clicked() || h.drag_started() {
                 select = Some(n.id);
             }
-            if let Some(d) = def
-                && !d.doc.is_empty()
-            {
-                h.on_hover_text(&d.doc);
+            // What's wrong with it, or what it does.
+            let problem = status.errors.iter().find(|e| e.0 == n.id);
+            match (problem, def.filter(|d| !d.doc.is_empty())) {
+                (Some((_, p)), _) => {
+                    h.on_hover_text(RichText::new(p).color(t.danger));
+                }
+                (None, Some(d)) => {
+                    h.on_hover_text(&d.doc);
+                }
+                (None, None) => {}
             }
             // Inputs: a pin, a label, and the value when nothing's linked.
             for (name, at, flow, ty) in &p.ins {
@@ -962,7 +1286,7 @@ impl ScriptGraphEditor {
         }
         if let Some(id) = select {
             self.selected = Some(id);
-            self.palette = None;
+            self.picker = None;
         }
         for (id, input, v) in values {
             if let Some(n) = self.graph.node_mut(id) {
@@ -1012,13 +1336,14 @@ impl ScriptGraphEditor {
                     // Dropped on the canvas: a node to link it into.
                     None if pointer.is_some_and(|p| area.contains(p)) => {
                         if let Some(p) = pointer {
-                            self.palette = Some(Palette {
-                                at: self.to_graph(origin, p),
-                                screen: p,
-                                filter: String::new(),
-                                from: Some((from, out)),
-                                focused: false,
-                            });
+                            let context = match self.carried(from, &out) {
+                                Some(None) => format!("From {out}, a flow: what it can run next"),
+                                Some(Some(ty)) => format!("From {out}, a value of type {ty}"),
+                                None => format!("From {out}"),
+                            };
+                            self.picker =
+                                Some(Picker::new(self.to_graph(origin, p), p, Some(context)));
+                            self.pick_from = Some((from, out));
                         }
                     }
                     None => {}
@@ -1026,7 +1351,7 @@ impl ScriptGraphEditor {
                 self.wire = None;
             }
         }
-        changed |= self.palette_ui(ui);
+        changed |= self.picker_ui(ui, area);
         // Delete removes the selected node.
         if let Some(id) = self.selected
             && !typing
@@ -1039,85 +1364,99 @@ impl ScriptGraphEditor {
         changed
     }
 
-    /// The node search, when it's open: picking a node adds it (linked to the link it was
-    /// opened from).
-    fn palette_ui(&mut self, ui: &mut Ui) -> bool {
-        let Some(pal) = &mut self.palette else {
-            return false;
-        };
-        let t = Tokens::get(ui.ctx());
-        // What the link it came from carries: a flow, or a value of a type.
-        let from = pal.from.as_ref().and_then(|(id, out)| {
-            let p = self.graph.node(*id)?.pins()?;
-            if p.flows.contains(out) {
-                Some(None)
-            } else {
-                p.outputs
-                    .iter()
-                    .find(|o| o.name == *out)
-                    .map(|o| Some(o.ty.clone()))
-            }
-        });
-        let words: Vec<String> = pal
-            .filter
-            .to_lowercase()
-            .split_whitespace()
-            .map(str::to_owned)
-            .collect();
-        // The script's own fields and functions first, then the catalog.
-        let mut entries: Vec<Entry> = Vec::new();
+    /// What a link from node `from`'s `out` carries: a flow (`None`), or a value of a type.
+    fn carried(&self, from: u32, out: &str) -> Option<Option<String>> {
+        let p = self.graph.node(from)?.pins()?;
+        if p.flows.iter().any(|f| f == out) {
+            Some(None)
+        } else {
+            p.outputs
+                .iter()
+                .find(|o| o.name == out)
+                .map(|o| Some(o.ty.clone()))
+        }
+    }
+
+    /// The nodes the picker offers, and the kind and settings of each: the script's own
+    /// fields and functions first, then the catalog's, its basics, Luau's library and the
+    /// engine's API; only those a link carrying `fitting` can go into, if it's given.
+    fn entries(&self, fitting: Option<&Option<String>>) -> (Vec<PickItem>, Vec<(String, Preset)>) {
+        let mut items = Vec::new();
+        let mut kinds = Vec::new();
+        let base = |kind: &str| catalog().get(kind).map(pick_item).unwrap_or_default();
         for f in &self.graph.fields {
-            entries.push((
-                format!("Get self.{}", f.name),
-                "getfield".to_owned(),
-                "Fields".to_owned(),
-                vec![
-                    ("name".into(), f.name.clone()),
-                    ("type".into(), f.ty.clone()),
-                ],
-            ));
-            entries.push((
-                format!("Set self.{}", f.name),
-                "setfield".to_owned(),
-                "Fields".to_owned(),
-                vec![
-                    ("name".into(), f.name.clone()),
-                    ("type".into(), f.ty.clone()),
-                ],
-            ));
+            let preset = vec![
+                ("name".to_owned(), f.name.clone()),
+                ("type".to_owned(), f.ty.clone()),
+            ];
+            let mut get = base("getfield");
+            get.title = format!("Get self.{}", f.name);
+            get.sig = format!("→ {}: {}", f.name, f.ty);
+            get.mark = Mark::Value(type_color(&f.ty));
+            let mut set = base("setfield");
+            set.title = format!("Set self.{}", f.name);
+            set.sig = format!("({}: {})", f.name, f.ty);
+            for (mut item, kind) in [(get, "getfield"), (set, "setfield")] {
+                item.group = "This Script".to_owned();
+                item.category = "Fields".to_owned();
+                items.push(item);
+                kinds.push((kind.to_owned(), preset.clone()));
+            }
         }
         for n in &self.graph.nodes {
             if n.kind == "function"
                 && let Some(name) = n.value("name")
             {
-                entries.push((
-                    format!("Call self:{name}"),
+                let params = umbara_script::visual::param_list(n.value("params").unwrap_or(""));
+                let mut item = base("callfunction");
+                item.title = format!("Call self:{name}");
+                item.group = "This Script".to_owned();
+                item.category = "Functions".to_owned();
+                item.sig = format!(
+                    "({})",
+                    params
+                        .iter()
+                        .map(|(p, ty)| if ty.is_empty() {
+                            p.clone()
+                        } else {
+                            format!("{p}: {ty}")
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+                items.push(item);
+                kinds.push((
                     "callfunction".to_owned(),
-                    "Functions".to_owned(),
                     vec![
-                        ("name".into(), name.to_owned()),
-                        (
-                            "count".into(),
-                            umbara_script::visual::param_list(n.value("params").unwrap_or(""))
-                                .len()
-                                .to_string(),
-                        ),
+                        ("name".to_owned(), name.to_owned()),
+                        ("count".to_owned(), params.len().to_string()),
                     ],
                 ));
             }
         }
-        for d in &catalog().defs {
-            entries.push((
-                d.title.clone(),
-                d.key.clone(),
-                d.category.clone(),
-                Vec::new(),
-            ));
-        }
-        let fits_from = |key: &str| -> bool {
-            let Some(from) = &from else {
-                return true;
+        // The basics in their order, then Luau's and the engine's categories by name.
+        let mut defs: Vec<&NodeDef> = catalog().defs.iter().collect();
+        let rank = |d: &NodeDef| {
+            let group = match group_of(&d.category) {
+                "Basics" => 0,
+                "Luau" => 1,
+                _ => 2,
             };
+            let basic = BASICS
+                .iter()
+                .position(|b| *b == d.category)
+                .unwrap_or(usize::MAX);
+            (group, basic, d.category.to_lowercase())
+        };
+        defs.sort_by_key(|d| rank(d));
+        for d in defs {
+            items.push(pick_item(d));
+            kinds.push((d.key.clone(), Vec::new()));
+        }
+        let Some(from) = fitting else {
+            return (items, kinds);
+        };
+        let fits_from = |key: &str| -> bool {
             let Some(d) = catalog().get(key) else {
                 return false;
             };
@@ -1126,100 +1465,66 @@ impl ScriptGraphEditor {
                 Some(ty) => d.inputs.iter().any(|i| fits(ty, &i.ty)) || d.variadic,
             }
         };
-        let shown: Vec<_> = entries
+        items
             .into_iter()
-            .filter(|(title, key, category, _)| {
-                let hay = format!("{title} {key} {category}").to_lowercase();
-                words.iter().all(|w| hay.contains(w.as_str())) && fits_from(key)
-            })
-            .take(300)
-            .collect();
-        let mut chosen = None;
-        let mut close = false;
-        let at = pal.screen;
-        egui::Area::new(egui::Id::new("script-graph-palette"))
-            .fixed_pos(at)
-            .order(egui::Order::Foreground)
-            .show(ui.ctx(), |ui| {
-                egui::Frame::popup(ui.style()).show(ui, |ui| {
-                    ui.set_width(280.0);
-                    let r = widgets::search_field(ui, &mut pal.filter, "Search nodes", 270.0);
-                    if !pal.focused {
-                        r.request_focus();
-                        pal.focused = true;
-                    }
-                    if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                        chosen = shown.first().cloned();
-                    }
-                    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                        close = true;
-                    }
-                    egui::ScrollArea::vertical()
-                        .max_height(340.0)
-                        .show(ui, |ui| {
-                            let mut last = String::new();
-                            for e in &shown {
-                                if e.2 != last {
-                                    ui.label(RichText::new(&e.2).size(10.5).color(t.text_faint));
-                                    last = e.2.clone();
-                                }
-                                let doc = catalog()
-                                    .get(&e.1)
-                                    .map(|d| d.doc.clone())
-                                    .unwrap_or_default();
-                                let b = ui.selectable_label(false, &e.0);
-                                let b = if doc.is_empty() {
-                                    b
-                                } else {
-                                    b.on_hover_text(doc)
-                                };
-                                if b.clicked() {
-                                    chosen = Some(e.clone());
-                                }
-                            }
-                            if shown.is_empty() {
-                                ui.label(RichText::new("No node like that").color(t.text_faint));
-                            }
-                        });
-                });
-            });
-        if close {
-            self.palette = None;
-            return false;
-        }
-        let Some((_, key, _, preset)) = chosen else {
+            .zip(kinds)
+            .filter(|(_, (kind, _))| fits_from(kind))
+            .unzip()
+    }
+
+    /// The node picker, when it's open: picking a node adds it (linked to the link it was
+    /// opened from).
+    fn picker_ui(&mut self, ui: &mut Ui, area: Rect) -> bool {
+        let Some(only_fitting) = self.picker.as_ref().map(|p| p.only_fitting) else {
             return false;
         };
-        let at = pal.at;
-        let from_link = pal.from.clone();
-        self.palette = None;
-        let id = self.graph.add(&key, [at.x, at.y]);
+        let carried = self
+            .pick_from
+            .as_ref()
+            .and_then(|(id, out)| self.carried(*id, out));
+        let fitting = if only_fitting { carried.as_ref() } else { None };
+        let (items, kinds) = self.entries(fitting);
+        let Some(picker) = &mut self.picker else {
+            return false;
+        };
+        let picked = graph_ui::picker_ui(
+            ui.ctx(),
+            egui::Id::new("script-graph-picker"),
+            picker,
+            &items,
+            &self.recent,
+            area,
+        );
+        let at = picker.at;
+        let i = match picked {
+            Picked::Open => return false,
+            Picked::Closed => {
+                self.picker = None;
+                self.pick_from = None;
+                return false;
+            }
+            Picked::Item(i) => i,
+        };
+        self.picker = None;
+        let from_link = self.pick_from.take();
+        let (Some(item), Some((key, preset))) = (items.get(i), kinds.get(i)) else {
+            return false;
+        };
+        graph_ui::remember(&mut self.recent, &item.title);
+        let id = self.graph.add(key, [at.x, at.y]);
         if let Some(n) = self.graph.node_mut(id) {
             for (k, v) in preset {
                 if !v.is_empty() && v != "any" {
-                    n.values.insert(k, v);
+                    n.values.insert(k.clone(), v.clone());
                 }
             }
         }
         // Linked to the link it was opened from: into its flow, or its first input that fits.
         if let Some((from, out)) = from_link {
-            let target = match from {
-                _ if self
-                    .graph
-                    .node(from)
-                    .and_then(Node::pins)
-                    .is_some_and(|p| p.flows.contains(&out)) =>
-                {
-                    Some("in".to_owned())
-                }
-                _ => {
-                    let ty = self
-                        .graph
-                        .node(from)
-                        .and_then(Node::pins)
-                        .and_then(|p| p.outputs.into_iter().find(|o| o.name == out))
-                        .map(|o| o.ty)
-                        .unwrap_or_default();
+            let target = match self.carried(from, &out) {
+                Some(None) => Some("in".to_owned()),
+                carried => {
+                    let ty = carried.flatten().unwrap_or_default();
                     self.graph
                         .node(id)
                         .and_then(Node::pins)
@@ -1236,6 +1541,47 @@ impl ScriptGraphEditor {
         self.selected = Some(id);
         true
     }
+}
+
+/// A field's row in the side panel: its type's colour, its name, and its type at the right;
+/// clicked to select it, dragged onto the canvas to read it.
+fn field_row(ui: &mut Ui, f: &Field, selected: bool, t: &Tokens) -> egui::Response {
+    let (rect, resp) =
+        ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click_and_drag());
+    let name = f.name.clone();
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name.clone()));
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+        if selected {
+            p.rect_filled(rect, t.radius_sm, t.row_selected);
+        } else if resp.hovered() {
+            p.rect_filled(rect, t.radius_sm, t.hover);
+        }
+        p.circle_filled(rect.left_center() + vec2(10.0, 0.0), 4.0, type_color(&f.ty));
+        let g = p.layout_no_wrap(f.ty.clone(), egui::FontId::proportional(11.0), t.text_faint);
+        let right = rect.right() - 8.0 - g.size().x;
+        p.galley(
+            pos2(right, rect.center().y - g.size().y / 2.0),
+            g,
+            t.text_faint,
+        );
+        p.with_clip_rect(rect.with_max_x(right - 8.0)).text(
+            rect.left_center() + vec2(22.0, 0.0),
+            egui::Align2::LEFT_CENTER,
+            if f.name.is_empty() {
+                "(no name)"
+            } else {
+                &f.name
+            },
+            egui::FontId::proportional(12.5),
+            if f.name.is_empty() {
+                t.text_faint
+            } else {
+                t.text
+            },
+        );
+    }
+    resp.on_hover_cursor(egui::CursorIcon::Grab)
 }
 
 /// A flow pin: a triangle pointing the way the flow goes.

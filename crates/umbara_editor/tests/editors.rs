@@ -38,8 +38,9 @@ fn nodes_in(path: &Path) -> usize {
         .map_or(0, |g| g.nodes.len())
 }
 
-/// A shader graph opens with a double-click; a node added from the canvas's menu is saved
-/// with it; Delete takes the selected node away; undo brings it back.
+/// A shader graph opens with a double-click; a node added from the picker (a right-click on
+/// the canvas, then a category's node) is saved with it, and one searched for; Delete takes
+/// the selected node away.
 #[test]
 fn shader_graphs_are_edited_in_their_window() {
     let (mut h, dir) = editor("shader-graph");
@@ -51,22 +52,38 @@ fn shader_graphs_are_edited_in_their_window() {
     ctrl(&mut h, Key::R);
     open_in_project(&mut h, None, "Lit.ushadergraph");
     assert!(shows(&h, "Shader Graph · Lit"), "open");
+    // The status bar says it compiles (as the Inspector does, above it).
+    let compiles = status_bar(&h, "Compiles");
     let before = nodes_in(&file);
-    // The canvas: the window's middle.
-    let canvas = at(&h, "Shader Graph · Lit") + vec2(0.0, 260.0);
+    // Zoomed out, the nodes in the middle: the canvas's corner, above the status bar, is
+    // empty.
+    for _ in 0..3 {
+        click_label(&mut h, "Zoom out (−)");
+    }
+    let canvas = compiles + vec2(340.0, -40.0);
     right_click(&mut h, canvas);
-    let input = at(&h, "Input ⏵");
-    h.event(egui::Event::PointerMoved(input));
-    frames(&mut h, 3);
+    frames(&mut h, 2);
+    // The picker: its first category's nodes, Input's.
     let time = at(&h, "Time");
     click(&mut h, time);
     frames(&mut h, 3);
     assert_eq!(nodes_in(&file), before + 1, "added and saved");
-    // The new node is selected: Delete (over the window) removes it.
+    // The new node is selected: Delete removes it.
     h.event(egui::Event::PointerMoved(canvas));
     press(&mut h, Key::Delete);
     frames(&mut h, 2);
     assert_eq!(nodes_in(&file), before, "deleted");
+    // Searched for: Enter adds the best match.
+    click_label(&mut h, "Add Node");
+    type_text(&mut h, "smooth");
+    press(&mut h, Key::Enter);
+    frames(&mut h, 3);
+    let kinds: Vec<String> = std::fs::read_to_string(&file)
+        .ok()
+        .and_then(|t| umbara_assets::graph::ShaderGraph::from_ron(&t).ok())
+        .map(|g| g.nodes.iter().map(|n| n.kind.title()).collect())
+        .unwrap_or_default();
+    assert!(kinds.iter().any(|k| k == "Smoothstep"), "{kinds:?}");
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -359,7 +376,7 @@ fn visual_scripts_are_converted_and_edited() {
     assert!(code.contains("print(dt)"), "{code}");
     // dt dropped on the empty canvas: only what takes a number; math.abs, picked, is linked.
     let from = at(&h, "Event update › dt");
-    drag(&mut h, from, canvas + vec2(0.0, 140.0));
+    drag(&mut h, from, canvas + vec2(0.0, -140.0));
     frames(&mut h, 2);
     type_text(&mut h, "math.abs");
     press(&mut h, Key::Enter);
@@ -386,5 +403,161 @@ fn visual_scripts_are_converted_and_edited() {
         "{:?}",
         h.state().console_errors()
     );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The lowest widget reading as `label`: the graph window's status bar's.
+fn status_bar(h: &H, label: &str) -> egui::Pos2 {
+    positions(h, label)
+        .into_iter()
+        .max_by(|a, b| a.y.total_cmp(&b.y))
+        .unwrap_or_else(|| unreachable!("no {label}"))
+}
+
+/// A visual script with a start, an update and a number field, `speed`: its file.
+fn walker(h: &mut H, dir: &Path) -> std::path::PathBuf {
+    let file = root(dir).join("Assets/Walker.uscriptgraph");
+    let mut g = umbara_script::visual::ScriptGraph::default();
+    g.add("event:start", [0.0, 0.0]);
+    g.add("event:update", [0.0, 140.0]);
+    g.fields.push(umbara_script::visual::Field {
+        name: "speed".to_owned(),
+        ty: "number".to_owned(),
+        default: "2".to_owned(),
+    });
+    let _ = std::fs::write(&file, g.to_ron().unwrap_or_default());
+    ctrl(h, Key::R);
+    open_in_project(h, None, "Walker.uscriptgraph");
+    file
+}
+
+/// A graph editor's window fills the editor (its button, Shift+Space over it) and goes back
+/// where it was; its zoom is picked in the status bar, or stepped; its side panel hides; the
+/// Luau it makes shows at its right.
+#[test]
+fn graph_windows_maximize_zoom_and_show_their_panels() {
+    let (mut h, dir) = editor("graph-window");
+    walker(&mut h, &dir);
+    let title = "Visual Script · Walker";
+    assert!(shows(&h, title), "open");
+    assert!(shows(&h, "2 nodes"), "its status bar");
+    status_bar(&h, "Compiles");
+    let corner = |h: &H| h.get_by_label(title).rect();
+    let before = corner(&h);
+    click_label(&mut h, "Maximize the window");
+    frames(&mut h, 2);
+    let max = corner(&h);
+    assert!(
+        max.width() > before.width() + 100.0 && max.top() < before.top() - 20.0,
+        "maximized: {before:?} → {max:?}"
+    );
+    click_label(&mut h, "Restore the window");
+    frames(&mut h, 2);
+    assert!(
+        corner(&h).min.distance(before.min) < 2.0,
+        "back where it was"
+    );
+    // Shift+Space over the canvas: the same.
+    let canvas = at(&h, "2 nodes") - vec2(80.0, 60.0);
+    h.event(egui::Event::PointerMoved(canvas));
+    keys(&mut h, Modifiers::SHIFT, Key::Space);
+    frames(&mut h, 2);
+    assert!(
+        corner(&h).top() < before.top() - 20.0,
+        "maximized with Shift+Space"
+    );
+    let canvas = at(&h, "2 nodes") - vec2(80.0, 60.0);
+    h.event(egui::Event::PointerMoved(canvas));
+    keys(&mut h, Modifiers::SHIFT, Key::Space);
+    frames(&mut h, 2);
+    assert!(
+        corner(&h).min.distance(before.min) < 2.0,
+        "restored with Shift+Space"
+    );
+    // The zoom: picked from the list, then a step in.
+    let zoom = h
+        .query_all_by_label_contains("Zoom ")
+        .find(|n| n.rect().width() > 40.0)
+        .map(|n| n.rect().center())
+        .unwrap_or_else(|| unreachable!("no zoom"));
+    click(&mut h, zoom);
+    frames(&mut h, 2);
+    click_label(&mut h, "50%");
+    frames(&mut h, 2);
+    assert!(shows(&h, "Zoom 50%"), "picked");
+    click_label(&mut h, "Zoom in (+)");
+    assert!(shows(&h, "Zoom 60%"), "a step in");
+    // The side panel hides and comes back; the Luau shows.
+    click_label(&mut h, "Hide the side panel");
+    assert!(!shows(&h, "Add Field"));
+    click_label(&mut h, "Show the side panel");
+    assert!(shows(&h, "Add Field"));
+    click_label(&mut h, "Luau");
+    assert!(shows(&h, "The Luau it makes"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A visual script's fields are rows: one clicked shows its settings, its type picked from a
+/// list (the default following it); one dragged onto the canvas reads it there. The node
+/// picker browses categories, and lists the nodes picked last first.
+#[test]
+fn visual_script_fields_and_the_node_picker() {
+    let (mut h, dir) = editor("script-fields");
+    let file = walker(&mut h, &dir);
+    assert!(shows(&h, "Visual Script · Walker"), "open");
+    click_label(&mut h, "speed");
+    assert!(
+        shows(&h, "Default") && shows(&h, "Remove Field"),
+        "its settings"
+    );
+    // Its type, from the list: the default goes with it.
+    let ty = at(&h, "Field type");
+    click(&mut h, ty);
+    frames(&mut h, 2);
+    click_label(&mut h, "boolean");
+    frames(&mut h, 3);
+    let g = script_graph(&file);
+    assert_eq!(g.fields[0].ty, "boolean");
+    assert_eq!(g.fields[0].default, "false");
+    // Dragged onto the canvas: a node reading it.
+    let row = at(&h, "speed");
+    let canvas = at(&h, "2 nodes") - vec2(120.0, 80.0);
+    drag(&mut h, row, canvas);
+    frames(&mut h, 3);
+    let g = script_graph(&file);
+    assert!(
+        g.nodes
+            .iter()
+            .any(|n| n.kind == "getfield" && n.value("name") == Some("speed")),
+        "{:?}",
+        g.nodes
+    );
+    // The picker: Flow's Branch, from its category.
+    click_label(&mut h, "Add Node");
+    assert!(shows(&h, "Events") && shows(&h, "Flow"), "its categories");
+    click_label(&mut h, "Flow");
+    click_label(&mut h, "Branch");
+    frames(&mut h, 3);
+    assert!(script_graph(&file).nodes.iter().any(|n| n.kind == "branch"));
+    // Opened again: Branch first, among the nodes picked last.
+    click_label(&mut h, "Add Node");
+    assert!(shows(&h, "Recent"));
+    // Typing after a click on a category still searches: Enter adds the best match.
+    click_label(&mut h, "Events");
+    h.event(egui::Event::Text("branch".into()));
+    frames(&mut h, 2);
+    press(&mut h, Key::Enter);
+    frames(&mut h, 3);
+    let branches = |g: &umbara_script::visual::ScriptGraph| {
+        g.nodes.iter().filter(|n| n.kind == "branch").count()
+    };
+    assert_eq!(branches(&script_graph(&file)), 2, "searched, not browsed");
+    // A quick click on Add Node: the press that opens it doesn't close it again.
+    let add = at(&h, "Add Node");
+    quick_click(&mut h, add);
+    assert!(shows(&h, "Recent"), "open after a quick click");
+    press(&mut h, Key::Escape);
+    frames(&mut h, 2);
+    assert!(!shows(&h, "Recent"), "closed");
     let _ = std::fs::remove_dir_all(dir);
 }

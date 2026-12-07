@@ -1,11 +1,14 @@
-//! The shader graph editor: a window with a canvas of nodes joined by links, and the graph's
-//! settings, the selected node's and whether the shader it makes compiles.
+//! The shader graph editor: a window with a canvas of nodes joined by links; at its left the
+//! graph's settings and the selected node's; at its right (the toolbar's WGSL) the shader it
+//! makes; at its bottom whether it compiles and the zoom.
 //!
 //! - Drag a node's title to move it; click to select it; Delete removes it.
 //! - Drag from an output (right) to an input (left) to link them; drag a linked input away to
 //!   unlink it. An input with no link shows its value, which can be dragged.
-//! - Right-click the canvas to add a node; drag the empty canvas (or with the middle button) to
-//!   pan; scroll to zoom.
+//! - Right-click the canvas (or press Space) to add a node: type to search, or browse its
+//!   categories. Drag the empty canvas (or with the middle button) to pan; scroll to zoom; F
+//!   frames the selected node, Home all of them. Shift+Space (or the toolbar's button, or a
+//!   double-click on the title) fills the editor with the window.
 //!
 //! Changes are saved when the mouse is released, and the project reads the graph again: the
 //! materials using it change at once.
@@ -15,9 +18,10 @@ use std::path::{Path, PathBuf};
 use egui::{Color32, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2, pos2, vec2};
 use umbara_assets::SurfaceMode;
 use umbara_assets::graph::{
-    CATEGORIES, GraphNode, GraphStage, NodeKind, PropKind, ShaderGraph, TexDefault,
+    CATEGORIES, GraphNode, GraphStage, NodeKind, PropKind, ShaderGraph, TexDefault, node_doc,
 };
 
+use crate::graph_ui::{self, Mark, PickItem, Picked, Picker, Shell, ViewOp};
 use crate::theme::{self, Tokens};
 use crate::widgets;
 
@@ -25,6 +29,8 @@ const NODE_W: f32 = 160.0;
 const HEADER_H: f32 = 22.0;
 const ROW_H: f32 = 20.0;
 const PORT_R: f32 = 5.0;
+/// What names the window (and its panels).
+const KEY: &str = "shader-graph";
 
 #[derive(Default)]
 pub struct GraphEditor {
@@ -36,10 +42,13 @@ pub struct GraphEditor {
     selected: Option<u32>,
     /// A link being drawn from an output: its node and output.
     wire: Option<(u32, u8)>,
-    /// Where the canvas was right-clicked (graph space), for the node menu.
-    menu_at: Option<Pos2>,
+    picker: Option<Picker>,
+    /// The nodes picked last, latest first (their titles).
+    recent: Vec<String>,
+    shell: Shell,
+    /// Frame the nodes when the canvas is next drawn (just opened).
+    frame: bool,
     dirty: bool,
-    show_code: bool,
     /// What compiling it said (refreshed on change).
     status: Option<Result<(), String>>,
     /// Files it wrote, with what they held before: for the editor's undo.
@@ -57,7 +66,9 @@ impl GraphEditor {
         self.zoom = 1.0;
         self.selected = None;
         self.wire = None;
+        self.picker = None;
         self.status = None;
+        self.frame = true;
         self.open = true;
         Ok(())
     }
@@ -82,9 +93,14 @@ impl GraphEditor {
         Ok(())
     }
 
-    /// The window. Returns the graph's path when it was saved (the project should look at it
-    /// again), and an error for the console.
-    pub fn ui(&mut self, ctx: &egui::Context) -> (Option<PathBuf>, Option<String>) {
+    /// Shift+Space over the window: it fills the editor, or goes back. Whether it was over it.
+    pub fn toggle_maximized(&mut self, ctx: &egui::Context) -> bool {
+        self.open && self.shell.toggle_under_pointer(ctx)
+    }
+
+    /// The window (`work`: what it fills maximized). Returns the graph's path when it was
+    /// saved (the project should look at it again), and an error for the console.
+    pub fn ui(&mut self, ctx: &egui::Context, work: Rect) -> (Option<PathBuf>, Option<String>) {
         if !self.open {
             return (None, None);
         }
@@ -94,30 +110,57 @@ impl GraphEditor {
         );
         let mut open = true;
         let mut changed = false;
-        egui::Window::new(format!("Shader Graph · {title}"))
-            .id(egui::Id::new("shader-graph"))
-            // In the middle of the editor, not over its panels' corner.
-            .pivot(egui::Align2::CENTER_CENTER)
-            .default_pos(ctx.content_rect().center())
-            .open(&mut open)
-            .default_size(vec2(1100.0, 640.0))
-            .collapsible(false)
-            .show(ctx, |ui| {
-                ui.set_min_size(vec2(800.0, 460.0));
-                ui.horizontal_top(|ui| {
-                    ui.vertical(|ui| {
-                        ui.set_width(250.0);
-                        egui::ScrollArea::vertical()
-                            .id_salt("graph-side")
-                            .show(ui, |ui| changed |= self.side_ui(ui));
-                    });
-                    ui.separator();
-                    changed |= self.canvas_ui(ui);
+        let mut shell = std::mem::take(&mut self.shell);
+        graph_ui::window(
+            ctx,
+            KEY,
+            format!("Shader Graph · {title}"),
+            &mut shell,
+            work,
+            &mut open,
+            |ui, shell| {
+                let mut op = graph_ui::toolbar(ui, KEY, shell, "WGSL");
+                let status = self
+                    .status
+                    .get_or_insert_with(|| compile(&self.graph))
+                    .clone();
+                let problems: Vec<String> = status.clone().err().into_iter().collect();
+                let count = self.graph.nodes.len();
+                let mut info = vec![format!("{count} node{}", if count == 1 { "" } else { "s" })];
+                if let Some(n) = self
+                    .selected
+                    .and_then(|id| self.graph.nodes.iter().find(|n| n.id == id))
+                {
+                    info.insert(0, format!("Selected: {}", n.kind.title()));
+                }
+                let hint = if self.wire.is_some() {
+                    "Let go on an input to link it"
+                } else {
+                    "Space or right-click: add a node · Del: delete · F: frame · Drag a linked input: unlink"
+                };
+                op = graph_ui::status_bar(ui, KEY, self.zoom, &info, |ui| {
+                    graph_ui::compile_status(ui, &problems);
+                    ui.add_space(10.0);
+                    graph_ui::hint(ui, hint);
+                })
+                .or(op);
+                if !shell.hide_side {
+                    graph_ui::side_panel(ui, KEY, |ui| changed |= self.side_ui(ui));
+                }
+                if shell.show_code {
+                    let code = self.graph.to_shader().unwrap_or_else(|e| e);
+                    graph_ui::code_panel(ui, KEY, "The shader it makes", &code, false);
+                }
+                egui::CentralPanel::no_frame().show(ui, |ui| {
+                    changed |= self.canvas_ui(ui, shell, op);
                 });
-            });
-        crate::widgets::close_hover(ctx, egui::Id::new("shader-graph"));
+            },
+        );
+        self.shell = shell;
         if !open {
             self.open = false;
+            self.picker = None;
+            self.shell.closed();
         }
         if changed {
             self.dirty = true;
@@ -146,14 +189,54 @@ impl GraphEditor {
         (saved, error)
     }
 
-    /// The graph's settings, whether it compiles, and the selected node's settings.
+    /// The side panel: the graph's settings, and the selected node's.
     fn side_ui(&mut self, ui: &mut Ui) -> bool {
         let t = Tokens::get(ui.ctx());
         let mut changed = false;
+        graph_ui::section(ui, "graph-settings-section", "Shader", true, |ui| {
+            changed |= self.settings_ui(ui);
+        });
+        let title = self
+            .selected
+            .and_then(|id| self.graph.nodes.iter().find(|n| n.id == id))
+            .map_or_else(
+                || "Node".to_owned(),
+                |n| format!("Node · {}", n.kind.title()),
+            );
+        egui::CollapsingHeader::new(RichText::new(title).font(theme::semibold(12.5)))
+            .id_salt("graph-node-section")
+            .default_open(true)
+            .show(ui, |ui| {
+                if let Some(id) = self.selected
+                    && let Some(n) = self.graph.nodes.iter_mut().find(|n| n.id == id)
+                {
+                    let doc = node_doc(&menu_title(&n.kind));
+                    if !doc.is_empty() {
+                        ui.label(RichText::new(doc).size(11.0).color(t.text_dim));
+                        ui.add_space(2.0);
+                    }
+                    changed |= node_settings_ui(ui, n);
+                } else {
+                    ui.label(
+                        RichText::new(
+                            "Select a node to set it up. Right-click the canvas (or press Space) to add one.",
+                        )
+                        .size(11.5)
+                        .color(t.text_faint),
+                    );
+                }
+                ui.add_space(6.0);
+            });
+        changed
+    }
+
+    /// The graph's own settings: its name, stage, surface.
+    fn settings_ui(&mut self, ui: &mut Ui) -> bool {
+        let mut changed = false;
         let g = &mut self.graph;
-        ui.label(RichText::new("Shader").font(theme::semibold(12.5)));
         egui::Grid::new("graph-settings")
             .num_columns(2)
+            .spacing(vec2(8.0, 6.0))
             .show(ui, |ui| {
                 ui.label("Name");
                 changed |= ui.add(widgets::text_field(&mut g.name)).changed();
@@ -228,46 +311,6 @@ impl GraphEditor {
                     ui.end_row();
                 }
             });
-        ui.add_space(6.0);
-        let status = self
-            .status
-            .get_or_insert_with(|| compile(&self.graph))
-            .clone();
-        match &status {
-            Ok(()) => ui.label(RichText::new("Compiles").size(11.5).color(t.success)),
-            Err(e) => ui.label(RichText::new(e).size(11.5).color(t.danger)),
-        };
-        ui.checkbox(&mut self.show_code, "Show the shader it makes");
-        if self.show_code {
-            let code = self.graph.to_shader().unwrap_or_else(|e| e);
-            egui::ScrollArea::both()
-                .id_salt("graph-code")
-                .max_height(220.0)
-                .show(ui, |ui| {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(code)
-                                .font(egui::FontId::monospace(10.5))
-                                .color(t.text_dim),
-                        )
-                        .extend(),
-                    );
-                });
-        }
-        ui.add_space(8.0);
-        ui.separator();
-        if let Some(id) = self.selected
-            && let Some(n) = self.graph.nodes.iter_mut().find(|n| n.id == id)
-        {
-            ui.label(RichText::new(n.kind.title()).font(theme::semibold(12.5)));
-            changed |= node_settings_ui(ui, n);
-        } else {
-            ui.label(
-                RichText::new("Right-click the canvas to add a node; select one to set it up.")
-                    .size(11.5)
-                    .color(t.text_faint),
-            );
-        }
         changed
     }
 
@@ -301,14 +344,84 @@ impl GraphEditor {
         )
     }
 
+    /// Where node `n` is (graph space).
+    fn bounds_of(n: &GraphNode) -> Rect {
+        let rows = n.kind.inputs().len().max(n.kind.outputs().len()) as f32;
+        Rect::from_min_size(
+            pos2(n.pos[0], n.pos[1]),
+            vec2(NODE_W, HEADER_H + rows * ROW_H + 6.0),
+        )
+    }
+
+    /// Pans and zooms so the selected node (`only_selected`) or every node is in `area`;
+    /// `opening`, readable (see [`graph_ui::opening`]).
+    fn frame_nodes(&mut self, area: Rect, only_selected: bool, opening: bool) {
+        let mut bounds = Rect::NOTHING;
+        for n in &self.graph.nodes {
+            if !only_selected || self.selected == Some(n.id) {
+                bounds = bounds.union(Self::bounds_of(n));
+            }
+        }
+        if !bounds.is_positive() {
+            if only_selected {
+                return self.frame_nodes(area, false, opening);
+            }
+            self.pan = vec2(40.0, 40.0);
+            self.zoom = 1.0;
+            return;
+        }
+        (self.pan, self.zoom) = if opening {
+            graph_ui::opening(bounds, area)
+        } else {
+            graph_ui::framed(bounds, area)
+        };
+    }
+
+    /// What the toolbar, the status bar or a key asked of the view.
+    fn view(&mut self, op: ViewOp, area: Rect) {
+        let middle = area.center();
+        match op {
+            ViewOp::Zoom(z) => {
+                graph_ui::zoom_about(&mut self.pan, &mut self.zoom, z, area.min, middle);
+            }
+            ViewOp::ZoomIn | ViewOp::ZoomOut => {
+                let z = graph_ui::stepped(self.zoom, op == ViewOp::ZoomIn);
+                graph_ui::zoom_about(&mut self.pan, &mut self.zoom, z, area.min, middle);
+            }
+            ViewOp::FrameAll => self.frame_nodes(area, false, false),
+            ViewOp::FrameSelected => self.frame_nodes(area, true, false),
+            ViewOp::AddNode => {
+                self.picker = Some(Picker::new(
+                    self.to_graph(area.min, middle),
+                    middle - vec2(280.0, 200.0),
+                    None,
+                ));
+            }
+        }
+    }
+
     /// The canvas: nodes, links, and what the pointer does to them.
-    fn canvas_ui(&mut self, ui: &mut Ui) -> bool {
+    fn canvas_ui(&mut self, ui: &mut Ui, shell: &mut Shell, op: Option<ViewOp>) -> bool {
         let t = Tokens::get(ui.ctx());
         let mut changed = false;
         if self.zoom <= 0.0 {
             self.zoom = 1.0;
         }
         let (area, bg) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+        shell.canvas = area;
+        if self.frame {
+            self.frame = false;
+            self.frame_nodes(area, false, true);
+        }
+        let typing = ui.memory(|m| m.focused().is_some());
+        let keys = if bg.hovered() && !typing {
+            graph_ui::view_keys(ui)
+        } else {
+            None
+        };
+        if let Some(op) = op.or(keys) {
+            self.view(op, area);
+        }
         let painter = ui.painter_at(area);
         painter.rect_filled(area, 0.0, t.dock);
         let origin = area.min;
@@ -340,36 +453,24 @@ impl GraphEditor {
                 && let Some(p) = ui.input(|i| i.pointer.hover_pos())
             {
                 let before = self.to_graph(origin, p);
-                self.zoom = (self.zoom * (1.0 + scroll * 0.0015)).clamp(0.3, 2.5);
+                self.zoom = (self.zoom * (1.0 + scroll * 0.0015))
+                    .clamp(graph_ui::MIN_ZOOM, graph_ui::MAX_ZOOM);
                 let after = self.to_graph(origin, p);
                 self.pan += after - before;
             }
         }
         if bg.clicked() {
             self.selected = None;
+            self.picker = None;
         }
-        if bg.secondary_clicked() {
-            self.menu_at = ui
-                .input(|i| i.pointer.interact_pos())
-                .map(|p| self.to_graph(origin, p));
+        // The node picker: a right-click, or Space alone (Shift+Space maximizes the window).
+        let space = ui.input(|i| i.key_pressed(egui::Key::Space) && i.modifiers.is_none());
+        if (bg.secondary_clicked() || (!typing && bg.hovered() && space && self.picker.is_none()))
+            && let Some(p) = ui.input(|i| i.pointer.hover_pos().or(i.pointer.interact_pos()))
+        {
+            self.picker = Some(Picker::new(self.to_graph(origin, p), p, None));
         }
-        // The Add Node menu.
-        let mut add: Option<NodeKind> = None;
-        bg.context_menu(|ui| {
-            ui.set_min_width(180.0);
-            for (category, titles) in CATEGORIES {
-                ui.menu_button(*category, |ui| {
-                    for title in *titles {
-                        if ui.button(*title).clicked() {
-                            add = NodeKind::from_title(title);
-                            ui.close();
-                        }
-                    }
-                });
-            }
-        });
-        if let Some(kind) = add {
-            let at = self.menu_at.unwrap_or(Pos2::ZERO);
+        if let Some((kind, at)) = self.picker_ui(ui, area) {
             let id = self.graph.next_id();
             self.graph.nodes.push(GraphNode {
                 id,
@@ -595,13 +696,95 @@ impl GraphEditor {
         // Delete removes the selected node.
         if let Some(id) = self.selected
             && ui.input(|i| i.key_pressed(egui::Key::Delete))
-            && ui.memory(|m| m.focused().is_none())
+            && !typing
         {
             self.graph.remove(id);
             self.selected = None;
             changed = true;
         }
         changed
+    }
+
+    /// The node picker, when it's open: the node picked, and where it goes.
+    fn picker_ui(&mut self, ui: &Ui, area: Rect) -> Option<(NodeKind, Pos2)> {
+        let picker = self.picker.as_mut()?;
+        let items = pick_items();
+        let picked = graph_ui::picker_ui(
+            ui.ctx(),
+            egui::Id::new("shader-graph-picker"),
+            picker,
+            &items,
+            &self.recent,
+            area,
+        );
+        let at = picker.at;
+        match picked {
+            Picked::Open => None,
+            Picked::Closed => {
+                self.picker = None;
+                None
+            }
+            Picked::Item(i) => {
+                self.picker = None;
+                let title = &items.get(i)?.title;
+                graph_ui::remember(&mut self.recent, title);
+                Some((NodeKind::from_title(title)?, at))
+            }
+        }
+    }
+}
+
+/// The nodes the picker offers: the menu's, by category.
+fn pick_items() -> Vec<PickItem> {
+    let mut v = Vec::new();
+    for (category, titles) in CATEGORIES {
+        let color = match *category {
+            "Input" => Color32::from_rgb(90, 150, 240),
+            "Value" => Color32::from_rgb(235, 200, 80),
+            "Math" | "Vector" => Color32::from_rgb(120, 200, 120),
+            "Logic" => Color32::from_rgb(220, 90, 90),
+            "UV" | "Noise" => Color32::from_rgb(90, 200, 200),
+            _ => Color32::from_rgb(160, 160, 170),
+        };
+        for title in *titles {
+            let Some(kind) = NodeKind::from_title(title) else {
+                continue;
+            };
+            let ins: Vec<&str> = kind.inputs().iter().map(|(n, _)| *n).collect();
+            let outs = kind.outputs();
+            let sig = match (ins.is_empty(), outs.is_empty()) {
+                (true, true) => String::new(),
+                (false, true) => format!("({})", ins.join(", ")),
+                _ => format!("({}) → {}", ins.join(", "), outs.join(", ")),
+            };
+            v.push(PickItem {
+                title: (*title).to_owned(),
+                group: String::new(),
+                category: (*category).to_owned(),
+                keywords: String::new(),
+                doc: node_doc(title).to_owned(),
+                sig,
+                mark: Mark::Value(color),
+            });
+        }
+    }
+    v
+}
+
+/// The menu's title for a node of kind `kind` (a property is shown by its name).
+fn menu_title(kind: &NodeKind) -> String {
+    match kind {
+        NodeKind::Property { kind, .. } => match kind {
+            PropKind::Float => "Float Property",
+            PropKind::Range(..) => "Range Property",
+            PropKind::Color => "Color Property",
+            PropKind::HdrColor => "HDR Color Property",
+            PropKind::Vector => "Vector Property",
+            PropKind::Texture(_) => "Texture Property",
+        }
+        .to_owned(),
+        NodeKind::Compare(_) => "Compare".to_owned(),
+        k => k.title(),
     }
 }
 
