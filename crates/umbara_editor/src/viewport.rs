@@ -422,10 +422,14 @@ impl Gpu {
         if cams.is_empty() {
             return None;
         }
+        // The texture quality the views draw at (the game's in Play, which scripts may have
+        // changed): at another, every texture would be uploaded again twice a frame.
+        let textures = self.renderer.texture_quality();
         for c in &mut cams {
             let q = &mut c.view.quality;
             q.render_scale = 1.0;
             q.upscaler = umbara_render::Upscaler::Bilinear;
+            q.texture_reduction = textures;
             if q.anti_aliasing == umbara_render::AntiAliasing::Taa {
                 q.anti_aliasing = umbara_render::AntiAliasing::Smaa;
             }
@@ -512,10 +516,13 @@ impl Gpu {
                     forget(self);
                     return None;
                 }
+                // At the views' texture quality, as previews are.
+                let textures = self.renderer.texture_quality();
                 for c in &mut cams {
                     let q = &mut c.view.quality;
                     q.render_scale = 1.0;
                     q.upscaler = umbara_render::Upscaler::Bilinear;
+                    q.texture_reduction = textures;
                     if q.anti_aliasing == umbara_render::AntiAliasing::Taa {
                         q.anti_aliasing = umbara_render::AntiAliasing::Smaa;
                     }

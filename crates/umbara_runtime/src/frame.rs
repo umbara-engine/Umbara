@@ -390,6 +390,7 @@ pub fn quality(g: &GraphicsSettings) -> Quality {
         oit: g.order_independent_transparency,
         light_layers: g.light_layers,
         subsurface: g.subsurface_scattering,
+        texture_reduction: g.texture_quality.reduction(),
     }
 }
 
@@ -3849,6 +3850,10 @@ pub fn draw(
 ) {
     // The GPU's time for the whole frame: render textures and screen cameras.
     let _s = umbara_assets::profile::scope("Render: Submit");
+    // The cameras' texture quality (the same for all: the game's), for the whole renderer.
+    if let Some(c) = cams.first() {
+        renderer.set_texture_quality(c.view.quality.texture_reduction);
+    }
     renderer.begin_timing(target);
     draw_cameras(renderer, target, state, cams);
     renderer.end_timing(target);
@@ -4477,6 +4482,13 @@ mod tests {
         assert_eq!((q.cascade_split, q.shadow_softness), (0.25, 2.0));
         assert!(!q.soft_shadows, "hard: every shadow");
         assert!(quality(&GraphicsSettings::default()).soft_shadows);
+        // Textures: their full size by default, an eighth at Very Low.
+        assert_eq!(quality(&GraphicsSettings::default()).texture_reduction, 0);
+        let low = GraphicsSettings {
+            texture_quality: umbara_scene::settings::TextureQuality::VeryLow,
+            ..Default::default()
+        };
+        assert_eq!(quality(&low).texture_reduction, 3);
     }
 
     /// A profile changed and read again is the new one, even when its new text lands where

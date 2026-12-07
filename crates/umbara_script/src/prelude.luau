@@ -1534,6 +1534,7 @@ local graphics = {
 	cascade_split = 0.7,
 	shadow_filtering = "PerLight",
 	shadow_softness = 1,
+	texture_quality = "High",
 	reflection_probes = true,
 	occlusion_culling = true,
 	order_independent_transparency = false,
@@ -1547,6 +1548,7 @@ local graphics_choices = {
 	shadows = { "Off", "Low", "Medium", "High" },
 	shadow_filtering = { "PerLight", "Hard", "Soft", "PCSS" },
 	frame_generation = { "Off", "2x", "3x", "4x", "Auto" },
+	texture_quality = { "VeryLow", "Low", "Medium", "High" },
 }
 api.set_graphics = function(t)
 	for k, v in t do

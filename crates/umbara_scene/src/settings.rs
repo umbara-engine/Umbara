@@ -414,6 +414,34 @@ pub enum ShadowQuality {
     High,
 }
 
+/// How sharp textures are: the size textures with mipmaps go to the GPU at (their largest
+/// levels left out). Less memory and faster loading for less detail up close; pictures
+/// without mipmaps (the interface's), lightmaps, the sky and lookup tables keep theirs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Reflect, Serialize, Deserialize)]
+pub enum TextureQuality {
+    /// An eighth as wide and high (1/64 of the memory).
+    VeryLow,
+    /// A quarter as wide and high (1/16 of the memory).
+    Low,
+    /// Half as wide and high (a quarter of the memory).
+    Medium,
+    /// Their full size.
+    #[default]
+    High,
+}
+
+impl TextureQuality {
+    /// How many of a texture's largest levels are left out: 0 (High) to 3 (Very Low).
+    pub fn reduction(self) -> u32 {
+        match self {
+            TextureQuality::High => 0,
+            TextureQuality::Medium => 1,
+            TextureQuality::Low => 2,
+            TextureQuality::VeryLow => 3,
+        }
+    }
+}
+
 /// How shadows' edges are filtered: as each light says, or every light the same way.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Reflect, Serialize, Deserialize)]
 pub enum ShadowFiltering {
@@ -451,6 +479,8 @@ pub struct GraphicsSettings {
     pub shadow_filtering: ShadowFiltering,
     /// How wide soft shadows' edges are (0.25 to 4; 1 as drawn by default).
     pub shadow_softness: f32,
+    /// How sharp textures are: their full size, or a half, a quarter or an eighth of it.
+    pub texture_quality: TextureQuality,
     pub reflection_probes: bool,
     /// Objects hidden behind others aren't drawn (a frame or two late when they appear).
     pub occlusion_culling: bool,
@@ -535,6 +565,7 @@ impl Default for GraphicsSettings {
             cascade_split: 0.7,
             shadow_filtering: ShadowFiltering::PerLight,
             shadow_softness: 1.0,
+            texture_quality: TextureQuality::High,
             reflection_probes: true,
             occlusion_culling: true,
             order_independent_transparency: false,

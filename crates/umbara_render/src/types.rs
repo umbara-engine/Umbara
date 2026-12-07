@@ -535,6 +535,10 @@ pub struct Quality {
     /// Multisample anti-aliasing: samples a pixel (1: off; 2, 4 or 8) for opaque objects
     /// and the sky.
     pub msaa: u32,
+    /// How many of their largest levels textures with mipmaps leave out (0: their full size;
+    /// 1 half, 2 a quarter, 3 an eighth). The renderer's textures are shared by its views, so
+    /// it's the renderer's: given by [`crate::Renderer::set_texture_quality`].
+    pub texture_reduction: u32,
 }
 
 impl Default for Quality {
@@ -559,6 +563,7 @@ impl Default for Quality {
             reflection_probes: true,
             bloom: true,
             msaa: 1,
+            texture_reduction: 0,
             occlusion_culling: true,
             subsurface: true,
             light_layers: false,

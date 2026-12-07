@@ -57,6 +57,8 @@ fn lod_base(key: &str) -> Option<&str> {
 struct GpuTexture {
     /// The image uploaded; a render texture's own number.
     source: TextureSource,
+    /// The largest levels left out of it (see [`skipped_levels`]).
+    reduction: u32,
     view: wgpu::TextureView,
     last_used: u64,
 }
@@ -166,6 +168,9 @@ pub(crate) struct Caches {
     /// 0.5, linear.
     gray: wgpu::TextureView,
     frame: u64,
+    /// The texture quality: how many of their largest levels textures with mipmaps leave out
+    /// (see [`Caches::set_texture_reduction`]).
+    reduction: u32,
 }
 
 fn texture_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
@@ -258,7 +263,27 @@ impl Caches {
             black: pixel(device, queue, [0, 0, 0, 255], true),
             gray: pixel(device, queue, [128, 128, 128, 255], false),
             frame: 0,
+            reduction: 0,
         }
+    }
+
+    /// The texture quality: how many of their largest levels textures with mipmaps leave out
+    /// (0 to 3: full size to an eighth).
+    pub fn texture_reduction(&self) -> u32 {
+        self.reduction
+    }
+
+    /// Sets [`Caches::texture_reduction`]. A change uploads textures again as they're next
+    /// drawn, and makes the materials holding the old ones again.
+    pub fn set_texture_reduction(&mut self, reduction: u32) {
+        let reduction = reduction.min(3);
+        if reduction == self.reduction {
+            return;
+        }
+        self.reduction = reduction;
+        self.textures
+            .retain(|_, t| matches!(t.source, TextureSource::External(_)));
+        self.materials.clear();
     }
 
     pub fn begin_frame(&mut self, frame: u64) {
@@ -505,27 +530,36 @@ impl Caches {
             .clone()
     }
 
+    /// `t` on the GPU: at the texture quality (`reduced`: a material's or a particle's), or
+    /// at its full size (a lightmap, the sky).
     fn texture(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         t: &Texture,
+        reduced: bool,
     ) -> wgpu::TextureView {
         let frame = self.frame;
+        let reduction = if reduced {
+            skipped_levels(&t.image, &t.import, self.reduction)
+        } else {
+            0
+        };
         if let Some(g) = self.textures.get_mut(&t.key)
             && match &g.source {
                 TextureSource::External(_) => true,
-                TextureSource::Image(s) => s.is(&t.image),
+                TextureSource::Image(s) => s.is(&t.image) && g.reduction == reduction,
             }
         {
             g.last_used = frame;
             return g.view.clone();
         }
-        let view = upload(device, queue, &t.image, &t.import);
+        let view = upload(device, queue, &t.image, &t.import, reduction);
         self.textures.insert(
             t.key.clone(),
             GpuTexture {
                 source: TextureSource::Image(Same::of(&t.image)),
+                reduction,
                 view: view.clone(),
                 last_used: frame,
             },
@@ -544,6 +578,7 @@ impl Caches {
             key.to_owned(),
             GpuTexture {
                 source: TextureSource::External(id),
+                reduction: 0,
                 view: view.clone(),
                 last_used: self.frame,
             },
@@ -587,7 +622,7 @@ impl Caches {
         let mut views = Vec::with_capacity(4);
         for (i, t) in maps.iter().enumerate() {
             views.push(match t {
-                Some(t) => self.texture(device, queue, t),
+                Some(t) => self.texture(device, queue, t, true),
                 None if i == 2 => self.flat_normal.clone(),
                 None if i == 3 => self.black.clone(),
                 None => self.white.clone(),
@@ -682,7 +717,7 @@ impl Caches {
         for (i, t) in c.textures.iter().enumerate() {
             use umbara_assets::shader::TextureDefault as D;
             views.push(match t {
-                Some(t) => self.texture(device, queue, t),
+                Some(t) => self.texture(device, queue, t, true),
                 None => match crate::custom::default_texture(&c.shader, i) {
                     D::White => self.white.clone(),
                     D::Black => self.black.clone(),
@@ -755,14 +790,27 @@ impl Caches {
         );
     }
 
-    /// An image for a texture the renderer uses itself (the sky's HDRI).
+    /// An image for a texture the renderer uses itself (the sky's HDRI, the lightmap), at its
+    /// full size.
     pub fn plain_texture(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         t: &Texture,
     ) -> wgpu::TextureView {
-        self.texture(device, queue, t)
+        self.texture(device, queue, t, false)
+    }
+
+    /// A picture drawn in the scene outside a material (a particle system's, a decal's), at
+    /// the texture quality, as materials' are: the same image as a material's map is then the
+    /// same upload, not one at each size taking the other's place every frame.
+    pub fn scene_texture(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        t: &Texture,
+    ) -> wgpu::TextureView {
+        self.texture(device, queue, t, true)
     }
 
     /// How `t` is sampled, as its import settings say (filtering, wrapping).
@@ -832,11 +880,14 @@ pub(crate) const PARAMS_SIZE: usize = 112;
 
 /// A texture on the GPU, with its mips: block-compressed if it came so (and the GPU reads
 /// it), RGBA otherwise; sRGB for colours, linear for data.
+///
+/// `skip` of its largest levels are left out (see [`skipped_levels`]): its next is its size.
 pub(crate) fn upload(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     image: &ImageData,
     import: &TextureImport,
+    skip: u32,
 ) -> wgpu::TextureView {
     if let Some(bc) = &image.bc {
         if device
@@ -847,13 +898,13 @@ pub(crate) fn upload(
             return util::view(&bc_texture(
                 device,
                 queue,
-                image.width,
-                image.height,
+                [image.width, image.height],
                 bc,
                 levels,
+                skip as usize,
             ));
         }
-        return upload(device, queue, &image.decoded(), import);
+        return upload(device, queue, &image.decoded(), import, skip);
     }
     let (w, h) = (image.width.max(1), image.height.max(1));
     if image.is_hdr() {
@@ -866,6 +917,16 @@ pub(crate) fn upload(
     } else {
         Vec::new()
     };
+    // The levels sent: from the largest the texture quality keeps.
+    let skip = (skip as usize).min(mips.len());
+    let levels: Vec<&ImageData> = std::iter::once(image)
+        .chain(mips.iter())
+        .skip(skip)
+        .collect();
+    let (w, h) = match levels.first() {
+        Some(l) if skip > 0 => (l.width.max(1), l.height.max(1)),
+        _ => (w, h),
+    };
     let format = if import.srgb() {
         wgpu::TextureFormat::Rgba8UnormSrgb
     } else {
@@ -876,12 +937,12 @@ pub(crate) fn upload(
         "image",
         [w, h],
         1,
-        1 + mips.len() as u32,
+        levels.len().max(1) as u32,
         format,
         wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
     );
     if ok {
-        for (level, img) in std::iter::once(image).chain(mips.iter()).enumerate() {
+        for (level, img) in levels.iter().enumerate() {
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture: &texture,
@@ -938,6 +999,30 @@ fn hdr_texture(device: &wgpu::Device, queue: &wgpu::Queue, image: &ImageData) ->
     texture
 }
 
+/// How many of an image's largest levels the texture quality leaves out (`reduction`, 0 to
+/// 3): none without mipmaps (the interface's pictures), in a lookup table or an HDR image;
+/// no more than it has levels below; a compressed image's only while its size stays whole
+/// blocks of 4 (as the GPU takes them).
+pub(crate) fn skipped_levels(image: &ImageData, import: &TextureImport, reduction: u32) -> u32 {
+    use umbara_assets::material::TextureKind;
+    if reduction == 0 || !import.mipmaps || import.kind == TextureKind::Lookup || image.is_hdr() {
+        return 0;
+    }
+    let below = match &image.bc {
+        Some(bc) => bc.levels.len().saturating_sub(1) as u32,
+        None => image.mip_levels().saturating_sub(1),
+    };
+    let mut skip = 0;
+    while skip < reduction.min(below) {
+        let (w, h) = (image.width >> (skip + 1), image.height >> (skip + 1));
+        if w == 0 || h == 0 || (image.bc.is_some() && (w % 4 != 0 || h % 4 != 0)) {
+            break;
+        }
+        skip += 1;
+    }
+    skip
+}
+
 /// How many of a compressed image's levels go to the GPU: all its mips, or (its import
 /// settings wanting none, as an uncompressed one gets) its full size only.
 fn bc_levels(bc: &umbara_assets::BcImage, import: &TextureImport) -> usize {
@@ -948,15 +1033,20 @@ fn bc_levels(bc: &umbara_assets::BcImage, import: &TextureImport) -> usize {
     }
 }
 
+/// A block-compressed image's `levels` on the GPU, from level `first` (its size `size`
+/// halved as many times).
 fn bc_texture(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    width: u32,
-    height: u32,
+    size: [u32; 2],
     bc: &umbara_assets::BcImage,
     levels: usize,
+    first: usize,
 ) -> wgpu::Texture {
     let levels = levels.clamp(1, bc.levels.len().max(1));
+    let first = first.min(levels - 1);
+    let levels = levels - first;
+    let (width, height) = ((size[0] >> first).max(1), (size[1] >> first).max(1));
     use umbara_assets::BcFormat;
     let format = match (bc.format, bc.linear) {
         (BcFormat::Bc1, false) => wgpu::TextureFormat::Bc1RgbaUnormSrgb,
@@ -977,7 +1067,7 @@ fn bc_texture(
         format,
         wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
     );
-    for (level, data) in bc.levels.iter().take(levels).enumerate() {
+    for (level, data) in bc.levels.iter().skip(first).take(levels).enumerate() {
         let (w, h) = ((width >> level).max(1), (height >> level).max(1));
         let (bw, bh) = (w.div_ceil(4), h.div_ceil(4));
         if data.len() < (bw * bh * bc.block_bytes()) as usize {
@@ -1042,7 +1132,7 @@ mod tests {
                 kind,
                 ..Default::default()
             };
-            let view = upload(&device, &queue, &image, &import);
+            let view = upload(&device, &queue, &image, &import, 0);
             let texture = view.texture();
             assert_eq!(texture.mip_level_count(), 2);
             let mut levels = image.mips_for(kind);
@@ -1195,6 +1285,97 @@ mod tests {
         caches.begin_frame(3 * KEEP);
         caches.sweep();
         assert_eq!(caches.arena.used(), (0, 0));
+    }
+
+    /// The texture quality leaves out an image's largest levels: as many as it asks while
+    /// there are levels below, none without mipmaps, in a lookup table or an HDR image, and a
+    /// compressed image's only while its size stays whole blocks.
+    #[test]
+    fn texture_quality_leaves_out_the_largest_levels() {
+        use umbara_assets::material::TextureKind;
+        let image = |w: u32, h: u32| ImageData {
+            width: w,
+            height: h,
+            rgba: vec![255; (w * h * 4) as usize],
+            ..Default::default()
+        };
+        let import = TextureImport::default();
+        let big = image(256, 128);
+        assert_eq!(skipped_levels(&big, &import, 0), 0);
+        assert_eq!(skipped_levels(&big, &import, 3), 3);
+        assert_eq!(
+            skipped_levels(&image(2, 2), &import, 3),
+            1,
+            "only 1×1 below"
+        );
+        let flat = TextureImport {
+            mipmaps: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            skipped_levels(&big, &flat, 3),
+            0,
+            "the interface's pictures"
+        );
+        let lut = TextureImport {
+            kind: TextureKind::Lookup,
+            ..Default::default()
+        };
+        assert_eq!(skipped_levels(&big, &lut, 3), 0);
+        // 40×40 in blocks: 20×20 is whole blocks of 4, 10×10 isn't, so it stops at one.
+        let bc = ImageData {
+            width: 40,
+            height: 40,
+            bc: Some(Arc::new(umbara_assets::BcImage {
+                levels: vec![vec![0; 800], vec![0; 200], vec![0; 72], vec![0; 32]],
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        assert_eq!(skipped_levels(&bc, &import, 3), 1);
+    }
+
+    /// Uploaded at a lower quality, a texture is as much smaller, with as many fewer levels;
+    /// changing the quality drops the textures (and the materials holding them) to upload
+    /// again.
+    #[test]
+    fn textures_upload_smaller_at_a_lower_quality() {
+        let Some((device, queue, _gpu)) = crate::tests::device() else {
+            return;
+        };
+        let image = ImageData {
+            width: 64,
+            height: 32,
+            rgba: vec![200; 64 * 32 * 4],
+            ..Default::default()
+        };
+        let import = TextureImport::default();
+        let full = upload(&device, &queue, &image, &import, 0);
+        let quarter = upload(&device, &queue, &image, &import, 2);
+        let (f, q) = (full.texture(), quarter.texture());
+        assert_eq!((f.width(), f.height(), f.mip_level_count()), (64, 32, 7));
+        assert_eq!((q.width(), q.height(), q.mip_level_count()), (16, 8, 5));
+        let mut caches = Caches::new(&device, &queue);
+        let t = Texture {
+            key: "t".to_owned(),
+            image: Arc::new(image),
+            import,
+        };
+        let view = caches.texture(&device, &queue, &t, true);
+        assert_eq!(view.texture().width(), 64);
+        caches.set_texture_reduction(1);
+        assert!(caches.textures.is_empty(), "to upload again");
+        let view = caches.texture(&device, &queue, &t, true);
+        assert_eq!(view.texture().width(), 32);
+        // A particle's or decal's picture: the material's upload, not one at its full size.
+        let view = caches.scene_texture(&device, &queue, &t);
+        assert_eq!(view.texture().width(), 32);
+        assert_eq!(caches.texture_reduction(), 1);
+        assert_eq!(
+            caches.plain_texture(&device, &queue, &t).texture().width(),
+            64,
+            "the sky's"
+        );
     }
 
     /// A compressed texture without mips (pixel art, an interface's) is uploaded without

@@ -75,7 +75,7 @@ use mlua::{Function, Lua, Table, Value, VmState};
 use umbara_scene::components::{Color, EntityId, ScriptValue, Scripts, Transform};
 use umbara_scene::prefab::Prefab;
 use umbara_scene::settings::{
-    FrameGeneration, GraphicsSettings, ShadowFiltering, ShadowQuality, Upscaler,
+    FrameGeneration, GraphicsSettings, ShadowFiltering, ShadowQuality, TextureQuality, Upscaler,
 };
 use umbara_scene::{Entity, Scene, SceneData};
 
@@ -855,6 +855,12 @@ const SHADOWS: [(ShadowQuality, &str); 4] = [
     (ShadowQuality::Medium, "Medium"),
     (ShadowQuality::High, "High"),
 ];
+const TEXTURE_QUALITY: [(TextureQuality, &str); 4] = [
+    (TextureQuality::VeryLow, "VeryLow"),
+    (TextureQuality::Low, "Low"),
+    (TextureQuality::Medium, "Medium"),
+    (TextureQuality::High, "High"),
+];
 const FRAME_GENERATION: [(FrameGeneration, &str); 5] = [
     (FrameGeneration::Off, "Off"),
     (FrameGeneration::X2, "2x"),
@@ -894,6 +900,10 @@ fn graphics_table(lua: &Lua, g: &GraphicsSettings) -> mlua::Result<Table> {
         name_of(&SHADOW_FILTERING, g.shadow_filtering),
     )?;
     t.set("shadow_softness", g.softness())?;
+    t.set(
+        "texture_quality",
+        name_of(&TEXTURE_QUALITY, g.texture_quality),
+    )?;
     t.set("reflection_probes", g.reflection_probes)?;
     t.set("occlusion_culling", g.occlusion_culling)?;
     t.set(
@@ -928,6 +938,11 @@ fn graphics_from_table(t: &Table, d: &GraphicsSettings) -> GraphicsSettings {
             d.shadow_filtering,
         ),
         shadow_softness: num("shadow_softness", d.shadow_softness),
+        texture_quality: value_of(
+            &TEXTURE_QUALITY,
+            &text("texture_quality"),
+            d.texture_quality,
+        ),
         reflection_probes: flag("reflection_probes", d.reflection_probes),
         occlusion_culling: flag("occlusion_culling", d.occlusion_culling),
         order_independent_transparency: flag(
@@ -3480,6 +3495,12 @@ function Options:start()
     Graphics.shadow_filtering = "PCSS"
     Graphics.shadow_cascades = 2
     Graphics.shadow_softness = 9
+    Log.info(Graphics.texture_quality)
+    Graphics.texture_quality = "Low"
+    local refused = pcall(function()
+        (Graphics :: any).texture_quality = "Ultra"
+    end)
+    Log.info(Graphics.texture_quality, refused)
     local ok = pcall(function()
         (Graphics :: any).shadows = "Ultra"
     end)
@@ -3515,13 +3536,25 @@ return Options
         assert!(rt.take_graphics().is_none(), "nothing changed yet");
         rt.update(&mut scene, 0.1, &Input::default());
         let texts: Vec<String> = rt.take_logs().into_iter().map(|l| l.text).collect();
-        assert_eq!(texts, ["High  1", "DittoSR", "false", "Off", "3x  false"]);
+        assert_eq!(
+            texts,
+            [
+                "High  1",
+                "DittoSR",
+                "High",
+                "Low  false",
+                "false",
+                "Off",
+                "3x  false"
+            ]
+        );
         let Some(g) = rt.take_graphics() else {
             unreachable!("the script changed them");
         };
         assert_eq!(g.render_scale, 0.25, "kept within its range");
         assert_eq!(g.upscaler, Upscaler::Point, "every upscaler, Point too");
         assert_eq!(g.frame_generation, FrameGeneration::X3);
+        assert_eq!(g.texture_quality, TextureQuality::Low);
         assert_eq!(
             g.shadow_filtering,
             umbara_scene::settings::ShadowFiltering::Pcss

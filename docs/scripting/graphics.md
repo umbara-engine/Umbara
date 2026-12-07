@@ -15,6 +15,7 @@ menu, or settings picked by device. Changes apply from the next frame.
 | `Graphics.cascade_split` | `number`, 0 (even) to 1 (logarithmic): where the cascades split. |
 | `Graphics.shadow_filtering` | `"PerLight"`, `"Hard"`, `"Soft"`, `"PCSS"` |
 | `Graphics.shadow_softness` | `number`, 0.25 to 4 (kept within): how wide soft edges are. |
+| `Graphics.texture_quality` | `"VeryLow"`, `"Low"`, `"Medium"`, `"High"`: textures at an eighth, a quarter, half or all of their size. |
 | `Graphics.reflection_probes` | `boolean` |
 | `Graphics.occlusion_culling` | `boolean` |
 | `Graphics.order_independent_transparency` | `boolean` |
@@ -40,6 +41,7 @@ function Options:set_quality(level: string)
         Graphics.shadows = "Low"
         Graphics.shadow_cascades = 2
         Graphics.shadow_filtering = "Hard"
+        Graphics.texture_quality = "Low"
         Graphics.reflection_probes = false
     elseif level == "Medium" then
         Graphics.render_scale = 0.75
@@ -47,6 +49,7 @@ function Options:set_quality(level: string)
         Graphics.shadows = "Medium"
         Graphics.shadow_cascades = 3
         Graphics.shadow_filtering = "PerLight"
+        Graphics.texture_quality = "Medium"
         Graphics.reflection_probes = true
     else
         Graphics.render_scale = 1
@@ -54,6 +57,7 @@ function Options:set_quality(level: string)
         Graphics.shadows = "High"
         Graphics.shadow_cascades = 4
         Graphics.shadow_filtering = "PerLight"
+        Graphics.texture_quality = "High"
         Graphics.reflection_probes = true
     end
 end

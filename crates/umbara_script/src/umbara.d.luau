@@ -1671,6 +1671,10 @@ declare Graphics: {
 	shadow_filtering: "PerLight" | "Hard" | "Soft" | "PCSS",
 	-- How wide soft shadows' edges are (0.25 to 4).
 	shadow_softness: number,
+	-- The size textures with mipmaps are drawn at: High their full size, Medium half as wide
+	-- and high, Low a quarter, VeryLow an eighth (less memory; the interface's pictures keep
+	-- theirs).
+	texture_quality: "VeryLow" | "Low" | "Medium" | "High",
 	-- Whether shiny surfaces reflect baked reflection probes.
 	reflection_probes: boolean,
 	-- Whether objects hidden behind others are left undrawn (found on the GPU; a frame or two late).

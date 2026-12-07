@@ -1749,6 +1749,20 @@ impl Renderer {
         }
     }
 
+    /// The texture quality, for every view it draws (their textures are shared): textures
+    /// with mipmaps leave out their `reduction` largest levels (0 their full size, 1 half, 2
+    /// a quarter, 3 an eighth as wide and high). A change uploads them again as they're drawn.
+    pub fn set_texture_quality(&mut self, reduction: u32) {
+        self.caches.set_texture_reduction(reduction);
+    }
+
+    /// The texture quality it draws at (see [`Renderer::set_texture_quality`]): for views
+    /// drawn beside others (an editor's previews), to draw at the same and not have every
+    /// texture uploaded again at each.
+    pub fn texture_quality(&self) -> u32 {
+        self.caches.texture_reduction()
+    }
+
     /// Builds the scene's first hierarchy for rays (realtime global illumination and light
     /// probes) at once, not on another thread: for captures, whose few frames would all go by
     /// before one's built, tracing nothing. Later ones are built on another thread still.
@@ -3267,7 +3281,7 @@ impl Renderer {
             let mut textures = std::collections::HashMap::new();
             for d in &view.particles {
                 if let Some(t) = &d.texture {
-                    let view = self.caches.plain_texture(&device, &queue, t);
+                    let view = self.caches.scene_texture(&device, &queue, t);
                     textures.insert(d.id, (view, self.caches.texture_sampler(&device, t)));
                 }
                 if let ParticleLook::Mesh(key, mesh) = &d.look {
@@ -3555,7 +3569,7 @@ impl Renderer {
             let mut textures = std::collections::HashMap::new();
             for (i, d) in view.decals.iter().enumerate() {
                 if let Some(t) = &d.texture {
-                    textures.insert(i, self.caches.plain_texture(&device, &queue, t));
+                    textures.insert(i, self.caches.scene_texture(&device, &queue, t));
                 }
             }
             self.decals.run(
@@ -5195,7 +5209,7 @@ pub(crate) mod tests {
             };
             for img in &images {
                 assert!(img.bc.is_some());
-                let _ = cache::upload(&device, &queue, img, &Default::default());
+                let _ = cache::upload(&device, &queue, img, &Default::default(), 0);
             }
         }
     }

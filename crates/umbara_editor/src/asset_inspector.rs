@@ -1912,7 +1912,11 @@ const GRAPHICS_SECTIONS: &[inspector::Section] = &[
     (
         "Rendering",
         "box",
-        &["occlusion_culling", "order_independent_transparency"],
+        &[
+            "texture_quality",
+            "occlusion_culling",
+            "order_independent_transparency",
+        ],
     ),
     ("Post-processing", "image", &["post_profile"]),
 ];
