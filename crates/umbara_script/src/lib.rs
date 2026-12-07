@@ -34,11 +34,13 @@ pub mod curves;
 use graph::GRAPH_HEIGHT;
 pub use graph::{Graph, GraphLine, ScriptPreview};
 mod debug;
+pub mod debugger;
 mod graph;
 pub mod scenes;
 pub mod ui;
 pub mod visual;
 pub use debug::DebugLine;
+pub use debugger::Debugger;
 pub use scenes::{LoadOp, SceneRequest};
 #[cfg(test)]
 mod api_tests;
@@ -456,6 +458,8 @@ struct Instance {
 
 pub struct Runtime {
     lua: Lua,
+    /// Run with a debugger (`new_debugged`).
+    debugging: bool,
     engine: Table,
     api: Table,
     classes: HashMap<String, Result<Class, String>>,
@@ -525,6 +529,14 @@ pub struct Runtime {
     wasm: wasm::Modules,
     /// The scripts `require` finds.
     modules: ModuleSet,
+}
+
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        if self.debugging {
+            debugger::forget(&self.lua);
+        }
+    }
 }
 
 /// What an Animator is doing as the game plays ([`Runtime::animator_live`]).
@@ -1056,6 +1068,9 @@ fn compile_class(lua: &Lua, api: &Table, code: &[u8], chunk_name: &str) -> mlua:
         .set_name(format!("@{chunk_name}"))
         .into_function();
     loading(false);
+    if let Ok(f) = &function {
+        debugger::compiled(lua, f, chunk_name);
+    }
     function
 }
 
@@ -1174,6 +1189,24 @@ impl Runtime {
     /// A runtime for `scene`'s scripts, found through `source`. Problems loading scripts are
     /// logged, not fatal: the other scripts still run.
     pub fn new(scene: &Scene, source: &dyn ScriptSource) -> Result<Runtime, String> {
+        Self::build(scene, source, None)
+    }
+
+    /// As `new`, its scripts run with a debugger: they stop at its breakpoints, and run
+    /// interpreted (a little slower: native code can't stop).
+    pub fn new_debugged(
+        scene: &Scene,
+        source: &dyn ScriptSource,
+        debugger: &Debugger,
+    ) -> Result<Runtime, String> {
+        Self::build(scene, source, Some(debugger))
+    }
+
+    fn build(
+        scene: &Scene,
+        source: &dyn ScriptSource,
+        debugger: Option<&Debugger>,
+    ) -> Result<Runtime, String> {
         let (lua, engine, api, modules) = new_state().map_err(|e| e.to_string())?;
         modules.borrow_mut().codes = source
             .modules()
@@ -1247,7 +1280,14 @@ impl Runtime {
             debug: debug::Shared::default(),
             ui_view: ui::Shared::default(),
             modules: modules.clone(),
+            debugging: debugger.is_some(),
         };
+        if let Some(d) = debugger {
+            // Every line where it was written, and the locals' names: nothing inlined away.
+            rt.lua
+                .set_compiler(compiler().set_optimization_level(0).set_debug_level(2));
+            debugger::attach(&rt.lua, d.shared.clone(), rt.deadline.clone(), BUDGET);
+        }
         rt.made.borrow_mut().assets = source.assets_folder();
         save::register(&rt.lua, &rt.engine, &rt.saves, &rt.logs).map_err(|e| e.to_string())?;
         net::register(&rt.lua, &rt.engine, rt.net.clone()).map_err(|e| e.to_string())?;
@@ -2157,6 +2197,9 @@ impl Runtime {
     /// frame is run as the fixed steps it holds, each a whole frame of the game of the fixed
     /// length (none when it's shorter than one: its input waits for the next).
     pub fn update(&mut self, scene: &mut Scene, dt: f32, input: &Input) {
+        if self.debugging {
+            debugger::sync(&self.lua);
+        }
         // Gamepads inside the project's dead zones at rest, for actions and scripts alike.
         let zoned;
         let input = if input.gamepads.is_empty() {
@@ -2298,6 +2341,13 @@ impl Runtime {
         // the ones after it.
         let deadline = self.deadline.clone();
         let arm = move || *deadline.borrow_mut() = Instant::now() + BUDGET;
+        // Debugged: callbacks stop where their errors are raised.
+        let trap = if self.debugging {
+            debugger::trap_of(&self.lua)
+        } else {
+            None
+        };
+        let callback = |inst: &Instance, name: &str| callback(trap.as_ref(), inst, name);
         let result = self.lua.scope(|scope| {
             bindings::register(scope, engine, &frame)?;
             engine.set("dt", dt)?;
@@ -3032,7 +3082,12 @@ impl Runtime {
 /// `__index` for the many names a class doesn't have: its own value, else its class's. (The
 /// callbacks aren't among what every script can do, which `__index` looks at last.) A class
 /// value that isn't a function goes the whole way, as a field's default does.
-fn callback(inst: &Instance, name: &str) -> mlua::Result<Option<Function>> {
+/// The function of an instance's script called `name`, if it has one (`trap`: wrapped in it).
+fn callback(
+    trap: Option<&Function>,
+    inst: &Instance,
+    name: &str,
+) -> mlua::Result<Option<Function>> {
     let found = match (inst.table.raw_get::<Value>(name)?, &inst.class) {
         (Value::Nil, Some(class)) => match class.get::<Value>(name)? {
             Value::Nil => return Ok(None),
@@ -3042,8 +3097,9 @@ fn callback(inst: &Instance, name: &str) -> mlua::Result<Option<Function>> {
         (Value::Nil, None) => inst.table.get::<Value>(name)?,
         (own, _) => own,
     };
-    Ok(match found {
-        Value::Function(f) => Some(f),
+    Ok(match (found, trap) {
+        (Value::Function(f), Some(trap)) => Some(trap.call::<Function>(f)?),
+        (Value::Function(f), None) => Some(f),
         _ => None,
     })
 }

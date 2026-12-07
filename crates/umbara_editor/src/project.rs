@@ -897,6 +897,26 @@ mod tests {
         assert!(defs.is_ok_and(|d| d == umbara_script::DEFINITIONS));
         let vs = std::fs::read_to_string(root.join(".vscode/settings.json")).unwrap_or_default();
         assert!(vs.contains("Library/Types/umbara.d.luau"));
+        // Debugging: attached to the editor's port, from the extension packed for VS Code.
+        let launch = std::fs::read_to_string(root.join(".vscode/launch.json")).unwrap_or_default();
+        let launch: serde_json::Value = serde_json::from_str(&launch).unwrap_or_default();
+        assert_eq!(launch["configurations"][0]["type"], "umbara");
+        assert_eq!(
+            launch["configurations"][0]["port"],
+            crate::preferences::DEBUGGER_PORT
+        );
+        let vsix = crate::app::debug_extension_vsix().unwrap_or_default();
+        let names: Vec<String> = zip::ZipArchive::new(std::io::Cursor::new(vsix))
+            .map(|z| z.file_names().map(str::to_owned).collect())
+            .unwrap_or_default();
+        for name in [
+            "extension.vsixmanifest",
+            "[Content_Types].xml",
+            "extension/package.json",
+            "extension/extension.js",
+        ] {
+            assert!(names.iter().any(|n| n == name), "{name} in {names:?}");
+        }
         // Nothing new the second time, and settings someone wrote are left alone.
         let _ = std::fs::write(root.join(".vscode/settings.json"), "{}");
         assert!(crate::app::write_script_project(&root).is_ok_and(|w| !w));

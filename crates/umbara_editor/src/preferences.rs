@@ -89,7 +89,14 @@ pub struct Preferences {
     pub ui_scale: f32,
     /// Ask GitHub every 12 hours whether a newer Umbara is out (a pill on the play bar).
     pub check_updates: bool,
+    /// Play runs the scripts where Visual Studio Code can debug them (on this port of this
+    /// computer): breakpoints, stepping, variables. They run interpreted then.
+    pub debug_scripts: bool,
+    pub debugger_port: u16,
 }
+
+/// Where the editor listens for Visual Studio Code's debugger, unless told otherwise.
+pub const DEBUGGER_PORT: u16 = 21110;
 
 /// The interface scales offered, as fractions of the designed size.
 pub const UI_SCALES: [f32; 9] = [0.75, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5];
@@ -114,6 +121,8 @@ impl Default for Preferences {
             scene_anti_aliasing: SceneAntiAliasing::Smaa,
             ui_scale: 1.0,
             check_updates: true,
+            debug_scripts: true,
+            debugger_port: DEBUGGER_PORT,
         }
     }
 }
@@ -509,6 +518,26 @@ fn general_ui(
         )
         .on_hover_text("A newer release shows as a pill at the right of the play bar")
         .changed();
+    ui.add_space(12.0);
+    heading(ui, "Script Debugging", t, "");
+    changed |= ui
+        .checkbox(
+            &mut prefs.debug_scripts,
+            "Let Visual Studio Code debug scripts in Play mode",
+        )
+        .on_hover_text(
+            "Breakpoints, stepping and variables, from the Umbara extension's \"Attach\".              Scripts run interpreted while this is on (a little slower). Takes effect on the              next Play.",
+        )
+        .changed();
+    ui.horizontal(|ui| {
+        ui.add_enabled_ui(prefs.debug_scripts, |ui| {
+            ui.label("Port");
+            changed |= ui
+                .add(egui::DragValue::new(&mut prefs.debugger_port).range(1024..=65535))
+                .on_hover_text("Where the editor listens: the port in .vscode/launch.json")
+                .changed();
+        });
+    });
     ui.add_space(12.0);
     heading(ui, "Layout", t, "");
     if ui

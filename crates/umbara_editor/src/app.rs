@@ -332,6 +332,9 @@ pub struct App {
     /// What GitHub said about the latest release, and the check under way.
     update: crate::update::UpdateState,
     update_rx: Option<std::sync::mpsc::Receiver<Result<crate::update::Release, String>>>,
+    /// The scripts' debugger, listening for Visual Studio Code on its port since the first
+    /// Play that wanted it.
+    debugger: Option<(Option<umbara_script::Debugger>, u16)>,
     /// The Stats overlay, and what it shows.
     game_stats: Option<GameStats>,
     /// Whether the game gets the keyboard and the mouse: from Play or a click on the Game
@@ -578,6 +581,7 @@ impl App {
             prefs_window: PreferencesWindow::default(),
             update: saved.update.clone(),
             update_rx: None,
+            debugger: None,
             game_stats: saved.game_stats.then(GameStats::default),
             game_focus: false,
             game_cursor: umbara_script::Cursor::default(),
@@ -2589,7 +2593,13 @@ impl App {
         let layers = self.tags_and_layers().layers;
         let graphics = self.graphics_settings();
         let physics = self.physics_settings();
-        let runtime = match Runtime::new(&self.scene, &crate::project::ProjectSource(&self.db)) {
+        let debugger = self.script_debugger();
+        let source = crate::project::ProjectSource(&self.db);
+        let runtime = match debugger {
+            Some(d) => Runtime::new_debugged(&self.scene, &source, &d),
+            None => Runtime::new(&self.scene, &source),
+        };
+        let runtime = match runtime {
             Ok(mut rt) => {
                 rt.set_input_actions(actions);
                 rt.set_layers(&layers);
@@ -2643,6 +2653,32 @@ impl App {
     }
 
     /// What the game is, for `App`: the project's name and version, played in the editor.
+    /// The debugger Play's scripts run with, when the preferences want one: listening from
+    /// the first time (on the port they say; again on another if it changed).
+    fn script_debugger(&mut self) -> Option<umbara_script::Debugger> {
+        if !self.prefs.debug_scripts {
+            return None;
+        }
+        let port = self.prefs.debugger_port;
+        if self.debugger.as_ref().is_none_or(|(_, p)| *p != port) {
+            let d = umbara_script::Debugger::new();
+            let listening = match umbara_script::debugger::serve(d.clone(), port) {
+                Ok(_) => Some(d),
+                Err(e) => {
+                    self.console.warn(format!(
+                        "The script debugger can't listen on port {port} ({e}): change it in                          Preferences > Script Debugging"
+                    ));
+                    None
+                }
+            };
+            // Failed: not tried again until the port changes.
+            self.debugger = Some((listening, port));
+        }
+        let d = self.debugger.as_ref()?.0.clone()?;
+        d.set_root(self.project.as_ref().map(|p| p.root.clone()));
+        Some(d)
+    }
+
     fn app_info(&self) -> umbara_script::app::AppInfo {
         let (name, version) = self.project.as_ref().map_or_else(Default::default, |p| {
             let name = if p.build.name.is_empty() {
@@ -5908,6 +5944,16 @@ impl App {
                         "VS Code wasn't found: open the project folder in an editor with luau-lsp",
                     );
                     let _ = open::that_detached(&root);
+                } else if !debug_extension_installed() {
+                    match install_debug_extension(&root) {
+                        Ok(()) => self.console.info(
+                            "Installed the Umbara Luau Debugger in VS Code: press Play, then \
+                             Run > Start Debugging (Attach to Umbara)",
+                        ),
+                        Err(e) => self.console.warn(format!(
+                            "The debugger's extension couldn't be installed in VS Code: {e}"
+                        )),
+                    }
                 }
             }
             Err(e) => self.console.error(e),
@@ -8527,7 +8573,142 @@ pub fn write_script_project(root: &Path) -> Result<bool, String> {
         }
         wrote = true;
     }
+    // Debugging: Attach to the editor's Play mode (or a game started to be debugged).
+    let launch = vscode.join("launch.json");
+    if !launch.exists() {
+        std::fs::create_dir_all(&vscode).map_err(io(&vscode))?;
+        std::fs::write(&launch, LAUNCH_JSON).map_err(io(&launch))?;
+        wrote = true;
+    }
     Ok(wrote)
+}
+
+/// The project's `.vscode/launch.json`: attaching the debugger to the editor's port.
+pub const LAUNCH_JSON: &str = r#"{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "type": "umbara",
+            "request": "attach",
+            "name": "Attach to Umbara",
+            "port": 21110
+        }
+    ]
+}
+"#;
+
+/// The VS Code extension the debugger's attached from (`vscode/`): its files, by their path
+/// in it.
+const DEBUG_EXTENSION: [(&str, &str); 3] = [
+    ("package.json", include_str!("../vscode/package.json")),
+    ("extension.js", include_str!("../vscode/extension.js")),
+    ("README.md", include_str!("../vscode/README.md")),
+];
+
+/// The extension's id and version, as VS Code names its folder (`umbara.umbara-luau-debug-0.1.0`).
+fn debug_extension_id() -> (String, String) {
+    let package: serde_json::Value = serde_json::from_str(DEBUG_EXTENSION[0].1).unwrap_or_default();
+    let field = |k: &str| package[k].as_str().unwrap_or_default().to_owned();
+    (
+        format!("{}.{}", field("publisher"), field("name")),
+        field("version"),
+    )
+}
+
+/// The extension packed as VS Code installs it: a `.vsix` (a zip of it under `extension/`,
+/// with its manifest).
+pub fn debug_extension_vsix() -> Result<Vec<u8>, String> {
+    use std::io::Write as _;
+    let (id, version) = debug_extension_id();
+    let (publisher, name) = id.split_once('.').unwrap_or(("umbara", &id));
+    let manifest = format!(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<PackageManifest Version="2.0.0" xmlns="http://schemas.microsoft.com/developer/vsx-schema/2011" xmlns:d="http://schemas.microsoft.com/developer/vsx-schema-design/2011">
+  <Metadata>
+    <Identity Language="en-US" Id="{name}" Version="{version}" Publisher="{publisher}"/>
+    <DisplayName>Umbara Luau Debugger</DisplayName>
+    <Description xml:space="preserve">Debug the Luau scripts of an Umbara game.</Description>
+    <Categories>Debuggers</Categories>
+    <GalleryFlags>Public</GalleryFlags>
+    <Properties>
+      <Property Id="Microsoft.VisualStudio.Code.Engine" Value="^1.60.0"/>
+    </Properties>
+  </Metadata>
+  <Installation>
+    <InstallationTarget Id="Microsoft.VisualStudio.Code"/>
+  </Installation>
+  <Dependencies/>
+  <Assets>
+    <Asset Type="Microsoft.VisualStudio.Code.Manifest" Path="extension/package.json" Addressable="true"/>
+  </Assets>
+</PackageManifest>
+"#
+    );
+    let types = r#"<?xml version="1.0" encoding="utf-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension=".json" ContentType="application/json"/><Default Extension=".js" ContentType="application/javascript"/><Default Extension=".md" ContentType="text/markdown"/><Default Extension=".vsixmanifest" ContentType="text/xml"/></Types>
+"#;
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    let files = [
+        ("extension.vsixmanifest".to_owned(), manifest.as_str()),
+        ("[Content_Types].xml".to_owned(), types),
+    ]
+    .into_iter()
+    .chain(
+        DEBUG_EXTENSION
+            .iter()
+            .map(|(p, t)| (format!("extension/{p}"), *t)),
+    );
+    for (path, text) in files {
+        zip.start_file(path, options).map_err(|e| e.to_string())?;
+        zip.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+    }
+    let out = zip.finish().map_err(|e| e.to_string())?;
+    Ok(out.into_inner())
+}
+
+/// Whether VS Code has this version of the debugger's extension (in the user's extensions).
+fn debug_extension_installed() -> bool {
+    let (id, version) = debug_extension_id();
+    let Some(home) = dirs::home_dir() else {
+        return false;
+    };
+    home.join(".vscode")
+        .join("extensions")
+        .join(format!("{id}-{version}"))
+        .join("package.json")
+        .exists()
+}
+
+/// Installs the debugger's extension in VS Code (`code --install-extension`), from its
+/// `.vsix` written in the project's Library.
+fn install_debug_extension(root: &Path) -> Result<(), String> {
+    let vsix = root
+        .join(crate::project::LIBRARY)
+        .join("umbara-luau-debug.vsix");
+    std::fs::write(&vsix, debug_extension_vsix()?)
+        .map_err(|e| format!("{}: {e}", vsix.display()))?;
+    let mut cmd = if cfg!(windows) {
+        let mut c = std::process::Command::new("cmd");
+        c.arg("/C").arg("code");
+        c
+    } else {
+        std::process::Command::new("code")
+    };
+    cmd.arg("--install-extension").arg(&vsix).arg("--force");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = cmd.output().map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_owned())
+    }
 }
 
 /// Opens `root` in VS Code (`code`), without a console window flashing on Windows.

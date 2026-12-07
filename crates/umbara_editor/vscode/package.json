@@ -1,0 +1,49 @@
+{
+    "name": "umbara-luau-debug",
+    "displayName": "Umbara Luau Debugger",
+    "description": "Debug the Luau scripts of an Umbara game: breakpoints, stepping, variables and expressions, in the editor's Play mode or a built game.",
+    "version": "0.1.0",
+    "publisher": "umbara",
+    "license": "MIT",
+    "engines": { "vscode": "^1.60.0" },
+    "categories": ["Debuggers"],
+    "main": "./extension.js",
+    "activationEvents": ["onDebug"],
+    "contributes": {
+        "languages": [{ "id": "luau", "aliases": ["Luau"], "extensions": [".luau"] }],
+        "breakpoints": [{ "language": "luau" }],
+        "debuggers": [
+            {
+                "type": "umbara",
+                "label": "Umbara",
+                "languages": ["luau"],
+                "configurationAttributes": {
+                    "attach": {
+                        "properties": {
+                            "port": {
+                                "type": "number",
+                                "description": "The port the editor (Preferences > Script Debugging) or the game (UMBARA_DEBUG_PORT) listens on.",
+                                "default": 21110
+                            },
+                            "host": {
+                                "type": "string",
+                                "description": "The computer running it.",
+                                "default": "127.0.0.1"
+                            }
+                        }
+                    }
+                },
+                "initialConfigurations": [
+                    { "type": "umbara", "request": "attach", "name": "Attach to Umbara", "port": 21110 }
+                ],
+                "configurationSnippets": [
+                    {
+                        "label": "Umbara: Attach",
+                        "description": "Debug the scripts of the editor's Play mode, or of a game started to be debugged.",
+                        "body": { "type": "umbara", "request": "attach", "name": "Attach to Umbara", "port": 21110 }
+                    }
+                ]
+            }
+        ]
+    }
+}

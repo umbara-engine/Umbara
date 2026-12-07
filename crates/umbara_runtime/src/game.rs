@@ -159,9 +159,48 @@ fn open(pak: &Pak, guid: &str) -> Result<(Scene, Runtime), String> {
     Ok((scene, runtime))
 }
 
+/// The variable a built game is started with to be debugged: the port of this computer it
+/// listens on for Visual Studio Code (`UMBARA_DEBUG_PORT=21110`).
+pub const DEBUG_PORT_VARIABLE: &str = "UMBARA_DEBUG_PORT";
+
+/// The scripts' debugger, for a game started to be debugged (`DEBUG_PORT_VARIABLE`): one for
+/// all its scenes, listening from the first.
+fn script_debugger() -> Option<&'static umbara_script::Debugger> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        static DEBUGGER: std::sync::OnceLock<Option<umbara_script::Debugger>> =
+            std::sync::OnceLock::new();
+        DEBUGGER
+            .get_or_init(|| {
+                let port = std::env::var(DEBUG_PORT_VARIABLE)
+                    .ok()?
+                    .trim()
+                    .parse()
+                    .ok()?;
+                let d = umbara_script::Debugger::new();
+                match umbara_script::debugger::serve(d.clone(), port) {
+                    Ok(port) => {
+                        eprintln!("Scripts can be debugged on port {port}");
+                        Some(d)
+                    }
+                    Err(e) => {
+                        eprintln!("The script debugger can't listen on port {port}: {e}");
+                        None
+                    }
+                }
+            })
+            .as_ref()
+    }
+    #[cfg(target_arch = "wasm32")]
+    None
+}
+
 /// The scripts' runtime for `scene`, with the game's input actions and layers.
 fn runtime_for(pak: &Pak, scene: &Scene) -> Result<Runtime, String> {
-    let mut runtime = Runtime::new(scene, &PakSource(pak))?;
+    let mut runtime = match script_debugger() {
+        Some(d) => Runtime::new_debugged(scene, &PakSource(pak), d)?,
+        None => Runtime::new(scene, &PakSource(pak))?,
+    };
     runtime.set_input_actions(input_actions(pak));
     if !pak.manifest().layers.is_empty() {
         runtime.set_layers(&pak.manifest().layers);

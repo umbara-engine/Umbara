@@ -31,6 +31,9 @@ egui_extras.workspace = true
 glam.workspace = true
 image.workspace = true
 open.workspace = true
+serde_json.workspace = true
+# The VS Code debugger extension, packed (`.vsix`, a zip) to be installed.
+zip = { version = "3", default-features = false, features = ["deflate-flate2"] }
 rfd.workspace = true
 ron.workspace = true
 serde.workspace = true

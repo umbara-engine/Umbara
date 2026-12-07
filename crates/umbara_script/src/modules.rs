@@ -130,7 +130,11 @@ pub(crate) fn register(lua: &Lua, set: Rc<RefCell<Modules>>) -> mlua::Result<()>
         let result = lua
             .load(code.as_slice())
             .set_name(format!("@{name}"))
-            .call::<Value>(());
+            .into_function()
+            .and_then(|f| {
+                crate::debugger::compiled(lua, &f, &name);
+                f.call::<Value>(())
+            });
         set.borrow_mut().loading.retain(|n| *n != name);
         let v = match result? {
             Value::Nil => Value::Boolean(true),
