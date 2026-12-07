@@ -53,10 +53,8 @@ struct PakSource<'a>(&'a Pak);
 
 impl ScriptSource for PakSource<'_> {
     fn script(&self, guid: &str) -> Result<ScriptCode, String> {
-        let code = self
-            .0
-            .get(&format!("script/{guid}"))
-            .ok_or_else(|| format!("a script ({guid}) is missing from the game"))?;
+        // Missing, or damaged (its bytecode never reaches the VM then).
+        let code = self.0.read(&format!("script/{guid}"))?;
         Ok(ScriptCode {
             name: self.0.asset_path(guid).unwrap_or(guid).to_owned(),
             code,
@@ -129,9 +127,7 @@ fn input_actions(pak: &Pak) -> InputActions {
 
 /// The scene `guid` of the pak: its name and its text.
 fn scene_text(pak: &Pak, guid: &str) -> Result<(String, String), String> {
-    let text = pak
-        .get(&format!("scene/{guid}"))
-        .ok_or_else(|| format!("the game has no scene {guid}"))?;
+    let text = pak.read(&format!("scene/{guid}"))?;
     let text = String::from_utf8(text).map_err(|e| e.to_string())?;
     let name = pak
         .asset_path(guid)

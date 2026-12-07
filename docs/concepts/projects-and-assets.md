@@ -224,6 +224,12 @@ The game reads the pak as it goes: opening it reads only its index, and each ass
 game. A scene's first frame readies the GPU for everything in it at once (its shaders'
 pipelines compiled on every core), so nothing stalls later as things come into view.
 
+Each asset in the pak, and its index, carries a checksum (CRC-32) that the game checks as it
+reads them. A pak damaged anywhere (a broken download, a failing disk, a byte changed by
+hand) isn't opened, or the damaged asset fails to load with an error naming it ("… is damaged
+in the pak; build the game again"), instead of a crash or a wrong picture later. It catches
+damage, not someone who means it: it doesn't hide or lock the game's assets.
+
 After a build the Console shows what the pak holds: its total size (and before
 compression), each kind of asset's share (textures, models, audio, scenes…) and the ten
 largest assets, so it's clear what to shrink when a build grows.

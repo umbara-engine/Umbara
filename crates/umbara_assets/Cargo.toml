@@ -32,6 +32,8 @@ resvg = { version = "0.45", default-features = false }
 ufbx = "0.11"
 # Paks: entries compressed with zstd, textures with GPU block compression (BC1/BC3).
 zstd = "0.13"
+# Each blob of a pak, and its index, checked against a CRC-32 as they're read.
+crc32fast = "1.5"
 texpresso = "2"
 # Tangents for normal maps (MikkTSpace, as modelling tools bake them).
 bevy_mikktspace = "1"

@@ -5302,6 +5302,7 @@ name = "umbara_assets"
 version = "0.1.1"
 dependencies = [
  "bevy_mikktspace",
+ "crc32fast",
  "glam 0.33.12",
  "gltf",
  "half",

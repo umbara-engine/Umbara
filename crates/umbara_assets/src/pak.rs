@@ -1,13 +1,19 @@
 //! `.upak` files: a built game's assets in one file, next to the player.
 //!
 //! A pak is a list of named blobs, each stored as it is or compressed with zstd (whichever is
-//! smaller):
+//! smaller), then their index:
 //!
 //! ```text
-//! "UPAK"  u32 version  u32 count  (name, u64 stored, u64 size, u8 codec) × count  blobs
+//! "UPAK"  u32 version  blobs
+//! index:  u32 count  (name, u64 offset, u64 stored, u64 size, u8 codec, u32 crc) × count
+//!         u32 index crc  u64 where the index starts
 //! ```
 //!
-//! (version 1, still read, had no compression: `(name, u64 length)`.)
+//! Each blob's CRC-32 is of its bytes as stored (compressed or not), and the index's of the
+//! index from its count to its last entry: a pak damaged anywhere (a broken download, a
+//! failing disk, a byte changed by hand) is refused where it's damaged, before anything is
+//! uncompressed or reaches the scripts' VM, which doesn't check the bytecode it runs. They
+//! catch damage, not someone who means it: whoever changes a blob can work its CRC out again.
 //!
 //! with these names:
 //!
@@ -46,7 +52,10 @@ use crate::material::{MaterialData, RenderTextureData, TextureImport, TextureKin
 use crate::mesh::{BcFormat, BcImage, ImageData, MeshData};
 
 const MAGIC: &[u8; 4] = b"UPAK";
-const VERSION: u32 = 3;
+/// 4: each blob and the index carry a CRC-32.
+const VERSION: u32 = 4;
+/// What follows the index: its CRC-32 and where it starts.
+const TRAILER: u64 = 12;
 /// How hard zstd tries: building is rarer than playing.
 const ZSTD_LEVEL: i32 = 12;
 const CODEC_NONE: u8 = 0;
@@ -176,8 +185,8 @@ impl PakWriter {
         put_u32(&mut header, VERSION);
         out.write_all(&header)?;
         let mut at = header.len() as u64;
-        // (offset, stored, codec) of each blob.
-        let mut placed: Vec<(u64, u64, u8)> = Vec::with_capacity(self.entries.len());
+        // (offset, stored, codec, crc) of each blob.
+        let mut placed: Vec<(u64, u64, u8, u32)> = Vec::with_capacity(self.entries.len());
         for window in self.entries.chunks(threads * 2) {
             let next = std::sync::atomic::AtomicUsize::new(0);
             let results: Vec<std::sync::Mutex<Option<Vec<u8>>>> =
@@ -205,26 +214,29 @@ impl PakWriter {
                         None => (CODEC_NONE, bytes.as_slice().into()),
                     };
                 out.write_all(&data)?;
-                placed.push((at, data.len() as u64, codec));
+                placed.push((at, data.len() as u64, codec, crc32fast::hash(&data)));
                 at += data.len() as u64;
             }
         }
         let mut index = Vec::new();
         put_u32(&mut index, self.entries.len() as u32);
-        for ((name, bytes), (offset, stored, codec)) in self.entries.iter().zip(&placed) {
+        for ((name, bytes), (offset, stored, codec, crc)) in self.entries.iter().zip(&placed) {
             put_str(&mut index, name);
             put_u64(&mut index, *offset);
             put_u64(&mut index, *stored);
             put_u64(&mut index, bytes.len() as u64);
             index.push(*codec);
+            put_u32(&mut index, *crc);
         }
+        let index_crc = crc32fast::hash(&index);
+        put_u32(&mut index, index_crc);
         put_u64(&mut index, at);
         out.write_all(&index)?;
         Ok(self
             .entries
             .iter()
             .zip(&placed)
-            .map(|((name, bytes), (_, stored, _))| PakEntrySize {
+            .map(|((name, bytes), (_, stored, _, _))| PakEntrySize {
                 name: name.clone(),
                 raw: bytes.len() as u64,
                 stored: *stored,
@@ -265,12 +277,14 @@ enum Source {
     Bytes(Vec<u8>),
 }
 
-/// A blob in a pak: where it's stored, how long it is there and once uncompressed, and how.
+/// A blob in a pak: where it's stored, how long it is there and once uncompressed, how, and
+/// the CRC-32 of its bytes there.
 struct Entry {
     offset: u64,
     stored: u64,
     size: u64,
     codec: u8,
+    crc: u32,
 }
 
 impl Pak {
@@ -284,35 +298,30 @@ impl Pak {
         file.read_exact(&mut head).map_err(|_| at(damaged()))?;
         check_header(&head).map_err(at)?;
         // The index, from where its end says it starts.
-        if len < 16 {
+        if len < 8 + TRAILER {
             return Err(at(damaged()));
         }
-        file.seek(SeekFrom::Start(len - 8)).map_err(io)?;
-        let mut tail = [0u8; 8];
+        file.seek(SeekFrom::Start(len - TRAILER)).map_err(io)?;
+        let mut tail = [0u8; TRAILER as usize];
         file.read_exact(&mut tail).map_err(io)?;
-        let start = u64::from_le_bytes(tail);
-        if start < 8 || start > len - 8 {
-            return Err(at(damaged()));
-        }
+        let (crc, start) = read_trailer(&tail, len).map_err(at)?;
         file.seek(SeekFrom::Start(start)).map_err(io)?;
-        let mut index = vec![0u8; usize::try_from(len - 8 - start).map_err(|_| at(damaged()))?];
+        let size = usize::try_from(len - TRAILER - start).map_err(|_| at(damaged()))?;
+        let mut index = vec![0u8; size];
         file.read_exact(&mut index).map_err(io)?;
-        let entries = read_index(&index, start).map_err(at)?;
+        let entries = read_index(&index, crc, start).map_err(at)?;
         Pak::with(Source::File(std::sync::Mutex::new(file)), entries).map_err(at)
     }
 
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Pak, String> {
         check_header(bytes.get(..8).ok_or_else(damaged)?)?;
-        let len = bytes.len();
-        if len < 16 {
+        let len = bytes.len() as u64;
+        if len < 8 + TRAILER {
             return Err(damaged());
         }
-        let tail: [u8; 8] = bytes[len - 8..].try_into().map_err(|_| damaged())?;
-        let start = usize::try_from(u64::from_le_bytes(tail)).map_err(|_| damaged())?;
-        if start < 8 || start > len - 8 {
-            return Err(damaged());
-        }
-        let entries = read_index(&bytes[start..len - 8], start as u64)?;
+        let end = bytes.len() - TRAILER as usize;
+        let (crc, start) = read_trailer(&bytes[end..], len)?;
+        let entries = read_index(&bytes[start as usize..end], crc, start)?;
         Pak::with(Source::Bytes(bytes), entries)
     }
 
@@ -322,7 +331,7 @@ impl Pak {
             entries,
             manifest: GameManifest::default(),
         };
-        let manifest = pak.get("manifest").ok_or("the pak has no manifest")?;
+        let manifest = pak.read("manifest")?;
         let text = std::str::from_utf8(&manifest).map_err(|_| damaged())?;
         pak.manifest = toml::from_str(text).map_err(|e| format!("manifest: {e}"))?;
         Ok(pak)
@@ -333,9 +342,24 @@ impl Pak {
     }
 
     /// Blob `name`, read from the pak (and uncompressed); `None` if it has none, or it can't
-    /// be read.
+    /// be read (see [`Pak::read`] for which).
     pub fn get(&self, name: &str) -> Option<Vec<u8>> {
-        let e = self.entries.get(name)?;
+        self.read(name).ok()
+    }
+
+    /// Blob `name`, read from the pak (and uncompressed); or why not: the pak has no such
+    /// blob, or its bytes aren't the ones written (its CRC differs) or can't be read.
+    pub fn read(&self, name: &str) -> Result<Vec<u8>, String> {
+        let e = self
+            .entries
+            .get(name)
+            .ok_or_else(|| format!("the pak has no {name}"))?;
+        self.blob(e)
+            .ok_or_else(|| format!("{name} is damaged in the pak; build the game again"))
+    }
+
+    /// An entry's bytes, checked against its CRC and uncompressed.
+    fn blob(&self, e: &Entry) -> Option<Vec<u8>> {
         let stored = match &self.source {
             Source::Bytes(b) => {
                 let start = usize::try_from(e.offset).ok()?;
@@ -351,6 +375,9 @@ impl Pak {
                 std::borrow::Cow::Owned(buf)
             }
         };
+        if crc32fast::hash(&stored) != e.crc {
+            return None;
+        }
         let size = usize::try_from(e.size).ok()?;
         match e.codec {
             CODEC_NONE => Some(stored.into_owned()),
@@ -401,16 +428,12 @@ impl Pak {
 
 impl AssetSource for Pak {
     fn load_model(&self, guid: &str) -> Result<ModelData, String> {
-        let bytes = self
-            .get(&format!("model/{guid}"))
-            .ok_or_else(|| format!("no model {guid} in the pak"))?;
+        let bytes = self.read(&format!("model/{guid}"))?;
         decode_model(&bytes)
     }
 
     fn load_material(&self, guid: &str) -> Result<MaterialData, String> {
-        let bytes = self
-            .get(&format!("material/{guid}"))
-            .ok_or_else(|| format!("no material {guid} in the pak"))?;
+        let bytes = self.read(&format!("material/{guid}"))?;
         MaterialData::from_ron(&String::from_utf8_lossy(&bytes))
     }
 
@@ -424,78 +447,68 @@ impl AssetSource for Pak {
     }
 
     fn load_render_texture(&self, guid: &str) -> Result<RenderTextureData, String> {
-        let bytes = self
-            .get(&format!("rendertexture/{guid}"))
-            .ok_or_else(|| format!("no render texture {guid} in the pak"))?;
+        let bytes = self.read(&format!("rendertexture/{guid}"))?;
         RenderTextureData::from_ron(&String::from_utf8_lossy(&bytes))
     }
 
     fn load_audio(&self, guid: &str) -> Result<Vec<u8>, String> {
-        self.get(&format!("audio/{guid}"))
-            .ok_or_else(|| format!("no audio clip {guid} in the pak"))
+        self.read(&format!("audio/{guid}"))
     }
 
     fn load_font(&self, guid: &str) -> Result<Vec<u8>, String> {
-        self.get(&format!("font/{guid}"))
-            .ok_or_else(|| format!("no font {guid} in the pak"))
+        self.read(&format!("font/{guid}"))
     }
 
     fn load_text(&self, guid: &str) -> Result<String, String> {
-        self.get(&format!("text/{guid}"))
+        self.read(&format!("text/{guid}"))
             .map(|b| String::from_utf8_lossy(&b).into_owned())
-            .ok_or_else(|| format!("no asset {guid} in the pak"))
     }
 
     fn load_probe(&self, guid: &str) -> Result<Vec<u8>, String> {
-        self.get(&format!("probe/{guid}"))
-            .ok_or_else(|| format!("no reflection probe {guid} in the pak"))
+        self.read(&format!("probe/{guid}"))
     }
 
     fn load_vertex_cache(&self, guid: &str) -> Result<Vec<u8>, String> {
-        self.get(&format!("vertexcache/{guid}"))
-            .ok_or_else(|| format!("no vertex cache {guid} in the pak"))
+        self.read(&format!("vertexcache/{guid}"))
     }
 
     fn load_occlusion(&self, guid: &str) -> Result<Vec<u8>, String> {
-        self.get(&format!("occlusion/{guid}"))
-            .ok_or_else(|| format!("no occlusion data {guid} in the pak"))
+        self.read(&format!("occlusion/{guid}"))
     }
 
     fn load_navmesh(&self, guid: &str) -> Result<Vec<u8>, String> {
-        self.get(&format!("navmesh/{guid}"))
-            .ok_or_else(|| format!("no navmesh {guid} in the pak"))
+        self.read(&format!("navmesh/{guid}"))
     }
 
     fn load_lightmap(&self, guid: &str) -> Result<Vec<u8>, String> {
-        self.get(&format!("lightmap/{guid}"))
-            .ok_or_else(|| format!("no lightmap {guid} in the pak"))
+        self.read(&format!("lightmap/{guid}"))
     }
 
     fn load_terrain(&self, guid: &str) -> Result<Vec<u8>, String> {
-        self.get(&format!("terrain/{guid}"))
-            .ok_or_else(|| format!("no terrain data {guid} in the pak"))
+        self.read(&format!("terrain/{guid}"))
     }
 
     fn load_image(&self, guid: &str) -> Result<ImageData, String> {
-        if let Some(bytes) = self.get(&format!("texture/{guid}")) {
+        // Under whichever name it was written (damaged there, that's the error).
+        let texture = format!("texture/{guid}");
+        if self.entries.contains_key(&texture) {
+            let bytes = self.read(&texture)?;
             if bytes.starts_with(HDR_MAGIC) {
                 return decode_hdr(&bytes);
             }
             return decode_bc(&bytes);
         }
         // An SVG image: drawn at a texture's size.
-        if let Some(bytes) = self.get(&format!("vector/{guid}")) {
-            return crate::svg::decode(&bytes);
+        let vector = format!("vector/{guid}");
+        if self.entries.contains_key(&vector) {
+            return crate::svg::decode(&self.read(&vector)?);
         }
-        let bytes = self
-            .get(&format!("image/{guid}"))
-            .ok_or_else(|| format!("no image {guid} in the pak"))?;
+        let bytes = self.read(&format!("image/{guid}"))?;
         decode_image(&bytes)
     }
 
     fn load_vector(&self, guid: &str) -> Result<Vec<u8>, String> {
-        self.get(&format!("vector/{guid}"))
-            .ok_or_else(|| format!("no SVG image {guid} in the pak"))
+        self.read(&format!("vector/{guid}"))
     }
 }
 
@@ -1096,8 +1109,24 @@ fn check_header(head: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// A pak's index (which starts at byte `start` of the pak: its blobs end there).
-fn read_index(bytes: &[u8], start: u64) -> Result<HashMap<String, Entry>, String> {
+/// What follows a pak's index (`tail`, its last [`TRAILER`] bytes, of a pak `len` long): the
+/// index's CRC-32 and where it starts.
+fn read_trailer(tail: &[u8], len: u64) -> Result<(u32, u64), String> {
+    let mut r = Reader::new(tail);
+    let crc = r.u32()?;
+    let start = r.u64()?;
+    if start < 8 || start > len - TRAILER {
+        return Err(damaged());
+    }
+    Ok((crc, start))
+}
+
+/// A pak's index (which starts at byte `start` of the pak: its blobs end there), checked
+/// against its CRC-32.
+fn read_index(bytes: &[u8], crc: u32, start: u64) -> Result<HashMap<String, Entry>, String> {
+    if crc32fast::hash(bytes) != crc {
+        return Err(damaged());
+    }
     let mut r = Reader::new(bytes);
     let count = r.u32()? as usize;
     let mut entries = HashMap::with_capacity(count.min(1 << 16));
@@ -1108,6 +1137,7 @@ fn read_index(bytes: &[u8], start: u64) -> Result<HashMap<String, Entry>, String
             stored: r.u64()?,
             size: r.u64()?,
             codec: r.array::<1>()?[0],
+            crc: r.u32()?,
         };
         let end = e.offset.checked_add(e.stored).ok_or_else(damaged)?;
         if e.offset < 8 || end > start || !matches!(e.codec, CODEC_NONE | CODEC_ZSTD) {
@@ -1436,7 +1466,8 @@ mod tests {
         assert!(Pak::from_bytes(PakWriter::default().to_bytes()).is_err());
     }
 
-    /// A compressed blob whose index gives an absurd size is refused, not made room for.
+    /// A compressed blob whose index gives an absurd size is refused, not made room for: even
+    /// in an index whose CRC was worked out again to match it.
     #[test]
     fn damaged_sizes_ask_for_no_room() {
         let mut w = PakWriter::default();
@@ -1461,10 +1492,99 @@ mod tests {
         let size = u64::from_le_bytes(bytes[at + 16..at + 24].try_into().unwrap_or_default());
         assert_eq!(size, text.len() as u64);
         bytes[at + 16..at + 24].copy_from_slice(&(1u64 << 44).to_le_bytes());
+        // As it is, the index's CRC refuses the pak.
+        assert!(Pak::from_bytes(bytes.clone()).is_err());
+        let end = bytes.len() - TRAILER as usize;
+        let crc = crc32fast::hash(&bytes[start..end]);
+        bytes[end..end + 4].copy_from_slice(&crc.to_le_bytes());
         let Ok(pak) = Pak::from_bytes(bytes) else {
             unreachable!()
         };
         assert_eq!(pak.get("scene/a"), None);
+    }
+
+    /// A pak's index, as its reader sees it.
+    fn entries_of(bytes: &[u8]) -> HashMap<String, Entry> {
+        let end = bytes.len() - TRAILER as usize;
+        let Ok((crc, start)) = read_trailer(&bytes[end..], bytes.len() as u64) else {
+            unreachable!("a whole pak")
+        };
+        read_index(&bytes[start as usize..end], crc, start).unwrap_or_default()
+    }
+
+    /// A byte changed in a blob, compressed or not, makes that blob unreadable with an error
+    /// that says it's damaged (never handed on: a script's bytecode isn't checked by the VM),
+    /// and the rest of the pak still reads; from a file as from memory.
+    #[test]
+    fn damaged_blobs_are_refused_by_their_crc() {
+        let mut w = PakWriter::default();
+        w.add("manifest", b"name = 'x'".to_vec());
+        let text = "entity ".repeat(10_000).into_bytes();
+        let mut seed = 7u32;
+        let noise: Vec<u8> = (0..20_000)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                (seed >> 16) as u8
+            })
+            .collect();
+        w.add("scene/a", text);
+        w.add("script/b", noise);
+        w.add("scene/c", b"(entities: [])".to_vec());
+        let bytes = w.to_bytes();
+        let entries = entries_of(&bytes);
+        let dir = std::env::temp_dir().join(format!("umbara-pak-crc-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        for (name, codec) in [("scene/a", CODEC_ZSTD), ("script/b", CODEC_NONE)] {
+            let Some(e) = entries.get(name) else {
+                unreachable!("{name} is in the index")
+            };
+            assert_eq!(e.codec, codec, "{name}");
+            let mut damaged = bytes.clone();
+            damaged[(e.offset + e.stored / 2) as usize] ^= 0x10;
+            let path = dir.join("game.upak");
+            let _ = std::fs::write(&path, &damaged);
+            for pak in [Pak::from_bytes(damaged), Pak::open(&path)] {
+                let Ok(pak) = pak else {
+                    unreachable!("its index is whole")
+                };
+                assert!(pak.get(name).is_none(), "{name}");
+                let read = pak.read(name);
+                assert!(read.is_err_and(|m| m.contains("damaged")), "{name}");
+                assert_eq!(pak.get("scene/c").as_deref(), Some(&b"(entities: [])"[..]));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let Ok(pak) = Pak::from_bytes(bytes) else {
+            unreachable!()
+        };
+        assert!(pak.read("script/b").is_ok());
+        assert!(pak.read("scene/z").is_err_and(|m| m.contains("has no")));
+    }
+
+    /// A byte changed in the index, its CRC or where it says the index starts refuses the
+    /// whole pak.
+    #[test]
+    fn a_damaged_index_refuses_the_pak() {
+        let mut w = PakWriter::default();
+        w.add("manifest", b"name = 'x'".to_vec());
+        w.add("scene/a", b"(entities: [])".to_vec());
+        let bytes = w.to_bytes();
+        assert!(Pak::from_bytes(bytes.clone()).is_ok());
+        let len = bytes.len();
+        let tail: [u8; 8] = bytes[len - 8..].try_into().unwrap_or_default();
+        let start = u64::from_le_bytes(tail) as usize;
+        // In its count, in a name, in an entry's CRC, in its own CRC, in where it starts.
+        for at in [
+            start,
+            start + 6,
+            len - TRAILER as usize - 2,
+            len - 11,
+            len - 8,
+        ] {
+            let mut damaged = bytes.clone();
+            damaged[at] ^= 0x01;
+            assert!(Pak::from_bytes(damaged).is_err(), "byte {at} of {len}");
+        }
     }
 
     #[test]
