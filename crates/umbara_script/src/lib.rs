@@ -305,8 +305,6 @@ impl FieldKind {
     }
 }
 
-/// Luau source compiled to bytecode, for a build: syntax errors show when building rather than
-/// in the game, and the game loads scripts without parsing them.
 /// The engine's own globals (`Field`, `Input`, `GameScript`…), as its definitions declare them.
 pub fn engine_globals() -> Vec<&'static str> {
     DEFINITIONS
@@ -395,6 +393,9 @@ pub fn shadowed_globals(source: &str) -> Vec<(usize, String)> {
     out
 }
 
+/// Luau source compiled to bytecode, for a build: syntax errors show when building rather than
+/// in the game, and the game loads scripts without parsing them. A WebAssembly module is
+/// checked and kept as it is.
 pub fn compile(source: &[u8], name: &str) -> Result<Vec<u8>, String> {
     // A WebAssembly module: checked, and carried as it is.
     if wasm::is_module(source) {
