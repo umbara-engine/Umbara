@@ -151,6 +151,29 @@ struct Playing {
     /// The scripts' fields as the game last had them (entity, slot, field): what differs in
     /// the scene was edited in the Inspector (or undone) and goes to the game.
     script_fields: HashMap<(EntityId, usize, String), ScriptValue>,
+    /// Frame generation in the Game view.
+    fg: PlayFrameGen,
+}
+
+/// Frame generation while playing: the game moves on and is drawn one editor frame in
+/// `multiplier`, the frames made between shown on the others (then the one drawn), evenly
+/// apart.
+#[derive(Default)]
+struct PlayFrameGen {
+    /// What the Game view shows this editor frame.
+    now: Option<viewport::GameFrame>,
+    /// What it shows on the next ones: the frames made, then the one drawn.
+    next: std::collections::VecDeque<viewport::GameFrame>,
+    choice: umbara_runtime::framegen::FrameGenChoice,
+    /// The time the editor frames without the game moving on took (it goes on by as much),
+    /// and the input they had (the next frame it sees has it too).
+    skipped: f32,
+    input: umbara_script::Input,
+    /// The GPU's time for the last frame drawn (and the frames made from it): Auto's measure.
+    gpu_ms: Option<f32>,
+    /// How far apart the frames shown are kept: the GPU's time for a frame drawn shared out
+    /// among those shown for it.
+    period: Option<Duration>,
 }
 
 /// A project or scene being opened behind the loading window: read on the frame after the
@@ -2639,6 +2662,7 @@ impl App {
                 std::mem::replace(&mut self.history, apart)
             },
             script_fields: HashMap::new(),
+            fg: PlayFrameGen::default(),
         });
         self.center = Center::Game;
         self.game_focus = true;
@@ -2742,10 +2766,18 @@ impl App {
     /// Keeps the editor within its frame rate limit (the window presents without VSync):
     /// always, except while playing with the game's VSync off.
     fn pace_frames(&mut self) {
+        // With frame generation, the frames shown are kept apart (as VSync paces them in a
+        // build).
+        let fg_period = self
+            .playing
+            .as_ref()
+            .filter(|p| !p.paused && p.graphics.frame_generation.is_on())
+            .map(|p| p.fg.period.unwrap_or_default());
         let uncapped = self
             .playing
             .as_ref()
-            .is_some_and(|p| !p.graphics.vsync && !p.paused);
+            .is_some_and(|p| !p.graphics.vsync && !p.paused)
+            && fg_period.is_none();
         // The game's own frame rate (App.target_fps), when it asks for one under the limit.
         let game_fps = self
             .playing
@@ -2763,8 +2795,13 @@ impl App {
         };
         let uncapped = uncapped && game_fps.is_none();
         let now = Instant::now();
-        if !uncapped && limit > 0 {
-            let min = Duration::from_secs_f64(1.0 / f64::from(limit));
+        if !uncapped && (limit > 0 || fg_period.is_some()) {
+            let min = if limit > 0 {
+                Duration::from_secs_f64(1.0 / f64::from(limit))
+            } else {
+                Duration::ZERO
+            };
+            let min = min.max(fg_period.unwrap_or_default());
             let since = now.duration_since(self.last_frame);
             if since < min {
                 let _s = umbara_assets::profile::scope("Waiting (Frame Rate Limit)");
@@ -2903,14 +2940,39 @@ impl App {
             g.stop_rumble();
         }
         if p.paused && !p.step {
+            // Paused, the Game view is drawn as the scene is (edits show).
+            p.fg.next.clear();
+            p.fg.now = None;
             return;
         }
+        // Frame generation: a frame made before shown, the game not moving on (its input
+        // kept for the next frame it sees).
+        let shown_before = if p.step { None } else { p.fg.next.pop_front() };
         let dt = if p.step {
             1.0 / 60.0
+        } else if shown_before.is_some() {
+            0.0
         } else {
-            ctx.input(|i| i.stable_dt).min(0.1)
+            (ctx.input(|i| i.stable_dt) + std::mem::take(&mut p.fg.skipped)).min(0.1)
         };
-        p.step = false;
+        if let Some(f) = shown_before {
+            p.fg.now = Some(f);
+            p.fg.skipped += ctx.input(|i| i.stable_dt);
+        } else {
+            p.step = false;
+            p.fg.next.clear();
+            // As many frames shown for this one as the settings say, or Auto chooses: up to
+            // the editor's frame rate limit, from the GPU's time (the editor's own work can't
+            // go on while frames are shown).
+            let display_hz = match self.prefs.frame_rate_limit {
+                0 => 60.0,
+                n => n as f32,
+            };
+            let multiplier =
+                p.fg.choice
+                    .multiplier(p.graphics.frame_generation, display_hz, p.fg.gpu_ms, dt);
+            p.fg.now = Some(viewport::GameFrame::Draw { multiplier });
+        }
         // Keys and the mouse go to the game only while it has the focus, and not while a
         // field is being typed in.
         let focused = self.game_focus && !ctx.egui_wants_keyboard_input();
@@ -2994,6 +3056,12 @@ impl App {
         self.gamepads
             .get_or_insert_with(umbara_runtime::Gamepads::new)
             .poll(&mut input);
+        if shown_before.is_some() {
+            let skipped = std::mem::take(&mut p.fg.input);
+            p.fg.input = input.after(skipped);
+            return;
+        }
+        let input = input.after(std::mem::take(&mut p.fg.input));
         if let Some(rt) = &mut p.runtime {
             if p.last_reload.elapsed() > Duration::from_millis(500) {
                 p.last_reload = Instant::now();
@@ -5327,13 +5395,25 @@ impl App {
                         .as_ref()
                         .and_then(|p| p.runtime.as_ref())
                         .map(Runtime::physics_stats);
+                    st.frame_generation = match self.playing.as_ref().and_then(|p| p.fg.now) {
+                        Some(viewport::GameFrame::Draw { multiplier }) => multiplier,
+                        Some(_) => st.frame_generation,
+                        None => 1,
+                    };
                 }
                 let ui_state = self
                     .playing
                     .as_ref()
                     .map(|p| p.ui.clone())
                     .unwrap_or_default();
-                let (rect, pressed, px) = viewport::game_ui(
+                // Frame generation, while playing: a frame drawn and those between made, or one
+                // made shown.
+                let frame = self
+                    .playing
+                    .as_ref()
+                    .and_then(|p| p.fg.now)
+                    .unwrap_or(viewport::GameFrame::Draw { multiplier: 1 });
+                let shown = viewport::game_ui(
                     ui,
                     &self.scene,
                     &mut assets,
@@ -5342,7 +5422,25 @@ impl App {
                     self.game_stats.as_mut(),
                     &ui_state,
                     self.playing.is_some(),
+                    frame,
                 );
+                if let Some(p) = &mut self.playing
+                    && let viewport::GameFrame::Draw { multiplier } = frame
+                {
+                    // The frames made shown next (the first was shown now), then the one
+                    // drawn.
+                    p.fg.next.clear();
+                    if shown.generated > 0 {
+                        p.fg.next
+                            .extend((1..shown.generated).map(viewport::GameFrame::Generated));
+                        p.fg.next.push_back(viewport::GameFrame::Drawn);
+                    }
+                    p.fg.gpu_ms = shown.gpu_ms.or(p.fg.gpu_ms);
+                    p.fg.period = p.fg.gpu_ms.map(|ms| {
+                        Duration::from_secs_f32(ms.max(0.0) / 1000.0 / multiplier.max(1) as f32)
+                    });
+                }
+                let (rect, pressed, px) = (shown.rect, shown.pressed, shown.size);
                 self.game_rect = Some(rect);
                 self.game_px = px;
                 if std::mem::take(&mut self.shot_requested) {

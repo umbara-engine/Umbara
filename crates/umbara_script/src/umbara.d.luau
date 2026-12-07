@@ -1094,8 +1094,9 @@ declare Graphics: {
 	occlusion_culling: boolean,
 	order_independent_transparency: boolean,
 	vsync: boolean,
-	-- An image made between each two frames drawn: twice the frames shown, a frame later.
-	frame_generation: boolean,
+	-- Images made between each two frames drawn: two to four times the frames shown, a frame
+	-- later. Auto: as many as bring the game up to the screen's refresh rate.
+	frame_generation: "Off" | "2x" | "3x" | "4x" | "Auto",
 	-- Reflections set to Ray Traced trace through the scene (off: screen-space).
 	ray_tracing: boolean,
 }

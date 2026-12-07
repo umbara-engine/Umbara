@@ -564,7 +564,7 @@ fn record(s: &mut Session, args: &Args) -> Result<i32, String> {
         );
         look.apply(&mut cams);
         frame::draw(&mut renderer, &mut target, &mut state, &cams);
-        let generated = fg && renderer.generate_frame(&mut target, 0.5);
+        let generated = fg && renderer.generate_frames(&mut target, 2) > 0;
         if !recorded {
             continue;
         }
@@ -606,7 +606,7 @@ fn record(s: &mut Session, args: &Args) -> Result<i32, String> {
             && let (Some((truth, contour)), Some(before)) = (fg_truth.take(), fg_before.as_ref())
         {
             let made = renderer
-                .read_generated(&target)
+                .read_generated(&target, 0)
                 .ok_or("the GPU gave nothing back")?;
             fg_meter.add(&made.rgba, &truth, before, &img.rgba, &contour);
             if let Some(o) = &out

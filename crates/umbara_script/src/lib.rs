@@ -74,7 +74,9 @@ use glam::{EulerRot, Quat, Vec3};
 use mlua::{Function, Lua, Table, Value, VmState};
 use umbara_scene::components::{Color, EntityId, ScriptValue, Scripts, Transform};
 use umbara_scene::prefab::Prefab;
-use umbara_scene::settings::{GraphicsSettings, ShadowFiltering, ShadowQuality, Upscaler};
+use umbara_scene::settings::{
+    FrameGeneration, GraphicsSettings, ShadowFiltering, ShadowQuality, Upscaler,
+};
 use umbara_scene::{Entity, Scene, SceneData};
 
 pub use actions::{
@@ -853,6 +855,13 @@ const SHADOWS: [(ShadowQuality, &str); 4] = [
     (ShadowQuality::Medium, "Medium"),
     (ShadowQuality::High, "High"),
 ];
+const FRAME_GENERATION: [(FrameGeneration, &str); 5] = [
+    (FrameGeneration::Off, "Off"),
+    (FrameGeneration::X2, "2x"),
+    (FrameGeneration::X3, "3x"),
+    (FrameGeneration::X4, "4x"),
+    (FrameGeneration::Auto, "Auto"),
+];
 const SHADOW_FILTERING: [(ShadowFiltering, &str); 4] = [
     (ShadowFiltering::PerLight, "PerLight"),
     (ShadowFiltering::Hard, "Hard"),
@@ -892,7 +901,10 @@ fn graphics_table(lua: &Lua, g: &GraphicsSettings) -> mlua::Result<Table> {
         g.order_independent_transparency,
     )?;
     t.set("vsync", g.vsync)?;
-    t.set("frame_generation", g.frame_generation)?;
+    t.set(
+        "frame_generation",
+        name_of(&FRAME_GENERATION, g.frame_generation),
+    )?;
     t.set("ray_tracing", g.ray_tracing)?;
     Ok(t)
 }
@@ -923,7 +935,11 @@ fn graphics_from_table(t: &Table, d: &GraphicsSettings) -> GraphicsSettings {
             d.order_independent_transparency,
         ),
         vsync: flag("vsync", d.vsync),
-        frame_generation: flag("frame_generation", d.frame_generation),
+        frame_generation: value_of(
+            &FRAME_GENERATION,
+            &text("frame_generation"),
+            d.frame_generation,
+        ),
         post_profile: d.post_profile.clone(),
         subsurface_scattering: d.subsurface_scattering,
         light_layers: d.light_layers,
@@ -3468,6 +3484,12 @@ function Options:start()
         (Graphics :: any).shadows = "Ultra"
     end)
     Log.info(ok)
+    Log.info(Graphics.frame_generation)
+    Graphics.frame_generation = "3x"
+    local on = pcall(function()
+        (Graphics :: any).frame_generation = true
+    end)
+    Log.info(Graphics.frame_generation, on)
 end
 return Options
 "#,
@@ -3493,12 +3515,13 @@ return Options
         assert!(rt.take_graphics().is_none(), "nothing changed yet");
         rt.update(&mut scene, 0.1, &Input::default());
         let texts: Vec<String> = rt.take_logs().into_iter().map(|l| l.text).collect();
-        assert_eq!(texts, ["High  1", "DittoSR", "false"]);
+        assert_eq!(texts, ["High  1", "DittoSR", "false", "Off", "3x  false"]);
         let Some(g) = rt.take_graphics() else {
             unreachable!("the script changed them");
         };
         assert_eq!(g.render_scale, 0.25, "kept within its range");
         assert_eq!(g.upscaler, Upscaler::Point, "every upscaler, Point too");
+        assert_eq!(g.frame_generation, FrameGeneration::X3);
         assert_eq!(
             g.shadow_filtering,
             umbara_scene::settings::ShadowFiltering::Pcss

@@ -414,6 +414,7 @@ pub fn variant_label(name: &str) -> String {
     match name {
         "DittoSr" => format!("DittoSR ({})", umbara_render::DITTOSR_VERSION),
         "X2" => "2x".to_owned(),
+        "X3" => "3x".to_owned(),
         "X4" => "4x".to_owned(),
         "X8" => "8x".to_owned(),
         _ => {
@@ -806,6 +807,7 @@ mod tests {
         assert_eq!(field_label("DittoSr"), "DittoSR");
         assert_eq!(variant_label("DittoSr"), "DittoSR (0.7.1)");
         assert_eq!(variant_label("Bilinear"), "Bilinear");
+        assert_eq!(variant_label("X3"), "3x");
         // Variants' words apart, acronyms and numbers kept.
         assert_eq!(variant_label("RayTraced"), "Ray Traced");
         assert_eq!(variant_label("ScreenSpace"), "Screen Space");

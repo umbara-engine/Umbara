@@ -159,6 +159,28 @@ impl Target {
         self.fg.as_ref().map_or((None, &[]), |f| f.gpu_times())
     }
 
+    /// The `i`th image (0 the earliest) the latest frame made between it and the one before
+    /// ([`Renderer::generate_frames_at`]), as [`Target::view`] shows the target's own; and a
+    /// number that changes when the images do (made again: to show them again).
+    pub fn generated_view(&self, i: usize) -> Option<(&wgpu::TextureView, u64)> {
+        let fg = self.fg.as_ref()?;
+        let (_, view, _) = fg.output(i)?;
+        Some((view, fg.serial()))
+    }
+
+    /// How many images the latest frame made between it and the one before.
+    pub fn generated(&self) -> usize {
+        self.fg.as_ref().map_or(0, framegen::FrameGenState::made)
+    }
+
+    /// A frame was drawn without being kept for frame generation: the next one kept has none
+    /// before it to make images from (they'd be from an older one).
+    pub fn forget_generated(&mut self) {
+        if let Some(f) = &mut self.fg {
+            f.forget();
+        }
+    }
+
     pub fn new(device: &wgpu::Device, size: [u32; 2]) -> Self {
         let size = [size[0].max(1), size[1].max(1)];
         let color = device.create_texture(&wgpu::TextureDescriptor {
@@ -4226,12 +4248,14 @@ impl Renderer {
         self.read_texture(&target.color, target.size)
     }
 
-    /// Frame generation: keeps the frame just drawn into `target` and makes the image between
-    /// the frame drawn before it and this one, at `t` (0 the one before, 1 this one: 0.5
-    /// halfway), from both images and the motion its first camera saw. Returns whether it made
-    /// one: not for the first frame, nor after the target or its first camera changed size.
-    /// [`Renderer::present_generated`] shows it, [`Renderer::read_generated`] reads it back.
-    pub fn generate_frame(&mut self, target: &mut Target, t: f32) -> bool {
+    /// Frame generation: keeps the frame just drawn into `target` and makes images between the
+    /// frame drawn before it and this one, at each of `ts` (0 the one before, 1 this one: 0.5
+    /// halfway; three at most), from both images and the motion its first camera saw, all in
+    /// one submission. Returns how many it made: none for the first frame, nor after the
+    /// target or its first camera changed size, nor after a frame drawn without keeping it
+    /// ([`Target::forget_generated`]). [`Renderer::present_generated`] shows them,
+    /// [`Renderer::read_generated`] reads them back.
+    pub fn generate_frames_at(&mut self, target: &mut Target, ts: &[f32]) -> usize {
         let Target {
             size,
             color,
@@ -4241,14 +4265,14 @@ impl Renderer {
             ..
         } = target;
         let Some(vt) = views.first().and_then(Option::as_ref) else {
-            return false;
+            return 0;
         };
         let field = vt.internal;
         if !fg.as_ref().is_some_and(|f| f.fits(*size, field)) {
             *fg = Some(framegen::FrameGenState::new(&self.device, *size, field));
         }
         let Some(fg) = fg.as_mut() else {
-            return false;
+            return 0;
         };
         let device = &self.device;
         let pipes = self
@@ -4268,14 +4292,23 @@ impl Renderer {
             color,
             display_view,
             &input,
-            t.clamp(0.0, 1.0),
+            ts,
         )
     }
 
-    /// The image [`Renderer::generate_frame`] made last for `target`, as RGBA rows.
-    pub fn read_generated(&self, target: &Target) -> Option<ImageData> {
-        let fg = target.fg.as_ref()?;
-        self.read_texture(fg.output().0, target.size)
+    /// [`Renderer::generate_frames_at`] for `multiplier` times the frames drawn (2 to 4): the
+    /// images evenly between the two frames (1/3 and 2/3 for 3).
+    pub fn generate_frames(&mut self, target: &mut Target, multiplier: u32) -> usize {
+        let n = multiplier.clamp(1, framegen::MAX_IMAGES as u32 + 1);
+        let ts: Vec<f32> = (1..n).map(|k| k as f32 / n as f32).collect();
+        self.generate_frames_at(target, &ts)
+    }
+
+    /// The `i`th image (0 the earliest) [`Renderer::generate_frames_at`] made last for
+    /// `target`, as RGBA rows.
+    pub fn read_generated(&self, target: &Target, i: usize) -> Option<ImageData> {
+        let (texture, ..) = target.fg.as_ref()?.output(i)?;
+        self.read_texture(texture, target.size)
     }
 
     fn read_texture(&self, texture: &wgpu::Texture, size: [u32; 2]) -> Option<ImageData> {
@@ -5471,8 +5504,9 @@ pub(crate) mod tests {
         };
         view.view = look(0.0);
         renderer.render(&mut target, &view, &items);
-        assert!(
-            !renderer.generate_frame(&mut target, 0.5),
+        assert_eq!(
+            renderer.generate_frames_at(&mut target, &[0.5]),
+            0,
             "nothing before the first frame"
         );
         let Some(a) = renderer.read_pixels(&target) else {
@@ -5485,8 +5519,8 @@ pub(crate) mod tests {
         };
         view.view = look(0.24);
         renderer.render(&mut target, &view, &items);
-        assert!(renderer.generate_frame(&mut target, 0.5));
-        let Some(made) = renderer.read_generated(&target) else {
+        assert_eq!(renderer.generate_frames_at(&mut target, &[0.5]), 1);
+        let Some(made) = renderer.read_generated(&target, 0) else {
             unreachable!()
         };
         let (na, xa) = red_pixels(&a);
@@ -5500,10 +5534,10 @@ pub(crate) mod tests {
         );
         // A still view: the frame again.
         renderer.render(&mut target, &view, &items);
-        assert!(renderer.generate_frame(&mut target, 0.5));
+        assert_eq!(renderer.generate_frames_at(&mut target, &[0.5]), 1);
         let (Some(still), Some(made)) = (
             renderer.read_pixels(&target),
-            renderer.read_generated(&target),
+            renderer.read_generated(&target, 0),
         ) else {
             unreachable!()
         };
@@ -5515,6 +5549,37 @@ pub(crate) mod tests {
             .max()
             .unwrap_or(0);
         assert!(off <= 2, "a still view's frame made again: off by {off}");
+        // 4x: three made, the cube a quarter, half and three quarters of the way; none after a
+        // frame drawn without being kept (it'd be from one older).
+        view.view = look(0.0);
+        renderer.render(&mut target, &view, &items);
+        target.forget_generated();
+        view.view = look(0.24);
+        renderer.render(&mut target, &view, &items);
+        assert_eq!(renderer.generate_frames(&mut target, 4), 0, "forgotten");
+        view.view = look(0.48);
+        renderer.render(&mut target, &view, &items);
+        assert_eq!(renderer.generate_frames(&mut target, 4), 3);
+        assert_eq!(target.generated(), 3);
+        assert!(renderer.read_generated(&target, 3).is_none(), "three made");
+        let mut xs = Vec::new();
+        for (i, yaw) in [0.30f32, 0.36, 0.42].into_iter().enumerate() {
+            view.view = look(yaw);
+            renderer.render(&mut truth, &view, &items);
+            let (Some(mid), Some(made)) = (
+                renderer.read_pixels(&truth),
+                renderer.read_generated(&target, i),
+            ) else {
+                unreachable!()
+            };
+            let (xm, xg) = (red_pixels(&mid).1, red_pixels(&made).1);
+            assert!((xg - xm).abs() < 1.5, "image {i}: {xg} against {xm}");
+            xs.push(xg);
+        }
+        assert!(
+            (xs[0] - xs[1]).abs() > 2.0 && (xs[1] - xs[2]).abs() > 2.0,
+            "each at its own moment: {xs:?}"
+        );
     }
 
     /// Local exposure: a dimly lit cube comes up towards mid grey and a glaring one down, more

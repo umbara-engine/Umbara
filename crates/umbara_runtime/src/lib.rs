@@ -5,6 +5,7 @@
 pub mod capture;
 pub mod export;
 pub mod frame;
+pub mod framegen;
 pub mod game;
 pub mod gamepad;
 pub mod loading;

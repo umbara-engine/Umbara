@@ -1538,7 +1538,7 @@ local graphics = {
 	occlusion_culling = true,
 	order_independent_transparency = false,
 	vsync = false,
-	frame_generation = false,
+	frame_generation = "Off",
 	ray_tracing = false,
 }
 local graphics_changed = false
@@ -1546,6 +1546,7 @@ local graphics_choices = {
 	upscaler = { "Point", "Bilinear", "DittoSR" },
 	shadows = { "Off", "Low", "Medium", "High" },
 	shadow_filtering = { "PerLight", "Hard", "Soft", "PCSS" },
+	frame_generation = { "Off", "2x", "3x", "4x", "Auto" },
 }
 api.set_graphics = function(t)
 	for k, v in t do

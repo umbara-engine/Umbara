@@ -55,18 +55,19 @@ impl Renderer {
         self.blit(&target.color_view, &target.display_view, surface, format);
     }
 
-    /// Draws the image [`Renderer::generate_frame`] made last for `target` over the whole of
-    /// `surface`, as [`Renderer::present`] draws the target's own. Returns whether there was one.
+    /// Draws the `i`th image (0 the earliest) [`Renderer::generate_frames_at`] made last for
+    /// `target` over the whole of `surface`, as [`Renderer::present`] draws the target's own.
+    /// Returns whether there was one.
     pub fn present_generated(
         &mut self,
         target: &Target,
+        i: usize,
         surface: &wgpu::TextureView,
         format: wgpu::TextureFormat,
     ) -> bool {
-        let Some(fg) = target.fg.as_ref() else {
+        let Some((_, plain, srgb)) = target.fg.as_ref().and_then(|f| f.output(i)) else {
             return false;
         };
-        let (_, plain, srgb) = fg.output();
         self.blit(srgb, plain, surface, format);
         true
     }

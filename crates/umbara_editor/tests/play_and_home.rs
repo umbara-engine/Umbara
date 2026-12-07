@@ -233,6 +233,82 @@ fn script_fields_are_live_while_playing() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Frame generation while playing: with 2x (a script asks for it), the game moves on one
+/// editor frame in two and the frames made are shown on the others; its input isn't lost
+/// meanwhile. Off again, it moves on every frame.
+#[test]
+fn frame_generation_works_in_play() {
+    use umbara_scene::components::{ScriptValue, Scripts};
+    let Some((mut h, dir)) = editor_with_gpu("play-fg") else {
+        eprintln!("no GPU: frame generation in Play not tried");
+        return;
+    };
+    let script = root(&dir).join("Assets/Scripts/Counter.luau");
+    let _ = std::fs::write(
+        &script,
+        r#"--!strict
+local Counter = GameScript()
+Counter.count = 0
+Counter.mode = "2x"
+Counter.space = 0
+function Counter:update(dt: number)
+    Graphics.frame_generation = self.mode :: any
+    self.count += 1
+    if Input.key_pressed("space") then
+        self.space += 1
+    end
+end
+return Counter
+"#,
+    );
+    h.state_mut().refresh();
+    frames(&mut h, 3);
+    h.state_mut().drop_asset_on(&script, "Cube");
+    frames(&mut h, 2);
+    let field = |h: &H, name: &str| -> f64 {
+        let s = h.state().scene();
+        let n = s
+            .find("Cube")
+            .and_then(|c| s.get::<Scripts>(c))
+            .and_then(|sc| match sc.slots.first()?.field(name)? {
+                ScriptValue::Number(n) => Some(*n),
+                _ => None,
+            });
+        n.unwrap_or(-1.0)
+    };
+    ctrl(&mut h, Key::P);
+    frames(&mut h, 12);
+    assert!(h.state().is_playing());
+    let a = field(&h, "count");
+    frames(&mut h, 20);
+    let b = field(&h, "count");
+    assert_eq!(b - a, 10.0, "2x: one editor frame in two moves the game on");
+    // A key pressed on a frame the game doesn't see still reaches it.
+    for _ in 0..2 {
+        h.key_press(Key::Space);
+        step(&mut h);
+    }
+    frames(&mut h, 2);
+    assert_eq!(field(&h, "space"), 2.0, "both presses seen");
+    // Off: every frame.
+    {
+        let s = h.state_mut().scene_mut();
+        let Some(cube) = s.find("Cube") else {
+            unreachable!()
+        };
+        if let Some(mut scripts) = s.get::<Scripts>(cube) {
+            scripts.slots[0].set_field("mode", ScriptValue::Text("Off".to_owned()));
+            s.insert(cube, scripts);
+        }
+    }
+    frames(&mut h, 6);
+    let c = field(&h, "count");
+    frames(&mut h, 10);
+    assert_eq!(field(&h, "count") - c, 10.0, "off: every frame");
+    ctrl(&mut h, Key::P);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Whether the editor asked for its next frame at once (not waiting for input or a while).
 fn repaints_at_once(h: &H) -> bool {
     h.output()

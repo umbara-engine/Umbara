@@ -19,7 +19,7 @@ menu, or settings picked by device. Changes apply from the next frame.
 | `Graphics.occlusion_culling` | `boolean` |
 | `Graphics.order_independent_transparency` | `boolean` |
 | `Graphics.vsync` | `boolean` |
-| `Graphics.frame_generation` | `boolean`: an image made between each two frames drawn, twice the frames shown. |
+| `Graphics.frame_generation` | `"Off"`, `"2x"`, `"3x"`, `"4x"`, `"Auto"`: images made between each two frames drawn, two to four times the frames shown; Auto as many as reach the screen's refresh rate. |
 | `Graphics.ray_tracing` | `boolean`: reflections set to Ray Traced trace through the scene. |
 
 Setting an unknown name, a value of the wrong type or a choice that doesn't exist is an

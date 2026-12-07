@@ -304,6 +304,38 @@ pub enum Upscaler {
     DittoSr,
 }
 
+/// Frame generation: how many frames are shown for each one drawn.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Reflect, Serialize, Deserialize)]
+pub enum FrameGeneration {
+    #[default]
+    Off,
+    /// One image made between each two frames: twice the frames shown.
+    X2,
+    /// Two: three times the frames.
+    X3,
+    /// Three: four times the frames.
+    X4,
+    /// As many as bring the game up to the screen's refresh rate (none when it's there).
+    Auto,
+}
+
+impl FrameGeneration {
+    /// The frames shown for each one drawn, a fixed choice (1 when off; none for Auto).
+    pub fn multiplier(self) -> Option<u32> {
+        match self {
+            FrameGeneration::Off => Some(1),
+            FrameGeneration::X2 => Some(2),
+            FrameGeneration::X3 => Some(3),
+            FrameGeneration::X4 => Some(4),
+            FrameGeneration::Auto => None,
+        }
+    }
+
+    pub fn is_on(self) -> bool {
+        self != FrameGeneration::Off
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Reflect, Serialize, Deserialize)]
 pub enum AntiAliasing {
     None,
@@ -429,11 +461,11 @@ pub struct GraphicsSettings {
     /// Frames wait for the screen's refresh: no tearing, at most its rate. Off, the game
     /// runs as fast as it can.
     pub vsync: bool,
-    /// Frame generation: an image made between each two frames drawn (from both and the
-    /// motion between them) shown before the later one: twice the frames on screen, a frame
-    /// later, paced by the screen's refresh (as VSync is). Best with the game at about half
-    /// the screen's refresh rate.
-    pub frame_generation: bool,
+    /// Frame generation: images made between each two frames drawn (from both and the motion
+    /// between them) shown before the later one: two, three or four times the frames on
+    /// screen, a frame later, paced by the screen's refresh (as VSync is). Auto makes as many
+    /// as bring the game up to the screen's refresh rate, none when it gets there itself.
+    pub frame_generation: FrameGeneration,
     /// The post-processing profile under every volume: what cameras show where no volume
     /// reaches (anti-aliasing and ambient occlusion included).
     pub post_profile: PostProfileRef,
@@ -507,7 +539,7 @@ impl Default for GraphicsSettings {
             occlusion_culling: true,
             order_independent_transparency: false,
             vsync: false,
-            frame_generation: false,
+            frame_generation: FrameGeneration::Off,
             post_profile: PostProfileRef::default(),
             subsurface_scattering: true,
             light_layers: false,

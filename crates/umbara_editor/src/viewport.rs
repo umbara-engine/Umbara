@@ -205,6 +205,10 @@ pub struct Gpu {
     scene_drawn: Option<(CameraDraw, [u32; 2])>,
     /// Small renders kept until what they show changes (material thumbnails), by key.
     thumbs: std::collections::HashMap<String, Thumb>,
+    /// The Game view's frames made between two drawn (frame generation), shown through egui,
+    /// and the images they show (as the target numbers them).
+    generated: Vec<egui::TextureId>,
+    generated_serial: u64,
 }
 
 /// A small render and what it showed (`version`), to draw again only when that changes.
@@ -286,7 +290,39 @@ impl Gpu {
             ],
             scene_drawn: None,
             thumbs: std::collections::HashMap::new(),
+            generated: Vec::new(),
+            generated_serial: 0,
         }
+    }
+
+    /// The egui texture showing the Game view's `i`th frame made between the last two drawn
+    /// (frame generation), when there's one.
+    fn generated_texture(&mut self, i: usize) -> Option<egui::TextureId> {
+        let target = self.targets[GAME_SLOT].as_ref()?;
+        let (view, serial) = target.generated_view(i)?;
+        if serial != self.generated_serial {
+            // Made again: what each texture shows is shown again.
+            self.generated_serial = serial;
+            let mut r = self.state.renderer.write();
+            for id in self.generated.drain(..) {
+                r.free_texture(&id);
+            }
+        }
+        if let Some(&id) = self.generated.get(i) {
+            return Some(id);
+        }
+        let mut r = self.state.renderer.write();
+        while self.generated.len() <= i {
+            let k = self.generated.len();
+            let (view, _) = target.generated_view(k).unwrap_or((view, serial));
+            let id = r.register_native_texture(
+                &self.state.device,
+                view,
+                umbara_render::wgpu::FilterMode::Linear,
+            );
+            self.generated.push(id);
+        }
+        self.generated.get(i).copied()
     }
 
     /// Draws `cams` into the view's target (sized `px`) and returns the egui texture showing
@@ -3296,6 +3332,8 @@ pub struct GameStats {
     pub rendered: [u32; 2],
     /// While playing.
     pub physics: Option<umbara_physics::PhysicsStats>,
+    /// Frame generation's frames shown for each drawn, while playing (1: off).
+    pub frame_generation: u32,
 }
 
 impl GameStats {
@@ -3309,6 +3347,15 @@ impl GameStats {
                 None => "FPS: while playing".to_owned(),
             },
             format!("CPU: {:.2} ms  GPU: {gpu}", self.cpu_ms),
+        ];
+        if self.frame_generation > 1 {
+            let m = self.frame_generation;
+            lines.push(match self.fps {
+                Some(fps) => format!("Frame Generation: {m}x ({:.0} drawn)", fps / m as f32),
+                None => format!("Frame Generation: {m}x"),
+            });
+        }
+        lines.extend([
             if self.rendered == self.resolution || self.rendered == [0, 0] {
                 format!("Resolution: {}×{}", self.resolution[0], self.resolution[1])
             } else {
@@ -3327,7 +3374,7 @@ impl GameStats {
                 format!("Objects: {}", self.draw_calls)
             },
             format!("Triangles: {}", group_thousands(self.triangles)),
-        ];
+        ]);
         if let Some(d) = &self.draws {
             lines.push(format!(
                 "Draws: {} (+{} shadows)",
@@ -3570,8 +3617,34 @@ pub fn cut_out_pixels(black: &[u8], white: &[u8]) -> Vec<u8> {
     out
 }
 
+/// What the Game view shows this frame, with frame generation: a frame drawn, or one made
+/// between the last two drawn, or the last drawn again (after those made before it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GameFrame {
+    /// The game drawn, and `multiplier` - 1 frames made between it and the one before (none
+    /// for 1): the first made shown, else the frame drawn.
+    Draw { multiplier: u32 },
+    /// The `i`th frame made between the last two drawn (the first, 0, was shown as it was
+    /// drawn).
+    Generated(usize),
+    /// The frame drawn last.
+    Drawn,
+}
+
+/// What the Game view showed: where the game is, whether it was pressed (to take the focus),
+/// its size in pixels, and how many frames were made between it and the frame before
+/// (`GameFrame::Draw`).
+pub struct GameShown {
+    pub rect: Rect,
+    pub pressed: bool,
+    pub size: [u32; 2],
+    pub generated: usize,
+    /// The GPU's time for the frame drawn and those made from it, when one was drawn and the
+    /// GPU can tell.
+    pub gpu_ms: Option<f32>,
+}
+
 /// The Game view: what the main camera sees, at `aspect`, with the stats on top if asked.
-/// Returns the area the game shows in and whether it was pressed (to take the focus).
 #[allow(clippy::too_many_arguments)]
 pub fn game_ui(
     ui: &mut Ui,
@@ -3582,7 +3655,8 @@ pub fn game_ui(
     stats: Option<&mut GameStats>,
     ui_state: &umbara_runtime::ui::UiState,
     playing: bool,
-) -> (Rect, bool, [u32; 2]) {
+    frame: GameFrame,
+) -> GameShown {
     let (area, response) = ui.allocate_exact_size(ui.available_size(), Sense::click());
     let pressed = response.is_pointer_button_down_on();
     ui.painter().rect_filled(area, 0.0, Color32::BLACK);
@@ -3592,6 +3666,36 @@ pub fn game_ui(
     let size = aspect.pixels(pixels(ui, rect));
     let dt = ui.ctx().input(|i| i.stable_dt);
     let mut gpu = gpu;
+    // A frame made before, or the last drawn: shown as it is, without drawing (the game
+    // didn't move on).
+    let shown_before = match frame {
+        GameFrame::Draw { .. } => None,
+        GameFrame::Generated(i) => Some(Some(i)),
+        GameFrame::Drawn => Some(None),
+    };
+    if let (Some(image), Some(g)) = (shown_before, gpu.as_deref_mut()) {
+        let tex = image
+            .and_then(|i| g.generated_texture(i))
+            .or(g.textures[GAME_SLOT]);
+        if tex.is_some() {
+            show_image(ui, rect, tex);
+            // (The interface's effects behind it from the frame drawn.)
+            let ui_gpu = g.targets[GAME_SLOT]
+                .as_ref()
+                .map(|t| (g.state.clone(), t.texture().clone()));
+            game_overlays(ui, scene, assets, rect, size, ui_state, ui_gpu);
+            if let Some(st) = stats {
+                stats_overlay(ui, rect, st);
+            }
+            return GameShown {
+                rect,
+                pressed,
+                size,
+                generated: 0,
+                gpu_ms: None,
+            };
+        }
+    }
     // What the game frame costs the CPU: preparing it and sending it to the GPU.
     let started = std::time::Instant::now();
     let _s = umbara_assets::profile::scope("Game View");
@@ -3621,17 +3725,42 @@ No cameras rendering",
             egui::FontId::proportional(15.0),
             Color32::from_gray(200),
         );
-        return (rect, pressed, size);
+        return GameShown {
+            rect,
+            pressed,
+            size,
+            generated: 0,
+            gpu_ms: None,
+        };
     };
     let mut gpu_ms = None;
     let mut draws = None;
     let mut occlusion_culled = 0;
     // The game's picture and where to draw the interface's own (text, effects) over it.
     let mut ui_gpu = None;
+    let mut generated = 0;
     let tex = gpu.and_then(|g| {
         occlusion_culled = g.frames[GAME_SLOT].occlusion_culled();
-        let tex = g.draw(GAME_SLOT, size, &cams);
-        gpu_ms = g.targets[GAME_SLOT].as_ref().and_then(Target::gpu_ms);
+        let mut tex = g.draw(GAME_SLOT, size, &cams);
+        // Frame generation: the frames between the one before and this, the first shown now.
+        let multiplier = match frame {
+            GameFrame::Draw { multiplier } => multiplier,
+            _ => 1,
+        };
+        if let Some(t) = g.targets[GAME_SLOT].as_mut() {
+            if multiplier > 1 {
+                generated = g.renderer.generate_frames(t, multiplier);
+            } else {
+                t.forget_generated();
+            }
+        }
+        if generated > 0 {
+            tex = g.generated_texture(0).or(tex);
+        }
+        gpu_ms = g.targets[GAME_SLOT].as_ref().and_then(|t| {
+            let fg = t.frame_generation_gpu().0.filter(|_| generated > 0);
+            t.gpu_ms().map(|ms| ms + fg.unwrap_or(0.0))
+        });
         draws = g.targets[GAME_SLOT].as_ref().map(Target::draw_stats);
         ui_gpu = g.targets[GAME_SLOT]
             .as_ref()
@@ -3640,6 +3769,45 @@ No cameras rendering",
     });
     let cpu_ms = started.elapsed().as_secs_f32() * 1000.0;
     show_image(ui, rect, tex);
+    game_overlays(ui, scene, assets, rect, size, ui_state, ui_gpu);
+    if let Some(st) = stats {
+        let seen = frame::view_stats(&cams);
+        st.entities = scene.world().len() as usize;
+        st.draw_calls = seen.draws;
+        st.triangles = seen.triangles;
+        st.shadow_draws = seen.shadow_draws;
+        st.occlusion_culled = occlusion_culled;
+        st.draws = draws;
+        st.resolution = size;
+        // The screen's camera's (the first to the screen) internal size.
+        st.rendered = cams
+            .iter()
+            .find(|c| c.texture.is_none())
+            .map_or(size, |c| c.view.quality.internal_size(size));
+        st.cpu_ms = cpu_ms;
+        st.gpu_ms = gpu_ms;
+        stats_overlay(ui, rect, st);
+    }
+    GameShown {
+        rect,
+        pressed,
+        size,
+        generated,
+        gpu_ms,
+    }
+}
+
+/// Over the game's image: the lines its scripts drew (Debug), through the main camera, and its
+/// interface (`ui_gpu`: where to draw the interface's own effects over the picture).
+fn game_overlays(
+    ui: &mut Ui,
+    scene: &Scene,
+    assets: &mut Assets,
+    rect: Rect,
+    size: [u32; 2],
+    ui_state: &umbara_runtime::ui::UiState,
+    ui_gpu: Option<(egui_wgpu::RenderState, umbara_render::wgpu::Texture)>,
+) {
     // What the game's scripts drew (Debug), through the main camera.
     let lines = debug_lines(ui.ctx());
     if !lines.is_empty()
@@ -3689,25 +3857,6 @@ No cameras rendering",
         umbara_runtime::ui::paint(&items, ui.painter(), rect.min, to_points, &mut ui_assets);
         ctx.data_mut(|d| d.insert_temp(id, textures));
     }
-    if let Some(st) = stats {
-        let seen = frame::view_stats(&cams);
-        st.entities = scene.world().len() as usize;
-        st.draw_calls = seen.draws;
-        st.triangles = seen.triangles;
-        st.shadow_draws = seen.shadow_draws;
-        st.occlusion_culled = occlusion_culled;
-        st.draws = draws;
-        st.resolution = size;
-        // The screen's camera's (the first to the screen) internal size.
-        st.rendered = cams
-            .iter()
-            .find(|c| c.texture.is_none())
-            .map_or(size, |c| c.view.quality.internal_size(size));
-        st.cpu_ms = cpu_ms;
-        st.gpu_ms = gpu_ms;
-        stats_overlay(ui, rect, st);
-    }
-    (rect, pressed, size)
 }
 
 fn stats_overlay(ui: &Ui, rect: Rect, st: &GameStats) {
@@ -3933,6 +4082,7 @@ pub(crate) mod tests {
             resolution: [1920, 1080],
             rendered: [1920, 1080],
             physics: None,
+            frame_generation: 1,
         };
         let lines = st.lines();
         assert_eq!(lines[2], "Resolution: 1920×1080");
@@ -3982,6 +4132,14 @@ pub(crate) mod tests {
             ..st
         };
         assert_eq!(idle.lines()[0], "FPS: while playing");
+        // Frame generation: the frames shown for each drawn, and how many are drawn.
+        let generated = GameStats {
+            frame_generation: 3,
+            fps: Some(120.0),
+            ..st
+        };
+        assert_eq!(generated.lines()[2], "Frame Generation: 3x (40 drawn)");
+        assert_eq!(generated.lines()[3], "Resolution: 1920×1080");
         assert!(idle.lines()[1].ends_with("GPU: n/a"));
         assert_eq!(group_thousands(999), "999");
         assert_eq!(group_thousands(1000), "1,000");

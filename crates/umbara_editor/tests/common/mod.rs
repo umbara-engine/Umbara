@@ -14,6 +14,19 @@ pub type H = Harness<'static, App>;
 
 /// A new project, open in an editor; and the folder it's in (removed by the test).
 pub fn editor(tag: &str) -> (H, PathBuf) {
+    editor_on(tag, false)
+}
+
+/// [`editor`] with the GPU (the Scene and Game views drawn, as in the real editor); none
+/// without one.
+pub fn editor_with_gpu(tag: &str) -> Option<(H, PathBuf)> {
+    let ok = std::panic::catch_unwind(|| {
+        let _ = Harness::builder().wgpu().build_ui(|_ui| {});
+    });
+    ok.is_ok().then(|| editor_on(tag, true))
+}
+
+fn editor_on(tag: &str, gpu: bool) -> (H, PathBuf) {
     watchdog();
     let parent = std::env::temp_dir().join(format!("umbara-e2e-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&parent);
@@ -22,9 +35,9 @@ pub fn editor(tag: &str) -> (H, PathBuf) {
     let Ok(project) = project else {
         unreachable!("{:?}", project.err());
     };
-    let mut h = Harness::builder()
-        .with_size([1600.0, 940.0])
-        .build_eframe(|cc| App::new(cc));
+    let builder = Harness::builder().with_size([1600.0, 940.0]);
+    let builder = if gpu { builder.wgpu() } else { builder };
+    let mut h = builder.build_eframe(|cc| App::new(cc));
     h.state_mut().open_project(&project.root);
     frames(&mut h, 3);
     (h, parent)

@@ -209,6 +209,9 @@ struct Player {
     timing: Option<Timing>,
     /// What the window's display can show, as last read.
     display: Display,
+    /// Frame generation's frames shown for each drawn: as chosen after the last frame.
+    fg_multiplier: u32,
+    fg_choice: umbara_runtime::framegen::FrameGenChoice,
     quit: bool,
     /// The engine's splash, while it shows before the game (as Build Settings asks), and its
     /// sound.
@@ -279,6 +282,8 @@ impl Player {
             shot: None,
             timing: None,
             display: None,
+            fg_multiplier: 1,
+            fg_choice: Default::default(),
             quit: false,
             splash,
             splash_sound: None,
@@ -536,6 +541,8 @@ impl Player {
         let now = Instant::now();
         let dt = (now - self.last).as_secs_f32().min(0.1);
         self.last = now;
+        // What the frame costs from here to its presenting (Auto frame generation's measure).
+        let started = now;
         self.gamepads.poll(&mut self.input);
         let scale = self.window.as_ref().map_or(1.0, |w| w.scale_factor());
         self.game.set_pixels_per_point(scale as f32);
@@ -584,9 +591,15 @@ impl Player {
         let Some(g) = &mut self.gfx else {
             return;
         };
-        // Frame generation: the image between the frame before and this one shown first (not
-        // in the browser, which shows one image a frame).
-        let fg = self.game.graphics.frame_generation && cfg!(not(target_arch = "wasm32"));
+        // Frame generation: the images between the frame before and this one shown first (not
+        // in the browser, which shows one image a frame); as many as the settings say, or for
+        // Auto as last chosen (from how long frames take to make).
+        let multiplier = if cfg!(target_arch = "wasm32") {
+            1
+        } else {
+            self.fg_multiplier
+        };
+        let fg = multiplier > 1;
         // VSync as the graphics settings say (scripts may change it), or for frame generation
         // (its images paced by the screen's refresh); off while timing.
         let vsync = (self.game.graphics.vsync || fg) && self.timing.is_none();
@@ -619,21 +632,40 @@ impl Player {
             }
             self.quit = true;
         }
-        let generated = fg && g.renderer.generate_frame(target, 0.5);
+        let generated = if fg {
+            g.renderer.generate_frames(target, multiplier)
+        } else {
+            // Not kept: the first frame generated after has none before it.
+            target.forget_generated();
+            0
+        };
+        // How long the frame took to make, the CPU's time or the GPU's (the longer): what
+        // Auto chooses by.
+        let cpu_ms = started.elapsed().as_secs_f32() * 1000.0;
+        let gpu_ms = target
+            .gpu_ms()
+            .map(|ms| ms + target.frame_generation_gpu().0.unwrap_or(0.0));
+        let display_hz = self.display.as_ref().map_or(60.0, |(_, (hz, _))| *hz);
+        self.fg_multiplier = self.fg_choice.multiplier(
+            self.game.graphics.frame_generation,
+            display_hz,
+            Some(gpu_ms.map_or(cpu_ms, |g| g.max(cpu_ms))),
+            dt,
+        );
         let _s = umbara_assets::profile::scope("Present & Interface");
         let items = self.game.ui_items([w, h]);
-        for made in [true, false] {
-            if made && !generated {
-                continue;
-            }
+        // The images made between, the earliest first, then the frame drawn.
+        for image in (0..generated).map(Some).chain([None]) {
             match g.surface.get_current_texture() {
                 wgpu::CurrentSurfaceTexture::Success(frame)
                 | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
                     let out = frame.texture.create_view(&Default::default());
-                    if made {
-                        g.renderer.present_generated(target, &out, g.config.format);
-                    } else {
-                        g.renderer.present(target, &out, g.config.format);
+                    match image {
+                        Some(i) => {
+                            g.renderer
+                                .present_generated(target, i, &out, g.config.format);
+                        }
+                        None => g.renderer.present(target, &out, g.config.format),
                     }
                     if !items.is_empty() {
                         let (pak, cache) = self.game.assets();

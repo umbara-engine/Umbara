@@ -347,6 +347,24 @@ fn path_pad(name: &str) -> String {
 }
 
 impl Input {
+    /// This frame's input with what frames before it that the game didn't see had (`skipped`,
+    /// their own input gathered): their presses, releases, typing, the mouse's motion and
+    /// the wheel, which only last a frame, aren't lost. What's held is this frame's.
+    pub fn after(mut self, skipped: Input) -> Input {
+        self.pressed.extend(skipped.pressed);
+        self.released.extend(skipped.released);
+        self.text.insert_str(0, &skipped.text);
+        for k in 0..2 {
+            self.mouse_delta[k] += skipped.mouse_delta[k];
+        }
+        self.wheel += skipped.wheel;
+        for (pad, was) in self.gamepads.iter_mut().zip(skipped.gamepads) {
+            pad.pressed.extend(was.pressed);
+            pad.released.extend(was.released);
+        }
+        self
+    }
+
     /// A key or mouse button ("mouse0"), in a phase.
     pub fn key(&self, name: &str, phase: Phase) -> bool {
         let name = name.to_lowercase();
@@ -569,6 +587,38 @@ pub fn display_name(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_frame_after_skipped_ones_has_their_presses_and_motion() {
+        let set = |k: &[&str]| k.iter().map(|s| (*s).to_owned()).collect::<HashSet<_>>();
+        let mut skipped = Input {
+            down: set(&["space"]),
+            pressed: set(&["space"]),
+            mouse_delta: [3.0, -1.0],
+            wheel: 1.0,
+            text: "a".to_owned(),
+            ..Default::default()
+        };
+        skipped.gamepads.push(GamepadState {
+            pressed: set(&["a"]),
+            ..pad()
+        });
+        let mut now = Input {
+            released: set(&["space"]),
+            mouse_delta: [1.0, 1.0],
+            text: "b".to_owned(),
+            ..Default::default()
+        };
+        now.gamepads.push(pad());
+        let i = now.after(skipped);
+        assert!(i.key("space", Phase::Pressed) && i.key("space", Phase::Released));
+        // What's held is now's: it was let go.
+        assert!(!i.key("space", Phase::Down));
+        assert_eq!(i.mouse_delta, [4.0, 0.0]);
+        assert_eq!(i.wheel, 1.0);
+        assert_eq!(i.text, "ab");
+        assert!(i.gamepads[0].pressed.contains("a"));
+    }
 
     fn pad() -> GamepadState {
         GamepadState {
