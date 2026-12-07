@@ -2613,3 +2613,332 @@ fn cloth_falls_onto_colliders() {
     assert_eq!(physics.cloths(), 0);
     assert!(scene.get::<ClothPose>(sheet).is_none());
 }
+
+// ---- Joint motors and breaking ----
+
+/// A crate on a hinge to the world (round `axis`, its pivot `arm` from its centre), with a
+/// motor.
+fn hinged(axis: Vec3, arm: Vec3, motor: JointMotor, speed: f32, target: f32) -> (Scene, Entity) {
+    let mut scene = Scene::new("t");
+    let c = crate_at(&mut scene, 5.0);
+    scene.insert(
+        c,
+        Joint {
+            kind: JointKind::Hinge,
+            axis,
+            anchor: arm,
+            motor,
+            motor_speed: speed,
+            motor_target: target,
+            motor_force: 1000.0,
+            ..Default::default()
+        },
+    );
+    (scene, c)
+}
+
+fn angle(physics: &Physics, e: Entity) -> f32 {
+    let Some(a) = physics.joint_position(e) else {
+        unreachable!("a working hinge")
+    };
+    a
+}
+
+/// A wheel on an upright axle turns at its motor's speed: its angle, and the crate's own.
+#[test]
+fn a_speed_motor_turns_a_hinge_at_its_speed() {
+    let (mut scene, c) = hinged(Vec3::Y, Vec3::ZERO, JointMotor::Speed, 90.0, 0.0);
+    let mut physics = Physics::default();
+    run(&mut physics, &mut scene, 30);
+    let a = angle(&physics, c);
+    run(&mut physics, &mut scene, 60);
+    let turned = angle(&physics, c) - a;
+    assert!((turned - 90.0).abs() < 3.0, "90° in a second: {turned}");
+    let (yaw, _, _) = scene.transform(c).rotation.to_euler(glam::EulerRot::YXZ);
+    assert!(
+        (yaw.to_degrees() - angle(&physics, c)).abs() < 1.0,
+        "the crate turned as much: {}",
+        yaw.to_degrees()
+    );
+    // Stopped by its limits, at the limit (its angle measured as the limits are).
+    let (mut scene, c) = hinged(Vec3::Y, Vec3::ZERO, JointMotor::Speed, 90.0, 0.0);
+    let mut j = scene.get::<Joint>(c).unwrap_or_default();
+    j.use_limits = true;
+    j.min_limit = -10.0;
+    j.max_limit = 45.0;
+    scene.insert(c, j);
+    let mut physics = Physics::default();
+    run(&mut physics, &mut scene, 120);
+    assert!(
+        (angle(&physics, c) - 45.0).abs() < 1.5,
+        "{}",
+        angle(&physics, c)
+    );
+    j.motor_speed = -90.0;
+    scene.insert(c, j);
+    run(&mut physics, &mut scene, 120);
+    assert!(
+        (angle(&physics, c) + 10.0).abs() < 1.5,
+        "{}",
+        angle(&physics, c)
+    );
+}
+
+/// A lever sticking out from its pivot, under gravity: a position motor lifts it to its
+/// target, no faster than its speed, and holds it there; too weak a motor can't.
+#[test]
+fn a_position_motor_lifts_a_lever_to_its_target_and_holds_it() {
+    let (mut scene, c) = hinged(
+        Vec3::Z,
+        Vec3::new(-1.5, 0.0, 0.0),
+        JointMotor::Position,
+        60.0,
+        50.0,
+    );
+    let mut physics = Physics::default();
+    run(&mut physics, &mut scene, 30);
+    let half = angle(&physics, c);
+    assert!(half > 15.0 && half < 32.0, "at most 60°/s: {half}");
+    run(&mut physics, &mut scene, 150);
+    let a = angle(&physics, c);
+    assert!((a - 50.0).abs() < 1.0, "there: {a}");
+    let p = scene.transform(c).position;
+    let lifted = 1.5 * 50f32.to_radians().sin();
+    assert!(
+        (p.y - 5.0 - lifted).abs() < 0.05,
+        "the lever up as much: {p}"
+    );
+    // Too weak (a newton-meter for a crate 1.5 m out): it sags.
+    let mut j = scene.get::<Joint>(c).unwrap_or_default();
+    j.motor_force = 1.0;
+    scene.insert(c, j);
+    let mut lowest = f32::MAX;
+    for _ in 0..90 {
+        run(&mut physics, &mut scene, 1);
+        lowest = lowest.min(scene.transform(c).position.y);
+    }
+    assert!(lowest < 4.0, "swings down: {lowest}");
+}
+
+/// A motor changed as the game runs is set on the joint as it is (not made again from the
+/// bodies' turn then): sent back to 0, the wheel turns back to where it started.
+#[test]
+fn changing_a_motor_keeps_the_joint() {
+    let (mut scene, c) = hinged(Vec3::Y, Vec3::ZERO, JointMotor::Speed, 90.0, 0.0);
+    let mut physics = Physics::default();
+    run(&mut physics, &mut scene, 60);
+    assert!(angle(&physics, c) > 60.0);
+    let mut j = scene.get::<Joint>(c).unwrap_or_default();
+    j.motor = JointMotor::Position;
+    j.motor_target = 0.0;
+    scene.insert(c, j);
+    run(&mut physics, &mut scene, 120);
+    assert!(angle(&physics, c).abs() < 1.0, "{}", angle(&physics, c));
+    let r = scene.transform(c).rotation;
+    assert!(
+        r.angle_between(Quat::IDENTITY) < 0.03,
+        "back as it was: {r}"
+    );
+    // Off: it spins on as it was pushed.
+    j.motor = JointMotor::Speed;
+    scene.insert(c, j);
+    run(&mut physics, &mut scene, 30);
+    j.motor = JointMotor::Off;
+    scene.insert(c, j);
+    let a = angle(&physics, c);
+    run(&mut physics, &mut scene, 30);
+    assert!(angle(&physics, c) - a > 30.0, "coasts: {a}");
+}
+
+/// A platform on an upright slider goes up to its target at its speed.
+#[test]
+fn a_slider_motor_lifts_a_platform() {
+    let mut scene = Scene::new("t");
+    let c = crate_at(&mut scene, 1.0);
+    scene.insert(
+        c,
+        Joint {
+            kind: JointKind::Slider,
+            axis: Vec3::Y,
+            motor: JointMotor::Position,
+            motor_speed: 1.0,
+            motor_target: 2.0,
+            motor_force: 1000.0,
+            ..Default::default()
+        },
+    );
+    let mut physics = Physics::default();
+    run(&mut physics, &mut scene, 60);
+    let y = scene.transform(c).position.y;
+    assert!(y > 1.7 && y < 2.05, "a meter a second at most: {y}");
+    run(&mut physics, &mut scene, 180);
+    let y = scene.transform(c).position.y;
+    assert!((y - 3.0).abs() < 0.02, "there: {y}");
+    let Some(at) = physics.joint_position(c) else {
+        unreachable!()
+    };
+    assert!((at - 2.0).abs() < 0.02, "{at}");
+}
+
+/// A crate hung from a fixed joint holds its weight; asked to break below that, the joint
+/// breaks: switched off on its entity, told, and the crate falls.
+#[test]
+fn joints_break_when_held_harder_than_they_may() {
+    let mut scene = Scene::new("t");
+    let c = crate_at(&mut scene, 5.0);
+    scene.insert(
+        c,
+        Joint {
+            kind: JointKind::Fixed,
+            anchor: Vec3::new(0.0, 1.0, 0.0),
+            break_force: 1000.0,
+            ..Default::default()
+        },
+    );
+    let mut physics = Physics::default();
+    run(&mut physics, &mut scene, 60);
+    let weight = physics.mass(c) * 9.81;
+    let Some((force, torque)) = physics.joint_force(c) else {
+        unreachable!()
+    };
+    assert!(
+        (force - weight).abs() < weight * 0.05,
+        "{force} for {weight}"
+    );
+    assert!(torque < 1.0, "{torque}");
+    assert!(physics.take_broken_joints().is_empty());
+    let mut j = scene.get::<Joint>(c).unwrap_or_default();
+    j.break_force = weight * 0.8;
+    scene.insert(c, j);
+    physics.sync(&scene);
+    physics.step(&mut scene, DT);
+    let broken = physics.take_broken_joints();
+    assert_eq!(broken.len(), 1);
+    assert_eq!(broken[0].entity, c);
+    assert!(broken[0].force > weight * 0.8);
+    assert!(scene.get::<Joint>(c).is_some_and(|j| !j.enabled));
+    run(&mut physics, &mut scene, 30);
+    assert!(scene.transform(c).position.y < 4.0, "falls");
+    assert_eq!(physics.stats().joints, 0);
+    // A torque too: a crate held out from a fixed joint twists it.
+    let mut scene = Scene::new("t");
+    let c = crate_at(&mut scene, 5.0);
+    scene.insert(
+        c,
+        Joint {
+            kind: JointKind::Fixed,
+            anchor: Vec3::new(-2.0, 0.0, 0.0),
+            break_torque: weight * 1.5,
+            ..Default::default()
+        },
+    );
+    let mut physics = Physics::default();
+    run(&mut physics, &mut scene, 10);
+    assert!(
+        scene.get::<Joint>(c).is_some_and(|j| !j.enabled),
+        "2 m out: twice the torque: {:?} for {weight}",
+        physics.joint_force(c)
+    );
+}
+
+/// A rope bridge: planks in a row, each tied to the one before by a ball joint at their
+/// edge (the first and last to the world). Built straight, it drops into its sag and swings,
+/// its joints pulling with up to some 60 times a plank's weight as it does: breaking at 80
+/// times, it holds; a heavy crate dropped on it breaks it.
+#[test]
+fn a_rope_bridge_holds_until_a_heavy_crate_lands_on_it() {
+    let build = |heavy: bool| {
+        let mut scene = Scene::new("t");
+        let mut planks = Vec::new();
+        for i in 0..8 {
+            let p = scene.spawn("Plank", None);
+            scene.set_transform(
+                p,
+                Transform {
+                    position: Vec3::new(i as f32 * 1.0 + 0.5, 5.0, 0.0),
+                    scale: Vec3::new(0.95, 0.1, 1.0),
+                    ..Default::default()
+                },
+            );
+            scene.insert(p, RigidBody::default());
+            scene.insert(
+                p,
+                Collider {
+                    fit_to_mesh: false,
+                    ..Default::default()
+                },
+            );
+            let previous = planks.last().map_or(EntityId(0), |&q| scene.id(q));
+            scene.insert(
+                p,
+                Joint {
+                    kind: JointKind::Ball,
+                    connected: previous,
+                    // Its left edge (in its scaled space: half a unit), to the previous one's
+                    // right edge.
+                    anchor: Vec3::new(-0.5 / 0.95, 0.0, 0.0),
+                    connected_anchor: Vec3::new(0.5 / 0.95, 0.0, 0.0),
+                    break_force: 0.0,
+                    ..Default::default()
+                },
+            );
+            planks.push(p);
+        }
+        let last = planks[planks.len() - 1];
+        let mut physics = Physics::default();
+        physics.sync(&scene);
+        let weight = physics.mass(planks[0]) * 9.81;
+        for &p in &planks {
+            let mut j = scene.get::<Joint>(p).unwrap_or_default();
+            j.break_force = weight * 80.0;
+            scene.insert(p, j);
+        }
+        // The far end, tied to a post.
+        let tail = scene.spawn("Post", None);
+        scene.set_transform(tail, Transform::from_position(Vec3::new(8.0, 5.0, 0.0)));
+        scene.insert(
+            tail,
+            Joint {
+                kind: JointKind::Ball,
+                connected: scene.id(last),
+                connected_anchor: Vec3::new(0.5 / 0.95, 0.0, 0.0),
+                ..Default::default()
+            },
+        );
+        scene.insert(
+            tail,
+            RigidBody {
+                body_type: BodyType::Static,
+                ..Default::default()
+            },
+        );
+        scene.insert(
+            tail,
+            Collider {
+                fit_to_mesh: false,
+                size: Vec3::splat(0.1),
+                ..Default::default()
+            },
+        );
+        if heavy {
+            let c = crate_at(&mut scene, 7.0);
+            scene.set_transform(c, Transform::from_position(Vec3::new(4.0, 7.0, 0.0)));
+            let mut rb = scene.get::<RigidBody>(c).unwrap_or_default();
+            rb.mass = 200.0;
+            scene.insert(c, rb);
+        }
+        let mut broken = Vec::new();
+        for _ in 0..240 {
+            physics.sync(&scene);
+            physics.step(&mut scene, DT);
+            broken.extend(physics.take_broken_joints());
+        }
+        (scene, planks, broken)
+    };
+    let (scene, planks, broken) = build(false);
+    assert!(broken.is_empty(), "holds itself: {broken:?}");
+    let middle = scene.transform(planks[4]).position.y;
+    assert!(middle < 5.0 && middle > 3.5, "sags: {middle}");
+    let (_, _, broken) = build(true);
+    assert!(!broken.is_empty(), "a 200 kg crate breaks it");
+}

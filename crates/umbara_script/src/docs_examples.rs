@@ -314,7 +314,7 @@ pub(crate) const NOT_RUN: &[(&str, &str)] = &[
     ("docs/scripting/audio.md:140", "a Car script beside it"),
     ("docs/scripting/data.md:7", "the data file it reads"),
     (
-        "docs/scripting/game-script.md:262",
+        "docs/scripting/game-script.md:263",
         "the module it requires",
     ),
     ("docs/scripting/navigation.md:37", "the entity it chases"),
@@ -328,6 +328,7 @@ pub(crate) const ON_THEIR_ENTITY: &[(&str, &str)] = &[
     ("docs/scripting/meshes-and-textures.md:13", "Mesh Renderer"),
     ("docs/scripting/meshes-and-textures.md:53", "Mesh Renderer"),
     ("docs/scripting/meshes-and-textures.md:89", "Mesh Renderer"),
+    ("docs/scripting/physics.md:386", "Joint"),
 ];
 
 #[test]

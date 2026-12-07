@@ -22,8 +22,8 @@ use rapier3d::pipeline::{ContactModificationContext, PairFilterContext, PhysicsH
 use rapier3d::prelude::{
     ActiveCollisionTypes, ActiveEvents, ActiveHooks, CoefficientCombineRule, ColliderBuilder,
     ColliderHandle, ColliderSet, CollisionEvent, ContactPair, EventHandler, FixedJointBuilder,
-    GenericJoint, Group, ImpulseJointHandle, InteractionGroups, InteractionTestMode, LockedAxes,
-    MassProperties, PrismaticJointBuilder, QueryFilter, Ray, RevoluteJointBuilder,
+    GenericJoint, Group, ImpulseJointHandle, InteractionGroups, InteractionTestMode, JointAxis,
+    LockedAxes, MassProperties, PrismaticJointBuilder, QueryFilter, Ray, RevoluteJointBuilder,
     RigidBodyBuilder, RigidBodyHandle, RigidBodySet, RigidBodyType, SharedShape, SolverFlags,
     SphericalJointBuilder, SpringJointBuilder,
 };
@@ -35,7 +35,7 @@ mod optimized;
 mod vehicles;
 use umbara_scene::components::{
     BodyType, CharacterController, Collider, ColliderShape, CombineMode, EntityId, Joint,
-    JointKind, MeshRenderer, PhysicsMaterial, RigidBody, Transform,
+    JointKind, JointMotor, MeshRenderer, PhysicsMaterial, RigidBody, Transform,
 };
 use umbara_scene::deform::{Cloth, ClothPins, ClothPose};
 use umbara_scene::settings::PhysicsSettings;
@@ -243,6 +243,41 @@ struct JointEntry {
     made: (Joint, Option<Entity>),
     /// The world anchor's body, when connected to the world.
     anchor: Option<RigidBodyHandle>,
+    /// Its two bodies (the entity's first).
+    bodies: (RigidBodyHandle, RigidBodyHandle),
+    /// The force and torque it breaks at (0: never).
+    breaks: (f32, f32),
+}
+
+/// What a joint is made from: the component without its motor and when it breaks (set on
+/// the joint as it is).
+fn shape_of(j: &Joint) -> Joint {
+    let d = Joint::default();
+    Joint {
+        motor: d.motor,
+        motor_speed: d.motor_speed,
+        motor_target: d.motor_target,
+        motor_force: d.motor_force,
+        break_force: d.break_force,
+        break_torque: d.break_torque,
+        ..*j
+    }
+}
+
+/// How fast a motor going to a target closes the gap: its speed, a second, is this many
+/// times what's left (it slows as it gets there), up to the motor's speed.
+const SERVO_RATE: f32 = 10.0;
+/// How firmly a motor keeps its speed (as far as its force allows).
+const MOTOR_STIFFNESS: f32 = 1000.0;
+
+/// A joint that broke: held its bodies harder than it was asked to break at.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct JointBreak {
+    /// The joint's entity.
+    pub entity: Entity,
+    /// What it held with as it broke: newtons, newton-meters.
+    pub force: f32,
+    pub torque: f32,
 }
 
 /// How a script pushes a body.
@@ -613,6 +648,8 @@ pub struct Physics {
     terrains: HashMap<Entity, TerrainEntry>,
     /// The scene's cloths, by entity.
     cloths: HashMap<Entity, ClothEntry>,
+    /// The joints that broke this step.
+    broken: Vec<JointBreak>,
     stats: PhysicsStats,
 }
 
@@ -648,6 +685,7 @@ impl Physics {
             forced: HashSet::new(),
             terrains: HashMap::new(),
             cloths: HashMap::new(),
+            broken: Vec::new(),
             stats: PhysicsStats::default(),
         }
     }
@@ -1512,90 +1550,22 @@ impl Physics {
                 .flatten()
                 .filter(|o| self.bodies.contains_key(o));
             seen.insert(e);
-            let made = (j, other);
+            // The motor and when it breaks are set on the joint as it is: changing them
+            // doesn't make it again (which would take the bodies' turn now as its rest).
+            let made = (shape_of(&j), other);
             // Kept while it's as it was made and still in the world (a body made again, of
             // another kind, takes its joints with it).
-            if self.joints.get(&e).is_some_and(|x| {
+            let kept = self.joints.get(&e).is_some_and(|x| {
                 x.made == made && self.world.impulse_joints.get(x.handle).is_some()
-            }) {
-                continue;
+            });
+            if !kept {
+                self.remove_joint(e);
+                self.make_joint(scene, e, &j, own, other, made);
             }
-            self.remove_joint(e);
-            // The anchors are in each entity's space, scaled with it, as its colliders are.
-            let (p, r, s) = global(scene, e);
-            // Connected to the world: a fixed body where the joint is now.
-            let (anchor_body, body2, anchor2) = match other.and_then(|o| self.bodies.get(&o)) {
-                Some(b) => {
-                    let (_, _, s2) = global(scene, other.unwrap_or(e));
-                    (None, b.handle, j.connected_anchor * s2)
-                }
-                None => {
-                    let at = p + r * (j.anchor * s);
-                    let h = self
-                        .world
-                        .insert_body(RigidBodyBuilder::fixed().translation(rv(at)).build());
-                    (Some(h), h, Vec3::ZERO)
-                }
-            };
-            // The bodies keep the way they're turned to each other now: the joint's frame on
-            // the second is the first's, turned by the difference.
-            let turn = |h: RigidBodyHandle| {
-                self.world
-                    .bodies
-                    .get(h)
-                    .map_or(Quat::IDENTITY, |b| gq(b.position().rotation))
-            };
-            let between = rq((turn(body2).inverse() * turn(own)).normalize());
-            let (a1, a2) = (rv(j.anchor * s), rv(anchor2));
-            let axis = rv(j.axis.normalize_or(Vec3::X));
-            let limits = [j.min_limit.min(j.max_limit), j.max_limit.max(j.min_limit)];
-            let mut joint: GenericJoint = match j.kind {
-                JointKind::Fixed => FixedJointBuilder::new()
-                    .local_anchor1(a1)
-                    .local_anchor2(a2)
-                    .into(),
-                JointKind::Hinge => {
-                    let mut b = RevoluteJointBuilder::new(axis)
-                        .local_anchor1(a1)
-                        .local_anchor2(a2);
-                    if j.use_limits {
-                        b = b.limits([limits[0].to_radians(), limits[1].to_radians()]);
-                    }
-                    b.into()
-                }
-                JointKind::Ball => SphericalJointBuilder::new()
-                    .local_anchor1(a1)
-                    .local_anchor2(a2)
-                    .into(),
-                JointKind::Slider => {
-                    let mut b = PrismaticJointBuilder::new(axis)
-                        .local_anchor1(a1)
-                        .local_anchor2(a2);
-                    if j.use_limits {
-                        b = b.limits(limits);
-                    }
-                    b.into()
-                }
-                JointKind::Spring => SpringJointBuilder::new(
-                    j.rest_length.max(0.0),
-                    j.stiffness.max(0.0),
-                    j.damping.max(0.0),
-                )
-                .local_anchor1(a1)
-                .local_anchor2(a2)
-                .into(),
-            };
-            joint.local_frame2.rotation = between * joint.local_frame2.rotation;
-            joint.set_contacts_enabled(j.collide_connected);
-            let handle = self.world.insert_impulse_joint(own, body2, joint);
-            self.joints.insert(
-                e,
-                JointEntry {
-                    handle,
-                    made,
-                    anchor: anchor_body,
-                },
-            );
+            if let Some(x) = self.joints.get_mut(&e) {
+                x.breaks = (j.break_force.max(0.0), j.break_torque.max(0.0));
+            }
+            self.drive(e, &j);
         }
         let mut gone: Vec<Entity> = self
             .joints
@@ -1607,6 +1577,243 @@ impl Physics {
         for e in gone {
             self.remove_joint(e);
         }
+    }
+
+    fn make_joint(
+        &mut self,
+        scene: &Scene,
+        e: Entity,
+        j: &Joint,
+        own: RigidBodyHandle,
+        other: Option<Entity>,
+        made: (Joint, Option<Entity>),
+    ) {
+        // The anchors are in each entity's space, scaled with it, as its colliders are.
+        let (p, r, s) = global(scene, e);
+        // Connected to the world: a fixed body where the joint is now.
+        let (anchor_body, body2, anchor2) = match other.and_then(|o| self.bodies.get(&o)) {
+            Some(b) => {
+                let (_, _, s2) = global(scene, other.unwrap_or(e));
+                (None, b.handle, j.connected_anchor * s2)
+            }
+            None => {
+                let at = p + r * (j.anchor * s);
+                let h = self
+                    .world
+                    .insert_body(RigidBodyBuilder::fixed().translation(rv(at)).build());
+                (Some(h), h, Vec3::ZERO)
+            }
+        };
+        // The bodies keep the way they're turned to each other now: the joint's frame on
+        // the second is the first's, turned by the difference.
+        let turn = |h: RigidBodyHandle| {
+            self.world
+                .bodies
+                .get(h)
+                .map_or(Quat::IDENTITY, |b| gq(b.position().rotation))
+        };
+        let between = rq((turn(body2).inverse() * turn(own)).normalize());
+        let (a1, a2) = (rv(j.anchor * s), rv(anchor2));
+        let axis = rv(j.axis.normalize_or(Vec3::X));
+        // The solver measures the other body from this one: this one turning (or sliding)
+        // forwards is the other going backwards, so the limits are the other way round.
+        let limits = [-j.max_limit.max(j.min_limit), -j.min_limit.min(j.max_limit)];
+        let mut joint: GenericJoint = match j.kind {
+            JointKind::Fixed => FixedJointBuilder::new()
+                .local_anchor1(a1)
+                .local_anchor2(a2)
+                .into(),
+            JointKind::Hinge => {
+                let mut b = RevoluteJointBuilder::new(axis)
+                    .local_anchor1(a1)
+                    .local_anchor2(a2);
+                if j.use_limits {
+                    b = b.limits([limits[0].to_radians(), limits[1].to_radians()]);
+                }
+                b.into()
+            }
+            JointKind::Ball => SphericalJointBuilder::new()
+                .local_anchor1(a1)
+                .local_anchor2(a2)
+                .into(),
+            JointKind::Slider => {
+                let mut b = PrismaticJointBuilder::new(axis)
+                    .local_anchor1(a1)
+                    .local_anchor2(a2);
+                if j.use_limits {
+                    b = b.limits(limits);
+                }
+                b.into()
+            }
+            JointKind::Spring => SpringJointBuilder::new(
+                j.rest_length.max(0.0),
+                j.stiffness.max(0.0),
+                j.damping.max(0.0),
+            )
+            .local_anchor1(a1)
+            .local_anchor2(a2)
+            .into(),
+        };
+        joint.local_frame2.rotation = between * joint.local_frame2.rotation;
+        joint.set_contacts_enabled(j.collide_connected);
+        let handle = self.world.insert_impulse_joint(own, body2, joint);
+        self.joints.insert(
+            e,
+            JointEntry {
+                handle,
+                made,
+                anchor: anchor_body,
+                bodies: (own, body2),
+                breaks: (0.0, 0.0),
+            },
+        );
+    }
+
+    /// A hinge's or slider's motor, set before each step: a motor going to a target runs at
+    /// the speed that takes it there (slowing as it gets near), no faster than its speed.
+    fn drive(&mut self, e: Entity, j: &Joint) {
+        let (axis, unit) = match j.kind {
+            JointKind::Hinge => (JointAxis::AngX, std::f32::consts::PI / 180.0),
+            JointKind::Slider => (JointAxis::LinX, 1.0),
+            _ => return,
+        };
+        let Some(handle) = self.joints.get(&e).map(|x| x.handle) else {
+            return;
+        };
+        let speed = j.motor_speed * unit;
+        let wanted = match j.motor {
+            JointMotor::Off => None,
+            JointMotor::Speed => Some(speed),
+            // Close enough (a thousandth of a radian or a meter) it just holds: the same
+            // speed each step, so its bodies may sleep.
+            JointMotor::Position => self.joint_coordinate(e).map(|at| {
+                let gap = j.motor_target * unit - at;
+                if gap.abs() < 1e-3 {
+                    0.0
+                } else {
+                    (gap * SERVO_RATE).clamp(-speed.abs(), speed.abs())
+                }
+            }),
+        };
+        let force = j.motor_force.max(0.0);
+        let Some(now) = self.world.impulse_joints.get(handle) else {
+            return;
+        };
+        let current = now.data.motor(axis).map(|m| (m.target_vel, m.max_force));
+        // Unchanged: left alone, so its bodies may sleep.
+        let same = match (wanted, current) {
+            (None, None) => true,
+            (Some(v), Some((cv, cf))) => (v + cv).abs() < 1e-5 && (force - cf).abs() < 1e-5,
+            _ => false,
+        };
+        if same {
+            return;
+        }
+        let Some(joint) = self.world.impulse_joints.get_mut(handle, true) else {
+            return;
+        };
+        match wanted {
+            None => {
+                joint.data.motor_axes.remove(axis.into());
+                joint.data.motors[axis as usize] = Default::default();
+            }
+            Some(v) => {
+                joint.data.set_motor_velocity(axis, -v, MOTOR_STIFFNESS);
+                joint.data.set_motor_max_force(axis, force);
+            }
+        }
+    }
+
+    /// Where a hinge or slider is: its angle (radians) or distance (meters) from where it
+    /// was made, the entity's body turned (right-handed) or slid along the axis from the
+    /// other (the solver measures the other from it: the other way round).
+    fn joint_coordinate(&self, e: Entity) -> Option<f32> {
+        let x = self.joints.get(&e)?;
+        let j = self.world.impulse_joints.get(x.handle)?;
+        let b1 = self.world.bodies.get(x.bodies.0)?;
+        let b2 = self.world.bodies.get(x.bodies.1)?;
+        let f1 = *b1.position() * j.data.local_frame1;
+        let f2 = *b2.position() * j.data.local_frame2;
+        match x.made.0.kind {
+            JointKind::Hinge => {
+                let q = gq(f1.rotation.inverse() * f2.rotation);
+                let (qx, qw) = if q.w < 0.0 { (-q.x, -q.w) } else { (q.x, q.w) };
+                Some(-2.0 * qx.atan2(qw))
+            }
+            JointKind::Slider => {
+                let d = gv(f2.translation - f1.translation);
+                Some(-gq(f1.rotation).inverse().mul_vec3(d).x)
+            }
+            _ => None,
+        }
+    }
+
+    /// The entity's Joint: how far its hinge has turned (degrees) or its slider slid (meters)
+    /// from where it was made; None without a working hinge or slider.
+    pub fn joint_position(&self, e: Entity) -> Option<f32> {
+        let x = self.joints.get(&e)?;
+        let at = self.joint_coordinate(e)?;
+        Some(match x.made.0.kind {
+            JointKind::Hinge => at.to_degrees(),
+            _ => at,
+        })
+    }
+
+    /// The force (newtons) and torque (newton-meters) the entity's Joint held its bodies
+    /// with in the last step: what keeps them together, its limits and its motor. The
+    /// torque is the twist at the joint (a lever held out from it twists it by its weight
+    /// times its length).
+    pub fn joint_force(&self, e: Entity) -> Option<(f32, f32)> {
+        let x = self.joints.get(&e)?;
+        let j = self.world.impulse_joints.get(x.handle)?;
+        let b1 = self.world.bodies.get(x.bodies.0)?;
+        let total = |i: usize| j.impulses[i] + j.data.limits[i].impulse + j.data.motors[i].impulse;
+        // The impulses are the last substep's, on the entity's body, in the joint's frame
+        // there; the angular ones are what turns the body about its centre (by twice: a
+        // quaternion's half angle), so the twist at the joint is that less the force's.
+        let p = &self.world.integration_parameters;
+        let h = p.dt / p.num_solver_iterations.max(1) as f32;
+        let f1 = *b1.position() * j.data.local_frame1;
+        let turn = gq(f1.rotation);
+        let force = turn * Vec3::new(total(0), total(1), total(2)) / h;
+        let about_centre = turn * Vec3::new(total(3), total(4), total(5)) * 0.5 / h;
+        let arm = gv(f1.translation) - gv(b1.center_of_mass());
+        let torque = about_centre - arm.cross(force);
+        Some((force.length(), torque.length()))
+    }
+
+    /// Joints asked to break that held harder than that this step: switched off, in the
+    /// world and on their entities, and told (`take_broken_joints`).
+    fn break_joints(&mut self, scene: &mut Scene) {
+        let mut broken: Vec<JointBreak> = self
+            .joints
+            .iter()
+            .filter(|(_, x)| x.breaks.0 > 0.0 || x.breaks.1 > 0.0)
+            .filter_map(|(e, x)| {
+                let (force, torque) = self.joint_force(*e)?;
+                let over = (x.breaks.0 > 0.0 && force > x.breaks.0)
+                    || (x.breaks.1 > 0.0 && torque > x.breaks.1);
+                over.then_some(JointBreak {
+                    entity: *e,
+                    force,
+                    torque,
+                })
+            })
+            .collect();
+        broken.sort_by_key(|b| b.entity.to_bits());
+        for b in &broken {
+            self.remove_joint(b.entity);
+            if let Some(mut j) = scene.get::<Joint>(b.entity) {
+                j.enabled = false;
+                scene.insert(b.entity, j);
+            }
+        }
+        self.broken.extend(broken);
+    }
+
+    /// The joints that broke in the last step.
+    pub fn take_broken_joints(&mut self) -> Vec<JointBreak> {
+        std::mem::take(&mut self.broken)
     }
 
     fn remove_joint(&mut self, e: Entity) {
@@ -1636,8 +1843,10 @@ impl Physics {
             .map(|(h, b)| (h, (gv(b.linvel()), gv(b.angvel()), gv(b.center_of_mass()))))
             .collect();
         self.step_vehicles(dt.max(1e-4));
+        self.broken.clear();
         self.world
             .step_with_events(&Ignore(&self.ignored), &self.collector);
+        self.break_joints(scene);
         for h in self.forced.drain() {
             if let Some(b) = self.world.bodies.get_mut(h) {
                 b.reset_forces(false);

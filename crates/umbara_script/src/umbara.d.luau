@@ -891,6 +891,9 @@ export type GameScript = {
 	-- The entity's Nav Agent began or ended crossing a Nav Link (the link's entity).
 	on_nav_link_start: (self: GameScript, link: Entity) -> (),
 	on_nav_link_end: (self: GameScript, link: Entity) -> (),
+	-- The entity's Joint broke: it held harder than its Break Force (newtons) or Break Torque
+	-- (newton-meters), and is switched off.
+	on_joint_break: (self: GameScript, force: number, torque: number) -> (),
 	-- A clip of the entity's Animation or Animator played past one of its events.
 	on_animation_event: (self: GameScript, name: string, value: string) -> (),
 	-- The entity's Animator started or left a state (`layer` 0 is the base one).
@@ -1318,6 +1321,11 @@ declare Physics: {
 	-- Two entities' colliders pass through each other (`ignore` false: they touch again).
 	ignore_collision: (a: Entity, b: Entity, ignore: boolean?) -> (),
 	is_ignoring: (a: Entity, b: Entity) -> boolean,
+	-- The entity's Joint: how far its hinge has turned (degrees) or its slider slid (meters)
+	-- from where it was made (nil without a working hinge or slider); and the force (newtons)
+	-- and torque (newton-meters) it held its bodies with in the last physics step.
+	joint_position: (entity: Entity) -> number?,
+	joint_force: (entity: Entity) -> (number, number),
 	-- Layers by name or number, while playing.
 	ignore_layer_collision: (a: string | number, b: string | number, ignore: boolean?) -> (),
 	layers_collide: (a: string | number, b: string | number) -> boolean,

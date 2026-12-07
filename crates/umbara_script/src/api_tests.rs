@@ -1649,3 +1649,85 @@ return P
     let at = p.scene.global_matrix(p.e).w_axis;
     assert!(at.y.abs() < 0.1, "{at}");
 }
+
+/// Joints from scripts: a motor's hinge turning, what a joint holds with, and a joint made
+/// to break (its scripts told, it switched off).
+#[test]
+fn joints_turn_hold_and_break() {
+    use umbara_scene::components::{Collider, Joint, JointKind, JointMotor, RigidBody};
+    let mut p = Probe::new(
+        "joints",
+        r#"local P = {}
+P.steps = 0
+function P:start()
+    self.wheel = Scene.find("Wheel") :: Entity
+    print(Physics.joint_position(self.entity), Physics.joint_position(nil :: any))
+end
+function P:physics_update(dt: number)
+    self.steps += 1
+    if self.steps == 30 then
+        local force, torque = Physics.joint_force(self.entity)
+        print("holds", math.floor(force + 0.5), torque < 0.5)
+        local turned = Physics.joint_position(self.wheel) :: number
+        print("turned", math.abs(turned - 90 * 30 * dt) < 3)
+        self.entity:get_component("Joint").break_force = 2
+    end
+end
+function P:on_joint_break(force: number, torque: number)
+    print("broke", math.floor(force + 0.5), self.entity:get_component("Joint").enabled)
+end
+return P
+"#,
+        |scene, e| {
+            let body = |scene: &mut Scene, e: Entity, y: f32, joint: Joint| {
+                scene.set_transform(e, Transform::from_position(Vec3::new(0.0, y, 0.0)));
+                scene.insert(e, RigidBody::default());
+                scene.insert(
+                    e,
+                    Collider {
+                        fit_to_mesh: false,
+                        ..Default::default()
+                    },
+                );
+                scene.insert(e, joint);
+            };
+            body(
+                scene,
+                e,
+                5.0,
+                Joint {
+                    anchor: Vec3::new(0.0, 1.0, 0.0),
+                    break_force: 1000.0,
+                    ..Default::default()
+                },
+            );
+            let wheel = scene.spawn("Wheel", None);
+            body(
+                scene,
+                wheel,
+                -5.0,
+                Joint {
+                    kind: JointKind::Hinge,
+                    axis: Vec3::Y,
+                    motor: JointMotor::Speed,
+                    motor_speed: 90.0,
+                    ..Default::default()
+                },
+            );
+        },
+    );
+    let mut logs = Vec::new();
+    for _ in 0..60 {
+        logs.extend(p.frame(1.0 / 50.0, &Input::default()));
+    }
+    assert_eq!(
+        logs,
+        [
+            "nil  nil",
+            "holds  10  true",
+            "turned  true",
+            "broke  10  false"
+        ]
+    );
+    assert!(p.scene.transform(p.e).position.y < 4.9, "falls");
+}

@@ -164,6 +164,36 @@ origin, scaled with it). The bodies keep the way they are turned to each other w
 is made: a hinge on a turned door turns about the door's own axis. **Collide Connected** lets
 the two bodies still collide with each other.
 
+### Motors
+
+A hinge or a slider can have a **Motor**:
+
+| Motor | Does | Use |
+|---|---|---|
+| Off | Nothing: it moves as it's pushed. | |
+| Speed | Turns (degrees a second) or slides (meters a second) at **Motor Speed**. | Wheels, fans, conveyor rollers, winches. |
+| Position | Goes to **Motor Target** (degrees or meters from where the joint was made), no faster than **Motor Speed**, slowing as it gets there, and holds it. | Doors, drawbridges, lifts, robot arms. |
+
+Positive is the entity turning about **Axis** (right-handed: counterclockwise looking down
+the axis), or sliding along it, from the other body; limits are measured the same way.
+**Motor Force** is the most it pushes with: newton-meters for a hinge, newtons for a slider.
+Too little and it can't lift what it carries: a door motor that holds a door may not lift a
+drawbridge.
+
+### Breaking
+
+A joint with a **Break Force** (newtons) or **Break Torque** (newton-meters) breaks when it
+holds its bodies harder than that: it switches itself off, its bodies go free, and its
+entity's scripts hear `on_joint_break`. 0 never breaks. The torque is the twist at the joint:
+a 10 kg beam held out 2 m from a fixed joint twists it by about 200 N·m (its weight, 98 N,
+times 1 m to its middle). A joint holding a body up holds its weight, mass × 9.81 newtons:
+set the force above that, and below what a hit should take.
+
+What a joint holds can be far more than what hangs from it. A rope bridge or a chain built
+straight drops into its sag and swings, its joints pulling with tens of times a plank's
+weight as it does (eight 1 kg planks: up to some 560 N). Watch what it holds while playing
+(`Physics.joint_force` in a script) and set the break force above that.
+
 ## Stats
 
 While playing, the Game view's **Stats** show the number of bodies, colliders, contacts and

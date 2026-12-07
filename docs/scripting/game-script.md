@@ -147,6 +147,7 @@ The engine calls these functions when they exist. All take `self`; `dt` is in se
 | `on_pointer_enter(p)`, `on_pointer_exit(p)`, `on_pointer_down(p)`, `on_pointer_up(p)`, `on_pointer_click(p)`, `on_begin_drag(p)`, `on_drag(p)`, `on_end_drag(p)` | What the pointer did to the entity's UI element, or to one under it whose scripts don't hear it ([Game UI](../concepts/ui.md#pointer-events)). |
 | `on_particle_system_stopped()` | The entity's Particle System stopped and its last particle died ([Particles](../concepts/particles.md#from-scripts)). |
 | `on_controller_hit(hit)` | The entity's Character Controller ran into something while moving ([Physics](physics.md#charactercontroller)). |
+| `on_joint_break(force, torque)` | The entity's Joint broke: it held harder than its Break Force or Break Torque ([Physics](physics.md#joints)). |
 | `on_nav_link_start(link)`, `on_nav_link_end(link)` | The entity's Nav Agent stepped onto, or off, a Nav Link (`link`, its entity): [Navigation](navigation.md#crossing-links). |
 | `on_click()` | The entity's [UI Button](../concepts/ui.md#ui-button) was clicked (before this frame's `update`). |
 | `on_value_changed(value)` | Its [UI Toggle, Slider or Input Field](../concepts/ui.md#ui-toggle-ui-slider-ui-input-field) changed: a boolean, a number or the text. |

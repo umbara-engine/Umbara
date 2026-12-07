@@ -2981,6 +2981,18 @@ fn register_physics<'scope, 'env: 'scope>(
         })?,
     )?;
     engine.set(
+        "physics_joint",
+        scope.create_function(move |_, id: f64| {
+            let s = scene.borrow();
+            let p = physics.borrow();
+            let Some(e) = entity_of(&s, id) else {
+                return Ok((None, 0.0, 0.0));
+            };
+            let (force, torque) = p.joint_force(e).unwrap_or_default();
+            Ok((p.joint_position(e), force, torque))
+        })?,
+    )?;
+    engine.set(
         "physics_layers",
         scope.create_function(move |_, (a, b, collide): (f64, f64, Option<bool>)| {
             let (a, b) = (a.clamp(0.0, 31.0) as u8, b.clamp(0.0, 31.0) as u8);

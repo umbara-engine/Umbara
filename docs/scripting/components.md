@@ -230,7 +230,9 @@ does nothing until it's baked again; obstacles are read every frame.
 
 `kind` (`"Fixed"`, `"Hinge"`, `"Ball"`, `"Slider"`, `"Spring"`), `connected`, `anchor`,
 `connected_anchor`, `axis`, `use_limits`, `min_limit`, `max_limit`, `rest_length`,
-`stiffness`, `damping`, `collide_connected`, `enabled`.
+`stiffness`, `damping`, `collide_connected`, `motor` (`"Off"`, `"Speed"`, `"Position"`),
+`motor_speed`, `motor_target`, `motor_force`, `break_force`, `break_torque`, `enabled`. See
+[Joints](physics.md#joints).
 
 ### Reflection Probe
 

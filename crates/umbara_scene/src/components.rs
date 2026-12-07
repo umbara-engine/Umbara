@@ -3356,6 +3356,18 @@ pub enum JointKind {
     Spring,
 }
 
+/// What a hinge's or slider's motor does.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Reflect, Serialize, Deserialize)]
+pub enum JointMotor {
+    /// No motor: it moves as it's pushed.
+    #[default]
+    Off,
+    /// Turns (or slides) at `motor_speed`.
+    Speed,
+    /// Turns (or slides) to `motor_target`, at `motor_speed` at most, and holds there.
+    Position,
+}
+
 /// Ties the entity's rigid body to another's (`connected`), or to the world when empty.
 #[derive(Clone, Copy, Debug, PartialEq, Reflect, Serialize, Deserialize)]
 #[serde(default)]
@@ -3379,6 +3391,17 @@ pub struct Joint {
     pub damping: f32,
     /// The two bodies still collide with each other.
     pub collide_connected: bool,
+    /// Hinge and slider: a motor. Its speed in degrees (hinge) or meters (slider) a second,
+    /// its target in degrees or meters from where the joint was made, and the most it pushes
+    /// with: newton-meters for a hinge, newtons for a slider.
+    pub motor: JointMotor,
+    pub motor_speed: f32,
+    pub motor_target: f32,
+    pub motor_force: f32,
+    /// It breaks (switches off, and the entity's scripts hear `on_joint_break`) when it holds
+    /// the bodies with more than this force (newtons) or torque (newton-meters); 0: never.
+    pub break_force: f32,
+    pub break_torque: f32,
 }
 
 impl Default for Joint {
@@ -3397,6 +3420,12 @@ impl Default for Joint {
             stiffness: 50.0,
             damping: 2.0,
             collide_connected: false,
+            motor: JointMotor::Off,
+            motor_speed: 90.0,
+            motor_target: 0.0,
+            motor_force: 100.0,
+            break_force: 0.0,
+            break_torque: 0.0,
         }
     }
 }
@@ -3760,8 +3789,10 @@ pub fn field_applies(value: &dyn bevy_reflect::PartialReflect, field: &str) -> b
     if let Some(j) = value.try_downcast_ref::<Joint>() {
         let axis = matches!(j.kind, JointKind::Hinge | JointKind::Slider);
         return match field {
-            "axis" | "use_limits" => axis,
+            "axis" | "use_limits" | "motor" => axis,
             "min_limit" | "max_limit" => axis && j.use_limits,
+            "motor_speed" | "motor_force" => axis && j.motor != JointMotor::Off,
+            "motor_target" => axis && j.motor == JointMotor::Position,
             "rest_length" | "stiffness" | "damping" => j.kind == JointKind::Spring,
             _ => true,
         };
@@ -3893,8 +3924,15 @@ mod field_tests {
         rb.auto_inertia = false;
         assert!(field_applies(&rb, "center_of_mass") && field_applies(&rb, "inertia"));
 
-        let j = Joint::default();
+        let mut j = Joint::default();
         assert!(!field_applies(&j, "axis") && !field_applies(&j, "stiffness"));
+        assert!(!field_applies(&j, "motor") && field_applies(&j, "break_force"));
+        j.kind = JointKind::Hinge;
+        assert!(field_applies(&j, "motor") && !field_applies(&j, "motor_speed"));
+        j.motor = JointMotor::Speed;
+        assert!(field_applies(&j, "motor_force") && !field_applies(&j, "motor_target"));
+        j.motor = JointMotor::Position;
+        assert!(field_applies(&j, "motor_target"));
 
         let mut r = ReflectionsEffect::default();
         assert!(field_applies(&r, "quality") && field_applies(&r, "blur"));

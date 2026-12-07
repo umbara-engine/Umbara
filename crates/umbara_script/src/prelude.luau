@@ -2283,6 +2283,21 @@ api.Physics = setmetatable({
 	is_ignoring = function(a, b)
 		return a ~= nil and b ~= nil and engine.physics_ignore(a.id, b.id, nil)
 	end,
+	-- The entity's Joint: its hinge's angle or slider's distance, and what it held with.
+	joint_position = function(entity)
+		if entity == nil then
+			return nil
+		end
+		local at = engine.physics_joint(entity.id)
+		return at
+	end,
+	joint_force = function(entity)
+		if entity == nil then
+			return 0, 0
+		end
+		local _, force, torque = engine.physics_joint(entity.id)
+		return force, torque
+	end,
 	-- Layers by name or number.
 	ignore_layer_collision = function(a, b, ignore)
 		engine.physics_layers(layer_number(a), layer_number(b), ignore == false)

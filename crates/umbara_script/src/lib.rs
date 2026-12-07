@@ -2482,11 +2482,40 @@ impl Runtime {
                         let _s = profile::scope("Physics: Step");
                         p.step(&mut s, clock.fixed_dt as f32)
                     };
-                    contacts
+                    let broken = p
+                        .take_broken_joints()
+                        .into_iter()
+                        .map(|b| (s.id(b.entity), b))
+                        .collect::<Vec<_>>();
+                    let contacts = contacts
                         .into_iter()
                         .map(|c| (s.id(c.entity), s.id(c.other), c))
-                        .collect::<Vec<_>>()
+                        .collect::<Vec<_>>();
+                    (contacts, broken)
                 };
+                let (contacts, broken) = contacts;
+                // Joints that broke, to their entity's scripts.
+                for (id, b) in broken {
+                    for inst in instances
+                        .iter_mut()
+                        .filter(|i| i.enabled && !i.failed && i.entity == id)
+                    {
+                        let run = || -> mlua::Result<()> {
+                            if let Some(func) = callback(inst, "on_joint_break")? {
+                                arm();
+                                func.call::<()>((
+                                    inst.table.clone(),
+                                    f64::from(b.force),
+                                    f64::from(b.torque),
+                                ))?;
+                            }
+                            Ok(())
+                        };
+                        if let Err(e) = run() {
+                            fail(inst, e);
+                        }
+                    }
+                }
                 // Each entity's scripts, found once (not every script per contact): touching
                 // things report every step, both ways.
                 let mut by_entity: HashMap<EntityId, Vec<usize>> = HashMap::new();

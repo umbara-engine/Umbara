@@ -175,6 +175,27 @@ wait(5)
 Physics.ignore_layer_collision("Player", "Walls", false)
 ```
 
+### Physics.joint_position / Physics.joint_force
+
+```lua
+Physics.joint_position(entity: Entity): number?
+Physics.joint_force(entity: Entity): (number, number)
+```
+
+The entity's [Joint](#joints): how far its hinge has turned (degrees) or its slider slid
+(meters) from where the joint was made, `nil` without a working hinge or slider; and the
+force (newtons) and torque (newton-meters) it held its bodies with in the last physics step,
+`0, 0` without one. A lever that's been pulled, a crane whose rope strains:
+
+```lua
+local angle = Physics.joint_position(self.lever)
+if angle and angle > 40 then
+    self.gate.enabled = false
+end
+local force = Physics.joint_force(self.hook)
+self.strain.value = force / self.hook:get_component("Joint").break_force
+```
+
 ### Physics.gravity
 
 ```lua
@@ -346,6 +367,59 @@ function Car:update(dt: number)
 end
 
 return Car
+```
+
+## Joints
+
+A Joint's fields are its script's, by name (`get_component("Joint")`): switching it off
+lets its bodies go, switching it back on ties them again as they are then. Changing its
+motor or what it breaks at changes the joint as it is; changing anything else makes it
+again, from where its bodies are then.
+
+A hinge's or slider's **motor** turns or slides it at `motor_speed` (degrees or meters a
+second) or, with `motor = "Position"`, to `motor_target` (degrees or meters from where the
+joint was made) and holds it there, no faster than `motor_speed`; either pushes with
+`motor_force` at most (newton-meters for a hinge, newtons for a slider). A drawbridge
+lowered and raised:
+
+```lua
+local Drawbridge = GameScript()
+Drawbridge.open_angle = -80
+
+function Drawbridge:start()
+    local hinge = self.entity:get_component("Joint")
+    if hinge then
+        hinge.motor = "Position"
+        hinge.motor_speed = 20
+    end
+end
+
+function Drawbridge:set_open(open: boolean)
+    local hinge = self.entity:get_component("Joint")
+    if hinge then
+        hinge.motor_target = if open then self.open_angle else 0
+    end
+end
+
+return Drawbridge
+```
+
+A joint with a **Break Force** or **Break Torque** breaks when it holds its bodies harder than
+that: it switches itself off, and the scripts on its entity hear
+`on_joint_break(force, torque)`, what it held with as it broke. A plank of a rope bridge:
+
+```lua
+local Plank = GameScript()
+Plank.snap = AudioClip()
+
+function Plank:on_joint_break(force: number, torque: number)
+    print(self.entity.name, "broke under", math.floor(force), "N")
+    if self.snap then
+        Audio.play_clip_at(self.snap, self.transform.position)
+    end
+end
+
+return Plank
 ```
 
 ## Collisions and triggers
