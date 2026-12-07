@@ -14,10 +14,10 @@ use umbara_assets::{
 };
 use umbara_render::probes::ProbeImage;
 use umbara_render::{
-    AmbientMode, AmbientOcclusion, AntiAliasing, Clear, DrawItem, Environment, Fog, FogMode, Light,
-    LightCookie, LightKind, LightShadow, Material, Post, PostEffect, Probe, Quality, Renderer,
-    Shading, ShadowFilter, Skinning, SkyMode, Surface, Target, Texture, Tonemapper, Upscaler, View,
-    Wind, WindSphere, srgb_to_linear,
+    AmbientMode, AmbientOcclusion, AntiAliasing, Clear, Clouds, DrawItem, Environment, Fog,
+    FogMode, Light, LightCookie, LightKind, LightShadow, Material, Post, PostEffect, Probe,
+    Quality, Renderer, Shading, ShadowFilter, Skinning, SkyMode, Surface, Target, Texture,
+    Tonemapper, Upscaler, View, Wind, WindSphere, srgb_to_linear,
 };
 use umbara_scene::components::{
     Camera, CameraTarget, ClearFlags, Color, ColorGradingEffect, DepthOfFieldMode, ExposureMode,
@@ -791,6 +791,7 @@ pub fn environment(
     let l = lighting;
     Environment {
         sky: match l.sky {
+            settings::SkyMode::Physical => SkyMode::Physical,
             settings::SkyMode::Procedural => SkyMode::Procedural,
             settings::SkyMode::Gradient => SkyMode::Gradient,
             settings::SkyMode::Hdri => SkyMode::Hdri,
@@ -800,6 +801,18 @@ pub fn environment(
         ground: linear(l.ground_color),
         atmosphere: l.atmosphere.max(0.0),
         sun_size: l.sun_size.max(0.0),
+        haze: l.haze.max(0.0),
+        clouds: l.clouds.then(|| {
+            let (sin, cos) = l.cloud_wind_direction.to_radians().sin_cos();
+            Clouds {
+                coverage: l.cloud_coverage.clamp(0.0, 1.0),
+                density: l.cloud_density.max(0.0),
+                height: l.cloud_height,
+                thickness: l.cloud_thickness.max(1.0),
+                wind: glam::Vec2::new(sin, cos) * l.cloud_wind_speed,
+                shadows: l.cloud_shadows.clamp(0.0, 1.0),
+            }
+        }),
         gradient_top: linear(l.gradient_top),
         gradient_horizon: linear(l.gradient_horizon),
         gradient_bottom: linear(l.gradient_bottom),
@@ -3940,6 +3953,47 @@ mod tests {
         );
         scene.set_active(hall, false);
         assert_eq!(bounds(&scene), None);
+    }
+
+    /// The scene's physical sky and clouds as the renderer takes them: the wind blowing where
+    /// its direction says (degrees round from +Z towards +X), nothing out of range; no clouds
+    /// while they're off.
+    #[test]
+    fn the_lighting_settings_give_the_physical_sky_its_clouds() {
+        let mut l = Lighting {
+            sky: settings::SkyMode::Physical,
+            haze: 2.0,
+            clouds: true,
+            cloud_coverage: 1.5,
+            cloud_wind_speed: 20.0,
+            cloud_wind_direction: 90.0,
+            ..Default::default()
+        };
+        let mut cache = AssetCache::default();
+        let sun = (Vec3::NEG_Y, Vec3::ONE);
+        let env = environment(&l, sun, &NoAssets, &mut cache);
+        assert_eq!(env.sky, SkyMode::Physical);
+        assert_eq!(env.haze, 2.0);
+        let Some(c) = env.clouds else {
+            unreachable!("clouds on")
+        };
+        assert_eq!(c.coverage, 1.0);
+        assert!(
+            (c.wind - glam::Vec2::new(20.0, 0.0)).length() < 1e-4,
+            "{}",
+            c.wind
+        );
+        l.cloud_wind_direction = 180.0;
+        let Some(c) = environment(&l, sun, &NoAssets, &mut cache).clouds else {
+            unreachable!()
+        };
+        assert!(
+            (c.wind - glam::Vec2::new(0.0, -20.0)).length() < 1e-4,
+            "{}",
+            c.wind
+        );
+        l.clouds = false;
+        assert!(environment(&l, sun, &NoAssets, &mut cache).clouds.is_none());
     }
 
     struct NoAssets;

@@ -15,8 +15,10 @@ pub(crate) const COOKIE_MIPS: u32 = 9;
 pub(crate) const MAX_COOKIES: usize = 16;
 
 pub(crate) struct Cookies {
-    /// The pictures in the array (their keys and images), in their layers' order.
-    keys: Vec<(String, usize)>,
+    /// The pictures in the array (their keys and images), in their layers' order, and
+    /// whether a last layer is kept for the clouds' shadow.
+    keys: (Vec<(String, usize)>, bool),
+    texture: wgpu::Texture,
     pub view: wgpu::TextureView,
 }
 
@@ -24,30 +26,68 @@ impl Cookies {
     /// No cookies yet: an array of one white layer (WebGPU wants something bound).
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Cookies {
         let white = vec![[1.0f32; 4]; (COOKIE_SIZE * COOKIE_SIZE) as usize];
+        let (texture, view) = upload(device, queue, &[white]);
         Cookies {
-            keys: Vec::new(),
-            view: upload(device, queue, &[white]),
+            keys: (Vec::new(), false),
+            texture,
+            view,
         }
     }
 
-    /// The view's cookies as the array's layers, in order (the first 16), made again when
-    /// they changed.
-    pub fn update(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, textures: &[Texture]) {
+    /// The view's cookies as the array's layers, in order (the first 16), and after them
+    /// one for the clouds' shadow if `clouds`; made again when they changed.
+    pub fn update(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        textures: &[Texture],
+        clouds: bool,
+    ) {
         let chosen = &textures[..textures.len().min(MAX_COOKIES)];
         let keys: Vec<(String, usize)> = chosen
             .iter()
             .map(|t| (t.key.clone(), std::sync::Arc::as_ptr(&t.image) as usize))
             .collect();
+        let keys = (keys, clouds);
         if keys == self.keys {
             return;
         }
-        if chosen.is_empty() {
+        if chosen.is_empty() && !clouds {
             *self = Cookies::new(device, queue);
             return;
         }
-        let layers: Vec<Vec<[f32; 4]>> = chosen.iter().map(square).collect();
-        self.view = upload(device, queue, &layers);
+        let mut layers: Vec<Vec<[f32; 4]>> = chosen.iter().map(square).collect();
+        if clouds {
+            layers.push(vec![[1.0f32; 4]; (COOKIE_SIZE * COOKIE_SIZE) as usize]);
+        }
+        (self.texture, self.view) = upload(device, queue, &layers);
         self.keys = keys;
+    }
+
+    /// The clouds' shadow (a `COOKIE_SIZE` square) copied into its layer, the last; only
+    /// the sharpest mip, which a directional light reads.
+    pub fn copy_clouds(&self, encoder: &mut wgpu::CommandEncoder, shadow: &wgpu::Texture) {
+        if !self.keys.1 {
+            return;
+        }
+        encoder.copy_texture_to_texture(
+            shadow.as_image_copy(),
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d {
+                    x: 0,
+                    y: 0,
+                    z: self.keys.0.len() as u32,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::Extent3d {
+                width: COOKIE_SIZE,
+                height: COOKIE_SIZE,
+                depth_or_array_layers: 1,
+            },
+        );
     }
 }
 
@@ -136,7 +176,7 @@ fn upload(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     layers: &[Vec<[f32; 4]>],
-) -> wgpu::TextureView {
+) -> (wgpu::Texture, wgpu::TextureView) {
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("light cookies"),
         size: wgpu::Extent3d {
@@ -203,8 +243,9 @@ fn upload(
             size = half_size;
         }
     }
-    texture.create_view(&wgpu::TextureViewDescriptor {
+    let view = texture.create_view(&wgpu::TextureViewDescriptor {
         dimension: Some(wgpu::TextureViewDimension::D2Array),
         ..Default::default()
-    })
+    });
+    (texture, view)
 }

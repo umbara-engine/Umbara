@@ -1037,11 +1037,21 @@ declare Scene: {
 
 -- The scene's own lighting (Window > Lighting), read and changed while the game runs.
 declare Lighting: {
-	sky: "Procedural" | "Gradient" | "Hdri" | "Color",
+	sky: "Procedural" | "Physical" | "Gradient" | "Hdri" | "Color",
 	sky_tint: vector,
 	ground_color: vector,
 	atmosphere: number,
 	sun_size: number,
+	haze: number,
+	clouds: boolean,
+	cloud_coverage: number,
+	cloud_density: number,
+	cloud_height: number,
+	cloud_thickness: number,
+	cloud_wind_speed: number,
+	-- Degrees round from +Z towards +X: where the wind blows them.
+	cloud_wind_direction: number,
+	cloud_shadows: number,
 	gradient_top: vector,
 	gradient_horizon: vector,
 	gradient_bottom: vector,

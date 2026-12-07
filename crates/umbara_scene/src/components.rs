@@ -3680,7 +3680,18 @@ pub fn field_applies(value: &dyn bevy_reflect::PartialReflect, field: &str) -> b
     if let Some(l) = value.try_downcast_ref::<Lighting>() {
         let fog = |mode: bool| l.fog && mode;
         return match field {
-            "sky_tint" | "ground_color" | "atmosphere" | "sun_size" => l.sky == SkyMode::Procedural,
+            "sky_tint" => l.sky == SkyMode::Procedural,
+            "ground_color" | "atmosphere" | "sun_size" => {
+                matches!(l.sky, SkyMode::Procedural | SkyMode::Physical)
+            }
+            "haze" | "clouds" => l.sky == SkyMode::Physical,
+            "cloud_coverage"
+            | "cloud_density"
+            | "cloud_height"
+            | "cloud_thickness"
+            | "cloud_wind_speed"
+            | "cloud_wind_direction"
+            | "cloud_shadows" => l.sky == SkyMode::Physical && l.clouds,
             // The ambient light can come from the gradient whatever the sky is.
             "gradient_top" | "gradient_horizon" | "gradient_bottom" => {
                 l.sky == SkyMode::Gradient || l.ambient == AmbientMode::Gradient
@@ -3943,6 +3954,20 @@ mod field_tests {
 
         // Anything else shows every field.
         assert!(field_applies(&MeshRenderer::default(), "color"));
+        // The physical sky: its own settings, the clouds' only with clouds on.
+        use crate::settings::{Lighting, SkyMode};
+        let mut l = Lighting {
+            sky: SkyMode::Physical,
+            ..Default::default()
+        };
+        assert!(field_applies(&l, "haze") && field_applies(&l, "ground_color"));
+        assert!(!field_applies(&l, "sky_tint"));
+        assert!(!field_applies(&l, "cloud_coverage"));
+        l.clouds = true;
+        assert!(field_applies(&l, "cloud_coverage") && field_applies(&l, "cloud_shadows"));
+        l.sky = SkyMode::Procedural;
+        assert!(!field_applies(&l, "clouds") && !field_applies(&l, "cloud_coverage"));
+        assert!(field_applies(&l, "sky_tint"));
     }
 }
 

@@ -78,7 +78,12 @@ impl Environment {
         let sky_module = util::module(
             device,
             "sky",
-            &[util::STRUCTS, util::VIEW, include_str!("shaders/sky.wgsl")],
+            &[
+                util::STRUCTS,
+                util::VIEW,
+                include_str!("shaders/atmosphere.wgsl"),
+                include_str!("shaders/sky.wgsl"),
+            ],
         );
         let ibl = util::module(device, "ibl", &[include_str!("shaders/ibl.wgsl")]);
         let hdri_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -100,6 +105,26 @@ impl Environment {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                // The physical sky's settings, tables and the view's clouds.
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                texture_entry(3),
+                texture_entry(4),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                texture_entry(6),
             ],
         });
         let out_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -468,15 +493,44 @@ impl Environment {
         );
     }
 
-    pub fn hdri_group(&self, device: &wgpu::Device, view: &wgpu::TextureView) -> wgpu::BindGroup {
+    /// The sky's own bindings: an HDRI's picture, and the physical sky's air and the view's
+    /// clouds.
+    pub fn hdri_group(
+        &self,
+        device: &wgpu::Device,
+        view: &wgpu::TextureView,
+        atmosphere: &crate::atmosphere::Atmosphere,
+        clouds: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
         util::bind_at(
             device,
             &self.hdri_layout,
             &[
                 (0, wgpu::BindingResource::TextureView(view)),
                 (1, wgpu::BindingResource::Sampler(&self.sampler)),
+                (2, atmosphere.params.as_entire_binding()),
+                (
+                    3,
+                    wgpu::BindingResource::TextureView(atmosphere.transmittance_view()),
+                ),
+                (4, wgpu::BindingResource::TextureView(&atmosphere.sky_view)),
+                (5, wgpu::BindingResource::Sampler(&atmosphere.lut_sampler)),
+                (6, wgpu::BindingResource::TextureView(clouds)),
             ],
         )
+    }
+}
+
+fn texture_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
     }
 }
 

@@ -16,6 +16,7 @@ mod present;
 
 mod ao;
 mod arena;
+mod atmosphere;
 pub mod bvh;
 mod cache;
 mod contact;
@@ -70,7 +71,7 @@ pub use types::{
     PostEffect, Probe, Quality, Shading, ShadowFilter, Skinning, SkyMode, Surface, Texture,
     Tonemapper, Upscaler, View, Wind, WindSphere,
 };
-pub use types::{DecalDraw, DrawStats, Lookup, PassStats, PlanarView, Ssgi, Subsurface};
+pub use types::{Clouds, DecalDraw, DrawStats, Lookup, PassStats, PlanarView, Ssgi, Subsurface};
 
 use cache::Caches;
 use lighting::{Bounds, Clusters, Shadows};
@@ -283,6 +284,8 @@ struct ViewTextures {
     contact: Option<contact::ContactTextures>,
     /// Volumetric fog, made the first time it's on.
     fog: Option<volumetric::VolumetricTextures>,
+    /// The physical sky's clouds, made the first time there are some.
+    clouds: Option<atmosphere::CloudTextures>,
     /// God rays, made the first time they're on.
     godrays: Option<godrays::GodRaysTextures>,
     /// Order-independent transparency's images, made the first time it's on.
@@ -367,6 +370,7 @@ impl ViewTextures {
             ao: ao::AoTextures::new(device, internal, false),
             contact: None,
             fog: None,
+            clouds: None,
             godrays: None,
             oit: None,
             sss: None,
@@ -482,6 +486,8 @@ pub struct Renderer {
     /// shadows, the prepass) while the rest is recorded: not in the browser, which has none.
     encode_apart: bool,
     environment: environment::Environment,
+    /// The physical sky's tables, clouds and their shadow.
+    atmosphere: atmosphere::Atmosphere,
     volumetric: volumetric::VolumetricPipelines,
     godrays: godrays::GodRaysPipelines,
     oit: oit::OitComposite,
@@ -1224,6 +1230,7 @@ impl Renderer {
             ssr: ssr::SsrPipelines::new(device),
             rtr: None,
             cookies: cookies::Cookies::new(device, queue),
+            atmosphere: atmosphere::Atmosphere::new(device, queue),
             ssgi: ssgi::SsgiPipelines::new(device, queue, &view_layout),
             ditto: dittosr::DittoPipelines::new(device, queue),
             probes: probes::ProbeArray::new(device),
@@ -2397,7 +2404,9 @@ impl Renderer {
             _ => (self.no_ddgi.0.clone(), self.no_ddgi.1.clone()),
         };
         // The pictures its lights shine through.
-        self.cookies.update(&device, &queue, &view.cookies);
+        let cloud_shadows = lighting::cloud_shadows(view);
+        self.cookies
+            .update(&device, &queue, &view.cookies, cloud_shadows);
         // The scene's lightmap (white without: nothing reads it then).
         let lightmap_view = match &view.lightmap {
             Some(t) => self.caches.plain_texture(&device, &queue, t),
@@ -2442,13 +2451,69 @@ impl Renderer {
             Some(t) if env.sky == SkyMode::Hdri => self.caches.plain_texture(&device, &queue, t),
             _ => self.white.clone(),
         };
-        let hdri_group = self.environment.hdri_group(&device, &hdri_view);
+        // The physical sky's clouds: drawn at half size before anything that shows the sky.
+        let clouds_on = env.sky == SkyMode::Physical
+            && env
+                .clouds
+                .is_some_and(|c| c.coverage > 0.0 && c.density > 0.0)
+            && debug_kind.is_none();
+        if clouds_on && vt.clouds.as_ref().is_none_or(|c| !c.fits(internal)) {
+            vt.clouds = Some(atmosphere::CloudTextures::new(&device, internal));
+        }
+        let cloud_view = match (&vt.clouds, clouds_on) {
+            (Some(c), true) => &c.view,
+            _ => &self.atmosphere.no_clouds,
+        };
+        let hdri_group =
+            self.environment
+                .hdri_group(&device, &hdri_view, &self.atmosphere, cloud_view);
 
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("umbara frame"),
         });
         if let Some(t) = &mut self.timing {
             t.view_start(&mut encoder);
+        }
+        self.atmosphere.update(
+            &device,
+            &queue,
+            &mut encoder,
+            env,
+            view.eye,
+            view.time,
+            vt.frames,
+        );
+        if clouds_on && let Some(c) = &vt.clouds {
+            self.atmosphere.clouds(
+                &device,
+                &queue,
+                &mut encoder,
+                c,
+                view.view,
+                proj,
+                view.eye,
+                view.orthographic.then_some(view.forward),
+            );
+        }
+        if cloud_shadows
+            && let (Some(sun), Some(c)) = (
+                view.lights
+                    .iter()
+                    .find(|l| l.kind == LightKind::Directional),
+                env.clouds,
+            )
+        {
+            self.atmosphere.cloud_shadow(
+                &device,
+                &queue,
+                &mut encoder,
+                view.eye,
+                sun.direction,
+                sun.right,
+                c.shadows,
+            );
+            self.cookies
+                .copy_clouds(&mut encoder, &self.atmosphere.shadow);
         }
         self.environment.update(
             &device,
@@ -4458,6 +4523,7 @@ fn frame_uniform(
         SkyMode::Gradient => (1.0, env.sky_tint),
         SkyMode::Hdri => (if env.hdri.is_some() { 2.0 } else { 0.0 }, env.sky_tint),
         SkyMode::Color => (3.0, env.sky_color),
+        SkyMode::Physical => (4.0, env.sky_tint),
     };
     let (fog_mode, fog) = match env.fog {
         Some(f) => (
@@ -6434,6 +6500,301 @@ fn surface(in: SurfaceInput) -> Surface { return default_surface(); }
         let bright = ImageData::from_hdr(2, 2, &[4.0; 16]);
         let (ldr, hdr) = (corner(&sky("white", white)), corner(&sky("bright", bright)));
         assert!(hdr > ldr + 40, "HDR {hdr} vs 8-bit {ldr}");
+    }
+
+    /// A view of the sky from 2 m up, looking along +X a little up, its sun `elevation`
+    /// degrees up ahead (or `behind`), and its pixels (RGBA, 128 x 64).
+    fn physical_sky(
+        renderer: &mut Renderer,
+        device: &wgpu::Device,
+        elevation: f32,
+        behind: bool,
+        clouds: Option<types::Clouds>,
+        name: &str,
+    ) -> ImageData {
+        physical_sky_at(renderer, device, elevation, behind, clouds, 30.0, name)
+    }
+
+    fn physical_sky_at(
+        renderer: &mut Renderer,
+        device: &wgpu::Device,
+        elevation: f32,
+        behind: bool,
+        clouds: Option<types::Clouds>,
+        time: f32,
+        name: &str,
+    ) -> ImageData {
+        let eye = Vec3::new(0.0, 2.0, 0.0);
+        let look = glam::camera::rh::view::look_to_mat4(
+            eye,
+            Vec3::new(1.0, 0.25, 0.0).normalize(),
+            Vec3::Y,
+        );
+        let proj = glam::camera::rh::proj::directx::perspective(1.3, 2.0, 0.1, 1000.0);
+        let mut view = View::new(look, proj, false, 0.1, 1000.0);
+        view.clear = Clear::Sky;
+        let e = elevation.to_radians();
+        let ahead = if behind { -1.0 } else { 1.0 };
+        let toward = Vec3::new(e.cos() * ahead, e.sin(), 0.2).normalize();
+        view.lights.push(Light {
+            kind: LightKind::Directional,
+            position: Vec3::ZERO,
+            direction: -toward,
+            color: Vec3::splat(3.0),
+            range: 0.0,
+            inner_cos: 1.0,
+            outer_cos: 1.0,
+            right: Vec3::Z,
+            size: glam::Vec2::ZERO,
+            shadow: None,
+            layers: u8::MAX,
+            cookie: None,
+        });
+        view.environment.sky = SkyMode::Physical;
+        view.environment.sun = (-toward, Vec3::splat(3.0));
+        view.environment.clouds = clouds;
+        view.quality.bloom = false;
+        view.time = time;
+        let mut target = Target::new(device, [128, 64]);
+        renderer.render(&mut target, &view, &[]);
+        let Some(img) = renderer.read_pixels(&target) else {
+            unreachable!("readback works");
+        };
+        // To look at: UMBARA_SKY_PNG=<folder>.
+        if let Ok(dir) = std::env::var("UMBARA_SKY_PNG")
+            && let Ok(png) = umbara_assets::pak::encode_png(&img)
+        {
+            let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{name}.png")), png);
+        }
+        img
+    }
+
+    fn px(img: &ImageData, x: u32, y: u32) -> [f32; 3] {
+        let i = ((y * img.width + x) * 4) as usize;
+        [0, 1, 2].map(|k| f32::from(img.rgba[i + k]))
+    }
+
+    /// The mean of a band of rows.
+    fn band(img: &ImageData, rows: std::ops::Range<u32>) -> [f32; 3] {
+        let mut sum = [0.0f32; 3];
+        let mut n = 0.0;
+        for y in rows {
+            for x in 0..img.width {
+                let p = px(img, x, y);
+                for k in 0..3 {
+                    sum[k] += p[k];
+                }
+                n += 1.0;
+            }
+        }
+        sum.map(|v| v / n)
+    }
+
+    /// The physical sky: blue overhead at noon, paler towards the horizon; red and orange
+    /// round a setting sun, blue still away from it; dark at night.
+    #[test]
+    fn the_physical_sky_is_blue_by_day_red_at_sunset_and_dark_at_night() {
+        let Some((device, queue, _gpu)) = device() else {
+            return;
+        };
+        let mut renderer = Renderer::new(&device, &queue);
+        let noon = physical_sky(&mut renderer, &device, 60.0, true, None, "noon");
+        let top = band(&noon, 0..6);
+        let low = band(&noon, 40..44);
+        assert!(top[2] > top[1] && top[1] > top[0], "blue overhead: {top:?}");
+        assert!(top[2] > 90.0, "and bright: {top:?}");
+        let sat = |c: [f32; 3]| c[2] / c[0].max(1.0);
+        assert!(sat(low) < sat(top), "paler low: {low:?} vs {top:?}");
+        let dusk = physical_sky(&mut renderer, &device, 2.0, false, None, "dusk");
+        // Round the sun (ahead, low, a little to the side).
+        let near_sun = px(&dusk, 70, 40);
+        assert!(
+            near_sun[0] > near_sun[2] * 1.3,
+            "warm by the sun: {near_sun:?}"
+        );
+        let away = physical_sky(&mut renderer, &device, 2.0, true, None, "dusk-away");
+        let a = band(&away, 0..6);
+        assert!(a[2] > a[0], "blue away from it: {a:?}");
+        let night = physical_sky(&mut renderer, &device, -12.0, false, None, "night");
+        let n = band(&night, 0..44);
+        assert!(n.iter().all(|v| *v < 25.0), "dark: {n:?}");
+    }
+
+    /// Clouds over the physical sky: white and grey patches over the blue, moving with the
+    /// wind; none with no coverage.
+    #[test]
+    fn clouds_cover_the_physical_sky_and_drift() {
+        let Some((device, queue, _gpu)) = device() else {
+            return;
+        };
+        let mut renderer = Renderer::new(&device, &queue);
+        let clear = physical_sky(&mut renderer, &device, 50.0, true, None, "clear");
+        let cloudy = types::Clouds {
+            coverage: 0.7,
+            ..Default::default()
+        };
+        let sky = physical_sky(&mut renderer, &device, 50.0, true, Some(cloudy), "cloudy");
+        // Clouds: less blue than red where they are; the sky's own pixels all bluer.
+        let greyish = |img: &ImageData| {
+            (0..36)
+                .flat_map(|y| (0..img.width).map(move |x| (x, y)))
+                .filter(|&(x, y)| {
+                    let p = px(img, x, y);
+                    p[2] < p[0] * 1.25 && p[0] > 60.0
+                })
+                .count()
+        };
+        assert_eq!(greyish(&clear), 0, "a clear sky is blue");
+        let covered = greyish(&sky);
+        assert!(
+            covered > 128 * 36 / 10,
+            "clouds over a tenth of it at least: {covered}"
+        );
+        assert!(covered < 128 * 36, "not all of it: {covered}");
+        let none = types::Clouds {
+            coverage: 0.0,
+            ..Default::default()
+        };
+        let empty = physical_sky(&mut renderer, &device, 50.0, true, Some(none), "none");
+        assert_eq!(greyish(&empty), 0);
+        // A minute later the wind (10 m/s) has moved them on: another sky.
+        let later = physical_sky_at(
+            &mut renderer,
+            &device,
+            50.0,
+            true,
+            Some(cloudy),
+            90.0,
+            "later",
+        );
+        let moved = (0..36)
+            .flat_map(|y| (0..128).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                let (a, b) = (px(&sky, x, y), px(&later, x, y));
+                (a[0] - b[0]).abs() > 20.0
+            })
+            .count();
+        assert!(moved > 128 * 36 / 20, "drifted: {moved}");
+        // More coverage, more cloud.
+        let more = types::Clouds {
+            coverage: 0.95,
+            ..Default::default()
+        };
+        let overcast = physical_sky(&mut renderer, &device, 50.0, true, Some(more), "overcast");
+        let blue = |img: &ImageData| {
+            (0..24)
+                .flat_map(|y| (0..img.width).map(move |x| (x, y)))
+                .filter(|&(x, y)| {
+                    let p = px(img, x, y);
+                    p[2] > p[0] * 2.2
+                })
+                .count()
+        };
+        assert!(
+            blue(&overcast) * 3 < blue(&sky),
+            "less sky shows: {} for {}",
+            blue(&overcast),
+            blue(&sky)
+        );
+    }
+
+    /// The ground seen from above under a physical sky's clouds: shaded under them (the sun's
+    /// light through the cloud's shadow, its cookie), evenly lit with their shadows off.
+    #[test]
+    fn clouds_shade_the_ground() {
+        let Some((device, queue, _gpu)) = device() else {
+            return;
+        };
+        let mut renderer = Renderer::new(&device, &queue);
+        let mut ground = |clouds: types::Clouds, time: f32, name: &str| {
+            let (cube, mut items) = red_cube_view();
+            let eye = Vec3::new(0.0, 1200.0, 0.0);
+            let look = glam::camera::rh::view::look_to_mat4(eye, Vec3::NEG_Y, Vec3::Z);
+            let proj = glam::camera::rh::proj::directx::perspective(1.3, 1.0, 1.0, 5000.0);
+            let mut view = View::new(look, proj, false, 1.0, 5000.0);
+            view.lights = cube.lights.clone();
+            view.environment = cube.environment.clone();
+            view.quality = cube.quality;
+            view.clear = Clear::Sky;
+            let toward = Vec3::new(0.3, 1.0, 0.2).normalize();
+            view.lights[0].direction = -toward;
+            view.environment.sky = SkyMode::Physical;
+            view.environment.sun = (-toward, Vec3::splat(3.0));
+            view.environment.clouds = Some(clouds);
+            view.time = time;
+            let Some(plane) = umbara_assets::mesh::builtin("plane") else {
+                unreachable!()
+            };
+            items[0].mesh_key = "builtin:plane".into();
+            items[0].mesh = plane;
+            items[0].model = Mat4::from_scale(Vec3::new(600.0, 1.0, 600.0));
+            items[0].material = Arc::new(Material {
+                key: "grey".into(),
+                base_color: [0.5, 0.5, 0.5, 1.0],
+                smoothness: 0.0,
+                ..Default::default()
+            });
+            let mut target = Target::new(&device, [64, 64]);
+            renderer.render(&mut target, &view, &items);
+            let Some(img) = renderer.read_pixels(&target) else {
+                unreachable!()
+            };
+            if let Ok(dir) = std::env::var("UMBARA_SKY_PNG")
+                && let Ok(png) = umbara_assets::pak::encode_png(&img)
+            {
+                let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{name}.png")), png);
+            }
+            img
+        };
+        let spread = |img: &ImageData| {
+            let mut v: Vec<f32> = (0..64)
+                .flat_map(|y| (0..64).map(move |x| (x, y)))
+                .map(|(x, y)| px(img, x, y)[1])
+                .collect();
+            v.sort_by(f32::total_cmp);
+            (v[v.len() / 10], v[v.len() / 2], v[v.len() * 9 / 10])
+        };
+        let clouds = types::Clouds {
+            coverage: 0.6,
+            shadows: 1.0,
+            ..Default::default()
+        };
+        let (lo, _, hi) = spread(&ground(clouds, 30.0, "shaded"));
+        assert!(hi > lo * 1.5, "sun and shade: {lo} {hi}");
+        let (lo_off, mid_off, hi_off) = spread(&ground(
+            types::Clouds {
+                shadows: 0.0,
+                ..clouds
+            },
+            30.0,
+            "unshaded",
+        ));
+        assert!(hi_off - lo_off < 6.0, "even: {lo_off} {hi_off}");
+        assert!(
+            mid_off >= hi - 6.0,
+            "as bright as the sunlit bits: {mid_off} {hi}"
+        );
+        // The wind (along +X, 50 m/s) carries the shadows its way: ten seconds on, 500 m,
+        // about 17 pixels (the camera looks down, its right towards -X).
+        let windy = types::Clouds {
+            wind: glam::Vec2::new(50.0, 0.0),
+            ..clouds
+        };
+        let (a, b) = (ground(windy, 30.0, "wind-a"), ground(windy, 40.0, "wind-b"));
+        let differs = |shift: i32| {
+            let mut sum = 0.0;
+            for y in 8..56 {
+                for x in 20..44 {
+                    let ax = (x as i32 - shift) as u32;
+                    sum += (px(&b, x, y)[1] - px(&a, ax, y)[1]).abs();
+                }
+            }
+            sum
+        };
+        let Some(best) = (-20..=20).min_by(|&p, &q| differs(p).total_cmp(&differs(q))) else {
+            unreachable!()
+        };
+        assert!((-21..=-13).contains(&best), "moved with the wind: {best}");
     }
 
     /// A point light's six shadow tiles are drawn once, kept while nothing moves, and drawn

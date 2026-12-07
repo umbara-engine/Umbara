@@ -14,6 +14,10 @@ pub enum SkyMode {
     /// horizon, the sun's disc; it follows the time of day.
     #[default]
     Procedural,
+    /// The air as light crosses it, worked out from the sun (the first directional light):
+    /// blue by day, red at sunset and dark at night, the sun's own light reddened as it sets;
+    /// with clouds if asked for.
+    Physical,
     /// Three colours: above, at the horizon and below.
     Gradient,
     /// A panoramic HDR image (equirectangular).
@@ -49,12 +53,30 @@ pub enum FogMode {
 #[serde(default)]
 pub struct Lighting {
     pub sky: SkyMode,
-    /// Procedural: the sky's colour and the ground's, how much air the light crosses (1 is
-    /// Earth's) and the sun disc's size.
+    /// Procedural: the sky's colour.
     pub sky_tint: Color,
+    /// Physical and Procedural: the ground's colour, how much air the light crosses (1 is
+    /// Earth's) and the sun disc's size.
     pub ground_color: Color,
     pub atmosphere: f32,
     pub sun_size: f32,
+    /// Physical: the haze in the air (dust, water; 1 a clear day): a paler sky, a glow round
+    /// the sun, a redder sunset.
+    pub haze: f32,
+    /// Physical: a layer of clouds, how much of the sky they cover (0 to 1) and how thick
+    /// they are (1: cumulus), its base's height and its thickness (meters).
+    pub clouds: bool,
+    pub cloud_coverage: f32,
+    pub cloud_density: f32,
+    pub cloud_height: f32,
+    pub cloud_thickness: f32,
+    /// The wind that carries them: its speed (meters a second) and where it blows to (degrees
+    /// round from +Z towards +X).
+    pub cloud_wind_speed: f32,
+    pub cloud_wind_direction: f32,
+    /// How dark their shadows on the ground (0: none); cast through the sun's light (where it
+    /// has no cookie of its own).
+    pub cloud_shadows: f32,
     /// Gradient.
     pub gradient_top: Color,
     pub gradient_horizon: Color,
@@ -86,6 +108,15 @@ impl Default for Lighting {
             ground_color: Color::rgb(0.37, 0.35, 0.34),
             atmosphere: 1.0,
             sun_size: 0.04,
+            haze: 1.0,
+            clouds: false,
+            cloud_coverage: 0.4,
+            cloud_density: 1.0,
+            cloud_height: 1500.0,
+            cloud_thickness: 1500.0,
+            cloud_wind_speed: 10.0,
+            cloud_wind_direction: 70.0,
+            cloud_shadows: 0.8,
             gradient_top: Color::rgb(0.35, 0.5, 0.75),
             gradient_horizon: Color::rgb(0.75, 0.78, 0.82),
             gradient_bottom: Color::rgb(0.3, 0.29, 0.28),

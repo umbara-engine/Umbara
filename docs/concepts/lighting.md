@@ -127,10 +127,38 @@ back and forth, and they're saved with it.
 
 | Mode | What fills the background |
 |---|---|
-| Procedural | A sky computed from the sun (the first directional light): blue above, a bright horizon, the sun's disc, warm at dusk. *Sky Tint*, *Ground Color*, *Atmosphere* (how much air the light crosses, 1 is Earth's) and *Sun Size* shape it. |
+| Procedural (the default) | A sky computed from the sun (the first directional light): blue above, a bright horizon, the sun's disc, warm at dusk. *Sky Tint*, *Ground Color*, *Atmosphere* (how much air the light crosses, 1 is Earth's) and *Sun Size* shape it. |
+| Physical | The air as light crosses it, worked out from the sun (the first directional light): blue by day, paler at the horizon, orange and red at sunset, dark at night. *Atmosphere* (how much air, 1 is Earth's), *Haze* (dust and water in it: a paler sky and a glow round the sun), *Ground Color* and *Sun Size* shape it; it can have [clouds](#clouds). |
 | Gradient | Three colours: top, horizon and bottom. |
 | HDRI | A panoramic image (equirectangular), turned by *HDRI Rotation* and brightened by *HDRI Exposure* (stops). Use a high dynamic range image (`.hdr` or `.exr`): it keeps the sun and the sky as bright as they really are, so the light and reflections it gives are right; an ordinary image (PNG, JPEG) works too, but nothing in it is brighter than white. |
 | Color | One colour. |
+
+Under the **Physical** sky the sun's own light changes with it too: the first directional
+light's colour is what gets through the air, white at noon, golden low down and red as it sets,
+gone below the horizon. Turn the light to set the time of day; its colour and intensity are
+the sun's at noon (a white light: white sunlight overhead).
+
+### Clouds
+
+The Physical sky can have a layer of **volumetric clouds** (*Clouds* on): heaps of cloud
+worked out in 3D, lit by the sun through them (silver edges against it, dark bellies, gold at
+sunset) and by the sky, fading into the haze far off.
+
+| Setting | What it does |
+|---|---|
+| Cloud Coverage | How much of the sky they cover: 0.2 a few fair-weather clouds, 0.5 broken cloud, 1 overcast. |
+| Cloud Density | How thick they are: 1 cumulus, less for thin, see-through cloud, more for dark storm cloud. |
+| Cloud Height, Cloud Thickness | Their base's height and the layer's thickness, in meters (1500 and 1500: cumulus). |
+| Cloud Wind Speed, Cloud Wind Direction | The wind that carries them: meters a second, and degrees round from +Z towards +X. |
+| Cloud Shadows | How dark their shadows on the ground (0: none). |
+
+Their shadows sweep across the ground with them: they shade through the sun's light (its
+[cookie](#cookies), when it has none of its own), so whatever the sun lights is in them,
+its shadows included. A storm rolling in is a script changing these as the game runs
+([Lighting](../scripting/graphics.md#the-scenes-lighting)).
+
+The clouds are drawn at half the screen's resolution, 64 steps through the layer per pixel,
+and only while they're on: a clear Physical sky costs next to nothing.
 
 ### Ambient light and reflections
 

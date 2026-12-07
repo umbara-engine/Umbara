@@ -303,6 +303,37 @@ pub enum SkyMode {
     Gradient,
     Hdri,
     Color,
+    /// Light scattered by the air (see `atmosphere`), with clouds if any.
+    Physical,
+}
+
+/// Volumetric clouds over the physical sky.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Clouds {
+    /// How much of the sky they cover (0 to 1).
+    pub coverage: f32,
+    /// How thick they are (1: cumulus).
+    pub density: f32,
+    /// Their base's height and their layer's thickness, in meters.
+    pub height: f32,
+    pub thickness: f32,
+    /// Where the wind takes them (meters a second, across X and Z).
+    pub wind: glam::Vec2,
+    /// How dark their shadows on the ground (0: none).
+    pub shadows: f32,
+}
+
+impl Default for Clouds {
+    fn default() -> Self {
+        Clouds {
+            coverage: 0.4,
+            density: 1.0,
+            height: 1500.0,
+            thickness: 1500.0,
+            wind: glam::Vec2::new(10.0, 3.0),
+            shadows: 0.8,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -330,6 +361,10 @@ pub struct Environment {
     pub ground: Vec3,
     pub atmosphere: f32,
     pub sun_size: f32,
+    /// Physical: haze in the air (1: a clear day).
+    pub haze: f32,
+    /// Physical: clouds.
+    pub clouds: Option<Clouds>,
     pub gradient_top: Vec3,
     pub gradient_horizon: Vec3,
     pub gradient_bottom: Vec3,
@@ -356,6 +391,8 @@ impl Default for Environment {
             ground: Vec3::new(0.11, 0.1, 0.095),
             atmosphere: 1.0,
             sun_size: 0.04,
+            haze: 1.0,
+            clouds: None,
             gradient_top: Vec3::new(0.1, 0.21, 0.52),
             gradient_horizon: Vec3::new(0.52, 0.57, 0.64),
             gradient_bottom: Vec3::new(0.07, 0.068, 0.065),
@@ -378,12 +415,15 @@ impl Environment {
     pub(crate) fn sky_key(&self) -> String {
         let v = |v: Vec3| format!("{:.4},{:.4},{:.4}", v.x, v.y, v.z);
         format!(
-            "{:?}|{}|{}|{:.3}|{:.3}|{}|{}|{}|{}@{:x}|{:.3}|{:.3}|{}|{:?}|{:.3}|{}|{}",
+            "{:?}|{}|{}|{:.3}|{:.3}|{:.3}|{:.3}|{}|{}|{}|{}@{:x}|{:.3}|{:.3}|{}|{:?}|{:.3}|{}|{}",
             self.sky,
             v(self.sky_tint),
             v(self.ground),
             self.atmosphere,
             self.sun_size,
+            self.haze,
+            // How overcast the captured sky is.
+            self.clouds.map_or(0.0, |c| c.coverage * c.density.min(1.0)),
             v(self.gradient_top),
             v(self.gradient_horizon),
             v(self.gradient_bottom),

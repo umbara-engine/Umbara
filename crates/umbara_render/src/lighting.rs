@@ -4,7 +4,7 @@
 use glam::camera::rh::proj::directx;
 use glam::{Mat4, Vec3, Vec4};
 
-use crate::types::{Light, LightKind, ShadowFilter, View};
+use crate::types::{Light, LightKind, ShadowFilter, SkyMode, View};
 use crate::util;
 
 pub(crate) const CLUSTERS: [u32; 3] = [16, 9, 24];
@@ -406,7 +406,8 @@ pub(crate) fn plan(view: &View, bounds: &[Bounds], casts: &[u8]) -> LightPlan {
         }
         data.extend_from_slice(&[l.position.x, l.position.y, l.position.z, reach]);
         data.extend_from_slice(&[l.direction.x, l.direction.y, l.direction.z, kind]);
-        data.extend_from_slice(&[l.color.x, l.color.y, l.color.z, cone_in]);
+        let color = if i == 0 { sun_color(view, l) } else { l.color };
+        data.extend_from_slice(&[color.x, color.y, color.z, cone_in]);
         data.extend_from_slice(&[cone_out, first, strength, filter]);
         data.extend_from_slice(&[bias, normal_bias, size, channel[i]]);
         // Its light layers, 256 over the mask (none when they're off: it lights everything).
@@ -418,18 +419,26 @@ pub(crate) fn plan(view: &View, bounds: &[Bounds], casts: &[u8]) -> LightPlan {
         // Its width's direction (a spot's too: which way its cookie's across).
         let r = l.right.normalize_or(Vec3::X);
         data.extend_from_slice(&[layers, r.x, r.y, r.z]);
-        // Its cookie's layer + 1 (0: none), and the meters a directional light's covers.
+        // Its cookie's layer + 1 (0: none), and the meters a directional light's covers. The
+        // sun without one of its own: the clouds' shadow, after the cookies.
+        let clouds =
+            (i == 0 && l.kind == LightKind::Directional && cloud_shadows(view)).then(|| {
+                let tile = crate::atmosphere::SHADOW_TILE;
+                [cloud_layer(view) as f32 + 1.0, tile, tile, 0.0]
+            });
         let cookie = l
             .cookie
             .filter(|c| usize::from(c.index) < crate::cookies::MAX_COOKIES)
-            .map_or([0.0; 4], |c| {
+            .map(|c| {
                 [
                     f32::from(c.index) + 1.0,
                     c.size.x.max(1e-3),
                     c.size.y.max(1e-3),
                     0.0,
                 ]
-            });
+            })
+            .or(clouds)
+            .unwrap_or([0.0; 4]);
         data.extend_from_slice(&cookie);
     }
     LightPlan {
@@ -442,6 +451,43 @@ pub(crate) fn plan(view: &View, bounds: &[Bounds], casts: &[u8]) -> LightPlan {
         shadow_distance: if shadows_on { distance } else { 0.0 },
         contact,
     }
+}
+
+/// A light's colour as it lights the scene: under a physical sky the sun's (the first
+/// directional light's) as the air leaves it, reddened low and gone once it has set.
+pub(crate) fn sun_color(view: &View, l: &Light) -> Vec3 {
+    let env = &view.environment;
+    let first = view
+        .lights
+        .iter()
+        .position(|x| x.kind == LightKind::Directional);
+    let is_sun =
+        l.kind == LightKind::Directional && first.is_some_and(|f| std::ptr::eq(&view.lights[f], l));
+    if env.sky == SkyMode::Physical && is_sun {
+        l.color * crate::atmosphere::sun_light(l.direction, env.atmosphere, env.haze)
+    } else {
+        l.color
+    }
+}
+
+/// Whether the clouds of a physical sky shade the ground: the sun's cookie is their shadow
+/// (unless it has one of its own).
+pub(crate) fn cloud_shadows(view: &View) -> bool {
+    let env = &view.environment;
+    env.sky == SkyMode::Physical
+        && env
+            .clouds
+            .is_some_and(|c| c.shadows > 0.0 && c.coverage > 0.0 && c.density > 0.0)
+        && view
+            .lights
+            .iter()
+            .find(|l| l.kind == LightKind::Directional)
+            .is_some_and(|l| l.cookie.is_none())
+}
+
+/// The cookies' layer the clouds' shadow is in: after the view's own.
+pub(crate) fn cloud_layer(view: &View) -> usize {
+    view.cookies.len().min(crate::cookies::MAX_COOKIES)
 }
 
 /// A pyramid light's sides' slopes (the tangents of its half angles): across its right, and

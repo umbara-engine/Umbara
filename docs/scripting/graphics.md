@@ -71,15 +71,40 @@ read and changed while the game runs; the next frame shows the change:
 ```lua
 Lighting.fog = not Lighting.fog
 Lighting.fog_color = Color(0.55, 0.6, 0.7)
-Lighting.sky = "Gradient"            -- "Procedural", "Gradient", "Hdri", "Color"
+Lighting.sky = "Gradient"            -- "Procedural", "Physical", "Gradient", "Hdri", "Color"
 Lighting.ambient_intensity = 0.6
 ```
 
 Its settings are the Lighting window's, by their names: `sky`, `sky_tint`, `ground_color`,
-`atmosphere`, `sun_size`, `gradient_top`, `gradient_horizon`, `gradient_bottom`, `hdri`,
+`atmosphere`, `sun_size`, `haze`, `clouds`, `cloud_coverage`, `cloud_density`,
+`cloud_height`, `cloud_thickness`, `cloud_wind_speed`, `cloud_wind_direction`,
+`cloud_shadows`, `gradient_top`, `gradient_horizon`, `gradient_bottom`, `hdri`,
 `hdri_rotation`, `hdri_exposure`, `sky_color`, `ambient` (`"Sky"`, `"Gradient"`, `"Color"`),
 `ambient_intensity`, `ambient_color`, `reflection_intensity`, `fog`, `fog_mode` (`"Linear"`,
 `"Exponential"`, `"ExponentialSquared"`), `fog_color`, `fog_density`, `fog_start`,
 `fog_end` and `realtime_gi` (the scene's [realtime global illumination](../concepts/lighting.md#realtime-global-illumination),
 on or off: a cinematic leaving a lit hall for space). One it doesn't have, or a value it can't take, is an error. A scene loaded again
 starts with its own.
+
+A storm coming in: the clouds thicken and darken over a minute, the wind picks up.
+
+```lua
+local Storm = {}
+-- One weather for the scene: kept by the script, not by each entity it's on.
+local t = 0
+
+function Storm:start()
+    Lighting.sky = "Physical"
+    Lighting.clouds = true
+end
+
+function Storm:update(dt: number)
+    t = math.min(t + dt / 60, 1)
+    Lighting.cloud_coverage = 0.3 + 0.65 * t
+    Lighting.cloud_density = 1 + t
+    Lighting.cloud_wind_speed = 8 + 22 * t
+    Lighting.haze = 1 + 2 * t
+end
+
+return Storm
+```

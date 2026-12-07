@@ -2,6 +2,58 @@
 
 @group(1) @binding(0) var hdri: texture_2d<f32>;
 @group(1) @binding(1) var hdri_sampler: sampler;
+// The physical sky: the air's settings, its tables (atmosphere.rs) and the clouds the eye
+// sees (rgb their light, a the sky showing through).
+@group(1) @binding(2) var<uniform> atmo: AtmoParams;
+@group(1) @binding(3) var transmittance_lut: texture_2d<f32>;
+@group(1) @binding(4) var sky_view_lut: texture_2d<f32>;
+@group(1) @binding(5) var lut_sampler: sampler;
+@group(1) @binding(6) var cloud_map: texture_2d<f32>;
+
+// The physical sky: the sky-view table round the eye, the sun's disc through the air, and
+// below the horizon the ground lit by the sun, fading into the haze.
+fn sky_physical(dir: vec3<f32>) -> vec3<f32> {
+    let r = eye_radius(atmo);
+    let sun = normalize(atmo.sun.xyz);
+    let o = vec3<f32>(0.0, r, 0.0);
+    let ground = sphere_near(o, dir, GROUND_KM);
+    var lvc = 1.0;
+    if (dot(dir.xz, dir.xz) > 1e-8 && dot(sun.xz, sun.xz) > 1e-8) {
+        lvc = dot(normalize(dir.xz), normalize(sun.xz));
+    }
+    let uv = sky_view_uv(r, dir.y, lvc, ground > 0.0);
+    let light = atmo.sun_color.rgb;
+    var col = textureSampleLevel(sky_view_lut, lut_sampler, uv, 0.0).rgb * light * atmo.air.w;
+    if (ground < 0.0) {
+        let size = max(atmo.sun_color.w, 0.001);
+        let disc = smoothstep(cos(size * 0.5), cos(size * 0.45), dot(dir, sun));
+        let through = textureSampleLevel(transmittance_lut, lut_sampler, transmittance_uv(r, dir.y), 0.0).rgb;
+        col = col + light * through * disc * 40.0;
+    } else {
+        let p = o + dir * ground;
+        let up = normalize(p);
+        let mu = dot(up, sun);
+        var sun_t = vec3<f32>(0.0);
+        if (mu > 0.0) {
+            sun_t = textureSampleLevel(transmittance_lut, lut_sampler, transmittance_uv(GROUND_KM, mu), 0.0).rgb;
+        }
+        let near_ground = medium_at(0.0, atmo).extinction;
+        let seen = exp(-near_ground * min(ground, 300.0));
+        // Lit by the sun and, dimly, by the sky.
+        let sky_light = textureSampleLevel(sky_view_lut, lut_sampler, sky_view_uv(r, 1.0, 1.0, false), 0.0).rgb * atmo.air.w * ATMO_PI;
+        col = col + seen * atmo.ground.rgb / ATMO_PI * light * (sun_t * max(mu, 0.0) + sky_light);
+    }
+    return col;
+}
+
+// The physical sky's light as the clouds leave it, for the cubemap (what lights the scene
+// and shows in reflections; the clouds themselves are drawn over the background): greyer
+// and dimmer the more they cover.
+fn overcast(col: vec3<f32>) -> vec3<f32> {
+    let cover = clamp(atmo.clouds.x * min(atmo.clouds.y, 1.0), 0.0, 1.0);
+    let grey = vec3<f32>(dot(col, vec3<f32>(0.2126, 0.7152, 0.0722)));
+    return mix(col, grey * 0.8, cover * 0.7);
+}
 
 fn sky_hdri(dir: vec3<f32>) -> vec3<f32> {
     let r = frame.sky.w;
@@ -23,6 +75,9 @@ fn sky_radiance(dir: vec3<f32>) -> vec3<f32> {
     }
     if (mode == 2u) {
         return sky_hdri(dir);
+    }
+    if (mode == 4u) {
+        return sky_physical(dir);
     }
     return frame.sky_tint.rgb;
 }
@@ -54,7 +109,13 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
         // (the sky shook as the camera moved).
         dir = view_ray(in.ndc);
     }
-    return vec4<f32>(sky_radiance(dir), 1.0);
+    var c = sky_radiance(dir);
+    if (u32(frame.sky.x) == 4u && atmo.clouds.x > 0.0) {
+        let uv = vec2<f32>(in.ndc.x * 0.5 + 0.5, 0.5 - in.ndc.y * 0.5);
+        let cl = textureSampleLevel(cloud_map, lut_sampler, uv, 0.0);
+        c = c * cl.a + cl.rgb;
+    }
+    return vec4<f32>(c, 1.0);
 }
 
 // ---- Motion: what's behind everything (nothing drawn there) moves as the camera turns. ----
@@ -124,6 +185,9 @@ fn cs_capture(@builtin(global_invocation_id) id: vec3<u32>) {
     } else {
         let uv = (vec2<f32>(id.xy) + 0.5) / f32(size);
         c = min(sky_radiance(cube_dir(id.z, uv)), most);
+        if (u32(frame.sky.x) == 4u) {
+            c = overcast(c);
+        }
     }
     textureStore(env_out, vec2<i32>(id.xy), i32(id.z), vec4<f32>(c, 1.0));
 }
