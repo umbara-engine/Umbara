@@ -429,6 +429,11 @@ pub struct GraphicsSettings {
     /// Frames wait for the screen's refresh: no tearing, at most its rate. Off, the game
     /// runs as fast as it can.
     pub vsync: bool,
+    /// Frame generation: an image made between each two frames drawn (from both and the
+    /// motion between them) shown before the later one: twice the frames on screen, a frame
+    /// later, paced by the screen's refresh (as VSync is). Best with the game at about half
+    /// the screen's refresh rate.
+    pub frame_generation: bool,
     /// The post-processing profile under every volume: what cameras show where no volume
     /// reaches (anti-aliasing and ambient occlusion included).
     pub post_profile: PostProfileRef,
@@ -502,6 +507,7 @@ impl Default for GraphicsSettings {
             occlusion_culling: true,
             order_independent_transparency: false,
             vsync: false,
+            frame_generation: false,
             post_profile: PostProfileRef::default(),
             subsurface_scattering: true,
             light_layers: false,

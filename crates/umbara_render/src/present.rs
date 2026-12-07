@@ -52,6 +52,33 @@ impl Renderer {
         surface: &wgpu::TextureView,
         format: wgpu::TextureFormat,
     ) {
+        self.blit(&target.color_view, &target.display_view, surface, format);
+    }
+
+    /// Draws the image [`Renderer::generate_frame`] made last for `target` over the whole of
+    /// `surface`, as [`Renderer::present`] draws the target's own. Returns whether there was one.
+    pub fn present_generated(
+        &mut self,
+        target: &Target,
+        surface: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+    ) -> bool {
+        let Some(fg) = target.fg.as_ref() else {
+            return false;
+        };
+        let (_, plain, srgb) = fg.output();
+        self.blit(srgb, plain, surface, format);
+        true
+    }
+
+    /// Draws an image (seen as sRGB, and as its plain bytes) over the whole of `surface`.
+    fn blit(
+        &mut self,
+        srgb: &wgpu::TextureView,
+        plain: &wgpu::TextureView,
+        surface: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+    ) {
         let device = &self.device;
         let parts = self.blits.parts.get_or_insert_with(|| {
             let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -124,11 +151,7 @@ impl Renderer {
                 cache: None,
             })
         });
-        let source = if format.is_srgb() {
-            &target.color_view
-        } else {
-            &target.display_view
-        };
+        let source = if format.is_srgb() { srgb } else { plain };
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("present"),
             layout: &parts.bind_layout,

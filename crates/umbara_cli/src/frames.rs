@@ -2,7 +2,8 @@
 //! step, to see and measure what a single shot can't: temporal anti-aliasing and upscaling,
 //! their shimmer, flicker and trails. Optionally at another render scale, upscaler or
 //! anti-aliasing than the project's, along a camera path, against a reference drawn at more
-//! samples a pixel, or timed on the GPU pass by pass.
+//! samples a pixel, or timed on the GPU pass by pass. With frame generation, every other frame
+//! is generated from the ones around it and measured against that frame drawn.
 
 use std::collections::HashSet;
 
@@ -14,15 +15,20 @@ use umbara_scene::Scene;
 use umbara_scene::components::{Camera, CameraTarget, Transform, look_rotation};
 
 use crate::args::Args;
+use crate::fgmeter::{self, FgMeter};
 use crate::flicker::{self, Meter};
 use crate::run::{edited_scene, input_at, parse_input, print_logs, provide, start};
 use crate::session::{Session, open_first};
 
 const USAGE: &str = "frames <project> [scene] -o DIR [--frames N] [--warmup S] [--size WxH] \
-                     [--scale S] [--upscaler U] [--aa A] [--camera PATH] [--reference K] [--gpu-times]";
+                     [--scale S] [--upscaler U] [--aa A] [--camera PATH | --orbit X,Y,Z,R,H[,DEG]] \
+                     [--reference K] [--fg] [--gpu-times]";
 
 pub fn main(all: &[String]) -> i32 {
-    let args = match Args::parse(all, &["quiet", "sheet", "anim", "gpu-times", "no-png"]) {
+    let args = match Args::parse(
+        all,
+        &["quiet", "sheet", "anim", "gpu-times", "no-png", "fg"],
+    ) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("umbara-cli: {e}");
@@ -96,6 +102,71 @@ pub(crate) fn path_at(keys: &[Key], t: f32) -> (Vec3, Vec3) {
     let (a, b) = (keys[i - 1], keys[i]);
     let f = ((t - a.t) / (b.t - a.t).max(1e-6)).clamp(0.0, 1.0);
     (a.eye.lerp(b.eye, f), a.at.lerp(b.at, f))
+}
+
+/// A camera going round a point as a right stick would turn it: its yaw at a speed that
+/// rises, holds, eases off and stops over a 4-second cycle, its height rising and falling.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Orbit {
+    centre: Vec3,
+    radius: f32,
+    height: f32,
+    /// The yaw's fastest, in degrees a second.
+    speed: f32,
+}
+
+/// `X,Y,Z,R,H[,DEG]`: round X,Y,Z at R, H above it, at most DEG degrees a second (150).
+pub(crate) fn parse_orbit(spec: &str) -> Result<Orbit, String> {
+    let bad = || format!("--orbit: {spec:?} isn't X,Y,Z,R,H[,DEG]");
+    let n: Vec<f32> = spec
+        .split(',')
+        .map(|x| x.trim().parse::<f32>().map_err(|_| bad()))
+        .collect::<Result<_, _>>()?;
+    match n[..] {
+        [x, y, z, r, h] | [x, y, z, r, h, _] if r > 0.0 => Ok(Orbit {
+            centre: Vec3::new(x, y, z),
+            radius: r,
+            height: h,
+            speed: n.get(5).copied().unwrap_or(150.0),
+        }),
+        _ => Err(bad()),
+    }
+}
+
+/// How far the stick is pushed `t` seconds in (0 to 1): pushed, held, eased off, pushed
+/// again, let go, every 4 seconds.
+fn stick(t: f32) -> f32 {
+    const KEYS: [(f32, f32); 8] = [
+        (0.0, 0.0),
+        (0.3, 1.0),
+        (1.3, 1.0),
+        (1.7, 0.35),
+        (2.3, 0.35),
+        (2.6, 1.0),
+        (3.6, 1.0),
+        (4.0, 0.0),
+    ];
+    let t = t.rem_euclid(4.0);
+    let i = KEYS.partition_point(|k| k.0 <= t).clamp(1, KEYS.len() - 1);
+    let (a, b) = (KEYS[i - 1], KEYS[i]);
+    let f = ((t - a.0) / (b.0 - a.0)).clamp(0.0, 1.0);
+    let f = f * f * (3.0 - 2.0 * f);
+    a.1 + (b.1 - a.1) * f
+}
+
+/// The eye and what it looks at `t` seconds along an orbit.
+pub(crate) fn orbit_at(o: &Orbit, t: f32) -> (Vec3, Vec3) {
+    // The yaw: the stick's speed added up a millisecond at a time.
+    let steps = (t.max(0.0) * 1000.0) as u32;
+    let mut yaw = 0.0f32;
+    for i in 0..steps {
+        yaw += stick((i as f32 + 0.5) / 1000.0) / 1000.0;
+    }
+    yaw += stick(t) * (t.max(0.0) - steps as f32 / 1000.0);
+    let yaw = (yaw * o.speed).to_radians();
+    let h = o.height + 0.25 * o.radius * (t * std::f32::consts::TAU / 2.6).sin();
+    let eye = o.centre + Vec3::new(o.radius * yaw.cos(), h, o.radius * yaw.sin());
+    (eye, o.centre)
 }
 
 /// The camera that draws to the screen: enabled, active, with no render texture; of several,
@@ -354,10 +425,12 @@ fn record(s: &mut Session, args: &Args) -> Result<i32, String> {
         aa: args.get("aa").map(anti_aliasing).transpose()?,
     };
     let path = args.get("camera").map(parse_path).transpose()?;
+    let orbit = args.get("orbit").map(parse_orbit).transpose()?;
     let camera = screen_camera(&scene);
-    if path.is_some() && camera.is_none() {
+    if (path.is_some() || orbit.is_some()) && camera.is_none() {
         return Err("--camera: the scene has no camera drawing to the screen".to_owned());
     }
+    let fg = args.flag("fg");
     let k = args.number("reference", 0.0)?.round().clamp(0.0, 4.0) as u32;
     let crop = args.get("crop").map(|c| parse_crop(c, size)).transpose()?;
     // The far part measured apart: the upper half unless given.
@@ -398,6 +471,23 @@ fn record(s: &mut Session, args: &Args) -> Result<i32, String> {
         aa: Some(AntiAliasing::None),
     };
     let mut meter = Meter::new(size[0], size[1], far);
+    // Frame generation: the frames between, drawn apart to measure the generated ones against
+    // (with their own temporal history, at the same rate as the frames generated from).
+    let mut between = (fg && !timing).then(|| {
+        let mut st = FrameState::at(0.0);
+        st.set_static_batching(true);
+        (
+            Renderer::new(&device, &queue),
+            Target::new(&device, size),
+            st,
+        )
+    });
+    let mut fg_meter = FgMeter::new(size[0], size[1]);
+    let mut fg_before: Option<Vec<u8>> = None;
+    let mut fg_truth: Option<(Vec<u8>, Vec<bool>)> = None;
+    let mut fg_tiles: Vec<Vec<u8>> = Vec::new();
+    let mut fg_times: Vec<f32> = Vec::new();
+    let mut fg_passes: Vec<(&'static str, Vec<f32>)> = Vec::new();
     let mut kept: Vec<Vec<u8>> = Vec::new();
     let (kw, kh) = crop.map_or((size[0], size[1]), |c| (c[2], c[3]));
     let keep_all = args.flag("anim");
@@ -424,16 +514,45 @@ fn record(s: &mut Session, args: &Args) -> Result<i32, String> {
         let _ = rt.take_scene_requests();
         failed += print_logs(&mut rt, t + dt, quiet);
         let recorded = f >= warm_frames;
+        // From the first recorded frame on (held at its start before).
+        let tp = (f as f32 - warm_frames as f32 + 1.0).max(0.0) * dt;
         if let (Some(keys), Some(cam)) = (&path, camera) {
-            // From the first recorded frame on (held at its start before).
-            let tp = (f as f32 - warm_frames as f32 + 1.0).max(0.0) * dt;
             let (eye, at) = path_at(keys, tp);
+            place_camera(&mut scene, cam, eye, at);
+        }
+        if let (Some(o), Some(cam)) = (&orbit, camera) {
+            let (eye, at) = orbit_at(o, tp);
             place_camera(&mut scene, cam, eye, at);
         }
         if f < draw_from {
             continue;
         }
         let input = FrameInput { size, dt };
+        // Frame generation: the frames between drawn apart (not at all while timing), to
+        // measure the one generated in their place.
+        if fg && (i64::from(f) - i64::from(warm_frames)).rem_euclid(2) == 1 {
+            if let Some((r, t, st)) = between.as_mut() {
+                let mut cams =
+                    frame::cameras(&scene, &s.db, &mut s.cache, st, &graphics, input, &|_| {
+                        false
+                    });
+                look.apply(&mut cams);
+                frame::draw(r, t, st, &cams);
+                if recorded {
+                    let img = r.read_pixels(t).ok_or("the GPU gave nothing back")?;
+                    if let Some(o) = &out
+                        && write_frames
+                    {
+                        let n = f - warm_frames;
+                        write_png(&o.join(format!("between_{n:04}.png")), &img)?;
+                    }
+                    let (motion, field) = r.read_motion(t).ok_or("the GPU gave nothing back")?;
+                    let c = fgmeter::contours(&motion, field, size, 1.0, 6);
+                    fg_truth = Some((img.rgba, c));
+                }
+            }
+            continue;
+        }
         let mut cams = frame::cameras(
             &scene,
             &s.db,
@@ -445,6 +564,7 @@ fn record(s: &mut Session, args: &Args) -> Result<i32, String> {
         );
         look.apply(&mut cams);
         frame::draw(&mut renderer, &mut target, &mut state, &cams);
+        let generated = fg && renderer.generate_frame(&mut target, 0.5);
         if !recorded {
             continue;
         }
@@ -458,6 +578,15 @@ fn record(s: &mut Session, args: &Args) -> Result<i32, String> {
                     submission_index: idx,
                     timeout: Some(std::time::Duration::from_secs(5)),
                 });
+            }
+            if generated && let (Some(ms), list) = target.frame_generation_gpu() {
+                fg_times.push(ms);
+                for &(name, ms) in list {
+                    match fg_passes.iter_mut().find(|p| p.0 == name) {
+                        Some(p) => p.1.push(ms),
+                        None => fg_passes.push((name, vec![ms])),
+                    }
+                }
             }
             if let Some(ms) = target.gpu_ms() {
                 gpu_frames.push(ms);
@@ -473,6 +602,52 @@ fn record(s: &mut Session, args: &Args) -> Result<i32, String> {
         let img = renderer
             .read_pixels(&target)
             .ok_or("the GPU gave nothing back")?;
+        if generated
+            && let (Some((truth, contour)), Some(before)) = (fg_truth.take(), fg_before.as_ref())
+        {
+            let made = renderer
+                .read_generated(&target)
+                .ok_or("the GPU gave nothing back")?;
+            fg_meter.add(&made.rgba, &truth, before, &img.rgba, &contour);
+            if let Some(o) = &out
+                && write_frames
+            {
+                write_png(&o.join(format!("generated_{:04}.png", n - 1)), &made)?;
+            }
+            if keep_sheet && fg_tiles.len() < 12 {
+                let part = |v: &[u8]| match crop {
+                    Some(c) => cropped(v, size[0], c),
+                    None => v.to_vec(),
+                };
+                let diff: Vec<u8> = made
+                    .rgba
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(truth.as_chunks::<4>().0)
+                    .flat_map(|(a, b)| {
+                        let d = (0..3)
+                            .map(|c| a[c].abs_diff(b[c]))
+                            .max()
+                            .unwrap_or(0)
+                            .saturating_mul(4);
+                        [d, d, d, 255]
+                    })
+                    .collect();
+                fg_tiles.push(part(&truth));
+                fg_tiles.push(part(&made.rgba));
+                fg_tiles.push(part(&diff));
+            }
+            if keep_all {
+                kept.push(match crop {
+                    Some(c) => cropped(&made.rgba, size[0], c),
+                    None => made.rgba.clone(),
+                });
+            }
+        }
+        if fg {
+            fg_before = Some(img.rgba.clone());
+        }
         let ref_img = match reference.as_mut() {
             Some((r, rt_target, st)) => {
                 let mut cams = frame::cameras(
@@ -538,12 +713,56 @@ fn record(s: &mut Session, args: &Args) -> Result<i32, String> {
                 println!("  {mean:7.3} ms  (median {median:7.3})  {name}");
             }
         }
+        if fg && !fg_times.is_empty() {
+            let (mean, median) = stat(&mut fg_times);
+            println!(
+                "frame generation {mean:.3} ms (median {median:.3}) over {} frames",
+                fg_times.len()
+            );
+            for (name, v) in &mut fg_passes {
+                let (mean, median) = stat(v);
+                println!("  {mean:7.3} ms  (median {median:7.3})  {name}");
+            }
+        }
         return Ok(i32::from(failed > 0));
     }
     print!("{}", meter.table());
+    if fg {
+        print!("{}", fg_meter.table());
+    }
     if let Some(o) = &out {
         std::fs::write(o.join("metrics.json"), meter.json())
             .map_err(|e| format!("{}: {e}", o.display()))?;
+        if fg {
+            std::fs::write(o.join("framegen.json"), fg_meter.json())
+                .map_err(|e| format!("{}: {e}", o.display()))?;
+            let heat = ImageData {
+                width: size[0],
+                height: size[1],
+                rgba: fg_meter.heat_map(24.0),
+                bc: None,
+                hdr: Vec::new(),
+            };
+            write_png(&o.join("framegen_error.png"), &heat)?;
+            if !fg_tiles.is_empty() {
+                let (up, shrink) = match kw {
+                    0..=320 => (2, 1),
+                    321..=960 => (1, 1),
+                    961..=1599 => (1, 2),
+                    _ => (1, 4),
+                };
+                let (mut tw, mut th) = (kw, kh);
+                let tiles: Vec<Vec<u8>> = fg_tiles
+                    .iter()
+                    .map(|t| {
+                        let (img, w, h) = rescale(t, kw, kh, up, shrink);
+                        (tw, th) = (w, h);
+                        img
+                    })
+                    .collect();
+                write_png(&o.join("framegen_sheet.png"), &sheet(&tiles, tw, th, 3))?;
+            }
+        }
         let heat = ImageData {
             width: size[0],
             height: size[1],

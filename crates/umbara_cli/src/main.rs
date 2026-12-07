@@ -27,6 +27,7 @@ mod build;
 mod check;
 mod dump;
 mod edit;
+mod fgmeter;
 mod flicker;
 mod frames;
 mod generate;

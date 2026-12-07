@@ -892,6 +892,7 @@ fn graphics_table(lua: &Lua, g: &GraphicsSettings) -> mlua::Result<Table> {
         g.order_independent_transparency,
     )?;
     t.set("vsync", g.vsync)?;
+    t.set("frame_generation", g.frame_generation)?;
     t.set("ray_tracing", g.ray_tracing)?;
     Ok(t)
 }
@@ -922,6 +923,7 @@ fn graphics_from_table(t: &Table, d: &GraphicsSettings) -> GraphicsSettings {
             d.order_independent_transparency,
         ),
         vsync: flag("vsync", d.vsync),
+        frame_generation: flag("frame_generation", d.frame_generation),
         post_profile: d.post_profile.clone(),
         subsurface_scattering: d.subsurface_scattering,
         light_layers: d.light_layers,

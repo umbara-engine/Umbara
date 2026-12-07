@@ -158,9 +158,9 @@ the ones the look needs.
 ```text
 umbara-cli frames <project> [scene] -o DIR [--frames N] [--fps N] [--warmup S] [--size WxH]
                   [--scale S] [--upscaler point|bilinear|dittosr] [--sharpness K]
-                  [--aa none|fxaa|smaa|taa] [--camera PATH] [--input SPEC] [--edit FILE]...
-                  [--reference K] [--far X,Y,W,H] [--crop X,Y,W,H] [--sheet] [--anim]
-                  [--no-png] [--gpu-times]
+                  [--aa none|fxaa|smaa|taa] [--camera PATH | --orbit X,Y,Z,R,H[,DEG]]
+                  [--input SPEC] [--edit FILE]... [--reference K] [--far X,Y,W,H]
+                  [--crop X,Y,W,H] [--sheet] [--anim] [--no-png] [--gpu-times] [--fg]
 ```
 
 What one shot can't show: temporal anti-aliasing and upscaling at work. The scene is played
@@ -172,7 +172,10 @@ Every frame follows from the time alone, so a recording is the same each time.
   the screen camera's own, to compare them on the same frames.
 - **The camera**: `--camera 'T:X,Y,Z>X,Y,Z; ...'` moves it, where the eye is and the point it
   looks at, at T seconds from the first frame recorded, eased between and held after the
-  last. Without it the scene's scripts (and `--input`, `--edit`) move it.
+  last. `--orbit X,Y,Z,R,H` circles the point X,Y,Z instead, R meters from it and H above,
+  as a right stick turns a game's camera: pushed, held, eased off, pushed again, back the other
+  way, at up to DEG degrees a second (150), rising and falling a little. Without either the
+  scene's scripts (and `--input`, `--edit`) move it.
 - **`--reference K`**: each frame drawn again at K x K the size, natively and without
   anti-aliasing, and averaged down (in linear light): what the image would be with all the
   samples it could want (`DIR/reference_0000.png`...).
@@ -181,6 +184,15 @@ Every frame follows from the time alone, so a recording is the same each time.
   bigger when it's small. **`--no-png`**: no frames written, only the measures.
 - **`--gpu-times`**: nothing read back or written; the GPU's time for each pass, mean and
   median, with two frames in flight as the player has them (on adapters that can time them).
+- **`--fg`**: [frame generation](concepts/rendering.md#frame-generation). Every other frame
+  is made from the frames either side (`DIR/generated_0001.png`...) and also drawn, by a
+  renderer of its own, at its moment (`between_0001.png`...); each made one is measured
+  against it, over the whole image and over the contours (within 6 pixels of where the
+  motion jumps: an outline against what's behind), next to blending the two frames and to
+  showing the first again. Printed and written to `framegen.json`; `framegen_error.png`
+  shows where the made frames are off (white at 24 steps) and, with `--sheet`,
+  `framegen_sheet.png` the first four drawn, made and their difference (x 4) side by side.
+  With `--gpu-times`, frame generation's passes are timed too.
 
 It measures how steady the frames are, in luma steps (0 to 255), over the whole image, its
 edges, its far part (`--far`, in pixels; the upper half unless given) and the edges there:
@@ -201,6 +213,7 @@ They're printed and written to `metrics.json`; `flicker.png` shows where the ima
 ```text
 umbara-cli frames . Track --scale 0.67 --upscaler dittosr --reference 2 --frames 40 -o runs/d67 --sheet --crop 900,300,320,180
 umbara-cli frames . Track --scale 0.67 --upscaler dittosr --gpu-times --frames 300 -o runs/t
+umbara-cli frames . Garage --orbit 0,0.6,0,7,1.2 --fg --frames 240 -o runs/fg
 ```
 
 ## bench

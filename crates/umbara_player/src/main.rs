@@ -584,8 +584,12 @@ impl Player {
         let Some(g) = &mut self.gfx else {
             return;
         };
-        // VSync as the graphics settings say (scripts may change it); off while timing.
-        let vsync = self.game.graphics.vsync && self.timing.is_none();
+        // Frame generation: the image between the frame before and this one shown first (not
+        // in the browser, which shows one image a frame).
+        let fg = self.game.graphics.frame_generation && cfg!(not(target_arch = "wasm32"));
+        // VSync as the graphics settings say (scripts may change it), or for frame generation
+        // (its images paced by the screen's refresh); off while timing.
+        let vsync = (self.game.graphics.vsync || fg) && self.timing.is_none();
         let mode = umbara_render::gpu::present_mode(vsync);
         if g.config.present_mode != mode {
             g.config.present_mode = mode;
@@ -615,32 +619,43 @@ impl Player {
             }
             self.quit = true;
         }
+        let generated = fg && g.renderer.generate_frame(target, 0.5);
         let _s = umbara_assets::profile::scope("Present & Interface");
-        match g.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(frame)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
-                let out = frame.texture.create_view(&Default::default());
-                g.renderer.present(target, &out, g.config.format);
-                let items = self.game.ui_items([w, h]);
-                if !items.is_empty() {
-                    let (pak, cache) = self.game.assets();
-                    g.ui.paint(
-                        &g.device,
-                        &g.queue,
-                        &out,
-                        [w, h],
-                        &items,
-                        pak,
-                        cache,
-                        Some(target.texture()),
-                    );
+        let items = self.game.ui_items([w, h]);
+        for made in [true, false] {
+            if made && !generated {
+                continue;
+            }
+            match g.surface.get_current_texture() {
+                wgpu::CurrentSurfaceTexture::Success(frame)
+                | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
+                    let out = frame.texture.create_view(&Default::default());
+                    if made {
+                        g.renderer.present_generated(target, &out, g.config.format);
+                    } else {
+                        g.renderer.present(target, &out, g.config.format);
+                    }
+                    if !items.is_empty() {
+                        let (pak, cache) = self.game.assets();
+                        g.ui.paint(
+                            &g.device,
+                            &g.queue,
+                            &out,
+                            [w, h],
+                            &items,
+                            pak,
+                            cache,
+                            Some(target.texture()),
+                        );
+                    }
+                    g.queue.present(frame);
                 }
-                g.queue.present(frame);
+                wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                    g.surface.configure(&g.device, &g.config);
+                    return;
+                }
+                _ => {}
             }
-            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                g.surface.configure(&g.device, &g.config);
-            }
-            _ => {}
         }
     }
 

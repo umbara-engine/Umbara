@@ -66,6 +66,7 @@ carry these settings, and scripts can change them while the game runs (an option
 | Shadow Softness | How wide soft shadows' edges are, from 0.25 to 4 (1 as drawn by default). Above 1 their taps spread on a disc turned pixel by pixel, which anti-aliasing smooths. PCSS shadows are never sharper than it at contact. |
 | Reflection Probes | Shiny surfaces reflect baked probes. |
 | VSync | Frames wait for the screen's refresh: no tearing, but never more frames a second than it refreshes. Off (the default), the game draws as fast as it can. In the editor's Play mode, off lets the Game view run as fast as it can; on, the editor keeps to its **Frame Rate Limit** (Preferences > Scene), as it does while editing. |
+| Frame Generation | An image made between each two frames drawn, shown before the later one: twice the frames on screen, each a frame later (see [frame generation](#frame-generation)). Off by default. |
 | Occlusion Culling | Objects hidden behind others aren't drawn: after the depth prepass, the depth is brought down into a pyramid of ever smaller images (each texel the farthest depth under it, Hi-Z) and every object's box is tested against it at once on the GPU, however many there are; those hidden are left out of the next frames until a part of their box shows. Results come a frame or two late, so something appearing from behind a wall can show a frame late; turn it off if that's noticeable. Spot and point lights' shadows are also kept from frame to frame while nothing in them moves. |
 | Order Independent Transparency | Transparent surfaces blend whatever order they're drawn in: each one's colour weighted by its opacity and nearness, added up, laid over the scene in one pass. Right where they cross or pile up (foliage cards, smoke, glass behind glass), and nothing pops as the sorting changes; a little less exact than sorting where surfaces are apart. Additive ones are drawn as before. Off (the default), they're sorted far to near, object by object. |
 | Post Profile | The [post-processing profile](cameras-and-post-processing.md#post-processing) under every volume: what cameras show where no volume reaches. |
@@ -97,6 +98,32 @@ scale of 0.5 the 3D view is drawn at a quarter of the pixels, then brought up to
 
 The editor's Scene view always draws at full resolution without temporal effects; the Game
 view and built games use the project's settings.
+
+## Frame generation
+
+With **Frame Generation** on, built games show an image between each two frames they draw: a
+game drawing 30 frames a second shows 60, and one drawing 60 shows 120 where the screen
+refreshes that fast. The image is made from the two frames around it and the motion the
+renderer wrote for the later one, in four compute passes taking a fifth of a millisecond at
+1920 × 1080 on a desktop GPU:
+
+- the frame's motion field, and for each pixel the farthest motion around it (what's behind
+  an edge) and the nearest and farthest distances;
+- a splat: every pixel of the later frame moved back to where it was halfway, the nearest
+  kept where several land (so thin posts and wires aren't lost, however far they move from
+  what's behind them), then the motion of what won each place;
+- the image: each pixel the later frame where the splat put it, blended with the earlier
+  frame where that point was, or the earlier frame alone where something moved off it
+  (uncovered), following what's behind. Next to an edge, the frame where the sample's filter
+  doesn't reach across it is taken alone, so outlines aren't dragged along.
+
+The interface is drawn on both images, sharp. The image shown halfway waits for the frame after
+it, so what's on screen is a frame later than without it: it suits games at 30 to 60 frames a
+second more than fast competitive ones. The images wait for the screen's refresh, as with VSync
+on, whatever VSync says: a game that could draw as fast as the screen refreshes draws at half
+that, every other image made. Lighting that changes between frames (reflections, flashes) is
+blended, not followed. [`umbara-cli frames --fg`](../command-line.md#frames) measures it
+against frames drawn at the same moments. The browser shows the frames drawn only.
 
 ## Anti-aliasing
 

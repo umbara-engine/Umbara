@@ -1538,6 +1538,7 @@ local graphics = {
 	occlusion_culling = true,
 	order_independent_transparency = false,
 	vsync = false,
+	frame_generation = false,
 	ray_tracing = false,
 }
 local graphics_changed = false

@@ -26,6 +26,7 @@ mod ddgi;
 mod decal;
 mod dittosr;
 mod environment;
+mod framegen;
 pub mod gi;
 mod godrays;
 mod gpu_cull;
@@ -114,6 +115,8 @@ pub struct Target {
     /// The same bytes seen as plain RGBA: what egui samples, as it wants sRGB-encoded bytes.
     display_view: wgpu::TextureView,
     views: Vec<Option<ViewTextures>>,
+    /// Frame generation's state, made the first time a frame is generated for it.
+    fg: Option<framegen::FrameGenState>,
     /// How long the GPU takes to draw into it (made on first use; `None` inside without
     /// timestamp queries).
     timer: Option<Option<timer::GpuTimer>>,
@@ -149,6 +152,13 @@ impl Target {
             .map_or(&[], |t| t.last_passes.as_slice())
     }
 
+    /// How long the GPU took to generate the latest measured frame in between
+    /// ([`Renderer::generate_frame`]), in milliseconds, and each of its passes, when the GPU
+    /// can tell.
+    pub fn frame_generation_gpu(&self) -> (Option<f32>, &[(&'static str, f32)]) {
+        self.fg.as_ref().map_or((None, &[]), |f| f.gpu_times())
+    }
+
     pub fn new(device: &wgpu::Device, size: [u32; 2]) -> Self {
         let size = [size[0].max(1), size[1].max(1)];
         let color = device.create_texture(&wgpu::TextureDescriptor {
@@ -180,6 +190,7 @@ impl Target {
             display_view: color.create_view(&Default::default()),
             color,
             views: Vec::new(),
+            fg: None,
             timer: None,
             stats: DrawStats::default(),
         }
@@ -299,6 +310,8 @@ struct ViewTextures {
     rtr: Option<rtr::RtrTextures>,
     ssgi: Option<ssgi::SsgiTextures>,
     ditto: Option<dittosr::DittoTextures>,
+    /// The camera's near and far planes and whether it's orthographic (1), as last drawn.
+    camera: [f32; 3],
     occlusion: occlusion::OcclusionState,
     /// Occlusion culling on the GPU: what the camera's last frame saw, and its buffers.
     cull: gpu_cull::CullState,
@@ -379,6 +392,7 @@ impl ViewTextures {
             rtr: None,
             ssgi: None,
             ditto: ditto.then(|| dittosr::DittoTextures::new(device, internal, output)),
+            camera: [0.1, 1000.0, 0.0],
             occlusion: occlusion::OcclusionState::default(),
             cull: gpu_cull::CullState::default(),
             shadow_cull: Vec::new(),
@@ -531,6 +545,8 @@ pub struct Renderer {
     cookies: cookies::Cookies,
     ssgi: ssgi::SsgiPipelines,
     ditto: dittosr::DittoPipelines,
+    /// Frame generation's passes, made the first time a frame is generated.
+    framegen: Option<framegen::FrameGenPipelines>,
     probes: probes::ProbeArray,
     /// Realtime probes' captures, by key: when each was taken (its number) and the filtered
     /// cubemap; and the target they're drawn into.
@@ -1233,6 +1249,7 @@ impl Renderer {
             atmosphere: atmosphere::Atmosphere::new(device, queue),
             ssgi: ssgi::SsgiPipelines::new(device, queue, &view_layout),
             ditto: dittosr::DittoPipelines::new(device, queue),
+            framegen: None,
             probes: probes::ProbeArray::new(device),
             captured: std::collections::HashMap::new(),
             captured_seen: std::collections::HashMap::new(),
@@ -2059,6 +2076,7 @@ impl Renderer {
         };
         self.stage = Some(umbara_assets::profile::scope("Render: View"));
         self.first_view = slot == 0;
+        vt.camera = [view.near, view.far, f32::from(u8::from(view.orthographic))];
         self.draw_view(
             &mut vt,
             view,
@@ -4205,7 +4223,63 @@ impl Renderer {
 
     /// Copies a target back to the CPU, as RGBA rows (for tests and screenshots).
     pub fn read_pixels(&self, target: &Target) -> Option<ImageData> {
-        let [w, h] = target.size;
+        self.read_texture(&target.color, target.size)
+    }
+
+    /// Frame generation: keeps the frame just drawn into `target` and makes the image between
+    /// the frame drawn before it and this one, at `t` (0 the one before, 1 this one: 0.5
+    /// halfway), from both images and the motion its first camera saw. Returns whether it made
+    /// one: not for the first frame, nor after the target or its first camera changed size.
+    /// [`Renderer::present_generated`] shows it, [`Renderer::read_generated`] reads it back.
+    pub fn generate_frame(&mut self, target: &mut Target, t: f32) -> bool {
+        let Target {
+            size,
+            color,
+            display_view,
+            views,
+            fg,
+            ..
+        } = target;
+        let Some(vt) = views.first().and_then(Option::as_ref) else {
+            return false;
+        };
+        let field = vt.internal;
+        if !fg.as_ref().is_some_and(|f| f.fits(*size, field)) {
+            *fg = Some(framegen::FrameGenState::new(&self.device, *size, field));
+        }
+        let Some(fg) = fg.as_mut() else {
+            return false;
+        };
+        let device = &self.device;
+        let pipes = self
+            .framegen
+            .get_or_insert_with(|| framegen::FrameGenPipelines::new(device));
+        let input = framegen::FrameGenInput {
+            depth: &vt.depth,
+            velocity: &vt.velocity,
+            near: vt.camera[0],
+            far: vt.camera[1],
+            orthographic: vt.camera[2] > 0.5,
+        };
+        pipes.run(
+            &self.device,
+            &self.queue,
+            fg,
+            color,
+            display_view,
+            &input,
+            t.clamp(0.0, 1.0),
+        )
+    }
+
+    /// The image [`Renderer::generate_frame`] made last for `target`, as RGBA rows.
+    pub fn read_generated(&self, target: &Target) -> Option<ImageData> {
+        let fg = target.fg.as_ref()?;
+        self.read_texture(fg.output().0, target.size)
+    }
+
+    fn read_texture(&self, texture: &wgpu::Texture, size: [u32; 2]) -> Option<ImageData> {
+        let [w, h] = size;
         let row = (w * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
         let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("readback"),
@@ -4216,7 +4290,7 @@ impl Renderer {
         let mut encoder = self.device.create_command_encoder(&Default::default());
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
-                texture: &target.color,
+                texture,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
@@ -4259,10 +4333,11 @@ impl Renderer {
     }
 }
 
-#[cfg(test)]
 impl Renderer {
-    /// The first view's motion in `target` (uv a frame, x then y), a pixel each, row by row.
-    fn read_motion(&self, target: &Target) -> Option<Vec<[f32; 2]>> {
+    /// The motion its first camera saw in `target`'s latest frame: how far each pixel moved
+    /// since the frame before (in uv, x then y), at the camera's internal size, row by row;
+    /// and that size.
+    pub fn read_motion(&self, target: &Target) -> Option<(Vec<[f32; 2]>, [u32; 2])> {
         let vt = target.views.first()?.as_ref()?;
         let texture = vt.velocity.texture();
         let [w, h] = [texture.width(), texture.height()];
@@ -4318,7 +4393,7 @@ impl Renderer {
                 out.push([half(&px[0..2]), half(&px[2..4])]);
             }
         }
-        Some(out)
+        Some((out, [w, h]))
     }
 }
 
@@ -5354,7 +5429,7 @@ pub(crate) mod tests {
                 Mat4::from_rotation_y(yaw) * Mat4::from_translation(Vec3::new(0.0, 0.0, -3.0));
             renderer.render(&mut target, &view, &items);
         }
-        let Some(motion) = renderer.read_motion(&target) else {
+        let Some((motion, _)) = renderer.read_motion(&target) else {
             unreachable!()
         };
         let at = |x: usize, y: usize| motion[y * 64 + x];
@@ -5364,6 +5439,82 @@ pub(crate) mod tests {
             corner[0].signum() == cube[0].signum() && corner[0].abs() > cube[0].abs() * 0.5,
             "the background moved as the cube did: {corner:?} vs {cube:?}"
         );
+    }
+
+    /// Where the cube's red is in an image: its pixels' count and their mean x.
+    fn red_pixels(img: &ImageData) -> (u32, f32) {
+        let (mut n, mut sx) = (0u32, 0.0f32);
+        for (i, p) in img.rgba.as_chunks::<4>().0.iter().enumerate() {
+            if p[0] > 60 && p[1] < 40 {
+                n += 1;
+                sx += (i as u32 % img.width) as f32;
+            }
+        }
+        (n, sx / n.max(1) as f32)
+    }
+
+    /// Frame generation: the image made between two frames of a turning camera has the cube
+    /// where a frame drawn at that moment has it, whole (not two faded cubes, as a blend of the
+    /// frames would be); none is made for the first frame, and a still view makes the frame
+    /// again.
+    #[test]
+    fn generated_frames_show_what_is_between_the_frames_around_them() {
+        let Some((device, queue, _gpu)) = device() else {
+            return;
+        };
+        let (mut view, items) = red_cube_view();
+        let mut renderer = Renderer::new(&device, &queue);
+        let mut target = Target::new(&device, [128, 128]);
+        let mut truth = Target::new(&device, [128, 128]);
+        let look = |yaw: f32| {
+            Mat4::from_rotation_y(yaw) * Mat4::from_translation(Vec3::new(0.0, 0.0, -3.0))
+        };
+        view.view = look(0.0);
+        renderer.render(&mut target, &view, &items);
+        assert!(
+            !renderer.generate_frame(&mut target, 0.5),
+            "nothing before the first frame"
+        );
+        let Some(a) = renderer.read_pixels(&target) else {
+            unreachable!()
+        };
+        view.view = look(0.12);
+        renderer.render(&mut truth, &view, &items);
+        let Some(mid) = renderer.read_pixels(&truth) else {
+            unreachable!()
+        };
+        view.view = look(0.24);
+        renderer.render(&mut target, &view, &items);
+        assert!(renderer.generate_frame(&mut target, 0.5));
+        let Some(made) = renderer.read_generated(&target) else {
+            unreachable!()
+        };
+        let (na, xa) = red_pixels(&a);
+        let (nm, xm) = red_pixels(&mid);
+        let (ng, xg) = red_pixels(&made);
+        assert!((xa - xm).abs() > 8.0, "the cube moved: {xa} -> {xm}");
+        assert!((xg - xm).abs() < 1.5, "the cube halfway: {xg} against {xm}");
+        assert!(
+            (ng as f32 - nm as f32).abs() < nm as f32 * 0.08,
+            "the cube whole: {ng} red pixels against {nm} ({na} in the first frame)"
+        );
+        // A still view: the frame again.
+        renderer.render(&mut target, &view, &items);
+        assert!(renderer.generate_frame(&mut target, 0.5));
+        let (Some(still), Some(made)) = (
+            renderer.read_pixels(&target),
+            renderer.read_generated(&target),
+        ) else {
+            unreachable!()
+        };
+        let off = still
+            .rgba
+            .iter()
+            .zip(&made.rgba)
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap_or(0);
+        assert!(off <= 2, "a still view's frame made again: off by {off}");
     }
 
     /// Local exposure: a dimly lit cube comes up towards mid grey and a glaring one down, more

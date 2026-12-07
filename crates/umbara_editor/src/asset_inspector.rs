@@ -1878,7 +1878,13 @@ const GRAPHICS_SECTIONS: &[inspector::Section] = &[
     (
         "Resolution",
         "scan",
-        &["render_scale", "upscaler", "dittosr_sharpness", "vsync"],
+        &[
+            "render_scale",
+            "upscaler",
+            "dittosr_sharpness",
+            "vsync",
+            "frame_generation",
+        ],
     ),
     (
         "Shadows",

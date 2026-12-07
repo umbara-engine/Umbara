@@ -1094,6 +1094,8 @@ declare Graphics: {
 	occlusion_culling: boolean,
 	order_independent_transparency: boolean,
 	vsync: boolean,
+	-- An image made between each two frames drawn: twice the frames shown, a frame later.
+	frame_generation: boolean,
 	-- Reflections set to Ray Traced trace through the scene (off: screen-space).
 	ray_tracing: boolean,
 }

@@ -341,6 +341,105 @@ fn thin_lines_hold_steady_in_slow_motion() {
     }
 }
 
+/// Frame generation with the camera orbiting a cube ringed by thin posts (fast, as a stick
+/// turns it: everything moves, the posts across what's behind them): each frame made between
+/// two against the frame drawn at its moment, by a renderer of its own. Half the error (3 dB)
+/// of blending the two frames, and of showing the frame before again (29.9 dB against 26.0
+/// and 24.1 when written); the last is kept as a golden image.
+#[test]
+fn generated_frames_follow_an_orbiting_camera() {
+    use umbara_scene::settings::AntiAliasing;
+    let _gpu = gpu_lock();
+    let Some((device, queue)) = gpu() else {
+        return;
+    };
+    let mut scene = Scene::default_3d("Orbit");
+    for i in 0..8 {
+        let a = i as f32 * std::f32::consts::FRAC_PI_4;
+        let post = scene.spawn(&format!("Post {i}"), None);
+        let mut t = Transform::from_position(glam::Vec3::new(2.2 * a.sin(), 1.0, 2.2 * a.cos()));
+        t.scale = glam::Vec3::new(0.15, 2.0, 0.15);
+        scene.set_transform(post, t);
+        scene.insert(post, MeshRenderer::with_mesh("builtin:cube"));
+    }
+    let Some(cam) = scene.main_camera() else {
+        return;
+    };
+    let mut c: umbara_scene::components::Camera = scene.get(cam).unwrap_or_default();
+    c.anti_aliasing = AntiAliasing::None;
+    scene.insert(cam, c);
+    let graphics = GraphicsSettings::default();
+    // The frames made between (even ones, with frame generation) and those drawn between.
+    let mut made = (
+        Renderer::new(&device, &queue),
+        Target::new(&device, SIZE),
+        FrameState::default(),
+        AssetCache::default(),
+    );
+    let mut drawn = (
+        Renderer::new(&device, &queue),
+        Target::new(&device, SIZE),
+        FrameState::default(),
+        AssetCache::default(),
+    );
+    // Squared errors summed: generated, blend, hold.
+    let mut sums = [0.0f64; 3];
+    let mut measured = 0u32;
+    let mut kept: Option<ImageData> = None;
+    let (mut before, mut truth): (Option<ImageData>, Option<ImageData>) = (None, None);
+    for n in 0..24u32 {
+        // 0.05 radians a frame: 170 degrees a second at 60.
+        let yaw = 0.05 * n as f32;
+        let mut t =
+            Transform::from_position(glam::Vec3::new(5.0 * yaw.sin(), 1.2, 5.0 * yaw.cos()));
+        t.rotation = glam::Quat::from_rotation_y(yaw) * glam::Quat::from_rotation_x(-0.12);
+        scene.set_transform(cam, t);
+        let input = FrameInput {
+            size: SIZE,
+            dt: 1.0 / 60.0,
+        };
+        let (renderer, target, state, cache) = if n % 2 == 0 { &mut made } else { &mut drawn };
+        let cams = frame::cameras(&scene, &NoAssets, cache, state, &graphics, input, &|_| {
+            false
+        });
+        frame::draw(renderer, target, state, &cams);
+        if n % 2 == 1 {
+            truth = renderer.read_pixels(target);
+            continue;
+        }
+        let generated = renderer.generate_frame(target, 0.5);
+        let after = renderer.read_pixels(target);
+        if generated
+            && n >= 8
+            && let (Some(made), Some(truth), Some(b), Some(a)) =
+                (renderer.read_generated(target), &truth, &before, &after)
+        {
+            for i in (0..made.rgba.len()).filter(|i| i % 4 != 3) {
+                let t = f64::from(truth.rgba[i]);
+                let blend = 0.5 * (f64::from(b.rgba[i]) + f64::from(a.rgba[i]));
+                for (s, v) in
+                    sums.iter_mut()
+                        .zip([f64::from(made.rgba[i]), blend, f64::from(b.rgba[i])])
+                {
+                    *s += (v - t) * (v - t);
+                }
+            }
+            measured += 1;
+            kept = Some(made);
+        }
+        before = after;
+    }
+    let Some(kept) = kept else {
+        unreachable!("frames were generated");
+    };
+    let samples = f64::from(measured * SIZE[0] * SIZE[1] * 3);
+    let [g, b, h] = sums.map(|s| 10.0 * (255.0 * 255.0 / (s / samples).max(1e-9)).log10());
+    println!("generated frames: psnr {g:.2} dB, blend {b:.2}, hold {h:.2}");
+    assert!(g > b + 3.0, "generated {g:.2} dB against blending's {b:.2}");
+    assert!(g > h + 3.0, "generated {g:.2} dB against holding's {h:.2}");
+    check("framegen_orbit", &kept);
+}
+
 /// A tall pole in the sun, its shadow filtered with `shadows` and the sun `size` degrees wide.
 fn pole(shadows: ShadowType, size: f32) -> Scene {
     let mut scene = Scene::default_3d("Pole");
