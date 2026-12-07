@@ -557,6 +557,12 @@ impl Project {
         self.root.join(ASSETS)
     }
 
+    /// Where scripts' names start (`Scripts/Rotator.luau`, as errors and the debugger's stack
+    /// show them): the folder the asset database reads.
+    pub fn scripts_root(&self) -> PathBuf {
+        self.assets()
+    }
+
     /// Where the Game view's screenshots go unless told otherwise.
     pub fn screenshots(&self) -> PathBuf {
         self.root.join("Screenshots")
@@ -663,6 +669,38 @@ impl umbara_script::ScriptSource for ProjectSource<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The debugger tells Visual Studio Code a stopped script's file from its name and the
+    /// root the editor gives it: the script's own file, in a folder of `Assets`.
+    #[test]
+    fn the_debugger_finds_a_scripts_file_from_its_name() {
+        use umbara_script::ScriptSource;
+        let parent = std::env::temp_dir().join(format!("umbara-debug-root-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&parent);
+        let _ = std::fs::create_dir_all(&parent);
+        let Ok(p) = Project::create(&parent, "Debug Root") else {
+            unreachable!("made");
+        };
+        let file = p.assets().join("Scripts").join("Probe.luau");
+        let _ = std::fs::create_dir_all(p.assets().join("Scripts"));
+        let _ = std::fs::write(&file, "return GameScript()\n");
+        let (db, _) = umbara_assets::AssetDb::open(&p.assets());
+        let Some(guid) = db.guid(&file).map(str::to_owned) else {
+            unreachable!("the script is an asset");
+        };
+        let Ok(code) = ProjectSource(&db).script(&guid) else {
+            unreachable!("read");
+        };
+        assert_eq!(code.name, "Scripts/Probe.luau");
+        let d = umbara_script::Debugger::new();
+        d.set_root(Some(p.scripts_root()));
+        assert_eq!(
+            std::path::PathBuf::from(d.script_path(&code.name)),
+            file,
+            "the file Visual Studio Code opens where the debugger stops"
+        );
+        let _ = std::fs::remove_dir_all(&parent);
+    }
 
     /// A project knows what made it and what last opened it: an older editor's project is
     /// brought up to this one (what made it kept), a newer one's left alone.

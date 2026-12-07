@@ -2676,7 +2676,6 @@ impl App {
         self.drain_script_logs();
     }
 
-    /// What the game is, for `App`: the project's name and version, played in the editor.
     /// The debugger Play's scripts run with, when the preferences want one: listening from
     /// the first time (on the port they say; again on another if it changed).
     fn script_debugger(&mut self) -> Option<umbara_script::Debugger> {
@@ -2699,10 +2698,11 @@ impl App {
             self.debugger = Some((listening, port));
         }
         let d = self.debugger.as_ref()?.0.clone()?;
-        d.set_root(self.project.as_ref().map(|p| p.root.clone()));
+        d.set_root(self.project.as_ref().map(|p| p.scripts_root()));
         Some(d)
     }
 
+    /// What the game is, for `App`: the project's name and version, played in the editor.
     fn app_info(&self) -> umbara_script::app::AppInfo {
         let (name, version) = self.project.as_ref().map_or_else(Default::default, |p| {
             let name = if p.build.name.is_empty() {
