@@ -548,6 +548,8 @@ fn every_api_function_has_a_node() {
             member
                 .strip_prefix("function ")
                 .and_then(|r| r.split_once("(self"))
+                // Operators (`__mul`) are the operator nodes.
+                .filter(|(n, _)| !n.starts_with("__"))
                 .map(|(n, _)| format!("method:{t}.{n}"))
         } else {
             member

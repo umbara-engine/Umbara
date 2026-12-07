@@ -128,71 +128,107 @@ pub struct NodeDef {
 /// Luau's own library, declared as the engine's API is.
 const LIBRARY: &str = r#"
 declare math: {
-	-- The absolute value; rounded down; rounded up; to the nearest whole number.
+	-- The absolute value: `x` without its sign.
 	abs: (x: number) -> number,
+	-- `x` rounded down to a whole number.
 	floor: (x: number) -> number,
+	-- `x` rounded up to a whole number.
 	ceil: (x: number) -> number,
+	-- `x` rounded to the nearest whole number (halves away from 0).
 	round: (x: number) -> number,
+	-- The square root.
 	sqrt: (x: number) -> number,
-	-- Angles in radians.
+	-- The sine of an angle in radians.
 	sin: (x: number) -> number,
+	-- The cosine of an angle in radians.
 	cos: (x: number) -> number,
+	-- The tangent of an angle in radians.
 	tan: (x: number) -> number,
+	-- The angle (in radians, -π/2 to π/2) whose sine is `x`.
 	asin: (x: number) -> number,
+	-- The angle (in radians, 0 to π) whose cosine is `x`.
 	acos: (x: number) -> number,
+	-- The angle (in radians, -π to π) of the point (`x`, `y`) around the origin.
 	atan2: (y: number, x: number) -> number,
+	-- Degrees turned into radians.
 	rad: (degrees: number) -> number,
+	-- Radians turned into degrees.
 	deg: (radians: number) -> number,
+	-- The smaller of the two.
 	min: (a: number, b: number) -> number,
+	-- The larger of the two.
 	max: (a: number, b: number) -> number,
+	-- `x` kept between `min` and `max`.
 	clamp: (x: number, min: number, max: number) -> number,
-	-- -1, 0 or 1.
+	-- -1, 0 or 1: the sign of `x`.
 	sign: (x: number) -> number,
-	-- From a to b by t (0 to 1).
+	-- From `a` to `b` by `t` (0 gives `a`, 1 gives `b`).
 	lerp: (a: number, b: number, t: number) -> number,
-	-- Between 0 and 1 (no arguments), 1 and m, or m and n (whole numbers).
+	-- A random number: 0 to 1 with no arguments, a whole one from 1 to `m`, or from `m` to `n`.
 	random: (m: number?, n: number?) -> number,
-	-- Smooth noise from -1 to 1.
+	-- Smooth noise from -1 to 1 at a point (Perlin): nearby points give nearby values.
 	noise: (x: number, y: number?, z: number?) -> number,
+	-- The logarithm of `x` in `base` (e if not given).
 	log: (x: number, base: number?) -> number,
+	-- e to the power `x`.
 	exp: (x: number) -> number,
+	-- The remainder of `x` divided by `y`, with the sign of `x`.
 	fmod: (x: number, y: number) -> number,
+	-- π, half a turn in radians (3.14159…).
 	pi: number,
+	-- Infinity: larger than any number.
 	huge: number,
 }
 
 declare vector: {
+	-- A vector of the three numbers.
 	create: (x: number, y: number, z: number) -> vector,
 	-- Its length.
 	magnitude: (v: vector) -> number,
 	-- The same direction, 1 long.
 	normalize: (v: vector) -> vector,
+	-- The dot product: the lengths multiplied by the cosine of the angle between them.
 	dot: (a: vector, b: vector) -> number,
+	-- The cross product: square to both, its length the area they span.
 	cross: (a: vector, b: vector) -> vector,
 	-- The angle between them in radians (signed around `axis`, if given).
 	angle: (a: vector, b: vector, axis: vector?) -> number,
+	-- Each of its numbers rounded down.
 	floor: (v: vector) -> vector,
+	-- Each of its numbers rounded up.
 	ceil: (v: vector) -> vector,
+	-- Each of its numbers without its sign.
 	abs: (v: vector) -> vector,
+	-- The sign (-1, 0 or 1) of each of its numbers.
 	sign: (v: vector) -> vector,
+	-- Each of its numbers kept between those of `min` and `max`.
 	clamp: (v: vector, min: vector, max: vector) -> vector,
+	-- The smaller of each pair of numbers.
 	min: (a: vector, b: vector) -> vector,
+	-- The larger of each pair of numbers.
 	max: (a: vector, b: vector) -> vector,
+	-- (0, 0, 0).
 	zero: vector,
+	-- (1, 1, 1).
 	one: vector,
 }
 
 declare string: {
-	-- `%d` a whole number, `%.2f` one with 2 decimals, `%s` anything as text.
+	-- Text with values put in: `%d` a whole number, `%.2f` one with 2 decimals, `%s` anything.
 	format: (format: string, ...: any) -> string,
+	-- How many bytes (characters, for plain text) it has.
 	len: (s: string) -> number,
+	-- The text in capitals.
 	upper: (s: string) -> string,
+	-- The text in small letters.
 	lower: (s: string) -> string,
 	-- From character i to j (counting from 1; negative: from the end).
 	sub: (s: string, i: number, j: number?) -> string,
+	-- The text `n` times over.
 	rep: (s: string, n: number) -> string,
 	-- Where a pattern is first found (its start and end), or nil.
 	find: (s: string, pattern: string, init: number?, plain: boolean?) -> (number?, number?),
+	-- The parts between each `separator` (a comma if not given).
 	split: (s: string, separator: string?) -> { string },
 	-- The pattern's matches replaced: the text, and how many.
 	gsub: (s: string, pattern: string, replacement: string) -> (string, number),
@@ -203,17 +239,25 @@ declare table: {
 	insert: (t: { any }, value: any) -> (),
 	-- Takes the value at `position` out (the last if not given): it.
 	remove: (t: { any }, position: number?) -> any,
+	-- Empties it.
 	clear: (t: { any }) -> (),
 	-- Where a value is (or nil).
 	find: (t: { any }, value: any) -> number?,
+	-- Puts it in order, smallest first.
 	sort: (t: { any }) -> (),
+	-- Its values joined into one text, with `separator` between them.
 	concat: (t: { any }, separator: string?) -> string,
 }
 
+-- Writes the values to the console.
 declare function print(...: any): ()
+-- Writes the values to the console as a warning.
 declare function warn(...: any): ()
+-- The value as text.
 declare function tostring(value: any): string
+-- The text read as a number, or nil if it isn't one.
 declare function tonumber(value: any): number?
+-- The name of the value's type: "number", "string", "vector", "Entity"…
 declare function typeof(value: any): string
 "#;
 
@@ -774,6 +818,10 @@ impl Reader {
                     continue;
                 };
                 let name = &f[..open];
+                // Operators (`__mul`) are the operator nodes, not methods of their own.
+                if name.starts_with("__") {
+                    continue;
+                }
                 let sig = f[open..].replacen("):", ") ->", 1);
                 let sig = if sig.trim_end().ends_with(')') && !sig.contains("->") {
                     format!("{sig} -> ()")
@@ -892,6 +940,32 @@ pub const UNARY: &[(&str, &str, &str, &str, &str)] = &[
     ("neg", "-", "Negate", "any", "any"),
     ("len", "#", "Length", "any", "number"),
 ];
+
+/// What an operator of [`OPERATORS`] or [`UNARY`] gives.
+fn operator_doc(key: &str) -> &'static str {
+    match key {
+        "add" => "a + b: numbers or vectors added.",
+        "sub" => "a - b: b taken from a (numbers or vectors).",
+        "mul" => "a * b: numbers multiplied, a vector scaled, or a rotation applied.",
+        "div" => "a / b: a divided by b (numbers, or a vector by a number).",
+        "idiv" => "a // b: a divided by b, rounded down to a whole number.",
+        "mod" => "a % b: the remainder of a divided by b (0 to b).",
+        "pow" => "a ^ b: a to the power b.",
+        "concat" => "a .. b: the two joined as text.",
+        "eq" => "Whether a and b are the same value.",
+        "ne" => "Whether a and b are different values.",
+        "lt" => "Whether a is less than b.",
+        "le" => "Whether a is less than or equal to b.",
+        "gt" => "Whether a is greater than b.",
+        "ge" => "Whether a is greater than or equal to b.",
+        "and" => "a and b: true if both hold (b if a holds, else a).",
+        "or" => "a or b: true if either holds (a if it holds, else b).",
+        "not" => "True if a doesn't hold (false or nil), false if it does.",
+        "neg" => "-a: a with its sign turned round.",
+        "len" => "#a: how many items a list has, or how long a text is.",
+        _ => "",
+    }
+}
 
 fn builtins() -> Vec<NodeDef> {
     use Builtin as B;
@@ -1131,7 +1205,7 @@ fn builtins() -> Vec<NodeDef> {
             "number",
             "Number",
             "Values",
-            "",
+            "A number, typed in.",
             B::Number,
             false,
             &[],
@@ -1142,7 +1216,7 @@ fn builtins() -> Vec<NodeDef> {
             "string",
             "Text",
             "Values",
-            "",
+            "A text, typed in.",
             B::Str,
             false,
             &[],
@@ -1153,7 +1227,7 @@ fn builtins() -> Vec<NodeDef> {
             "bool",
             "Boolean",
             "Values",
-            "",
+            "True or false, ticked or not.",
             B::Bool,
             false,
             &[],
@@ -1175,7 +1249,7 @@ fn builtins() -> Vec<NodeDef> {
             "vector",
             "Make Vector",
             "Values",
-            "",
+            "A vector made of three numbers: a position, a direction or a colour (r, g, b).",
             B::Vector,
             false,
             &[("x", "number"), ("y", "number"), ("z", "number")],
@@ -1226,7 +1300,7 @@ fn builtins() -> Vec<NodeDef> {
             &format!("op:{key}"),
             title,
             category,
-            "",
+            operator_doc(key),
             B::Binary,
             false,
             &[("a", operand), ("b", operand)],
@@ -1239,7 +1313,7 @@ fn builtins() -> Vec<NodeDef> {
             &format!("op:{key}"),
             title,
             if key == "not" { "Logic" } else { "Maths" },
-            "",
+            operator_doc(key),
             B::Unary,
             false,
             &[("a", operand)],
@@ -1335,5 +1409,22 @@ mod tests {
             "field declarators aren't nodes"
         );
         assert!(c.defs.len() > 400, "{}", c.defs.len());
+    }
+
+    /// Every node says what it does: the picker shows it, and a declaration's comment is
+    /// where it comes from (`--` lines right above it in umbara.d.luau).
+    #[test]
+    fn every_node_is_described() {
+        let missing: Vec<&str> = catalog()
+            .defs
+            .iter()
+            .filter(|d| d.doc.trim().is_empty())
+            .map(|d| d.key.as_str())
+            .collect();
+        assert!(missing.is_empty(), "no description: {missing:?}");
+        assert!(
+            catalog().get("method:Quat.__mul").is_none(),
+            "operators aren't methods"
+        );
     }
 }

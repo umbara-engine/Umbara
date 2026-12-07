@@ -765,6 +765,7 @@ fn pick_items() -> Vec<PickItem> {
                 doc: node_doc(title).to_owned(),
                 sig,
                 mark: Mark::Value(color),
+                kind: graph_ui::Kind::None,
             });
         }
     }

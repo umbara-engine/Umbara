@@ -481,6 +481,85 @@ pub struct PickItem {
     /// Its inputs and outputs, written out: `a, b → result`.
     pub sig: String,
     pub mark: Mark,
+    /// What it is (a function, a getter, an event…), labelled by its title.
+    pub kind: Kind,
+}
+
+/// What a node is, as the label by its title in the picker says.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Kind {
+    /// Called by the engine: it starts a flow.
+    Event,
+    /// Called by its name (`Physics.raycast`, `print`), or a function of the script's own.
+    Function,
+    /// Called on something (`transform:rotate`).
+    Method,
+    /// Reads a value: a property, a field, a variable.
+    Getter,
+    /// Changes one.
+    Setter,
+    /// Works values out (`a + b`, `not a`).
+    Operator,
+    /// Leads the flow (a branch, a loop).
+    Flow,
+    /// A value typed in.
+    Value,
+    /// Luau as it's written.
+    Code,
+    #[default]
+    None,
+}
+
+impl Kind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Kind::Event => "Event",
+            Kind::Function => "Function",
+            Kind::Method => "Method",
+            Kind::Getter => "Getter",
+            Kind::Setter => "Setter",
+            Kind::Operator => "Operator",
+            Kind::Flow => "Flow",
+            Kind::Value => "Value",
+            Kind::Code => "Code",
+            Kind::None => "",
+        }
+    }
+
+    fn color(self) -> Color32 {
+        match self {
+            Kind::Event => Color32::from_rgb(222, 96, 96),
+            Kind::Function => Color32::from_rgb(98, 150, 236),
+            Kind::Method => Color32::from_rgb(160, 122, 238),
+            Kind::Getter => Color32::from_rgb(86, 182, 118),
+            Kind::Setter => Color32::from_rgb(226, 150, 70),
+            Kind::Operator => Color32::from_rgb(70, 180, 180),
+            Kind::Flow => Color32::from_rgb(200, 200, 200),
+            Kind::Value => Color32::from_rgb(214, 190, 80),
+            Kind::Code | Kind::None => Color32::from_rgb(150, 150, 150),
+        }
+    }
+}
+
+/// How wide a kind's label is drawn (the longest's width, so they line up).
+const KIND_W: f32 = 58.0;
+
+/// Paints `kind`'s label with its right edge at `right`, centred on `y`; the left edge it took.
+fn paint_kind(painter: &egui::Painter, right: f32, y: f32, kind: Kind) -> f32 {
+    if kind == Kind::None {
+        return right;
+    }
+    let rect = Rect::from_min_max(pos2(right - KIND_W, y - 8.0), pos2(right, y + 8.0));
+    let c = kind.color();
+    painter.rect_filled(rect, 8.0, c.gamma_multiply(0.18));
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        kind.label(),
+        egui::FontId::proportional(10.0),
+        c,
+    );
+    rect.left()
 }
 
 /// The mark before a node's title: what it is at a glance.
@@ -600,7 +679,7 @@ fn categories(items: &[PickItem], recent: &[String]) -> Vec<Category> {
 /// called, or its category.
 fn score(item: &PickItem, words: &[String]) -> Option<u32> {
     let title = item.title.to_lowercase();
-    let rest = format!("{} {}", item.keywords, item.category).to_lowercase();
+    let rest = format!("{} {} {}", item.keywords, item.category, item.kind.label()).to_lowercase();
     let mut s = 0;
     for w in words {
         let w = w.as_str();
@@ -667,7 +746,34 @@ fn paint_mark(painter: &egui::Painter, at: Pos2, mark: Mark, t: &Tokens) {
     }
 }
 
-/// A row of the picker's list: the mark, the title, its category at the right (`category`).
+/// A node's description laid out `width` wide, what's in backticks (`` `self.entity` ``) in
+/// the code font and colour `code`, the backticks left out.
+pub fn doc_job(doc: &str, color: Color32, code: Color32, width: f32) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    for (k, part) in doc.split('`').enumerate() {
+        let (font, c) = if k % 2 == 1 {
+            (egui::FontId::monospace(10.5), code)
+        } else {
+            (egui::FontId::proportional(11.5), color)
+        };
+        job.append(part, 0.0, egui::TextFormat::simple(font, c));
+    }
+    job.wrap.max_width = width;
+    job
+}
+
+/// `area` scrolled back to its top when the picker opens (it remembers where it was the last
+/// time, which may hide the category it opens on).
+fn from_top(area: egui::ScrollArea, opening: bool) -> egui::ScrollArea {
+    if opening {
+        area.vertical_scroll_offset(0.0)
+    } else {
+        area
+    }
+}
+
+/// A row of the picker's list: the mark, the title, its kind at the right and its category
+/// before it (`category`).
 fn item_row(ui: &mut Ui, item: &PickItem, highlighted: bool, category: bool) -> egui::Response {
     let t = Tokens::get(ui.ctx());
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::click());
@@ -681,7 +787,8 @@ fn item_row(ui: &mut Ui, item: &PickItem, highlighted: bool, category: bool) -> 
             p.rect_filled(rect, t.radius_sm, t.hover);
         }
         paint_mark(&p, rect.left_center() + vec2(11.0, 0.0), item.mark, &t);
-        let mut right = rect.right() - 8.0;
+        // The kind at the far right, so the labels line up; then the category.
+        let mut right = paint_kind(&p, rect.right() - 6.0, rect.center().y, item.kind) - 8.0;
         if category {
             let g = p.layout_no_wrap(
                 item.category.clone(),
@@ -833,30 +940,31 @@ pub fn picker_ui(
                     ui.add_space(4.0);
                     let list = |ui: &mut Ui, p: &mut Picker, category: bool| {
                         let mut clicked = None;
-                        egui::ScrollArea::vertical()
-                            .id_salt("picker-list")
-                            .max_height(body)
-                            .auto_shrink(false)
-                            .show(ui, |ui| {
-                                let moved = ui.input(|i| i.pointer.delta() != Vec2::ZERO);
-                                for (k, &i) in listed.iter().enumerate() {
-                                    let resp = item_row(ui, &items[i], k == p.highlight, category);
-                                    if resp.hovered() && moved {
-                                        p.highlight = k;
-                                    }
-                                    if k == p.highlight && p.scroll {
-                                        resp.scroll_to_me(None);
-                                    }
-                                    if resp.clicked() {
-                                        clicked = Some(i);
-                                    }
+                        from_top(
+                            egui::ScrollArea::vertical()
+                                .id_salt("picker-list")
+                                .max_height(body)
+                                .auto_shrink(false),
+                            opening,
+                        )
+                        .show(ui, |ui| {
+                            let moved = ui.input(|i| i.pointer.delta() != Vec2::ZERO);
+                            for (k, &i) in listed.iter().enumerate() {
+                                let resp = item_row(ui, &items[i], k == p.highlight, category);
+                                if resp.hovered() && moved {
+                                    p.highlight = k;
                                 }
-                                if listed.is_empty() {
-                                    ui.label(
-                                        RichText::new("No node like that").color(t.text_faint),
-                                    );
+                                if k == p.highlight && p.scroll {
+                                    resp.scroll_to_me(None);
                                 }
-                            });
+                                if resp.clicked() {
+                                    clicked = Some(i);
+                                }
+                            }
+                            if listed.is_empty() {
+                                ui.label(RichText::new("No node like that").color(t.text_faint));
+                            }
+                        });
                         p.scroll = false;
                         clicked
                     };
@@ -869,35 +977,38 @@ pub fn picker_ui(
                                 Layout::top_down(Align::Min),
                                 |ui| {
                                     ui.set_min_size(vec2(170.0, body));
-                                    egui::ScrollArea::vertical()
-                                        .id_salt("picker-categories")
-                                        .max_height(body)
-                                        .auto_shrink(false)
-                                        .show(ui, |ui| {
-                                            let mut group: Option<&str> = None;
-                                            for c in &cats {
-                                                if group != Some(c.group.as_str()) {
-                                                    group = Some(&c.group);
-                                                    if !c.group.is_empty() {
-                                                        ui.add_space(4.0);
-                                                        ui.label(
-                                                            RichText::new(c.group.to_uppercase())
-                                                                .size(10.0)
-                                                                .color(t.text_faint),
-                                                        );
-                                                    }
-                                                }
-                                                let on = p.browsing.as_ref()
-                                                    == Some(&(c.group.clone(), c.name.clone()));
-                                                if category_row(ui, &c.name, c.items.len(), on)
-                                                    .clicked()
-                                                {
-                                                    p.browsing =
-                                                        Some((c.group.clone(), c.name.clone()));
-                                                    p.highlight = 0;
+                                    from_top(
+                                        egui::ScrollArea::vertical()
+                                            .id_salt("picker-categories")
+                                            .max_height(body)
+                                            .auto_shrink(false),
+                                        opening,
+                                    )
+                                    .show(ui, |ui| {
+                                        let mut group: Option<&str> = None;
+                                        for c in &cats {
+                                            if group != Some(c.group.as_str()) {
+                                                group = Some(&c.group);
+                                                if !c.group.is_empty() {
+                                                    ui.add_space(4.0);
+                                                    ui.label(
+                                                        RichText::new(c.group.to_uppercase())
+                                                            .size(10.0)
+                                                            .color(t.text_faint),
+                                                    );
                                                 }
                                             }
-                                        });
+                                            let on = p.browsing.as_ref()
+                                                == Some(&(c.group.clone(), c.name.clone()));
+                                            if category_row(ui, &c.name, c.items.len(), on)
+                                                .clicked()
+                                            {
+                                                p.browsing =
+                                                    Some((c.group.clone(), c.name.clone()));
+                                                p.highlight = 0;
+                                            }
+                                        }
+                                    });
                                 },
                             );
                             // A line between them as tall as the lists (a separator
@@ -925,8 +1036,13 @@ pub fn picker_ui(
                             theme::semibold(12.5),
                             t.text,
                         );
-                        let w = g.size().x;
+                        let mut w = g.size().x;
                         painter.galley(rect.left_top() + vec2(16.0, 1.0), g, t.text);
+                        if item.kind != Kind::None {
+                            let left = rect.left() + 24.0 + w;
+                            paint_kind(&painter, left + KIND_W, rect.top() + 9.0, item.kind);
+                            w += KIND_W + 8.0;
+                        }
                         painter.text(
                             rect.left_top() + vec2(24.0 + w, 3.0),
                             egui::Align2::LEFT_TOP,
@@ -950,12 +1066,8 @@ pub fn picker_ui(
                         } else {
                             &item.doc
                         };
-                        let g = painter.layout(
-                            doc.to_owned(),
-                            egui::FontId::proportional(11.5),
-                            t.text_dim,
-                            rect.width() - 20.0,
-                        );
+                        let job = doc_job(doc, t.text_dim, t.text, rect.width() - 20.0);
+                        let g = painter.layout_job(job);
                         painter.galley(rect.left_top() + vec2(16.0, y), g, t.text_dim);
                     }
                 });
@@ -1016,6 +1128,23 @@ mod tests {
         assert_eq!(found(&items, "call:math"), vec![1]);
         assert_eq!(found(&items, "set speed"), vec![2]);
         assert!(found(&items, "nothing").is_empty());
+        // And what it is: "setter" finds the setters.
+        let mut items = items;
+        items[2].kind = Kind::Setter;
+        assert_eq!(found(&items, "setter"), vec![2]);
+    }
+
+    #[test]
+    fn code_in_a_description_drops_its_backticks() {
+        let job = doc_job(
+            "Called before `update`.",
+            Color32::GRAY,
+            Color32::WHITE,
+            100.0,
+        );
+        assert_eq!(job.text, "Called before update.");
+        assert_eq!(job.sections.len(), 3);
+        assert_eq!(job.sections[1].format.color, Color32::WHITE, "the code");
     }
 
     #[test]

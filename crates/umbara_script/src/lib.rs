@@ -3692,12 +3692,18 @@ return Fader
     }
 
     /// `umbara.d.luau` declares a volume's effects as the engine has them (a new effect or
-    /// setting fails this: the message has the lines to paste).
+    /// setting fails this: the message has the lines to paste, comments aside).
     #[test]
     fn volume_effects_are_declared_as_the_engine_has_them() {
         let expected = volume_effects_declaration();
+        // As declared, without the comments describing each effect.
+        let declared: String = include_str!("umbara.d.luau")
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("--"))
+            .map(|l| format!("{l}\n"))
+            .collect();
         assert!(
-            include_str!("umbara.d.luau").contains(&expected),
+            declared.contains(&expected),
             "umbara.d.luau's PostVolume should have:\n{expected}"
         );
     }

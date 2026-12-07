@@ -24,7 +24,7 @@ use umbara_script::visual::catalog::{Builtin, NodeDef, Shape as DefShape, catalo
 use umbara_script::visual::layout::{CHAR, HEADER, LINE, ROW, code_lines, note_height, size};
 use umbara_script::visual::{Field, Node, ScriptGraph, fits};
 
-use crate::graph_ui::{self, Mark, PickItem, Picked, Picker, Shell, ViewOp};
+use crate::graph_ui::{self, Kind, Mark, PickItem, Picked, Picker, Shell, ViewOp};
 use crate::theme::{self, Tokens};
 use crate::widgets;
 
@@ -237,6 +237,43 @@ fn pick_item(d: &NodeDef) -> PickItem {
             (DefShape::Event { .. }, _) => Mark::Event,
             (_, true) => Mark::Flow,
             _ => Mark::Value(type_color(d.outputs.first().map_or("", |o| o.ty.as_str()))),
+        },
+        kind: kind_of(&d.shape),
+    }
+}
+
+/// What a node of `shape` is, as the picker labels it.
+fn kind_of(shape: &DefShape) -> Kind {
+    match shape {
+        DefShape::Event { .. } => Kind::Event,
+        DefShape::Call { .. } => Kind::Function,
+        DefShape::Method { .. } | DefShape::FieldCall { .. } => Kind::Method,
+        DefShape::Get { .. } => Kind::Getter,
+        DefShape::Set { .. } => Kind::Setter,
+        DefShape::Builtin(b) => match b {
+            Builtin::Branch
+            | Builtin::Sequence
+            | Builtin::For
+            | Builtin::ForEach
+            | Builtin::While
+            | Builtin::Break
+            | Builtin::Continue
+            | Builtin::Return => Kind::Flow,
+            Builtin::Function | Builtin::CallFunction | Builtin::CallAny => Kind::Function,
+            Builtin::CallMethod => Kind::Method,
+            Builtin::GetField
+            | Builtin::GetLocal
+            | Builtin::GetIn
+            | Builtin::GetIndex
+            | Builtin::SelfRef => Kind::Getter,
+            Builtin::SetField | Builtin::SetLocal | Builtin::SetIn | Builtin::SetIndex => {
+                Kind::Setter
+            }
+            Builtin::Number | Builtin::Str | Builtin::Bool | Builtin::Nil | Builtin::Vector => {
+                Kind::Value
+            }
+            Builtin::Binary | Builtin::Unary | Builtin::Select => Kind::Operator,
+            Builtin::CodeStatement | Builtin::CodeExpression => Kind::Code,
         },
     }
 }
@@ -740,7 +777,8 @@ impl ScriptGraphEditor {
         if let Some(d) = def
             && !d.doc.is_empty()
         {
-            ui.label(RichText::new(&d.doc).size(11.0).color(t.text_dim));
+            let width = ui.available_width();
+            ui.label(graph_ui::doc_job(&d.doc, t.text_dim, t.text, width));
             ui.add_space(2.0);
         }
         let settings = settings_of(n);
@@ -1140,7 +1178,9 @@ impl ScriptGraphEditor {
                     h.on_hover_text(RichText::new(p).color(t.danger));
                 }
                 (None, Some(d)) => {
-                    h.on_hover_text(&d.doc);
+                    h.on_hover_ui(|ui| {
+                        ui.label(graph_ui::doc_job(&d.doc, t.text_dim, t.text, 320.0));
+                    });
                 }
                 (None, None) => {}
             }
@@ -1606,6 +1646,37 @@ fn flow_pin(painter: &egui::Painter, at: Pos2, z: f32, filled: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_picker_says_what_each_node_is() {
+        for (key, kind) in [
+            ("event:update", Kind::Event),
+            ("call:Physics.raycast", Kind::Function),
+            ("call:print", Kind::Function),
+            ("method:Transform.rotate", Kind::Method),
+            ("get:Transform.position", Kind::Getter),
+            ("set:Transform.position", Kind::Setter),
+            ("get:self.transform", Kind::Getter),
+            ("getfield", Kind::Getter),
+            ("setfield", Kind::Setter),
+            ("branch", Kind::Flow),
+            ("op:add", Kind::Operator),
+            ("number", Kind::Value),
+            ("code", Kind::Code),
+        ] {
+            let Some(d) = catalog().get(key) else {
+                unreachable!("{key}")
+            };
+            assert_eq!(pick_item(d).kind, kind, "{key}");
+        }
+        // Every node of the catalog is one of them.
+        assert!(
+            catalog()
+                .defs
+                .iter()
+                .all(|d| pick_item(d).kind != Kind::None)
+        );
+    }
 
     #[test]
     fn a_new_visual_script_compiles() {
