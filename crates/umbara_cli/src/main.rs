@@ -109,9 +109,11 @@ umbara-cli: Umbara projects without the editor.
       frames in flight, as the player).
 
   bench <project> [scene] [--frames N] [--warmup S] [--size WxH] [--camera PATH]
-        [--input SPEC] [--edit FILE]... [--json FILE] [--serial] [--profile]
+        [--input SPEC] [--edit FILE]... [--json FILE] [--serial] [--profile] [--fps N]
+        [--track NAME]...
       Plays the scene as run does and draws it as the player does (its GPU device, two
       frames in flight; --serial: waiting for each), N frames (600) after S seconds (2),
+      a 1/N second step each (60; a fast screen's 240 shows what fixed steps do),
       at 1920x1080 unless --size. Prints the frame rate and where each frame's CPU time
       went (scripts and physics, building the frame, recording and sending it, waiting
       for the GPU), the GPU's time pass by pass (when it takes timestamps), and what was
@@ -119,6 +121,10 @@ umbara-cli: Umbara projects without the editor.
       groups and buffers set, for the views' own passes and the shadow maps. --profile
       adds the CPU's named scopes; --json FILE writes the numbers, to compare two builds.
       --camera moves the screen camera along a path as frames does.
+      Stutter: the 99th and 99.9th percentiles, the worst frame and how many took over
+      twice the median, and the five slowest with where their time went (their scopes).
+      --track NAME: how evenly an entity moves from frame to frame (stalls and jumps),
+      and each after the first against it (a car against the camera following it).
 
   place <project> <scene> <model|prefab> [--name N] [--parent P] [--at X,Y,Z]
         [--rotation X,Y,Z] [--scale X,Y,Z] [--component RON]...

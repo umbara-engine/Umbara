@@ -43,6 +43,11 @@ pub fn linear(c: Color) -> Vec3 {
 pub struct CameraDraw {
     pub view: View,
     pub items: Vec<DrawItem>,
+    /// What it leaves out though the scene has it (out of its view, casting no shadow it
+    /// shows): not drawn, but kept ready on the GPU (uploaded, its pipelines made when a scene
+    /// starts), so it doesn't stop the frame it comes into view. Left out of the GPU's
+    /// caches instead, it was dropped after a while unseen, and uploaded again on its return.
+    pub resident: Vec<DrawItem>,
     /// Its part of the image: x, y, width, height from 0 to 1, from the top left.
     pub rect: [f32; 4],
     /// The render texture it draws into (its GUID and size) instead of the screen.
@@ -3566,6 +3571,7 @@ pub fn cameras(
             }
         };
         let mut items: Vec<DrawItem> = Vec::with_capacity(objects.len());
+        let mut resident: Vec<DrawItem> = Vec::new();
         let mut left_out = 0;
         for (o, hid) in objects.iter().zip(&lod) {
             if !sees(o) || *hid {
@@ -3578,11 +3584,15 @@ pub fn cameras(
                     let mut it = o.item.clone();
                     it.shadow_only = true;
                     items.push(it);
+                } else {
+                    resident.push(o.item.clone());
                 }
                 continue;
             }
             if shown(&o.item, o.item.shadow_only) {
                 items.push(o.item.clone());
+            } else {
+                resident.push(o.item.clone());
             }
         }
         state.occlusion_culled += left_out;
@@ -3602,6 +3612,7 @@ pub fn cameras(
         out.push(CameraDraw {
             view,
             items,
+            resident,
             rect,
             texture,
             entity: e,
@@ -3904,6 +3915,10 @@ fn draw_cameras(
     state: &mut FrameState,
     cams: &[CameraDraw],
 ) {
+    // What the cameras leave out kept ready: their meshes and materials stay on the GPU.
+    for c in cams {
+        renderer.keep_ready(&c.resident);
+    }
     for c in cams {
         let Some((guid, size)) = &c.texture else {
             continue;
@@ -5773,8 +5788,9 @@ mod tests {
                 },
                 &|_| false,
             );
+            // Moved out of view, the cube is kept ready rather than drawn: lit all the same.
             cams.iter()
-                .flat_map(|c| &c.items)
+                .flat_map(|c| c.items.iter().chain(&c.resident))
                 .find(|i| i.id == entity_id(cube))
                 .map(|i| (i.light.as_ref().map(|l| l[0]), i.probe_anchor))
         };
@@ -6558,6 +6574,12 @@ fn surface(in: SurfaceInput) -> Surface {
         assert!(ids.contains(&entity_id(cube)), "in view");
         assert!(ids.contains(&overhead), "out of view, its shadow on it");
         assert!(!ids.contains(&aside), "nowhere near: left out");
+        // Left out of what's drawn, it's still kept ready on the GPU (not dropped as unused,
+        // and uploaded again, when it's long out of view).
+        let cams = frame(&scene, &mut FrameState::default());
+        let resident: Vec<u32> = cams[0].resident.iter().map(|i| i.id).collect();
+        assert!(resident.contains(&aside), "kept ready");
+        assert!(!resident.contains(&entity_id(cube)), "drawn, not twice");
         if let Some(mut l) = scene.get::<Light>(sun) {
             l.shadows = ShadowType::None;
             scene.insert(sun, l);
@@ -6590,7 +6612,8 @@ fn surface(in: SurfaceInput) -> Surface {
         );
         let mut state = FrameState::default();
         let far = entity_id(far);
-        let has_far = |state: &mut FrameState| frame(&scene, state)[0].items.iter().any(|i| i.id == far);
+        let has_far =
+            |state: &mut FrameState| frame(&scene, state)[0].items.iter().any(|i| i.id == far);
         assert!(has_far(&mut state), "captured from everything");
         assert!(!has_far(&mut state), "then only what's in reach");
         assert!(!has_far(&mut state));

@@ -3598,6 +3598,7 @@ fn scene_camera_draw(
     CameraDraw {
         view,
         items,
+        resident: Vec::new(),
         rect: [0.0, 0.0, 1.0, 1.0],
         texture: None,
         entity: Entity::DANGLING,

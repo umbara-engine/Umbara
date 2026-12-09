@@ -433,7 +433,10 @@ mod tests {
                 },
                 &|_| false,
             );
-            cams.into_iter().flat_map(|c| c.items).collect::<Vec<_>>()
+            // What's out of view (Beside, off to the side) too: kept ready, not drawn.
+            cams.into_iter()
+                .flat_map(|c| c.items.into_iter().chain(c.resident))
+                .collect::<Vec<_>>()
         };
         let shadow_only = |items: &[umbara_render::DrawItem], e| {
             items

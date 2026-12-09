@@ -75,8 +75,8 @@ pub use types::{
 pub use types::{Clouds, DecalDraw, DrawStats, Lookup, PassStats, PlanarView, Ssgi, Subsurface};
 
 use cache::Caches;
-use lighting::{Bounds, Clusters, Shadows};
 pub use lighting::Reach;
+use lighting::{Bounds, Clusters, Shadows};
 use post::{PostInput, PostPipelines, PostTextures};
 
 /// The format of finished images: sRGB-encoded bytes (shaders write linear light through an
@@ -1777,6 +1777,15 @@ impl Renderer {
     }
 
     /// Readies the GPU for `items`' meshes and materials (project shaders' modules too).
+    /// Keeps what `items` need on the GPU without drawing them (what a camera leaves out of
+    /// view): uploaded if they aren't, and kept from being dropped as unused.
+    pub fn keep_ready(&mut self, items: &[DrawItem]) {
+        if !items.is_empty() {
+            let _s = umbara_assets::profile::scope("Render: Keep Ready");
+            self.prepare_items(items);
+        }
+    }
+
     fn prepare_items(&mut self, items: &[DrawItem]) {
         let device = self.device.clone();
         let queue = self.queue.clone();

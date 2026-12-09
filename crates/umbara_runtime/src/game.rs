@@ -650,7 +650,9 @@ impl Game {
         // one as things come into view.
         if std::mem::take(&mut self.prewarm) {
             for c in &cams {
-                renderer.prewarm(&c.view, &c.items);
+                // What's out of view too: its pipelines made now, not when it comes in.
+                let all: Vec<_> = c.items.iter().chain(&c.resident).cloned().collect();
+                renderer.prewarm(&c.view, &all);
             }
         }
         frame::draw(renderer, target, &mut self.frame, &cams);
