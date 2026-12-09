@@ -328,6 +328,21 @@ pub fn used_assets_of(
                         todo.push(m.clone());
                     }
                 }
+                // And the scripts it adds by name (`add_component("Inventory")`): any whose
+                // name it writes as a string.
+                for (g, rel) in &script_paths {
+                    if used.contains(g) {
+                        continue;
+                    }
+                    let file = rel.rsplit('/').next().unwrap_or(rel);
+                    let name = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
+                    if ['"', '\'', '`']
+                        .iter()
+                        .any(|q| text.contains(&format!("{q}{name}{q}")))
+                    {
+                        todo.push(g.clone());
+                    }
+                }
             }
         }
     }

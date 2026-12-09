@@ -768,6 +768,16 @@ fn the_pak_carries_only_what_the_game_uses_and_textures_compressed() {
     let used = export::used_assets(&db, std::slice::from_ref(&m.icon));
     assert!(used.contains(&guid("Textures.png")) && used.contains(&guid("Scripts/Spinner.luau")));
     assert!(!used.contains(&guid("Unused.png")) && !used.contains(&guid("Scripts/Unused.luau")));
+    // A script the game's scripts add by name goes in too.
+    let _ = std::fs::write(assets.join("Scripts/Wobble.luau"), "return {}\n");
+    let _ = std::fs::write(
+        assets.join("Scripts/Spinner.luau"),
+        SPINNER.replace("print(", "self.entity:add_component(\"Wobble\")\n    print("),
+    );
+    let (db2, _) = AssetDb::open(&assets);
+    let used2 = export::used_assets(&db2, &[]);
+    let wobble = db2.guid(&assets.join("Scripts/Wobble.luau")).unwrap_or_default();
+    assert!(used2.contains(wobble) && !used2.contains(&guid("Scripts/Unused.luau")));
     let pak = export::make_pak(&db, m).map(|w| Pak::from_bytes(w.to_bytes()));
     let Ok(Ok(pak)) = pak else {
         unreachable!("the game builds");

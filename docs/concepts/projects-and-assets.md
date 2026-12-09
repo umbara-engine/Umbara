@@ -193,7 +193,8 @@ exports it for a platform. A build is the player program plus one **pak** file h
 the assets the game uses: its scenes and what they refer to, through and through. Its scenes
 are the ones in **Scenes In Build** (and the one it starts in); with none listed, every scene
 of the project. A scene left out, and what only it uses, isn't in the game, so `Scene.load`
-can't go to it.
+can't go to it. A script brings in the modules it `require`s and the scripts it adds by name:
+any whose name it writes as a string, as in `add_component("Inventory")`.
 
 - scenes and prefabs as they are;
 - scripts compiled to Luau bytecode;
