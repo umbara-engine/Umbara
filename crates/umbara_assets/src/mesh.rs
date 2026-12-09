@@ -186,7 +186,16 @@ impl ImageData {
     pub fn from_hdr(width: u32, height: u32, rgba: &[f32]) -> ImageData {
         let hdr: Vec<u16> = rgba
             .iter()
-            .map(|&v| half::f16::from_f32(if v.is_finite() { v.max(0.0) } else { 0.0 }).to_bits())
+            // (to the largest half float: brighter than that, a sun in a sky photographed as
+            // it is, would turn infinite, and everything a sky or probe made of it lights black)
+            .map(|&v| {
+                half::f16::from_f32(if v.is_finite() {
+                    v.clamp(0.0, half::f16::MAX.to_f32())
+                } else {
+                    0.0
+                })
+                .to_bits()
+            })
             .collect();
         let preview = rgba
             .as_chunks::<4>()
@@ -1456,6 +1465,18 @@ fn ispc_encode(_: &ImageData, _: image_dds::ImageFormat) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A value past the half floats' range (a sun in a sky photographed as it is) is kept as
+    /// bright as a half float goes, not turned infinite.
+    #[test]
+    fn hdr_values_past_half_floats_stay_finite() {
+        let img = ImageData::from_hdr(1, 1, &[73216.0, 1.0, f32::INFINITY, 1.0]);
+        let r = half::f16::from_bits(img.hdr[0]);
+        assert!(r.is_finite());
+        assert_eq!(r, half::f16::MAX);
+        assert_eq!(half::f16::from_bits(img.hdr[1]).to_f32(), 1.0);
+        assert_eq!(img.hdr[2], 0);
+    }
 
     /// Triangles put in a better order are the same triangles, each turned the same way,
     /// and shade fewer vertices again (a grid's, shuffled first).
