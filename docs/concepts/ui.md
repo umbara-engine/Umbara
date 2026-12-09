@@ -335,7 +335,8 @@ return Title
 
 ## Keyboard and gamepads
 
-The arrows (or a gamepad's d-pad) select the nearest element that way, outlined; Enter, Space
+The arrows (or a gamepad's d-pad) select the nearest element that way, outlined (a button
+with *Focus Ring* off shows it by its *Hover Color* alone); Enter, Space
 or the gamepad's south button presses it (a button clicks, a toggle flips, an input field
 starts typing). A selected slider moves with left and right. The first arrow press selects the
 first element.

@@ -913,7 +913,10 @@ fn element(
             fx: effects(scene, e, f.scale, f.alpha),
         });
     }
-    if state.show_focus && state.focused == Some(e) {
+    if state.show_focus
+        && state.focused == Some(e)
+        && scene.get::<UiButton>(e).is_none_or(|b| b.focus_ring)
+    {
         push(UiKind::Focus);
     }
     // A scroll area: its children moved by its offset, cut to it.

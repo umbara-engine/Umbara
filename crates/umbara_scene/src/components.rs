@@ -1245,6 +1245,9 @@ pub struct UiButton {
     pub hover_color: Rgba,
     pub pressed_color: Rgba,
     pub disabled_color: Rgba,
+    /// Whether a ring is drawn round it while it has the focus from the keyboard or a
+    /// gamepad (off: only `hover_color` shows the focus, or the game shows it its own way).
+    pub focus_ring: bool,
     /// Functions of scripts it calls when clicked.
     pub on_click: Vec<EventCall>,
 }
@@ -1258,6 +1261,7 @@ impl Default for UiButton {
             hover_color: Rgba::rgb(0.35, 0.35, 0.42),
             pressed_color: Rgba::rgb(0.18, 0.18, 0.22),
             disabled_color: Rgba::rgb(0.2, 0.2, 0.2),
+            focus_ring: true,
             on_click: Vec::new(),
         }
     }
