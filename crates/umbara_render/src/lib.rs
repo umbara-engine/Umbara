@@ -314,6 +314,8 @@ struct ViewTextures {
     taa_params: wgpu::Buffer,
     prev_view_proj: Option<Mat4>,
     frames: u64,
+    /// The last frame's jitter, internal pixels ([`Renderer::read_upscaler_inputs`]).
+    jitter: [f32; 2],
     ao: ao::AoTextures,
     /// Contact shadows, made the first time they're on.
     contact: Option<contact::ContactTextures>,
@@ -404,6 +406,7 @@ impl ViewTextures {
             taa_params: util::uniform(device, "taa", 32),
             prev_view_proj: None,
             frames: 0,
+            jitter: [0.0, 0.0],
             ao: ao::AoTextures::new(device, internal, false),
             contact: None,
             fog: None,
@@ -2205,6 +2208,7 @@ impl Renderer {
         } else {
             [0.0, 0.0]
         };
+        vt.jitter = jitter_px;
         let jitter_ndc = [
             jitter_px[0] * 2.0 / internal[0] as f32,
             -jitter_px[1] * 2.0 / internal[1] as f32,
@@ -4481,6 +4485,91 @@ impl Renderer {
             }
         }
         Some((out, [w, h]))
+    }
+}
+
+/// What an upscaler was handed in a camera's latest frame, at its internal size: for testing
+/// upscalers offline ([`Renderer::read_upscaler_inputs`]).
+pub struct UpscalerInputs {
+    /// The internal size.
+    pub size: [u32; 2],
+    /// The scene's colour before any post-processing, linear, RGBA half floats, row by row.
+    pub color: Vec<u8>,
+    /// The depth as drawn (0 near, 1 far), 32-bit floats.
+    pub depth: Vec<u8>,
+    /// The motion (uv - the previous uv), RG half floats.
+    pub velocity: Vec<u8>,
+    /// The projection's jitter, internal pixels (the sample at p + 0.5 stands for p + 0.5 - jitter).
+    pub jitter: [f32; 2],
+}
+
+impl Renderer {
+    /// A texture's texels, `bpp` bytes each, rows tightly packed (`aspect`: a depth texture's).
+    fn read_raw(
+        &self,
+        texture: &wgpu::Texture,
+        bpp: u32,
+        aspect: wgpu::TextureAspect,
+    ) -> Option<Vec<u8>> {
+        let [w, h] = [texture.width(), texture.height()];
+        let row = (w * bpp).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("raw readback"),
+            size: u64::from(row) * u64::from(h),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit([encoder.finish()]);
+        buffer.map_async(wgpu::MapMode::Read, .., |_| {});
+        self.device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: Some(std::time::Duration::from_secs(5)),
+            })
+            .ok()?;
+        let data = buffer.get_mapped_range(..).ok()?;
+        let mut out = Vec::with_capacity((w * h * bpp) as usize);
+        for y in 0..h {
+            let start = (y * row) as usize;
+            out.extend_from_slice(data.get(start..start + (w * bpp) as usize)?);
+        }
+        Some(out)
+    }
+
+    /// What its first camera's upscaler was handed in `target`'s latest frame: the scene's colour,
+    /// depth and motion at the internal size, and the jitter.
+    pub fn read_upscaler_inputs(&self, target: &Target) -> Option<UpscalerInputs> {
+        let vt = target.views.first()?.as_ref()?;
+        let all = wgpu::TextureAspect::All;
+        Some(UpscalerInputs {
+            size: vt.internal,
+            color: self.read_raw(vt.color.texture(), 8, all)?,
+            depth: self.read_raw(vt.depth.texture(), 4, wgpu::TextureAspect::DepthOnly)?,
+            velocity: self.read_raw(vt.velocity.texture(), 4, all)?,
+            jitter: vt.jitter,
+        })
     }
 }
 

@@ -22,7 +22,7 @@ use crate::session::{Session, open_first};
 
 const USAGE: &str = "frames <project> [scene] -o DIR [--frames N] [--warmup S] [--size WxH] \
                      [--scale S] [--upscaler U] [--aa A] [--camera PATH | --orbit X,Y,Z,R,H[,DEG]] \
-                     [--reference K] [--fg] [--gpu-times]";
+                     [--reference K] [--fg] [--gpu-times] [--dump DIR]";
 
 pub fn main(all: &[String]) -> i32 {
     let args = match Args::parse(
@@ -362,6 +362,91 @@ fn write_apng(
     writer.finish().map_err(err)
 }
 
+fn write_file(path: &std::path::Path, data: &[u8]) -> Result<(), String> {
+    std::fs::write(path, data).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn half_to_f32(h: u16) -> f32 {
+    let (sign, exp, frac) = (h >> 15, (h >> 10) & 31, f32::from(h & 1023));
+    let v = match exp {
+        0 => frac * 2f32.powi(-24),
+        31 => f32::INFINITY,
+        e => (1.0 + frac / 1024.0) * 2f32.powi(i32::from(e) - 15),
+    };
+    if sign == 1 { -v } else { v }
+}
+
+fn f32_to_half(v: f32) -> u16 {
+    let b = v.to_bits();
+    let sign = ((b >> 16) & 0x8000) as u16;
+    let a = v.abs();
+    if a.is_nan() {
+        return sign | 0x7e00;
+    }
+    if a >= 65520.0 {
+        return sign | 0x7c00;
+    }
+    if a < 6.103_515_6e-5 {
+        return sign | (a / 2f32.powi(-24)).round() as u16;
+    }
+    let e = a.log2().floor() as i32;
+    let m = ((a / 2f32.powi(e) - 1.0) * 1024.0).round() as u32;
+    let (e, m) = if m == 1024 { (e + 1, 0) } else { (e, m) };
+    sign | (((e + 15) as u16) << 10) | m as u16
+}
+
+/// One frame of `--dump`: c_NNN (the colour, RGB half floats), d_NNN (reversed depth, 1 near,
+/// floats), m_NNN (the motion as FSR takes it: the previous uv - uv, half floats).
+fn write_dump(
+    d: &std::path::Path,
+    n: u32,
+    inp: &umbara_render::UpscalerInputs,
+) -> Result<(), String> {
+    let px = (inp.size[0] * inp.size[1]) as usize;
+    let mut c = Vec::with_capacity(px * 6);
+    for t in inp.color.chunks_exact(8) {
+        c.extend_from_slice(&t[0..6]);
+    }
+    let mut dd = Vec::with_capacity(px * 4);
+    for t in inp.depth.chunks_exact(4) {
+        let v = f32::from_le_bytes([t[0], t[1], t[2], t[3]]);
+        dd.extend_from_slice(&(1.0 - v).to_le_bytes());
+    }
+    let mut m = Vec::with_capacity(px * 4);
+    for t in inp.velocity.chunks_exact(2) {
+        let h = u16::from_le_bytes([t[0], t[1]]) ^ 0x8000;
+        m.extend_from_slice(&h.to_le_bytes());
+    }
+    write_file(&d.join(format!("c_{n:03}.bin")), &c)?;
+    write_file(&d.join(format!("d_{n:03}.bin")), &dd)?;
+    write_file(&d.join(format!("m_{n:03}.bin")), &m)
+}
+
+/// An RGBA half-float image k times w x h averaged down to w x h, as RGB half floats.
+fn downsample_half(src: &[u8], w: u32, h: u32, k: u32) -> Vec<u8> {
+    let sw = (w * k) as usize;
+    let mut out = Vec::with_capacity((w * h * 6) as usize);
+    for y in 0..h as usize {
+        for x in 0..w as usize {
+            let mut acc = [0f32; 3];
+            for j in 0..k as usize {
+                for i in 0..k as usize {
+                    let o = ((y * k as usize + j) * sw + x * k as usize + i) * 8;
+                    for (c, a) in acc.iter_mut().enumerate() {
+                        let v =
+                            half_to_f32(u16::from_le_bytes([src[o + 2 * c], src[o + 2 * c + 1]]));
+                        *a += if v.is_finite() { v.max(0.0) } else { 0.0 };
+                    }
+                }
+            }
+            for a in acc {
+                out.extend_from_slice(&f32_to_half(a / (k * k) as f32).to_le_bytes());
+            }
+        }
+    }
+    out
+}
+
 fn write_png(path: &std::path::Path, img: &ImageData) -> Result<(), String> {
     let png = umbara_assets::pak::encode_png(img)?;
     std::fs::write(path, png).map_err(|e| format!("{}: {e}", path.display()))
@@ -444,6 +529,14 @@ fn record(s: &mut Session, args: &Args) -> Result<i32, String> {
         None => Vec::new(),
     };
     let quiet = args.flag("quiet");
+    // --dump DIR: what the upscaler is handed each recorded frame (the colour, the depth, the motion,
+    // the jitter) and, with --reference, the reference in linear light - DittoSR's harness format.
+    let dump = args.get("dump").map(std::path::PathBuf::from);
+    if let Some(d) = &dump {
+        std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
+    }
+    let mut dump_jitter: Vec<[f32; 2]> = Vec::new();
+    let mut dump_size = [0u32; 2];
 
     let (device, queue, gpu) = device()?;
     if !quiet {
@@ -602,6 +695,14 @@ fn record(s: &mut Session, args: &Args) -> Result<i32, String> {
         let img = renderer
             .read_pixels(&target)
             .ok_or("the GPU gave nothing back")?;
+        if let Some(d) = &dump {
+            let inp = renderer
+                .read_upscaler_inputs(&target)
+                .ok_or("the GPU gave nothing back")?;
+            dump_size = inp.size;
+            dump_jitter.push(inp.jitter);
+            write_dump(d, n, &inp)?;
+        }
         if generated
             && let (Some((truth, contour)), Some(before)) = (fg_truth.take(), fg_before.as_ref())
         {
@@ -664,6 +765,13 @@ fn record(s: &mut Session, args: &Args) -> Result<i32, String> {
                 );
                 ref_look.apply(&mut cams);
                 frame::draw(r, rt_target, st, &cams);
+                if let Some(d) = &dump {
+                    let inp = r
+                        .read_upscaler_inputs(rt_target)
+                        .ok_or("the GPU gave nothing back")?;
+                    let lin = downsample_half(&inp.color, size[0], size[1], k);
+                    write_file(&d.join(format!("r_{n:03}.bin")), &lin)?;
+                }
                 let big = r
                     .read_pixels(rt_target)
                     .ok_or("the GPU gave nothing back")?;
@@ -693,6 +801,25 @@ fn record(s: &mut Session, args: &Args) -> Result<i32, String> {
                 None => img.rgba.clone(),
             });
         }
+    }
+    if let Some(d) = &dump {
+        let mut meta = format!(
+            "{} {} {} {} {}
+",
+            dump_size[0],
+            dump_size[1],
+            size[0],
+            size[1],
+            dump_jitter.len()
+        );
+        for j in &dump_jitter {
+            meta += &format!(
+                "{:.7} {:.7}
+",
+                j[0], j[1]
+            );
+        }
+        write_file(&d.join("meta.txt"), meta.as_bytes())?;
     }
     if timing {
         let stat = |v: &mut Vec<f32>| {
