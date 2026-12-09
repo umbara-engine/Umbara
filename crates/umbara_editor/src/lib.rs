@@ -6,6 +6,7 @@ pub mod app;
 mod asset_chooser;
 mod asset_inspector;
 mod asset_watch;
+mod bake_state;
 pub mod build_window;
 mod clipboard;
 mod code_view;

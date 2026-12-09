@@ -66,6 +66,12 @@ pub struct Preview {
     pitch: f32,
     zoom: f32,
     image: Option<(egui::TextureHandle, [u32; 2])>,
+    /// Drawn into the Shader Graph editor's texture, not the Inspector's.
+    graph: bool,
+    /// The image as read, and the channel shown of it (0: colour and alpha; 1 to 4: red,
+    /// green, blue or alpha alone, in grey).
+    image_source: Option<egui::ColorImage>,
+    channel: u8,
     wave: Option<Result<umbara_audio::Waveform, String>>,
     player: Option<umbara_audio::ClipPreview>,
     error: Option<String>,
@@ -79,6 +85,7 @@ impl Preview {
         if self.guid == guid && self.modified != modified {
             self.modified = modified;
             self.image = None;
+            self.image_source = None;
             self.wave = None;
             self.text = None;
             self.error = None;
@@ -100,6 +107,41 @@ impl Preview {
                 p.stop();
             }
         }
+    }
+
+    /// The Shader Graph editor's preview: a sphere, turned and zoomed like a material's.
+    pub fn for_graph() -> Self {
+        Preview {
+            yaw: 35.0,
+            pitch: 20.0,
+            zoom: 1.0,
+            graph: true,
+            ..Default::default()
+        }
+    }
+
+    /// A sphere with `material` (a `.umat`'s GUID, or a generated material's name) in `ui`'s
+    /// whole area, turned by dragging.
+    pub fn sphere_ui(
+        &mut self,
+        ui: &mut Ui,
+        assets: &mut Assets,
+        gpu: Option<&mut Gpu>,
+        material: &str,
+    ) {
+        self.scene_ui(ui, assets, gpu, Some(0.5), |scene| {
+            let e = scene.spawn("Sphere", None);
+            scene.insert(
+                e,
+                MeshRenderer {
+                    mesh: MeshRef::new("builtin:sphere"),
+                    material: MaterialRef::new(material),
+                    color: Color::rgb(1.0, 1.0, 1.0),
+                    ..Default::default()
+                },
+            );
+            Made::Done(())
+        });
     }
 
     /// Stops what plays (the Inspector shows something else).
@@ -210,19 +252,61 @@ impl Preview {
     }
 
     fn image_ui(&mut self, ui: &mut Ui, guid: &str, assets: &mut Assets) {
-        if self.image.is_none()
+        if self.image_source.is_none()
             && let Some(img) = assets.cache.image(assets.db, guid)
         {
+            self.image_source = Some(color_image(&img));
+            self.image = None;
+        }
+        // Which channel: a row of buttons over the picture.
+        let t = Tokens::get(ui.ctx());
+        let full = ui.max_rect();
+        let bar = Rect::from_min_size(full.min, vec2(full.width(), 22.0));
+        let mut bar_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(bar)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        bar_ui.spacing_mut().item_spacing.x = 2.0;
+        for (i, (label, tip)) in [
+            ("RGB", "Colour, over a checkerboard where it's see-through"),
+            ("R", "Red alone, in grey"),
+            ("G", "Green alone, in grey"),
+            ("B", "Blue alone, in grey"),
+            ("A", "Alpha alone, in grey (white: opaque)"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let on = usize::from(self.channel) == i;
+            let text = RichText::new(label)
+                .size(11.0)
+                .color(if on { t.text } else { t.text_dim });
+            if bar_ui
+                .add(egui::Button::selectable(on, text).min_size(vec2(26.0, 18.0)))
+                .on_hover_text(tip)
+                .clicked()
+                && !on
+            {
+                self.channel = i as u8;
+                self.image = None;
+            }
+        }
+        if self.image.is_none()
+            && let Some(src) = &self.image_source
+        {
+            let shown = channel_image(src, self.channel);
+            let size = [src.size[0] as u32, src.size[1] as u32];
             self.image = Some((
                 ui.ctx().load_texture(
                     format!("preview:{guid}"),
-                    color_image(&img),
+                    shown,
                     egui::TextureOptions::LINEAR,
                 ),
-                [img.width, img.height],
+                size,
             ));
         }
-        let area = ui.max_rect();
+        let area = Rect::from_min_max(pos2(full.left(), bar.bottom() + 4.0), full.max);
         let Some((tex, [w, h])) = &self.image else {
             waiting(ui, area);
             return;
@@ -445,7 +529,12 @@ impl Preview {
             message(ui, area, "No GPU to draw it with");
             return;
         };
-        match gpu.preview(&scene, assets, px, sphere.is_none()) {
+        let drawn = if self.graph {
+            gpu.graph_preview(&scene, assets, px)
+        } else {
+            gpu.preview(&scene, assets, px, sphere.is_none())
+        };
+        match drawn {
             Some(tex) => match sphere {
                 Some(r) => {
                     let on_screen = disc_fraction(r, distance, fov) * area.height() * 0.5;
@@ -933,6 +1022,26 @@ fn mesh_will_come(r: &str, assets: &Assets) -> bool {
         Some((guid, _)) => !assets.cache.has_model(guid),
         None => true,
     }
+}
+
+/// `src` as the preview shows it: as it is (0), or one channel (1 to 4: red, green, blue,
+/// alpha) in grey, opaque.
+fn channel_image(src: &egui::ColorImage, channel: u8) -> egui::ColorImage {
+    if channel == 0 {
+        return src.clone();
+    }
+    let mut out = src.clone();
+    for p in &mut out.pixels {
+        let [r, g, b, a] = p.to_srgba_unmultiplied();
+        let v = match channel {
+            1 => r,
+            2 => g,
+            3 => b,
+            _ => a,
+        };
+        *p = Color32::from_gray(v);
+    }
+    out
 }
 
 fn color_image(img: &ImageData) -> egui::ColorImage {

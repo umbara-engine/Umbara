@@ -216,7 +216,7 @@ fn synths_show_their_parameters_and_events() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// A texture's Mipmaps tick is kept in its .meta.
+/// A texture's Mipmaps tick is kept in its .meta, once applied (as a model's settings).
 #[test]
 fn texture_import_settings_are_kept_in_the_meta() {
     let (mut h, dir) = editor("texture-import");
@@ -240,6 +240,13 @@ fn texture_import_settings_are_kept_in_the_meta() {
     // Its tick: at the start of the value column.
     let column = egui::pos2(p.x + (p.x - r.left()) + 12.0, p.y);
     click(&mut h, column);
+    assert_eq!(
+        meta().contains("mipmaps = false"),
+        had,
+        "waits for Apply: {}",
+        meta()
+    );
+    click_label(&mut h, "Apply");
     assert_ne!(meta().contains("mipmaps = false"), had, "{}", meta());
     let _ = std::fs::remove_dir_all(dir);
 }

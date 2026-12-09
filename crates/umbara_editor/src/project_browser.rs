@@ -1393,14 +1393,27 @@ impl ProjectBrowser {
                     egui::TextFormat::simple(font.clone(), Color32::TRANSPARENT),
                 );
             }
+            // A file's kind is its icon's (and its picture's): its name alone, without the
+            // extension (the whole name in its tooltip).
+            let shown = if item.is_dir {
+                item.name.as_str()
+            } else {
+                Path::new(&item.name)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&item.name)
+            };
             job.append(
-                &item.name,
+                shown,
                 0.0,
                 egui::TextFormat::simple(font, if is_selected { t.text } else { t.text_dim }),
             );
             job.wrap.max_width = TILE.x - 8.0;
             job.wrap.max_rows = 2;
-            job.wrap.break_anywhere = true;
+            // Between words where it can (a word too long for a line still breaks).
+            job.wrap.break_anywhere = false;
+            job.wrap.overflow_character = Some('…');
             job.halign = egui::Align::Center;
             let galley = ui.painter().layout_job(job);
             let at = pos2(rect.center().x, rect.top() + 60.0);
@@ -1425,6 +1438,11 @@ impl ProjectBrowser {
         resp.widget_info(|| {
             egui::WidgetInfo::selected(egui::WidgetType::Button, true, is_selected, &item.name)
         });
+        let resp = if resp.dragged() {
+            resp
+        } else {
+            resp.on_hover_text(&item.name)
+        };
         if resp.clicked() {
             let (ctrl, shift) = ui.input(|i| (i.modifiers.command, i.modifiers.shift));
             let order = self.order.clone();

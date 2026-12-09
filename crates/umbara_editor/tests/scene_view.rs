@@ -88,8 +88,8 @@ fn the_rotate_gizmo_turns_about_its_axis() {
     let front = on_screen(&h, p + Vec3::new(0.0, 0.0, 0.05));
     let toward = (front - c).normalized();
     // Find the ring on screen: the rotate gizmo's rings are as wide as its arrows (90
-    // points), so start near there.
-    let grab = c + toward * 70.0;
+    // points at the default handle size, 1.35), so start near there.
+    let grab = c + toward * 70.0 * 1.35;
     let side = vec2(-toward.y, toward.x) * 60.0;
     drag(&mut h, grab, grab + side);
     let r = {
@@ -197,7 +197,7 @@ fn the_wheel_zooms() {
 fn terrains_are_made_painted_saved_and_undone() {
     use umbara_scene::terrain::TerrainSet;
     let (mut h, dir) = editor("terrain");
-    menu(&mut h, &["Entity", "3D Object", "Terrain"]);
+    menu(&mut h, &["Entity", "World", "Terrain"]);
     frames(&mut h, 3);
     let file = root(&dir).join("Assets/Terrains/Terrain.uterrain");
     assert!(file.is_file(), "its data");
@@ -206,7 +206,7 @@ fn terrains_are_made_painted_saved_and_undone() {
     let (pivot, _) = h.state().scene_view_pivot();
     let height = |h: &H| TerrainSet::of(h.state().scene()).height_at(pivot.x, pivot.z);
     assert_eq!(height(&h), Some(0.0));
-    click_label(&mut h, "Raise (Shift: lower)");
+    click_label(&mut h, "Raise the ground (Shift: lower it)");
     let c = on_screen(&h, pivot);
     drag_with(&mut h, c, c + vec2(4.0, 0.0), 30, Modifiers::NONE);
     frames(&mut h, 3);
@@ -225,7 +225,7 @@ fn terrains_are_made_painted_saved_and_undone() {
     frames(&mut h, 3);
     assert_eq!(height(&h), Some(0.0), "undone");
     // The tool off again: clicks select.
-    click_label(&mut h, "Raise (Shift: lower)");
+    click_label(&mut h, "Raise the ground (Shift: lower it)");
     let _ = std::fs::remove_dir_all(dir);
 }
 

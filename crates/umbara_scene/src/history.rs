@@ -54,6 +54,8 @@ struct FileChange {
     path: PathBuf,
     before: Option<Vec<u8>>,
     after: Option<Vec<u8>>,
+    /// Made by the action (a new terrain's data): undo deletes it, redo writes it again.
+    created: bool,
 }
 
 /// Something undoable: "Move Cube", "Delete Light", "Edit Red.umat".
@@ -95,6 +97,8 @@ pub struct History {
     open_settings: Option<SceneSettings>,
     /// Files the edit in progress wrote, as they were before.
     open_files: Vec<(PathBuf, Option<Vec<u8>>)>,
+    /// Files the edit in progress made (see [`History::created_file`]).
+    open_created: Vec<PathBuf>,
     /// Files the last undo or redo wrote.
     written: Vec<PathBuf>,
     open_label: Option<String>,
@@ -124,6 +128,7 @@ impl History {
             open_ids: HashSet::new(),
             open_settings: None,
             open_files: Vec::new(),
+            open_created: Vec::new(),
             written: Vec::new(),
             open_label: None,
             selected: Vec::new(),
@@ -248,6 +253,16 @@ impl History {
         }
     }
 
+    /// The edit in progress made the file at `path` (it didn't exist): undoing the edit
+    /// deletes it, redoing it writes it again. For files only the edit uses (a new terrain's
+    /// data and its `.meta`).
+    pub fn created_file(&mut self, path: &Path) {
+        self.touch_file_bytes(path, None);
+        if !self.open_created.iter().any(|p| p == path) {
+            self.open_created.push(path.to_owned());
+        }
+    }
+
     /// The files the last undo or redo wrote back (to be read again).
     pub fn take_written(&mut self) -> Vec<PathBuf> {
         std::mem::take(&mut self.written)
@@ -282,14 +297,17 @@ impl History {
             .collect();
         self.open_ids = still_open.iter().map(|(id, _)| *id).collect();
         self.open = still_open;
+        let created = std::mem::take(&mut self.open_created);
         let files: Vec<FileChange> = std::mem::take(&mut self.open_files)
             .into_iter()
             .filter_map(|(path, before)| {
                 let after = std::fs::read(&path).ok();
+                let made = before.is_none() && created.contains(&path);
                 (before != after).then_some(FileChange {
                     path,
                     before,
                     after,
+                    created: made,
                 })
             })
             .collect();
@@ -338,7 +356,7 @@ impl History {
         if let Some(s) = &action.settings {
             scene.settings = s.0.clone();
         }
-        self.written = write_files(action.files.iter().map(|f| (&f.path, &f.before)));
+        self.written = write_files(action.files.iter().map(|f| (&f.path, &f.before, f.created)));
         let selected = action.selected_before.clone();
         self.selected.clone_from(&selected);
         self.redo.push(action);
@@ -353,7 +371,7 @@ impl History {
         if let Some(s) = &action.settings {
             scene.settings = s.1.clone();
         }
-        self.written = write_files(action.files.iter().map(|f| (&f.path, &f.after)));
+        self.written = write_files(action.files.iter().map(|f| (&f.path, &f.after, f.created)));
         let selected = action.selected_after.clone();
         self.selected.clone_from(&selected);
         self.undo.push_back(action);
@@ -365,6 +383,7 @@ impl History {
         self.open_ids.clear();
         self.open_settings = None;
         self.open_files.clear();
+        self.open_created.clear();
         self.open_label = None;
     }
 
@@ -399,15 +418,16 @@ impl History {
     }
 }
 
-/// Writes files back to `text` (those that didn't exist aren't deleted, left as they are);
-/// returns the ones written.
+/// Writes files back to `text`; those that didn't exist are left as they are, unless the
+/// action made them (`created`): those are deleted. Returns the ones written or deleted.
 fn write_files<'a>(
-    files: impl Iterator<Item = (&'a PathBuf, &'a Option<Vec<u8>>)>,
+    files: impl Iterator<Item = (&'a PathBuf, &'a Option<Vec<u8>>, bool)>,
 ) -> Vec<PathBuf> {
     files
-        .filter_map(|(path, text)| {
-            let text = text.as_ref()?;
-            std::fs::write(path, text).ok().map(|()| path.clone())
+        .filter_map(|(path, text, created)| match text {
+            Some(text) => std::fs::write(path, text).ok().map(|()| path.clone()),
+            None if created => std::fs::remove_file(path).ok().map(|()| path.clone()),
+            None => None,
         })
         .collect()
 }
@@ -675,6 +695,37 @@ mod tests {
         // Written but the same: nothing to undo.
         h.touch_file(&file, Some("new".into()));
         assert!(!h.commit(&scene, &[]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A file the edit made (a new terrain's data): undo deletes it, redo writes it again;
+    /// one it didn't say it made stays.
+    #[test]
+    fn files_an_edit_made_go_with_it() {
+        let dir = std::env::temp_dir().join(format!("umbara-history-made-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let made = dir.join("Terrain.uterrain");
+        let other = dir.join("Other.umat");
+        let _ = std::fs::remove_file(&made);
+        let _ = std::fs::remove_file(&other);
+        let (mut scene, a, _, _) = scene();
+        let mut h = History::default();
+        h.touch(&scene, a);
+        let _ = std::fs::write(&made, "heights");
+        h.created_file(&made);
+        h.touch_file(&other, None);
+        let _ = std::fs::write(&other, "red");
+        scene.set_transform(a, Transform::from_position(Vec3::X));
+        assert!(h.commit(&scene, &[]));
+        assert!(h.undo(&mut scene).is_some());
+        assert!(!made.exists(), "made by the edit: gone with it");
+        assert!(other.exists(), "not said to be made by it: left");
+        assert!(h.take_written().contains(&made));
+        assert!(h.redo(&mut scene).is_some());
+        assert_eq!(
+            std::fs::read_to_string(&made).ok().as_deref(),
+            Some("heights")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -12,7 +12,7 @@ edit them as one.
 
 ## Making one
 
-**Entity > 3D Object > Terrain** makes a terrain 128 m across, centred where the Scene view
+**Entity > World > Terrain** makes a terrain 128 m across, centred where the Scene view
 looks, with new data in `Assets/Terrains/` named after it. A Terrain whose data is *None*
 shows **Create Terrain Data** in the Inspector; any terrain data can also be picked or
 dropped on its **Data** field (two terrains sharing data are two copies of the same ground).

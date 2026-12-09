@@ -337,6 +337,43 @@ impl Project {
             .or_else(|| first_scene(&self.assets()))
     }
 
+    /// Where the Scene view's camera was left in each scene (`Library/SceneViews.ron`), by
+    /// the scene's path in the project.
+    fn scene_views(&self) -> std::collections::BTreeMap<String, crate::viewport::EditorCamera> {
+        std::fs::read_to_string(self.root.join(LIBRARY).join("SceneViews.ron"))
+            .ok()
+            .and_then(|t| ron::from_str(&t).ok())
+            .unwrap_or_default()
+    }
+
+    /// The scene's path as the project names it (`None`: not in the project).
+    fn scene_key(&self, scene: &Path) -> Option<String> {
+        let rel = scene.strip_prefix(&self.root).ok()?;
+        Some(rel.to_string_lossy().replace('\\', "/"))
+    }
+
+    /// Where the Scene view's camera was left in `scene`, if it was.
+    pub fn scene_view(&self, scene: &Path) -> Option<crate::viewport::EditorCamera> {
+        let key = self.scene_key(scene)?;
+        self.scene_views().remove(&key)
+    }
+
+    /// Remembers where the Scene view's camera is in `scene`, for when it opens again.
+    pub fn set_scene_view(&self, scene: &Path, camera: crate::viewport::EditorCamera) {
+        let Some(key) = self.scene_key(scene) else {
+            return;
+        };
+        let mut views = self.scene_views();
+        if views.get(&key) == Some(&camera) {
+            return;
+        }
+        views.insert(key, camera);
+        if let Ok(text) = ron::ser::to_string_pretty(&views, ron::ser::PrettyConfig::default()) {
+            let _ = std::fs::create_dir_all(self.root.join(LIBRARY));
+            let _ = std::fs::write(self.root.join(LIBRARY).join("SceneViews.ron"), text);
+        }
+    }
+
     pub fn set_last_scene(&self, path: &Path) {
         let rel = path.strip_prefix(&self.root).unwrap_or(path);
         let state = EditorState {

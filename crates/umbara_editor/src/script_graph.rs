@@ -399,8 +399,7 @@ impl ScriptGraphEditor {
                 let hint = if self.wire.is_some() {
                     "Let go on an input to link it, or on the canvas to pick a node for it"
                 } else {
-                    "Space or right-click: add a node · Del: delete · F: frame · Alt-click a pin: \
-                     unlink"
+                    crate::graph_ui::HINT
                 };
                 let refused = self.refused.clone();
                 op = graph_ui::status_bar(ui, KEY, self.zoom, &info, |ui| {

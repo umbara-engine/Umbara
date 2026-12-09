@@ -266,6 +266,9 @@ pub struct App {
     input_editor: crate::input_editor::InputEditor,
     /// The shader graph editor window.
     graph_editor: crate::shader_graph::GraphEditor,
+    /// The Shader Graph editor's sphere, and the graph and surface its material was made for.
+    graph_preview: crate::preview::Preview,
+    graph_preview_for: Option<(String, umbara_assets::SurfaceMode)>,
     script_graph: crate::script_graph::ScriptGraphEditor,
     /// The Animator tab: a controller's states and transitions as a graph.
     animator_graph: crate::animator_graph::AnimatorGraph,
@@ -287,6 +290,8 @@ pub struct App {
     occlusion: crate::occlusion::OcclusionPanel,
     /// Window > Navigation's tab.
     navigation: crate::navigation::NavigationPanel,
+    /// The bakes made since the editor started, to tell when the scene moved on.
+    bakes: crate::bake_state::BakeState,
     /// Where web builds run (Build And Run): started by the first.
     web_server: Option<crate::web_server::WebServer>,
     /// What Quick Open searches while it's open, and for which assets and entities.
@@ -543,6 +548,8 @@ impl App {
             new_tag: String::new(),
             input_editor: crate::input_editor::InputEditor::default(),
             graph_editor: crate::shader_graph::GraphEditor::default(),
+            graph_preview: crate::preview::Preview::for_graph(),
+            graph_preview_for: None,
             script_graph: crate::script_graph::ScriptGraphEditor::default(),
             animator_graph: crate::animator_graph::AnimatorGraph::default(),
             // Open beside Game from the start (closable).
@@ -556,6 +563,7 @@ impl App {
             impostor_window: Default::default(),
             occlusion: Default::default(),
             navigation: Default::default(),
+            bakes: Default::default(),
             web_server: None,
             quick_open_entries: None,
             references: None,
@@ -1951,6 +1959,32 @@ impl App {
     fn forget_scene_state(&mut self) {
         self.inspector_lock = None;
         self.references = None;
+        // What the last bakes said was of the scene they were made in.
+        self.navigation.last = None;
+        self.navigation.mesh = None;
+        self.navigation.failed = None;
+        self.occlusion.last = None;
+        self.bakes.clear();
+    }
+
+    /// What a tab says of the scene's bake of `kind` in `guid` (none: not baked): when it was
+    /// made and how big it is, and whether the scene has changed since (when it was baked in
+    /// this session).
+    fn bake_line(
+        &mut self,
+        kind: crate::bake_state::BakeKind,
+        guid: &str,
+    ) -> crate::bake_state::BakeLine {
+        if guid.is_empty() {
+            return Default::default();
+        }
+        let text = self.db.path(guid).and_then(crate::bake_state::describe);
+        let version = self.history.version();
+        let outdated = self
+            .bakes
+            .outdated(kind, guid, &self.scene, version)
+            .unwrap_or(false);
+        crate::bake_state::BakeLine { text, outdated }
     }
 
     /// What belongs to the open project, forgotten when another one opens (or it closes):
@@ -1992,6 +2026,7 @@ impl App {
     /// them: the prefabs it has instances of (`None`: it couldn't be read).
     fn read_scene(&mut self, path: &Path) -> Option<Vec<String>> {
         self.stop();
+        self.remember_scene_view();
         // The Animation window's preview (and recording) ends with the scene it posed.
         self.end_animation_preview();
         let loaded = std::fs::read_to_string(path)
@@ -2021,6 +2056,7 @@ impl App {
     fn finish_scene(&mut self, path: &Path, used: &[String]) {
         self.sync_instances(used, false);
         self.reset_history();
+        self.restore_scene_view(path);
         let is_prefab = AssetKind::of(path) == AssetKind::Prefab;
         if !is_prefab {
             self.prefab_return = None;
@@ -2038,6 +2074,12 @@ impl App {
     fn new_scene(&mut self) {
         self.stop();
         self.end_animation_preview();
+        self.remember_scene_view();
+        // A new scene is seen from where any scene first is.
+        self.scene_view.camera = crate::viewport::EditorCamera {
+            two_d: self.scene_view.camera.two_d,
+            ..Default::default()
+        };
         let scene = Scene::default_3d("Untitled");
         self.replace_scene(scene, &[]);
         self.forget_scene_state();
@@ -3376,10 +3418,20 @@ impl App {
         if what == hierarchy::Create::Terrain && self.project.is_some() {
             let root = self.db.root().to_owned();
             let data = crate::terrain_tools::default_data();
-            if let Err(err) = crate::terrain_tools::create_data(&root, &mut self.scene, e, data) {
-                self.console.error(format!("Terrain data: {err}"));
+            match crate::terrain_tools::create_data(&root, &mut self.scene, e, data) {
+                Ok(guid) => {
+                    self.refresh_assets();
+                    // Its file and .meta belong to this edit: undone, they go too.
+                    if let Some(path) = self.db.path(&guid).map(Path::to_owned) {
+                        self.history.created_file(&path);
+                        self.history.created_file(&umbara_assets::meta_path(&path));
+                    }
+                }
+                Err(err) => {
+                    self.console.error(format!("Terrain data: {err}"));
+                    self.refresh_assets();
+                }
             }
-            self.refresh_assets();
         }
         self.history.created(&self.scene, e);
         if let Some(p) = parent {
@@ -3545,6 +3597,46 @@ impl App {
 
     fn frame(&mut self, e: Entity) {
         self.frame_entities(&[e]);
+    }
+
+    /// Notes where the Scene view's camera is in the open scene (for when it opens again).
+    fn remember_scene_view(&self) {
+        if let (Some(project), Some(path)) = (&self.project, &self.scene_path) {
+            project.set_scene_view(path, self.scene_view.camera);
+        }
+    }
+
+    /// The Scene view as it was left in the scene at `path`; one opened for the first time
+    /// shows all it draws.
+    fn restore_scene_view(&mut self, path: &Path) {
+        self.scene_view.follow = false;
+        let kept = self.project.as_ref().and_then(|p| p.scene_view(path));
+        if let Some(camera) = kept {
+            self.scene_view.camera = camera;
+            return;
+        }
+        let drawn: Vec<Entity> = self
+            .scene
+            .walk()
+            .into_iter()
+            .filter(|&e| {
+                self.scene.has::<MeshRenderer>(e)
+                    || self.scene.has::<umbara_scene::components::Terrain>(e)
+            })
+            .collect();
+        let list = if drawn.is_empty() {
+            self.scene.roots().to_vec()
+        } else {
+            drawn
+        };
+        let center = self.center;
+        let two_d = self.scene_view.camera.two_d;
+        self.scene_view.camera = crate::viewport::EditorCamera {
+            two_d,
+            ..Default::default()
+        };
+        self.frame_entities(&list);
+        self.center = center;
     }
 
     /// What uses the asset at `path` (or the assets in a folder): other assets, and entities
@@ -3944,6 +4036,10 @@ impl App {
     fn frame_selected(&mut self) {
         let tops = self.tops();
         if !tops.is_empty() {
+            // Seen in the Scene view: from the Game view (while playing), back to it.
+            if self.center == Center::Game {
+                self.center = Center::Scene;
+            }
             self.scene_view.follow = false;
             self.frame_entities(&tops);
         }
@@ -4382,9 +4478,10 @@ impl App {
     fn run_command(&mut self, ctx: &egui::Context, c: Command) {
         let editing = self.playing.is_none();
         let project_keys = self.focus == Area::Bottom && self.bottom == Bottom::Project;
-        // While playing, keys without Ctrl are the game's.
+        // While the game has the keyboard (Play, or a click on the Game view), keys without
+        // Ctrl are the game's; anywhere else they're the editor's, playing or not.
         let plain = self.prefs.keymap().get(c).is_some_and(|k| !k.ctrl);
-        if !editing && plain && c != Command::Maximize {
+        if self.game_focus && plain && c != Command::Maximize {
             return;
         }
         match c {
@@ -4432,6 +4529,19 @@ impl App {
                 self.show_area(Area::Bottom);
             }
             Command::Maximize => self.toggle_maximize(ctx),
+            // Looking around and choosing what to look at work while playing too.
+            Command::SelectAll => self.selection.set_all(self.scene.walk()),
+            Command::Frame => self.frame_selected(),
+            Command::Follow => self.follow_selected(),
+            Command::Toggle2D => self.scene_view.toggle_2d(),
+            Command::Hide | Command::Isolate | Command::TogglePickable => {
+                let ids: Vec<EntityId> = self.tops().iter().map(|&e| self.scene.id(e)).collect();
+                match c {
+                    Command::Hide => self.vis.toggle_hidden(&ids),
+                    Command::Isolate => self.vis.toggle_isolation(&ids),
+                    _ => self.vis.toggle_pickable(&ids),
+                }
+            }
             _ if !editing => {}
             Command::CreateEmpty => self.create(hierarchy::Create::Empty, None),
             Command::CreateEmptyChild => {
@@ -4442,7 +4552,6 @@ impl App {
             // The Project panel has its own Ctrl+D, Delete and F2.
             Command::Duplicate if project_keys => {}
             Command::Duplicate => self.duplicate_selected(),
-            Command::SelectAll => self.selection.set_all(self.scene.walk()),
             Command::Copy => self.copy_selected(ctx),
             Command::Cut => self.cut_selected(ctx),
             Command::Paste => self.paste(false),
@@ -4467,17 +4576,6 @@ impl App {
                     Space::Global => Space::Local,
                     Space::Local => Space::Global,
                 };
-            }
-            Command::Frame => self.frame_selected(),
-            Command::Follow => self.follow_selected(),
-            Command::Toggle2D => self.scene_view.toggle_2d(),
-            Command::Hide | Command::Isolate | Command::TogglePickable => {
-                let ids: Vec<EntityId> = self.tops().iter().map(|&e| self.scene.id(e)).collect();
-                match c {
-                    Command::Hide => self.vis.toggle_hidden(&ids),
-                    Command::Isolate => self.vis.toggle_isolation(&ids),
-                    _ => self.vis.toggle_pickable(&ids),
-                }
             }
             Command::Delete if project_keys => {}
             Command::Delete => self.delete_selected(),
@@ -4650,7 +4748,7 @@ impl App {
                     if item(ui, some, "Delete", &km.text(Command::Delete)) {
                         self.delete_selected();
                     }
-                    if item(ui, editing, "Select All", &km.text(Command::SelectAll)) {
+                    if item(ui, true, "Select All", &km.text(Command::SelectAll)) {
                         self.selection.set_all(self.scene.walk());
                     }
                     ui.separator();
@@ -4661,10 +4759,11 @@ impl App {
                         self.palette.show(">");
                     }
                     ui.separator();
-                    if item(ui, some, "Frame Selected", &km.text(Command::Frame)) {
+                    let any = !self.selection.is_empty();
+                    if item(ui, any, "Frame Selected", &km.text(Command::Frame)) {
                         self.frame_selected();
                     }
-                    if item(ui, some, "Lock View to Selected", &km.text(Command::Follow)) {
+                    if item(ui, any, "Lock View to Selected", &km.text(Command::Follow)) {
                         self.follow_selected();
                     }
                     ui.separator();
@@ -5615,6 +5714,14 @@ impl App {
                             );
                         });
                         ui.separator();
+                        ui.horizontal(|ui| {
+                            ui.add_space(8.0);
+                            ui.label("Handle Size");
+                            widgets::slider(ui, &mut g.handle_size, 0.5..=3.0, 2).on_hover_text(
+                                "The move, rotate and scale handles' size on screen",
+                            );
+                        });
+                        ui.separator();
                         egui::Frame::new()
                             .inner_margin(egui::Margin::symmetric(16, 4))
                             .show(ui, |ui| {
@@ -5712,16 +5819,32 @@ impl App {
                 }
             }
             Center::Game => {
-                let on = self.maximize_on_play;
+                // While playing it also says (and changes) how the view is now: unticked,
+                // the panels come back without stopping.
+                let playing = self.playing.is_some();
+                let on = if playing {
+                    self.maximized == Some(Area::Center)
+                } else {
+                    self.maximize_on_play
+                };
                 if widgets::text_button(
                     &mut right,
                     "Maximize On Play",
-                    "Show the Game view alone while playing",
+                    if playing {
+                        "Show the Game view alone while playing (now too: click to bring the panels back)"
+                    } else {
+                        "Show the Game view alone while playing"
+                    },
                     on,
                 )
                 .clicked()
                 {
                     self.maximize_on_play = !on;
+                    if playing {
+                        self.maximized = (!on).then_some(Area::Center);
+                        // Put back by hand: Stop has nothing left to undo.
+                        self.unmaximize_on_stop = !on;
+                    }
                 }
                 // The game's sound, for the editor only (the game sets its own on top).
                 let muted = self.game_volume <= 0.0;
@@ -6327,7 +6450,40 @@ impl App {
     /// The shader graph window; a saved graph is read again (its materials change at once).
     fn graph_editor_ui(&mut self, ctx: &egui::Context) {
         let work = self.graph_work_rect(ctx);
-        let (saved, error) = self.graph_editor.ui(ctx, work);
+        // The preview's material: the graph's shader, its properties as they come.
+        let shown = self
+            .graph_editor
+            .previewed()
+            .and_then(|(path, surface)| Some((self.db.guid(path)?.to_owned(), surface)));
+        let material = shown.map(|(guid, surface)| {
+            let name = format!("{}graph-preview:{guid}", umbara_assets::generated::PREFIX);
+            if self.graph_preview_for.as_ref() != Some(&(guid.clone(), surface)) {
+                umbara_assets::generated::set_material(
+                    &name,
+                    umbara_assets::MaterialData {
+                        shader: guid.clone(),
+                        surface,
+                        ..Default::default()
+                    },
+                );
+                self.graph_preview_for = Some((guid, surface));
+            }
+            name
+        });
+        let graphics = self.graphics_settings();
+        let (db, cache, preview) = (&self.db, &mut self.cache, &mut self.graph_preview);
+        let mut gpu = self.gpu.as_mut();
+        let mut draw = |ui: &mut Ui| {
+            if let Some(m) = &material {
+                let mut assets = Assets {
+                    db,
+                    cache: &mut *cache,
+                    graphics: &graphics,
+                };
+                preview.sphere_ui(ui, &mut assets, gpu.as_deref_mut(), m);
+            }
+        };
+        let (saved, error) = self.graph_editor.ui(ctx, work, &mut draw);
         for (path, before) in std::mem::take(&mut self.graph_editor.written) {
             self.history.touch_file(&path, before);
         }
@@ -6750,17 +6906,28 @@ impl App {
             .selected_camera_view()
             .and(self.selection.primary())
             .map(|e| self.scene.name(e));
+        let guid = self.scene.settings.occlusion.data.guid().to_owned();
+        let line = self.bake_line(crate::bake_state::BakeKind::Occlusion, &guid);
         match self.occlusion.ui(
             ui,
             &mut self.scene,
             baked.as_deref(),
+            &line,
             culled,
             camera.as_deref(),
         ) {
             Some(Action::Bake) => {
                 let result = self.bake_occlusion();
-                if let Err(e) = &result {
-                    self.console.error(format!("Occlusion culling: {e}"));
+                match &result {
+                    Err(e) => self.console.error(format!("Occlusion culling: {e}")),
+                    Ok(_) => {
+                        let guid = self.scene.settings.occlusion.data.guid().to_owned();
+                        self.bakes.baked(
+                            crate::bake_state::BakeKind::Occlusion,
+                            &guid,
+                            &self.scene,
+                        );
+                    }
                 }
                 self.occlusion.last = Some(result);
             }
@@ -6849,14 +7016,24 @@ impl App {
         });
         self.scene_navmesh();
         let tags = self.tags_and_layers();
+        let guid = self.scene.settings.navigation.data.guid().to_owned();
+        let line = self.bake_line(crate::bake_state::BakeKind::Navigation, &guid);
         match self
             .navigation
-            .ui(ui, &mut self.scene, baked.as_deref(), &tags)
+            .ui(ui, &mut self.scene, baked.as_deref(), &line, &tags)
         {
             Some(Action::Bake) => {
                 let result = self.bake_navmesh();
-                if let Err(e) = &result {
-                    self.console.error(format!("Navigation: {e}"));
+                match &result {
+                    Err(e) => self.console.error(format!("Navigation: {e}")),
+                    Ok(_) => {
+                        let guid = self.scene.settings.navigation.data.guid().to_owned();
+                        self.bakes.baked(
+                            crate::bake_state::BakeKind::Navigation,
+                            &guid,
+                            &self.scene,
+                        );
+                    }
                 }
                 self.navigation.last = Some(result);
             }
@@ -7368,6 +7545,8 @@ impl App {
         if self.playing.is_none() && !self.timeline.previewing() {
             self.history.touch_settings(&self.scene);
         }
+        let lightmap_guid = self.scene.settings.lightmaps.data.guid().to_owned();
+        let lightmap_line = self.bake_line(crate::bake_state::BakeKind::Lightmaps, &lightmap_guid);
         let tags = self.tags_and_layers();
         let light_layers = self.light_layer_names();
         let mut ictx = inspector::Context {
@@ -7486,6 +7665,7 @@ impl App {
                             egui::Button::new("Bake Lightmaps"),
                         )
                         .clicked();
+                    crate::bake_state::line_ui(ui, &lightmap_line);
                 });
                 inspector::tab_section(ui, "Light Probes", "grid-3x3", |ui| {
                     ui.label(
@@ -7523,9 +7703,18 @@ impl App {
         if bake_light {
             self.bake_light_probes();
         }
-        if bake_maps && let Err(e) = self.bake_lightmaps() {
-            self.console.error(e);
-            self.bottom = Bottom::Console;
+        if bake_maps {
+            match self.bake_lightmaps() {
+                Err(e) => {
+                    self.console.error(e);
+                    self.bottom = Bottom::Console;
+                }
+                Ok(_) => {
+                    let guid = self.scene.settings.lightmaps.data.guid().to_owned();
+                    self.bakes
+                        .baked(crate::bake_state::BakeKind::Lightmaps, &guid, &self.scene);
+                }
+            }
         }
     }
 }
@@ -8583,11 +8772,14 @@ impl eframe::App for App {
         }
         // The asset chooser's thumbnails: those it lacks made (as the Project panel's), and
         // the ones there are shared with it.
-        let wanted: Vec<PathBuf> = ctx
+        let mut wanted: Vec<PathBuf> = ctx
             .data_mut(|d| d.remove_temp(crate::asset_chooser::wanted_id()))
             .unwrap_or_default();
         if !wanted.is_empty() {
-            self.browser.wanted = wanted;
+            // A model's parts all ask for its one picture.
+            wanted.sort();
+            wanted.dedup();
+            self.browser.wanted.extend(wanted);
             self.update_thumbnails(&ctx);
             let thumbs = std::sync::Arc::new(self.browser.thumbs.clone());
             ctx.data_mut(|d| d.insert_temp(crate::asset_chooser::thumbs_id(), thumbs));
@@ -8635,6 +8827,7 @@ impl eframe::App for App {
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        self.remember_scene_view();
         let saved = Saved {
             theme: self.theme,
             recent: self.recent.clone(),
@@ -9085,41 +9278,134 @@ pub(crate) fn physics_settings_ui(
     ui.add_space(10.0);
     ui.label(RichText::new("Layer Collision Matrix").font(theme::semibold(12.5)));
     let named = tags.named_layers();
-    egui::ScrollArea::both().max_height(260.0).show(ui, |ui| {
-        egui::Grid::new("layer-matrix")
-            .spacing(vec2(4.0, 2.0))
-            .show(ui, |ui| {
-                ui.label("");
-                for (_, name) in named.iter().rev() {
-                    ui.label(RichText::new(name).size(11.0)).on_hover_text(name);
-                }
-                ui.end_row();
-                for (k, (a, an)) in named.iter().enumerate() {
-                    ui.label(an);
-                    for (b, bn) in named.iter().rev() {
-                        // Each pair once: the upper triangle.
-                        if named
-                            .iter()
-                            .position(|(x, _)| x == b)
-                            .is_some_and(|j| j < k)
-                        {
-                            ui.label("");
-                            continue;
-                        }
-                        let mut on = p.collides(*a, *b);
-                        if ui
-                            .checkbox(&mut on, "")
-                            .on_hover_text(format!("{an} with {bn}"))
-                            .changed()
-                        {
-                            p.set_collides(*a, *b, on);
-                        }
-                    }
-                    ui.end_row();
-                }
-            });
-    });
+    layer_matrix(ui, &named, p);
     *p != before
+}
+
+/// The layer collision matrix: a row per layer, a column per layer (named upright above it),
+/// a box ticked where the two collide, each pair once. The row and column under the pointer
+/// are lit, so a box is read against its names.
+fn layer_matrix(
+    ui: &mut Ui,
+    named: &[(u8, String)],
+    p: &mut umbara_scene::settings::PhysicsSettings,
+) {
+    let t = Tokens::get(ui.ctx());
+    let n = named.len();
+    if n == 0 {
+        return;
+    }
+    const CELL: f32 = 20.0;
+    let font = egui::FontId::proportional(11.5);
+    let widest = named
+        .iter()
+        .map(|(_, name)| {
+            ui.painter()
+                .layout_no_wrap(name.clone(), font.clone(), t.text)
+                .size()
+                .x
+        })
+        .fold(0.0f32, f32::max);
+    let names_w = (widest + 12.0).clamp(60.0, 170.0);
+    let header_h = (widest + 10.0).clamp(40.0, 130.0);
+    let size = vec2(names_w + n as f32 * CELL, header_h + n as f32 * CELL);
+    egui::ScrollArea::both()
+        .id_salt("layer-matrix")
+        .max_height(380.0)
+        .show(ui, |ui| {
+            let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+            let grid = egui::Rect::from_min_max(
+                egui::pos2(rect.left() + names_w, rect.top() + header_h),
+                rect.max,
+            );
+            // The row and column under the pointer.
+            let (hover_row, hover_col) = match ui.ctx().pointer_hover_pos() {
+                Some(at) if grid.contains(at) => (
+                    Some(((at.y - grid.top()) / CELL) as usize),
+                    Some(((at.x - grid.left()) / CELL) as usize),
+                ),
+                _ => (None, None),
+            };
+            let painter = ui.painter_at(rect);
+            let band = t.hover.gamma_multiply(0.6);
+            if let Some(r) = hover_row {
+                let y = grid.top() + r as f32 * CELL;
+                painter.rect_filled(
+                    egui::Rect::from_min_max(
+                        egui::pos2(rect.left(), y),
+                        egui::pos2(grid.right(), y + CELL),
+                    ),
+                    0.0,
+                    band,
+                );
+            }
+            if let Some(c) = hover_col {
+                let x = grid.left() + c as f32 * CELL;
+                painter.rect_filled(
+                    egui::Rect::from_min_max(
+                        egui::pos2(x, rect.top()),
+                        egui::pos2(x + CELL, grid.bottom()),
+                    ),
+                    0.0,
+                    band,
+                );
+            }
+            // Columns: the layers from the last to the first, named upright.
+            for c in 0..n {
+                let (_, name) = &named[n - 1 - c];
+                let lit = hover_col == Some(c);
+                let galley = painter.layout_no_wrap(
+                    name.clone(),
+                    font.clone(),
+                    if lit { t.text } else { t.text_dim },
+                );
+                let x = grid.left() + c as f32 * CELL + CELL * 0.5 - galley.size().y * 0.5;
+                let at = egui::pos2(x, grid.top() - 5.0);
+                let clip = egui::Rect::from_min_max(
+                    egui::pos2(grid.left() + c as f32 * CELL, rect.top()),
+                    egui::pos2(grid.left() + (c + 1) as f32 * CELL, grid.top()),
+                );
+                ui.painter().with_clip_rect(clip).add(
+                    egui::epaint::TextShape::new(at, galley, t.text)
+                        .with_angle(-std::f32::consts::FRAC_PI_2),
+                );
+            }
+            for (k, (a, an)) in named.iter().enumerate() {
+                let y = grid.top() + k as f32 * CELL;
+                let lit = hover_row == Some(k);
+                painter
+                    .with_clip_rect(egui::Rect::from_min_max(
+                        egui::pos2(rect.left(), y),
+                        egui::pos2(grid.left() - 4.0, y + CELL),
+                    ))
+                    .text(
+                        egui::pos2(grid.left() - 8.0, y + CELL * 0.5),
+                        egui::Align2::RIGHT_CENTER,
+                        an,
+                        font.clone(),
+                        if lit { t.text } else { t.text_dim },
+                    );
+                for c in 0..n {
+                    let j = n - 1 - c;
+                    // Each pair once: the upper triangle.
+                    if j < k {
+                        continue;
+                    }
+                    let (b, bn) = &named[j];
+                    let cell = egui::Rect::from_min_size(
+                        egui::pos2(grid.left() + c as f32 * CELL, y),
+                        vec2(CELL, CELL),
+                    );
+                    let mut on = p.collides(*a, *b);
+                    if widgets::checkbox_at(ui, cell, &mut on)
+                        .on_hover_text(format!("{an} Ã— {bn}"))
+                        .changed()
+                    {
+                        p.set_collides(*a, *b, on);
+                    }
+                }
+            }
+        });
 }
 
 #[cfg(test)]

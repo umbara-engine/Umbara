@@ -70,6 +70,7 @@ impl NavigationPanel {
         ui: &mut Ui,
         scene: &mut Scene,
         baked: Option<&str>,
+        line: &crate::bake_state::BakeLine,
         tags: &umbara_scene::tags::TagsAndLayers,
     ) -> Option<Action> {
         let t = crate::theme::Tokens::get(ui.ctx());
@@ -199,6 +200,7 @@ impl NavigationPanel {
                             });
                         ui.add(egui::Label::new(RichText::new(shown).color(t.text)).truncate());
                     });
+                    crate::bake_state::line_ui(ui, line);
                     ui.add_space(6.0);
                     ui.checkbox(&mut self.show, "Show the navmesh in the Scene view")
                         .on_hover_text(

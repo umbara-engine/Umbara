@@ -100,7 +100,14 @@ impl GraphEditor {
 
     /// The window (`work`: what it fills maximized). Returns the graph's path when it was
     /// saved (the project should look at it again), and an error for the console.
-    pub fn ui(&mut self, ctx: &egui::Context, work: Rect) -> (Option<PathBuf>, Option<String>) {
+    /// `preview` draws the material sphere the shader makes in the area it's given (see
+    /// [`Self::previewed`]).
+    pub fn ui(
+        &mut self,
+        ctx: &egui::Context,
+        work: Rect,
+        preview: &mut dyn FnMut(&mut Ui),
+    ) -> (Option<PathBuf>, Option<String>) {
         if !self.open {
             return (None, None);
         }
@@ -136,7 +143,7 @@ impl GraphEditor {
                 let hint = if self.wire.is_some() {
                     "Let go on an input to link it"
                 } else {
-                    "Space or right-click: add a node · Del: delete · F: frame · Drag a linked input: unlink"
+                    crate::graph_ui::HINT
                 };
                 op = graph_ui::status_bar(ui, KEY, self.zoom, &info, |ui| {
                     graph_ui::compile_status(ui, &problems);
@@ -145,7 +152,10 @@ impl GraphEditor {
                 })
                 .or(op);
                 if !shell.hide_side {
-                    graph_ui::side_panel(ui, KEY, |ui| changed |= self.side_ui(ui));
+                    graph_ui::side_panel(ui, KEY, |ui| {
+                        self.preview_ui(ui, preview);
+                        changed |= self.side_ui(ui);
+                    });
                 }
                 if shell.show_code {
                     let code = self.graph.to_shader().unwrap_or_else(|e| e);
@@ -187,6 +197,47 @@ impl GraphEditor {
             }
         }
         (saved, error)
+    }
+
+    /// What the preview shows: the graph's file and its surface, when it makes a surface
+    /// shader (a post-processing one shows in the views).
+    pub fn previewed(&self) -> Option<(&Path, SurfaceMode)> {
+        let path = self.path.as_deref()?;
+        (self.open && self.graph.stage == GraphStage::Surface).then_some((path, self.graph.surface))
+    }
+
+    /// The side panel's first section: a sphere with the shader, as it is saved.
+    fn preview_ui(&mut self, ui: &mut Ui, preview: &mut dyn FnMut(&mut Ui)) {
+        let t = Tokens::get(ui.ctx());
+        graph_ui::section(ui, "graph-preview-section", "Preview", true, |ui| {
+            if self.graph.stage != GraphStage::Surface {
+                ui.label(
+                    RichText::new("A post-processing graph shows in the Scene and Game views, on the volumes that use it.")
+                        .size(11.5)
+                        .color(t.text_faint),
+                );
+                return;
+            }
+            let side = ui.available_width().clamp(80.0, 240.0);
+            let (rect, _) =
+                ui.allocate_exact_size(vec2(ui.available_width(), side), Sense::hover());
+            let area = Rect::from_center_size(rect.center(), vec2(side, side));
+            ui.painter().rect_filled(area, t.radius_sm, t.field);
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));
+            child.set_clip_rect(area.intersect(ui.clip_rect()));
+            preview(&mut child);
+            let problem = self.status.as_ref().is_some_and(Result::is_err);
+            ui.label(
+                RichText::new(if problem {
+                    "As last saved: the graph doesn't compile now"
+                } else {
+                    "Drag to turn it, scroll to zoom"
+                })
+                .size(11.0)
+                .color(if problem { t.warning } else { t.text_faint }),
+            );
+            ui.add_space(4.0);
+        });
     }
 
     /// The side panel: the graph's settings, and the selected node's.
@@ -515,6 +566,9 @@ impl GraphEditor {
         let mut drop_target: Option<(u32, u8)> = None;
         let mut start_wire: Option<(u32, u8)> = None;
         let mut unlink: Option<(u32, u8)> = None;
+        // Alt-clicked pins: everything linked to them goes (a node, its pin, an input?).
+        let mut cut: Option<(u32, u8, bool)> = None;
+        let alt = ui.input(|i| i.modifiers.alt);
         let mut moved: Option<(u32, Vec2)> = None;
         let mut select: Option<u32> = None;
         let mut values: Vec<(u32, u8, f32)> = Vec::new();
@@ -587,8 +641,11 @@ impl GraphEditor {
                     t.text_dim,
                 );
                 let port = Rect::from_center_size(p, Vec2::splat(PORT_R * 3.0 * self.zoom));
-                let resp = ui.interact(port, ui.id().with(("in", n.id, i)), Sense::drag());
-                if resp.drag_started() && linked {
+                let resp =
+                    ui.interact(port, ui.id().with(("in", n.id, i)), Sense::click_and_drag());
+                if resp.clicked() && alt {
+                    cut = Some((n.id, i as u8, true));
+                } else if resp.drag_started() && linked {
                     unlink = Some((n.id, i as u8));
                 }
                 if pointer.is_some_and(|p| port.contains(p)) {
@@ -643,8 +700,14 @@ impl GraphEditor {
                     t.text_dim,
                 );
                 let port = Rect::from_center_size(p, Vec2::splat(PORT_R * 3.0 * self.zoom));
-                let resp = ui.interact(port, ui.id().with(("out", n.id, i)), Sense::drag());
-                if resp.drag_started() {
+                let resp = ui.interact(
+                    port,
+                    ui.id().with(("out", n.id, i)),
+                    Sense::click_and_drag(),
+                );
+                if resp.clicked() && alt {
+                    cut = Some((n.id, i as u8, false));
+                } else if resp.drag_started() {
                     start_wire = Some((n.id, i as u8));
                 }
             }
@@ -667,6 +730,18 @@ impl GraphEditor {
         }
         if let Some(w) = start_wire {
             self.wire = Some(w);
+        }
+        // Alt-click on a pin: its links go.
+        if let Some((node, pin, input)) = cut {
+            let before = self.graph.links.len();
+            self.graph.links.retain(|l| {
+                if input {
+                    !(l.to == node && l.input == pin)
+                } else {
+                    !(l.from == node && l.output == pin)
+                }
+            });
+            changed |= self.graph.links.len() != before;
         }
         // Dragging a linked input away takes its link along.
         if let Some((to, input)) = unlink

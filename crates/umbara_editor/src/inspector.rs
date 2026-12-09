@@ -1877,6 +1877,23 @@ fn fits(v: &ScriptValue, kind: &FieldKind) -> bool {
     )
 }
 
+/// Set while a list's element is drawn: whether its red cross was clicked.
+fn remove_slot_id() -> egui::Id {
+    egui::Id::new("inspector-list-remove")
+}
+
+/// Whether the row drawn now is a list's element (it gets a red cross taking it out).
+fn in_list(ui: &Ui) -> bool {
+    ui.data(|d| d.get_temp::<bool>(remove_slot_id()).is_some())
+}
+
+/// A list element's red cross; a click is noted for the list.
+fn list_remove_button(ui: &mut Ui) {
+    if icons::remove_button(ui, "Remove from the list").clicked() {
+        ui.data_mut(|d| d.insert_temp(remove_slot_id(), true));
+    }
+}
+
 /// A script field's row (or rows, for a list). Returns whether it changed, and an action
 /// (pinging an asset).
 fn script_field_ui(
@@ -1892,19 +1909,52 @@ fn script_field_ui(
     if let (ScriptValue::List(items), FieldKind::List(item_kind)) = (&mut *value, &info.kind) {
         let mut changed = false;
         let mut action = None;
+        // Folded or not (open at first), kept with the layout.
+        let open_id = id.with("list-open");
+        let mut open: bool = ui.data_mut(|d| *d.get_persisted_mut_or(open_id, true));
         row(ui, &label, false, tip, |ui| {
-            ui.label(
-                RichText::new(format!("{} items", items.len()))
-                    .size(11.5)
-                    .color(Tokens::get(ui.ctx()).text_dim),
+            let t = Tokens::get(ui.ctx());
+            let count = format!(
+                "{} {}",
+                items.len(),
+                if items.len() == 1 { "item" } else { "items" }
             );
+            let fold = ui
+                .add(
+                    egui::Button::image_and_text(
+                        icons::image(
+                            if open {
+                                "chevron-down"
+                            } else {
+                                "chevron-right"
+                            },
+                            12.0,
+                            t.text_faint,
+                        ),
+                        RichText::new(count).size(11.5).color(t.text_dim),
+                    )
+                    .frame(false),
+                )
+                .on_hover_text(if open {
+                    "Fold the list"
+                } else {
+                    "Unfold the list"
+                });
+            if fold.clicked() {
+                open = !open;
+                ui.data_mut(|d| d.insert_persisted(open_id, open));
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if icons::small_button(ui, "plus", "Add an element").clicked() {
                     items.push(item_kind.empty());
                     changed = true;
+                    ui.data_mut(|d| d.insert_persisted(open_id, true));
                 }
             });
         });
+        if !open {
+            return (changed, action);
+        }
         let mut remove = None;
         for (k, item) in items.iter_mut().enumerate() {
             let sub = FieldInfo {
@@ -1921,20 +1971,18 @@ fn script_field_ui(
             ui.horizontal(|ui| {
                 ui.add_space(12.0);
                 ui.vertical(|ui| {
+                    // Its row has a red cross taking it out (before a picker's magnifier).
+                    ui.data_mut(|d| d.insert_temp(remove_slot_id(), false));
                     let (c, a) = script_field_ui(ui, &sub, item, entities, id.with(k), ctx);
+                    if ui.data_mut(|d| d.remove_temp::<bool>(remove_slot_id())) == Some(true) {
+                        remove = Some(k);
+                    }
                     changed |= c;
                     if a.is_some() {
                         action = a;
                     }
                 });
             });
-            if ui
-                .small_button(format!("Remove element {k}"))
-                .on_hover_text("Remove it from the list")
-                .clicked()
-            {
-                remove = Some(k);
-            }
         }
         if let Some(k) = remove {
             items.remove(k);
@@ -1949,7 +1997,8 @@ fn script_field_ui(
         paste: crate::clipboard::can_paste_script(value),
         reset: false,
     };
-    let picked = row_with_menu(ui, &label, false, tip, menu, |ui| {
+    let cross = in_list(ui) && !matches!(info.kind, FieldKind::Entity(_) | FieldKind::Asset(_));
+    let mut body = |ui: &mut Ui| {
         match (&mut *value, &info.kind) {
             (ScriptValue::Number(n), FieldKind::LayerMask) => {
                 let mut mask = n.clamp(0.0, f64::from(u32::MAX)) as u32;
@@ -2050,6 +2099,21 @@ fn script_field_ui(
             }
             _ => {}
         }
+    };
+    let picked = row_with_menu(ui, &label, false, tip, menu, |ui| {
+        if cross {
+            // A list's element: a red cross at the row's end (pickers draw theirs before
+            // their magnifier).
+            let w = (ui.available_width() - 22.0).max(20.0);
+            ui.allocate_ui_with_layout(
+                vec2(w, 20.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| body(ui),
+            );
+            list_remove_button(ui);
+        } else {
+            body(ui);
+        }
     });
     match picked {
         Some(RowAction::Copy) => crate::clipboard::copy_script(ui, value),
@@ -2091,7 +2155,8 @@ fn entity_picker(
     } else {
         format!(" ({})", requires.join(", "))
     };
-    let ping_w = if found.is_some() { 22.0 } else { 0.0 };
+    let removable = in_list(ui);
+    let ping_w = if found.is_some() { 22.0 } else { 0.0 } + if removable { 22.0 } else { 0.0 };
     let width = (ui.available_width() - ping_w).max(40.0);
     let (rect, resp) = ui.allocate_exact_size(vec2(width, 20.0), Sense::click());
     let read_as = format!("Entity: {label}");
@@ -2165,6 +2230,9 @@ fn entity_picker(
         ui.data_mut(|d| d.remove::<bool>(open_id));
     }
     let mut action = None;
+    if removable {
+        list_remove_button(ui);
+    }
     if let Some(o) = found
         && icons::small_button(ui, "search", "Show in Hierarchy").clicked()
     {
@@ -2510,7 +2578,22 @@ fn add_component_button(ui: &mut Ui, scene: &mut Scene, all: &[Entity], ctx: &mu
                 // A search box on top: typing lists every match, components and scripts.
                 let qid = egui::Id::new("add-component-search");
                 let mut query: String = ui.data_mut(|d| d.get_temp(qid)).unwrap_or_default();
+                // The match highlighted: ↑ and ↓ move it, Enter adds it (taken before the
+                // search box sees them).
+                let sel_id = qid.with("highlight");
+                let mut highlight: usize = ui.data(|d| d.get_temp(sel_id)).unwrap_or(0);
+                let (up, down, enter) = ui.input_mut(|i| {
+                    (
+                        i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
+                        i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
+                        i.key_pressed(egui::Key::Enter),
+                    )
+                });
+                let before = query.clone();
                 let edit = widgets::search_field(ui, &mut query, "Search", ui.available_width());
+                if query != before {
+                    highlight = 0;
+                }
                 if !edit.has_focus() && query.is_empty() {
                     edit.request_focus();
                 }
@@ -2562,22 +2645,52 @@ fn add_component_button(ui: &mut Ui, scene: &mut Scene, all: &[Entity], ctx: &mu
                         }
                     });
                 } else {
-                    let mut any = false;
+                    // Components first, then scripts; names that start with what's typed
+                    // before those that only hold it.
+                    let mut hits: Vec<(bool, String, Result<&'static ComponentInfo, String>)> =
+                        Vec::new();
                     for info in &available {
-                        if info.name.to_lowercase().contains(&q) {
-                            any = true;
+                        let n = info.name.to_lowercase();
+                        if n.contains(&q) {
                             let label =
                                 format!("{}  ·  {}", info.name, component_category(info.name));
-                            if ui.button(label).clicked() {
-                                picked = Some(*info);
-                            }
+                            hits.push((!n.starts_with(&q), label, Ok(*info)));
                         }
                     }
                     for (guid, name) in &scripts {
-                        if name.to_lowercase().contains(&q) {
-                            any = true;
-                            if ui.button(format!("{name}  ·  Script")).clicked() {
-                                script = Some(guid.clone());
+                        let n = name.to_lowercase();
+                        if n.contains(&q) {
+                            hits.push((
+                                !n.starts_with(&q),
+                                format!("{name}  ·  Script"),
+                                Err(guid.clone()),
+                            ));
+                        }
+                    }
+                    hits.sort_by_key(|h| h.0);
+                    let any = !hits.is_empty();
+                    if any {
+                        let last = hits.len() - 1;
+                        highlight = highlight.min(last);
+                        if down {
+                            highlight = (highlight + 1).min(last);
+                        }
+                        if up {
+                            highlight = highlight.saturating_sub(1);
+                        }
+                    }
+                    for (k, (_, label, hit)) in hits.iter().enumerate() {
+                        let resp = ui.add(
+                            egui::Button::selectable(k == highlight, label.as_str())
+                                .min_size(vec2(ui.available_width(), 0.0)),
+                        );
+                        if k == highlight && (up || down) {
+                            resp.scroll_to_me(None);
+                        }
+                        if resp.clicked() || (enter && k == highlight) {
+                            match hit {
+                                Ok(info) => picked = Some(*info),
+                                Err(guid) => script = Some(guid.clone()),
                             }
                         }
                     }
@@ -2590,8 +2703,12 @@ fn add_component_button(ui: &mut Ui, scene: &mut Scene, all: &[Entity], ctx: &mu
                         ui.add_space(6.0);
                     }
                 }
+                ui.data_mut(|d| d.insert_temp(sel_id, highlight));
                 if picked.is_some() || script.is_some() {
-                    ui.data_mut(|d| d.remove::<String>(qid));
+                    ui.data_mut(|d| {
+                        d.remove::<String>(qid);
+                        d.remove::<usize>(sel_id);
+                    });
                     ui.close();
                 }
                 if let Some(c) = ctx.clipboard.as_ref() {
@@ -2830,7 +2947,224 @@ fn reflected_struct(
     defaults: Option<&dyn Reflect>,
     ctx: &mut Context,
 ) -> Option<FieldRequest> {
+    if value
+        .as_partial_reflect()
+        .try_downcast_ref::<umbara_scene::particles::ParticleSystem>()
+        .is_some()
+    {
+        return particle_modules(ui, value, id, overrides, defaults, ctx);
+    }
     reflected_fields(ui, value, id, overrides, defaults, None, ctx)
+}
+
+/// A particle system's fields by module, each folding (its title; `None`: the groups that
+/// fold by themselves, noise, collision…).
+const PARTICLE_MODULES: &[(Option<&str>, &[&str])] = &[
+    (
+        Some("Main"),
+        &[
+            "play_on_start",
+            "looping",
+            "duration",
+            "max_particles",
+            "world_space",
+        ],
+    ),
+    (Some("Emission"), &["rate", "bursts"]),
+    (Some("Shape"), &["shape", "radius", "angle", "box_size"]),
+    (
+        Some("Lifetime & Speed"),
+        &["lifetime_min", "lifetime_max", "speed_min", "speed_max"],
+    ),
+    (
+        Some("Size"),
+        &["size_min", "size_max", "end_size", "size_over_life"],
+    ),
+    (
+        Some("Colour"),
+        &[
+            "color",
+            "end_color",
+            "opacity",
+            "end_opacity",
+            "color_over_life",
+            "intensity",
+        ],
+    ),
+    (Some("Motion"), &["gravity", "drag", "spin_min", "spin_max"]),
+    (None, &["noise", "collision", "trails", "sub_emitter"]),
+    (
+        Some("Render"),
+        &[
+            "blend",
+            "render",
+            "stretch",
+            "mesh",
+            "texture",
+            "texture_sheet",
+        ],
+    ),
+];
+
+/// A particle system's inspector: its modules, each a fold of its fields (those the shape and
+/// the render mode use alone), then any field no module lists.
+fn particle_modules(
+    ui: &mut Ui,
+    value: &mut dyn Reflect,
+    id: egui::Id,
+    overrides: &[&str],
+    defaults: Option<&dyn Reflect>,
+    ctx: &mut Context,
+) -> Option<FieldRequest> {
+    let t = Tokens::get(ui.ctx());
+    let mut out = None;
+    for (title, fields) in PARTICLE_MODULES {
+        let open = match title {
+            Some(title) => {
+                let open_id = id.with(("module", *title));
+                let mut open: bool = ui.data_mut(|d| *d.get_persisted_mut_or(open_id, true));
+                ui.add_space(2.0);
+                let (rect, resp) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::click());
+                if resp.hovered() {
+                    ui.painter().rect_filled(rect, t.radius_sm, t.hover);
+                }
+                icons::paint(
+                    ui,
+                    Rect::from_center_size(rect.left_center() + vec2(6.0, 0.0), vec2(12.0, 12.0)),
+                    if open {
+                        "chevron-down"
+                    } else {
+                        "chevron-right"
+                    },
+                    12.0,
+                    t.text_faint,
+                );
+                ui.painter().text(
+                    pos2(rect.left() + 18.0, rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    *title,
+                    theme::semibold(12.5),
+                    t.text,
+                );
+                resp.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::WidgetType::CollapsingHeader, true, *title)
+                });
+                if resp.clicked() {
+                    open = !open;
+                    ui.data_mut(|d| d.insert_persisted(open_id, open));
+                }
+                open
+            }
+            None => true,
+        };
+        if open {
+            let r = egui::Frame::new()
+                .inner_margin(egui::Margin {
+                    left: if title.is_some() { 10 } else { 0 },
+                    right: 0,
+                    top: 0,
+                    bottom: 4,
+                })
+                .show(ui, |ui| {
+                    reflected_fields(ui, value, id, overrides, defaults, Some(fields), ctx)
+                })
+                .inner;
+            out = out.or(r);
+        }
+    }
+    // Anything added later and not yet in a module.
+    let listed: Vec<&str> = PARTICLE_MODULES
+        .iter()
+        .flat_map(|(_, f)| f.iter().copied())
+        .collect();
+    let rest: Vec<String> = match value.reflect_ref() {
+        ReflectRef::Struct(s) => (0..s.field_len())
+            .filter_map(|i| s.name_at(i))
+            .filter(|n| *n != "enabled" && !listed.contains(n))
+            .map(str::to_owned)
+            .collect(),
+        _ => Vec::new(),
+    };
+    if !rest.is_empty() {
+        let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
+        out = out.or(reflected_fields(
+            ui,
+            value,
+            id,
+            overrides,
+            defaults,
+            Some(&rest),
+            ctx,
+        ));
+    }
+    out
+}
+
+/// A particle system's fields its shape, render mode or curves leave unused.
+fn particle_field_unused(value: &dyn PartialReflect, field: &str) -> bool {
+    use umbara_scene::particles::{EmitShape, ParticleRender, ParticleSystem};
+    let Some(p) = value.try_downcast_ref::<ParticleSystem>() else {
+        return false;
+    };
+    match field {
+        "radius" => !matches!(
+            p.shape,
+            EmitShape::Sphere | EmitShape::Hemisphere | EmitShape::Cone
+        ),
+        "angle" => p.shape != EmitShape::Cone,
+        "box_size" => p.shape != EmitShape::Box,
+        "stretch" => p.render != ParticleRender::Stretched,
+        "mesh" => p.render != ParticleRender::Mesh,
+        "end_size" => !p.size_over_life.is_empty(),
+        "color" | "end_color" | "opacity" | "end_opacity" => !p.color_over_life.is_empty(),
+        _ => false,
+    }
+}
+
+/// A random range's row: its least and its most, side by side (the most kept at least the
+/// least).
+fn range_row(
+    ui: &mut Ui,
+    label: &str,
+    overridden: bool,
+    lo: &mut f32,
+    hi: &mut f32,
+    range: Option<(f64, f64)>,
+) {
+    let t = Tokens::get(ui.ctx());
+    let before = (*lo, *hi);
+    row(
+        ui,
+        label,
+        overridden,
+        Some("Each particle gets a random value between these two"),
+        |ui| {
+            let gap = 16.0;
+            let w =
+                ((ui.available_width() - gap - 2.0 * ui.spacing().item_spacing.x) / 2.0).max(24.0);
+            let opts = crate::number::NumberOpts {
+                range,
+                width: Some(w),
+                ..Default::default()
+            };
+            crate::number::number(ui, lo, opts).on_hover_text("Least");
+            let (r, _) = ui.allocate_exact_size(vec2(gap, 20.0), Sense::hover());
+            ui.painter().text(
+                r.center(),
+                egui::Align2::CENTER_CENTER,
+                "–",
+                egui::FontId::proportional(12.5),
+                t.text_faint,
+            );
+            crate::number::number(ui, hi, opts).on_hover_text("Most");
+        },
+    );
+    if *lo != before.0 && *lo > *hi {
+        *hi = *lo;
+    } else if *hi != before.1 && *hi < *lo {
+        *lo = *hi;
+    }
 }
 
 /// [`reflected_struct`], its fields among `only` alone (all: `None`).
@@ -2859,6 +3193,7 @@ fn reflected_fields(
                     || (*n == "light_layers"
                         && ctx.light_layers.is_empty()
                         && s.field(n).is_some_and(|f| f.try_downcast_ref::<u8>().is_some()))
+                    || particle_field_unused(value.as_partial_reflect(), n)
             })
             .map(str::to_owned)
             .collect(),
@@ -2869,6 +3204,58 @@ fn reflected_fields(
         return None;
     };
     let mut revert = None;
+    // A renderer's tint and base map: what changes its material for it alone, folded away
+    // while unused (open by itself when either is set).
+    let renderer = s.field("material").is_some_and(|f| {
+        f.try_downcast_ref::<umbara_scene::components::MaterialRef>()
+            .is_some()
+    }) && s
+        .field("color")
+        .is_some_and(|f| f.try_downcast_ref::<Color>().is_some())
+        && s.field("texture")
+            .is_some_and(|f| f.try_downcast_ref::<TextureRef>().is_some());
+    let mut overrides_open = true;
+    if renderer {
+        let used = s
+            .field("color")
+            .and_then(|f| f.try_downcast_ref::<Color>())
+            .is_some_and(|c| {
+                *c != Color::WHITE && *c != umbara_scene::components::MeshRenderer::SHAPE_GREY
+            })
+            || s.field("texture")
+                .and_then(|f| f.try_downcast_ref::<TextureRef>())
+                .is_some_and(|t| !t.0.is_empty());
+        let open_id = id.with("material-overrides");
+        overrides_open = used || ui.data_mut(|d| *d.get_persisted_mut_or(open_id, false));
+        let t = Tokens::get(ui.ctx());
+        let resp = ui
+            .add_enabled(
+                !used,
+                egui::Button::image_and_text(
+                    icons::image(
+                        if overrides_open {
+                            "chevron-down"
+                        } else {
+                            "chevron-right"
+                        },
+                        12.0,
+                        t.text_faint,
+                    ),
+                    RichText::new("Material Overrides")
+                        .size(12.0)
+                        .color(t.text_dim),
+                )
+                .frame(false),
+            )
+            .on_hover_text(
+                "A tint and a base map for this renderer alone, over its material's \
+                             (the material itself is unchanged)",
+            )
+            .on_disabled_hover_text("Open while a tint or a base map is set");
+        if resp.clicked() {
+            ui.data_mut(|d| d.insert_persisted(open_id, !overrides_open));
+        }
+    }
     // A text's alignments: on one row, as two groups of buttons.
     let aligned = s
         .field("align")
@@ -2885,6 +3272,39 @@ fn reflected_fields(
             continue;
         }
         if aligned && name == "vertical_align" {
+            continue;
+        }
+        if renderer && !overrides_open && matches!(name.as_str(), "color" | "texture") {
+            continue;
+        }
+        // A random range (`lifetime_min` and `lifetime_max`): one row, both ends.
+        let f32_field = |s: &dyn bevy_reflect::structs::Struct, n: &str| {
+            s.field(n)
+                .and_then(|f| f.try_downcast_ref::<f32>())
+                .copied()
+        };
+        if let Some(base) = name.strip_suffix("_max")
+            && f32_field(&*s, &name).is_some()
+            && f32_field(&*s, &format!("{base}_min")).is_some()
+            && !hidden.iter().any(|h| *h == format!("{base}_min"))
+        {
+            continue;
+        }
+        if let Some(base) = name.strip_suffix("_min")
+            && let Some(mut lo) = f32_field(&*s, &name)
+            && let max_name = format!("{base}_max")
+            && let Some(mut hi) = f32_field(&*s, &max_name)
+            && !hidden.contains(&max_name)
+        {
+            let overridden = overrides.iter().any(|o| *o == name || *o == max_name);
+            let range = range_for(&name).map(|r| (f64::from(*r.start()), f64::from(*r.end())));
+            range_row(ui, &field_label(base), overridden, &mut lo, &mut hi, range);
+            if let Some(f) = s.field_mut(&name) {
+                let _ = f.try_apply(&lo);
+            }
+            if let Some(f) = s.field_mut(&max_name) {
+                let _ = f.try_apply(&hi);
+            }
             continue;
         }
         if aligned && name == "align" {
@@ -2918,12 +3338,25 @@ fn reflected_fields(
             .any(|o| *o == name || o.starts_with(&under));
         // Where the entities selected differ and the widget can't say so itself: after its
         // label.
+        let (shown, tip) = match (renderer, name.as_str()) {
+            (true, "color") => (
+                "Tint".to_owned(),
+                Some("Multiplies the material's base colour, for this renderer alone"),
+            ),
+            (true, "texture") => (
+                "Base Map".to_owned(),
+                Some(
+                    "Replaces the material's base map, for this renderer alone (none: the material's)",
+                ),
+            ),
+            _ => (field_label(&name), None),
+        };
         let label = if is_mixed(&ctx.mixed, &format!("{}{name}", ctx.prefix))
             && !shows_mixed(field, &name)
         {
-            format!("{}  —", field_label(&name))
+            format!("{shown}  —")
         } else {
-            field_label(&name)
+            shown
         };
         let default = defaults.and_then(|d| {
             use bevy_reflect::GetPath;
@@ -2934,7 +3367,7 @@ fn reflected_fields(
             paste: can_paste(field),
             reset: default.is_some(),
         };
-        match row_with_menu(ui, &label, overridden, None, menu, |ui| {
+        match row_with_menu(ui, &label, overridden, tip, menu, |ui| {
             field_ui(ui, &name, &mut *field, id.with(&name), ctx);
         }) {
             Some(RowAction::Copy) => copy_field(ui, field),
@@ -3166,7 +3599,9 @@ fn group_or_list_ui(
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if crate::icons::small_button(ui, "x", "Remove").clicked() {
+                                    if crate::icons::remove_button(ui, "Remove from the list")
+                                        .clicked()
+                                    {
                                         remove = Some(i);
                                     }
                                 },
@@ -3243,7 +3678,7 @@ fn event_calls_ui(
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(format!("{}", i + 1)).color(t.text_faint));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if icons::small_button(ui, "x", "Remove").clicked() {
+                            if icons::remove_button(ui, "Remove this call").clicked() {
                                 remove = Some(i);
                             }
                         });
@@ -3810,6 +4245,24 @@ fn field_ui(
                 ui.label(RichText::new("None").italics());
             }
         });
+    } else if let Some(guid) = baked_guid(field) {
+        // A scene's bake (lightmaps, occlusion, navmesh): its file, made by its Bake button.
+        let t = Tokens::get(ui.ctx());
+        let (shown, color) = if guid.is_empty() {
+            ("Not baked".to_owned(), t.text_faint)
+        } else {
+            match ctx.db.path(&guid) {
+                Some(p) => (
+                    p.file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    t.text,
+                ),
+                None => ("Missing: bake again".to_owned(), t.danger),
+            }
+        };
+        ui.add(egui::Label::new(RichText::new(shown).color(color)).truncate())
+            .on_hover_text("Made by the Bake button below; cleared by Clear");
     } else {
         let t = Tokens::get(ui.ctx());
         ui.label(
@@ -3818,6 +4271,20 @@ fn field_ui(
                 .color(t.text_faint),
         );
     }
+}
+
+/// The GUID of a scene's bake a field points at (lightmaps, occlusion, navmesh), if it's one.
+fn baked_guid(field: &dyn PartialReflect) -> Option<String> {
+    use umbara_scene::components::{LightmapRef, NavMeshRef, OcclusionRef};
+    if let Some(r) = field.try_downcast_ref::<LightmapRef>() {
+        return Some(r.guid().to_owned());
+    }
+    if let Some(r) = field.try_downcast_ref::<OcclusionRef>() {
+        return Some(r.guid().to_owned());
+    }
+    field
+        .try_downcast_ref::<NavMeshRef>()
+        .map(|r| r.guid().to_owned())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -4059,7 +4526,8 @@ pub(crate) fn asset_picker(
         Kind::VertexCache => "waves",
     };
     let pingable = !r.is_empty() && !r.starts_with("builtin:");
-    let ping_w = if pingable { 22.0 } else { 0.0 };
+    let removable = in_list(ui);
+    let ping_w = if pingable { 22.0 } else { 0.0 } + if removable { 22.0 } else { 0.0 };
     // The field: what it holds; a click opens the chooser (search, thumbnails).
     let width = (ui.available_width() - ping_w).max(40.0);
     let (rect, resp) = ui.allocate_exact_size(vec2(width, 20.0), Sense::click());
@@ -4124,6 +4592,9 @@ pub(crate) fn asset_picker(
         t.icon,
     );
     let mut action = None;
+    if removable {
+        list_remove_button(ui);
+    }
     if pingable && icons::small_button(ui, "search", "Show in Project").clicked() {
         let guid = r.split('#').next().unwrap_or_default().to_owned();
         action = Some(Action::Ping(guid));

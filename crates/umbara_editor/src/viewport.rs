@@ -135,6 +135,8 @@ pub struct Gizmos {
     pub volumes: bool,
     /// Every collider (physics debug); the selection's are drawn anyway.
     pub all_colliders: bool,
+    /// The move, rotate and scale handles' size on screen (1: 90 points long).
+    pub handle_size: f32,
 }
 
 impl Default for Gizmos {
@@ -147,6 +149,7 @@ impl Default for Gizmos {
             reflection_probes: true,
             volumes: true,
             all_colliders: false,
+            handle_size: 1.35,
         }
     }
 }
@@ -197,10 +200,10 @@ impl Assets<'_> {
 pub struct Gpu {
     renderer: Renderer,
     state: egui_wgpu::RenderState,
-    targets: [Option<Target>; 3],
-    textures: [Option<egui::TextureId>; 3],
+    targets: [Option<Target>; 4],
+    textures: [Option<egui::TextureId>; 4],
     /// What each view's frames keep (motion, materials, render textures).
-    frames: [FrameState; 3],
+    frames: [FrameState; 4],
     /// What the Scene view drew last, for picking by ID: its view and meshes, at its size.
     scene_drawn: Option<(CameraDraw, [u32; 2])>,
     /// Small renders kept until what they show changes (material thumbnails), by key.
@@ -238,6 +241,8 @@ impl Gpu {
 }
 /// The Inspector's preview of an asset.
 const PREVIEW_SLOT: usize = 2;
+/// The Shader Graph editor's preview of the shader it makes.
+const GRAPH_PREVIEW_SLOT: usize = 3;
 
 impl Gpu {
     /// The GPU, for work besides drawing the views (capturing impostors).
@@ -281,9 +286,10 @@ impl Gpu {
         Gpu {
             renderer: Renderer::new(&state.device, &state.queue),
             state: state.clone(),
-            targets: [None, None, None],
-            textures: [None, None, None],
+            targets: [None, None, None, None],
+            textures: [None, None, None, None],
             frames: [
+                FrameState::default(),
                 FrameState::default(),
                 FrameState::default(),
                 FrameState::default(),
@@ -407,11 +413,32 @@ impl Gpu {
         px: [u32; 2],
         grid: bool,
     ) -> Option<egui::TextureId> {
+        self.preview_in(PREVIEW_SLOT, scene, assets, px, grid)
+    }
+
+    /// [`Self::preview`], for the Shader Graph editor's preview (a texture of its own).
+    pub fn graph_preview(
+        &mut self,
+        scene: &Scene,
+        assets: &mut Assets,
+        px: [u32; 2],
+    ) -> Option<egui::TextureId> {
+        self.preview_in(GRAPH_PREVIEW_SLOT, scene, assets, px, false)
+    }
+
+    fn preview_in(
+        &mut self,
+        slot: usize,
+        scene: &Scene,
+        assets: &mut Assets,
+        px: [u32; 2],
+        grid: bool,
+    ) -> Option<egui::TextureId> {
         let mut cams = frame::cameras(
             scene,
             assets.db,
             assets.cache,
-            &mut self.frames[PREVIEW_SLOT],
+            &mut self.frames[slot],
             assets.graphics,
             FrameInput {
                 size: px,
@@ -439,7 +466,7 @@ impl Gpu {
             // The asset as it is: not through the project's own effects.
             c.view.effects.clear();
         }
-        self.draw(PREVIEW_SLOT, px, &cams)
+        self.draw(slot, px, &cams)
     }
 
     /// The thumbnail kept as `key`, if it shows `version` at `px` (nothing is drawn).
@@ -1276,7 +1303,10 @@ impl SceneView {
             return;
         }
         self.camera.pivot = (lo + hi) * 0.5;
-        self.camera.distance = ((hi - lo).length() * 1.6).max(2.0);
+        // Far enough for the bounds' sphere to fill the view's height, with a little room.
+        let radius = (hi - lo).length() * 0.5;
+        let half = (self.camera.fov * 0.5).to_radians().clamp(0.05, 1.5);
+        self.camera.distance = (radius / half.sin() * 1.15).max(2.0);
     }
 
     /// Ctrl+Alt+F: puts the entities where the camera looks (its pivot).
@@ -1451,8 +1481,13 @@ impl SceneView {
         }
     }
 
+    /// The handles' size (the Gizmos menu's Handle Size).
+    fn handle_scale(&self) -> f32 {
+        self.options.gizmos.handle_size.clamp(0.25, 4.0)
+    }
+
     fn handles(&self, f: GizmoFrame, tool: Tool, view: &Proj) -> Vec<Handle> {
-        let size = view.units_per_point(f.pivot) * 90.0;
+        let size = view.units_per_point(f.pivot) * 90.0 * self.handle_scale();
         let mut out = Vec::new();
         let arrows = |out: &mut Vec<Handle>, kind: HandleKind, rot: Quat| {
             for (axis, a) in AXES.iter().enumerate() {
@@ -2024,6 +2059,8 @@ impl SceneView {
         if let Some((f, handles)) = &gizmo
             && !vertex_mode
         {
+            // Lines, tips and boxes grow with the handles (not quite as much).
+            let k = self.handle_scale().sqrt();
             for h in handles {
                 let lit = active == Some((h.kind, h.axis));
                 let color = match (lit, h.kind) {
@@ -2034,9 +2071,9 @@ impl SceneView {
                 if h.kind == HandleKind::MoveView {
                     if let Some(c) = view.project(f.pivot) {
                         ui.painter().rect_stroke(
-                            Rect::from_center_size(c, vec2(12.0, 12.0)),
+                            Rect::from_center_size(c, vec2(12.0, 12.0) * k),
                             1.5,
-                            Stroke::new(1.8, color),
+                            Stroke::new(1.8 * k, color),
                             egui::StrokeKind::Middle,
                         );
                     }
@@ -2053,7 +2090,7 @@ impl SceneView {
                         ui.painter().add(egui::Shape::convex_polygon(
                             quad.clone(),
                             color.gamma_multiply(if lit { 0.55 } else { 0.3 }),
-                            Stroke::new(1.2, color),
+                            Stroke::new(1.2 * k, color),
                         ));
                     }
                     continue;
@@ -2061,7 +2098,7 @@ impl SceneView {
                 if h.kind == HandleKind::ScaleAll {
                     if let Some(c) = view.project(f.pivot) {
                         ui.painter().rect_filled(
-                            Rect::from_center_size(c, vec2(11.0, 11.0)),
+                            Rect::from_center_size(c, vec2(11.0, 11.0) * k),
                             1.5,
                             color,
                         );
@@ -2072,22 +2109,24 @@ impl SceneView {
                 if points.len() < 2 {
                     continue;
                 }
-                ui.painter()
-                    .add(egui::Shape::line(points.clone(), Stroke::new(2.5, color)));
+                ui.painter().add(egui::Shape::line(
+                    points.clone(),
+                    Stroke::new(2.5 * k, color),
+                ));
                 if let (Some(&a), Some(&b)) = (points.first(), points.last())
                     && h.kind != HandleKind::Rotate
                 {
                     let dir = (b - a).normalized();
                     if h.kind == HandleKind::Move {
-                        let side = vec2(-dir.y, dir.x) * 5.0;
+                        let side = vec2(-dir.y, dir.x) * 5.0 * k;
                         ui.painter().add(egui::Shape::convex_polygon(
-                            vec![b + dir * 12.0, b + side, b - side],
+                            vec![b + dir * 12.0 * k, b + side, b - side],
                             color,
                             Stroke::NONE,
                         ));
                     } else {
                         ui.painter().rect_filled(
-                            Rect::from_center_size(b, vec2(9.0, 9.0)),
+                            Rect::from_center_size(b, vec2(9.0, 9.0) * k),
                             1.0,
                             color,
                         );
@@ -2166,7 +2205,7 @@ impl SceneView {
             } else if let (Some((f, handles)), Some(i)) = (&gizmo, hovered)
                 && let Some(h) = handles.get(i)
             {
-                let size = view.units_per_point(f.pivot) * 90.0;
+                let size = view.units_per_point(f.pivot) * 90.0 * self.handle_scale();
                 let (screen_dir, units_per_point) = if h.kind == HandleKind::ScaleAll {
                     (vec2(1.0, -1.0).normalized(), view.units_per_point(f.pivot))
                 } else if h.kind == HandleKind::Rotate {

@@ -1128,7 +1128,10 @@ fn synth_ui(ui: &mut Ui, guid: &str, ctx: &mut Context) {
 
 fn texture_ui(ui: &mut Ui, guid: &str, ctx: &mut Context) -> Option<AssetAction> {
     let info = ctx.db.get(guid)?;
-    let mut s = info.texture;
+    // Edits wait for Apply, as a model's do (importing again takes a moment).
+    let saved = info.texture;
+    let pending_id = egui::Id::new(("texture-import", guid));
+    let mut s: TextureImport = ui.data(|d| d.get_temp(pending_id)).unwrap_or(saved);
     // HDR images (HDRI skies) keep their values as they are: no type, no mipmaps.
     let hdr = is_hdr_file(&info.path);
     let mut changed = false;
@@ -1308,6 +1311,38 @@ fn texture_ui(ui: &mut Ui, guid: &str, ctx: &mut Context) -> Option<AssetAction>
             ui.data_mut(|d| d.insert_temp(id, fps));
         }
     }
+    let _ = changed;
+    let mut out = None;
+    let edited = s != saved;
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        if edited {
+            let t = Tokens::get(ui.ctx());
+            ui.label(
+                RichText::new("Changed: Apply imports it again")
+                    .size(11.5)
+                    .color(t.text_faint),
+            );
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.add_enabled(edited, egui::Button::new("Apply")).clicked() {
+                out = Some(AssetAction::TextureImport(guid.to_owned(), s));
+            }
+            if ui
+                .add_enabled(edited, egui::Button::new("Revert"))
+                .clicked()
+            {
+                s = saved;
+            }
+        });
+    });
+    ui.data_mut(|d| {
+        if s == saved || out.is_some() {
+            d.remove::<TextureImport>(pending_id);
+        } else {
+            d.insert_temp(pending_id, s);
+        }
+    });
     if let Some(fps) = clip {
         return Some(AssetAction::SpriteClip(guid.to_owned(), fps));
     }
@@ -1324,8 +1359,80 @@ fn texture_ui(ui: &mut Ui, guid: &str, ctx: &mut Context) -> Option<AssetAction>
                 .size(11.5)
                 .color(t.text_faint),
         );
+        // Whether any pixel is see-through (BC3 then, not BC1): looked at once per import.
+        let modified = ctx.db.get(guid).and_then(|a| a.modified);
+        let alpha_id = egui::Id::new(("texture-alpha", guid));
+        let alpha = match ui.data(|d| d.get_temp::<(Option<std::time::SystemTime>, bool)>(alpha_id))
+        {
+            Some((when, a)) if when == modified => a,
+            _ => {
+                let a = !img.is_hdr() && img.rgba.as_chunks::<4>().0.iter().any(|p| p[3] != 255);
+                ui.data_mut(|d| d.insert_temp(alpha_id, (modified, a)));
+                a
+            }
+        };
+        let (format, size) = built_texture(&saved, [img.width, img.height], img.is_hdr(), alpha);
+        ui.label(
+            RichText::new(format!("In a build: {format} · {}", byte_size(size)))
+                .size(11.5)
+                .color(t.text_faint),
+        )
+        .on_hover_text(
+            "The format built games carry it in and its size on the graphics card (with its \
+                             mipmaps), at full Texture Quality",
+        );
     }
-    changed.then(|| AssetAction::TextureImport(guid.to_owned(), s))
+    out
+}
+
+/// The format a texture is built in, and its size on the graphics card (bytes, mipmaps and
+/// all), for `settings` and an image of `size` (`hdr`: high dynamic range; `alpha`: not all
+/// opaque).
+fn built_texture(
+    settings: &TextureImport,
+    size: [u32; 2],
+    hdr: bool,
+    alpha: bool,
+) -> (&'static str, u64) {
+    use umbara_assets::TextureCompression as C;
+    let longest = size[0].max(size[1]).max(1);
+    let scale = if settings.max_size > 0 && longest > settings.max_size {
+        f64::from(settings.max_size) / f64::from(longest)
+    } else {
+        1.0
+    };
+    let (w, h) = (
+        (f64::from(size[0]) * scale).round().max(1.0),
+        (f64::from(size[1]) * scale).round().max(1.0),
+    );
+    let compressed = settings.compression != C::None && settings.kind != TextureKind::Lookup;
+    let (format, bytes_per_pixel) = match (hdr, compressed) {
+        (true, false) => ("RGBA16F", 8.0),
+        (true, true) => ("BC6H", 1.0),
+        (false, false) => ("RGBA8", 4.0),
+        (false, true) if settings.kind == TextureKind::NormalMap => ("BC5", 1.0),
+        (false, true) if settings.compression == C::High => ("BC7", 1.0),
+        (false, true) if alpha => ("BC3", 1.0),
+        (false, true) => ("BC1", 0.5),
+    };
+    let mips = if settings.mipmaps && !hdr {
+        4.0 / 3.0
+    } else {
+        1.0
+    };
+    (format, (w * h * bytes_per_pixel * mips) as u64)
+}
+
+/// Bytes as people read them: "640 KB", "1.3 MB".
+fn byte_size(bytes: u64) -> String {
+    let b = bytes as f64;
+    if b >= 1024.0 * 1024.0 {
+        format!("{:.1} MB", b / (1024.0 * 1024.0))
+    } else if b >= 1024.0 {
+        format!("{:.0} KB", b / 1024.0)
+    } else {
+        format!("{bytes} bytes")
+    }
 }
 
 /// How a model is imported. Edits wait for Apply (importing again can take a while), and
@@ -2183,7 +2290,7 @@ fn custom_effects_ui(
                                 ctx,
                             );
                         });
-                        if crate::icons::small_button(ui, "x", "Remove the effect").clicked() {
+                        if crate::icons::remove_button(ui, "Remove the effect").clicked() {
                             remove = Some(i);
                         }
                     });

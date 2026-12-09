@@ -182,6 +182,26 @@ pub fn small_button(ui: &mut Ui, icon: &str, tooltip: &str) -> Response {
     resp.on_hover_text(tooltip)
 }
 
+/// A red cross taking an element out of its list (an inspector's array, an event's calls).
+pub fn remove_button(ui: &mut Ui, tooltip: &str) -> Response {
+    let t = Tokens::get(ui.ctx());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
+    if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, t.radius_sm, t.danger.gamma_multiply(0.18));
+    }
+    let tint = if ui.is_enabled() {
+        t.danger
+    } else {
+        t.text_faint
+    };
+    paint(ui, rect, "x", 14.0, tint);
+    resp.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), tooltip)
+    });
+    resp.on_hover_text(tooltip)
+}
+
 /// An icon laid out inline, like a label.
 pub fn inline(ui: &mut Ui, name: &str, size: f32, tint: Color32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());

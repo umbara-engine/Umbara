@@ -61,6 +61,15 @@ pub enum Create {
     InputField,
     Dropdown,
     ScrollView,
+    /// A cube that falls and is pushed: a rigid body and its collider.
+    PhysicsCube,
+    PhysicsSphere,
+    /// A box that reports what enters it (`on_trigger_enter`) instead of colliding.
+    TriggerBox,
+    NavAgent,
+    NavLink,
+    NavObstacle,
+    NavArea,
 }
 
 impl Create {
@@ -102,6 +111,13 @@ impl Create {
             Create::InputField => "Input Field",
             Create::Dropdown => "Dropdown",
             Create::ScrollView => "Scroll View",
+            Create::PhysicsCube => "Physics Cube",
+            Create::PhysicsSphere => "Physics Sphere",
+            Create::TriggerBox => "Trigger Box",
+            Create::NavAgent => "Nav Agent",
+            Create::NavLink => "Nav Link",
+            Create::NavObstacle => "Nav Obstacle",
+            Create::NavArea => "Nav Area",
         }
     }
 
@@ -289,6 +305,43 @@ impl Create {
             Create::WindZone => {
                 scene.insert(e, umbara_scene::components::WindZone::default());
             }
+            Create::PhysicsCube | Create::PhysicsSphere => {
+                let mesh = if self == Create::PhysicsCube {
+                    "builtin:cube"
+                } else {
+                    "builtin:sphere"
+                };
+                solid(scene, mesh);
+                scene.insert(e, umbara_scene::components::RigidBody::default());
+            }
+            Create::TriggerBox => {
+                scene.insert(
+                    e,
+                    umbara_scene::components::Collider {
+                        is_trigger: true,
+                        ..Default::default()
+                    },
+                );
+            }
+            Create::NavAgent => {
+                // A capsule standing on the ground, walking the navmesh.
+                scene.set_transform(
+                    e,
+                    Transform::from_position(origin + Vec3::new(0.0, 1.0, 0.0)),
+                );
+                scene.insert(e, MeshRenderer::with_mesh("builtin:capsule"));
+                scene.insert(e, umbara_scene::navigation::NavAgent::default());
+            }
+            Create::NavLink => {
+                scene.insert(e, umbara_scene::navigation::NavLink::default());
+            }
+            Create::NavObstacle => {
+                solid(scene, "builtin:cube");
+                scene.insert(e, umbara_scene::navigation::NavObstacle::default());
+            }
+            Create::NavArea => {
+                scene.insert(e, umbara_scene::navigation::NavArea::default());
+            }
             Create::Canvas => {
                 scene.set_transform(e, Transform::default());
                 scene.insert(e, umbara_scene::components::Canvas::default());
@@ -448,28 +501,57 @@ pub fn create_menu(ui: &mut Ui, picked: &mut Option<Create>) {
     {
         *picked = Some(Create::Empty);
     }
-    ui.menu_button("3D Object", |ui| {
-        for c in [
+    let mut group = |ui: &mut Ui, title: &str, items: &[Create]| {
+        ui.menu_button(title, |ui| {
+            for &c in items {
+                if ui.button(c.label()).clicked() {
+                    *picked = Some(c);
+                }
+            }
+        });
+    };
+    group(
+        ui,
+        "3D Object",
+        &[
             Create::Cube,
             Create::Sphere,
             Create::Capsule,
             Create::Cylinder,
             Create::Plane,
             Create::Text3D,
+        ],
+    );
+    group(
+        ui,
+        "World",
+        &[
             Create::Terrain,
-        ] {
-            if ui.button(c.label()).clicked() {
-                *picked = Some(c);
-            }
-        }
-    });
-    ui.menu_button("Effects", |ui| {
-        for c in [Create::ParticleSystem, Create::Decal, Create::WindZone] {
-            if ui.button(c.label()).clicked() {
-                *picked = Some(c);
-            }
-        }
-    });
+            Create::Spline,
+            Create::Road,
+            Create::WindZone,
+        ],
+    );
+    group(
+        ui,
+        "Physics",
+        &[
+            Create::PhysicsCube,
+            Create::PhysicsSphere,
+            Create::TriggerBox,
+        ],
+    );
+    group(
+        ui,
+        "Navigation",
+        &[
+            Create::NavAgent,
+            Create::NavObstacle,
+            Create::NavLink,
+            Create::NavArea,
+        ],
+    );
+    group(ui, "Effects", &[Create::ParticleSystem, Create::Decal]);
     ui.menu_button("Light", |ui| {
         for c in [
             Create::DirectionalLight,
@@ -506,13 +588,6 @@ pub fn create_menu(ui: &mut Ui, picked: &mut Option<Create>) {
     ui.menu_button("Audio", |ui| {
         if ui.button(Create::AudioSource.label()).clicked() {
             *picked = Some(Create::AudioSource);
-        }
-    });
-    ui.menu_button("Spline", |ui| {
-        for c in [Create::Spline, Create::Road] {
-            if ui.button(c.label()).clicked() {
-                *picked = Some(c);
-            }
         }
     });
     ui.menu_button("Volume", |ui| {

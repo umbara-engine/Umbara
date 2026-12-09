@@ -301,34 +301,102 @@ pub fn scene_ui(
 }
 
 /// A row of tool buttons (selected one lit); a click on the lit one turns the brush off.
+/// The brush's tools: a button each, its icon over its name (the one picked, clicked again,
+/// puts the brush away).
 fn tool_bar(ui: &mut Ui, s: &mut Settings) {
-    const TOOLS: [(Tool, &str, &str); 5] = [
-        (Tool::Raise, "mountain", "Raise (Shift: lower)"),
+    const TOOLS: [(Tool, &str, &str, &str); 5] = [
+        (
+            Tool::Raise,
+            "mountain",
+            "Raise",
+            "Raise the ground (Shift: lower it)",
+        ),
         (
             Tool::Flatten,
             "flatten",
-            "Flatten to a height (Ctrl+click: take it)",
+            "Flatten",
+            "Flatten to a height (Ctrl+click: take the height under the pointer)",
         ),
-        (Tool::Smooth, "waves", "Smooth"),
-        (Tool::Noise, "sparkles", "Noise (Shift: the other way)"),
-        (Tool::Paint, "paintbrush", "Paint a layer"),
+        (
+            Tool::Smooth,
+            "waves",
+            "Smooth",
+            "Smooth bumps and steps away",
+        ),
+        (
+            Tool::Noise,
+            "sparkles",
+            "Noise",
+            "Roughen it (Shift: the other way)",
+        ),
+        (
+            Tool::Paint,
+            "paintbrush",
+            "Paint",
+            "Paint a layer's texture",
+        ),
     ];
-    let options: Vec<(&str, &str)> = TOOLS.iter().map(|(_, i, h)| (*i, *h)).collect();
-    let selected = TOOLS
-        .iter()
-        .position(|(t, _, _)| *t == s.tool)
-        .unwrap_or(usize::MAX);
+    let t = Tokens::get(ui.ctx());
+    let selected = TOOLS.iter().position(|(tool, ..)| *tool == s.tool);
+    let mut picked = None;
+    let gap = 4.0;
+    let w = ((ui.available_width() - gap * 4.0) / 5.0).clamp(40.0, 72.0);
     ui.horizontal(|ui| {
-        let w = 26.0 * TOOLS.len() as f32;
-        ui.add_space(((ui.available_width() - w) * 0.5).max(0.0));
-        if let Some(i) = inspector::icon_segments(ui, &options, selected) {
-            s.tool = if i == selected {
-                Tool::None
+        ui.spacing_mut().item_spacing.x = gap;
+        let total = w * 5.0 + gap * 4.0;
+        ui.add_space(((ui.available_width() - total) * 0.5).max(0.0));
+        for (i, (_, icon, name, tip)) in TOOLS.iter().enumerate() {
+            let on = selected == Some(i);
+            let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 40.0), egui::Sense::click());
+            let fill = if on {
+                t.accent.gamma_multiply(0.3)
+            } else if resp.hovered() {
+                t.hover
             } else {
-                TOOLS[i].0
+                t.field
             };
+            ui.painter().rect_filled(rect, t.radius_sm, fill);
+            if on {
+                ui.painter().rect_stroke(
+                    rect,
+                    t.radius_sm,
+                    egui::Stroke::new(1.0, t.accent),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            let tint = if on { t.text } else { t.icon };
+            crate::icons::paint(
+                ui,
+                egui::Rect::from_center_size(
+                    rect.center() - egui::vec2(0.0, 7.0),
+                    egui::vec2(16.0, 16.0),
+                ),
+                icon,
+                16.0,
+                tint,
+            );
+            ui.painter().text(
+                rect.center() + egui::vec2(0.0, 11.0),
+                egui::Align2::CENTER_CENTER,
+                *name,
+                egui::FontId::proportional(11.0),
+                if on { t.text } else { t.text_dim },
+            );
+            resp.widget_info(|| {
+                egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, *tip)
+            });
+            if resp.on_hover_text(*tip).clicked() {
+                picked = Some(i);
+            }
         }
     });
+    if let Some(i) = picked {
+        s.tool = if selected == Some(i) {
+            Tool::None
+        } else {
+            TOOLS[i].0
+        };
+    }
 }
 
 fn number_row(

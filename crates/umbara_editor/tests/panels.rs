@@ -61,7 +61,7 @@ fn terrain_layers_are_added_painted_and_removed() {
     assert_eq!(layers(&h), 1);
     click_label(&mut h, "Add Layer");
     assert_eq!(layers(&h), 2, "added");
-    click_label(&mut h, "Paint a layer");
+    click_label(&mut h, "Paint a layer's texture");
     // The second layer, picked in the Layer row.
     let second = at(&h, "■ Layer 2");
     click(&mut h, second);
@@ -73,7 +73,7 @@ fn terrain_layers_are_added_painted_and_removed() {
         .weights_at(pivot.x, pivot.z)
         .map_or(0.0, |w| w[1]);
     assert!(share > 0.2, "painted: {share}");
-    click_label(&mut h, "Paint a layer");
+    click_label(&mut h, "Paint a layer's texture");
     let trash = at(&h, "Remove this layer");
     click(&mut h, trash);
     assert_eq!(layers(&h), 1, "removed");

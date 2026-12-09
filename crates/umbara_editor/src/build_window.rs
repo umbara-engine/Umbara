@@ -223,50 +223,17 @@ impl BuildWindow {
                                     .color(t.text_faint),
                                 );
                             }
-                            let mut swap = None;
-                            let mut remove = None;
-                            let n = b.scenes.len();
-                            for (i, guid) in b.scenes.iter().enumerate() {
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(format!("{i}"))
-                                            .monospace()
-                                            .color(t.text_faint),
-                                    );
-                                    let label = if i == 0 {
-                                        format!("{}  (starts here)", name_of(guid))
-                                    } else {
-                                        name_of(guid)
-                                    };
-                                    ui.label(label);
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if ui.small_button("Remove").clicked() {
-                                            remove = Some(i);
-                                        }
-                                        if ui
-                                            .add_enabled(
-                                                i + 1 < n,
-                                                egui::Button::new("Down").small(),
-                                            )
-                                            .clicked()
-                                        {
-                                            swap = Some((i, i + 1));
-                                        }
-                                        if ui
-                                            .add_enabled(i > 0, egui::Button::new("Up").small())
-                                            .clicked()
-                                        {
-                                            swap = Some((i - 1, i));
-                                        }
-                                    });
-                                });
-                            }
-                            if let Some((x, y)) = swap {
-                                b.scenes.swap(x, y);
-                                changed = true;
-                            }
-                            if let Some(i) = remove {
-                                b.scenes.remove(i);
+                            let names: Vec<String> = b.scenes.iter().map(|g| name_of(g)).collect();
+                            if let Some(edit) = scene_list(ui, &names) {
+                                match edit {
+                                    ListEdit::Move(from, to) => {
+                                        let g = b.scenes.remove(from);
+                                        b.scenes.insert(to.min(b.scenes.len()), g);
+                                    }
+                                    ListEdit::Remove(i) => {
+                                        b.scenes.remove(i);
+                                    }
+                                }
                                 changed = true;
                             }
                             ui.horizontal(|ui| {
@@ -388,12 +355,17 @@ impl BuildWindow {
 
                         ui.label("Output");
                         ui.horizontal(|ui| {
+                            ui.set_max_width(330.0);
+                            // The folder's end is what tells builds apart: the start is cut
+                            // instead (all of it in the tooltip).
+                            let full = out.display().to_string();
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(out.display().to_string()).color(t.text_dim),
+                                    RichText::new(shorten_start(&full, 52)).color(t.text_dim),
                                 )
                                 .truncate(),
-                            );
+                            )
+                            .on_hover_text(&full);
                         });
                         ui.end_row();
                         ui.label("");
@@ -552,6 +524,142 @@ fn relative(dir: &Path, root: &Path) -> String {
         .display()
         .to_string()
         .replace('\\', "/")
+}
+
+/// What was done to the scenes in the build.
+enum ListEdit {
+    /// One dragged from its place to another.
+    Move(usize, usize),
+    Remove(usize),
+}
+
+/// The scenes in the build, in order (the first starts the game): each row dragged by its
+/// handle to another place, its red cross taking it out; a right-click offers the same.
+fn scene_list(ui: &mut egui::Ui, names: &[String]) -> Option<ListEdit> {
+    let t = Tokens::get(ui.ctx());
+    const ROW: f32 = 24.0;
+    let drag_id = egui::Id::new("build-scenes-drag");
+    let mut dragging: Option<usize> = ui.data(|d| d.get_temp(drag_id));
+    let mut edit = None;
+    let mut rows = Vec::with_capacity(names.len());
+    for (i, name) in names.iter().enumerate() {
+        let (rect, resp) = ui.allocate_exact_size(
+            vec2(ui.available_width(), ROW),
+            egui::Sense::click_and_drag(),
+        );
+        rows.push(rect);
+        if resp.drag_started() {
+            dragging = Some(i);
+        }
+        let lifted = dragging == Some(i);
+        if resp.hovered() || lifted {
+            ui.painter().rect_filled(rect, t.radius_sm, t.hover);
+        }
+        // The handle: two columns of dots.
+        for (col, row) in (0..2).flat_map(|c| (0..3).map(move |r| (c, r))) {
+            ui.painter().circle_filled(
+                egui::pos2(
+                    rect.left() + 8.0 + col as f32 * 4.0,
+                    rect.center().y - 4.0 + row as f32 * 4.0,
+                ),
+                1.1,
+                t.text_faint,
+            );
+        }
+        ui.painter().text(
+            egui::pos2(rect.left() + 22.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            i.to_string(),
+            egui::FontId::monospace(11.5),
+            t.text_faint,
+        );
+        let shown = if i == 0 {
+            format!("{name}  (starts here)")
+        } else {
+            name.clone()
+        };
+        ui.painter()
+            .with_clip_rect(rect.shrink2(vec2(0.0, 0.0)).with_max_x(rect.right() - 26.0))
+            .text(
+                egui::pos2(rect.left() + 40.0, rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                shown,
+                egui::FontId::proportional(12.5),
+                t.text,
+            );
+        let resp = resp.on_hover_text("Drag to change the order (the first starts the game)");
+        let x = egui::Rect::from_center_size(
+            egui::pos2(rect.right() - 13.0, rect.center().y),
+            vec2(20.0, 20.0),
+        );
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(x));
+        if crate::icons::remove_button(&mut child, "Leave it out of the build").clicked() {
+            edit = Some(ListEdit::Remove(i));
+        }
+        resp.context_menu(|ui| {
+            if ui
+                .add_enabled(i > 0, egui::Button::new("Move Up"))
+                .clicked()
+            {
+                edit = Some(ListEdit::Move(i, i - 1));
+            }
+            if ui
+                .add_enabled(i + 1 < names.len(), egui::Button::new("Move Down"))
+                .clicked()
+            {
+                edit = Some(ListEdit::Move(i, i + 1));
+            }
+            if ui.button("Remove").clicked() {
+                edit = Some(ListEdit::Remove(i));
+            }
+        });
+    }
+    // Dragged: a line where it would go, moved there when let go.
+    if let Some(from) = dragging {
+        let pointer = ui.ctx().pointer_interact_pos();
+        let to = pointer.map_or(from, |p| {
+            rows.iter()
+                .position(|r| p.y < r.center().y)
+                .unwrap_or(rows.len())
+        });
+        if let (Some(first), Some(last)) = (rows.first(), rows.last()) {
+            let y = if to < rows.len() {
+                rows[to].top()
+            } else {
+                last.bottom()
+            };
+            ui.painter().hline(
+                first.left()..=first.right(),
+                y,
+                egui::Stroke::new(2.0, t.accent),
+            );
+        }
+        if ui.input(|i| i.pointer.any_released()) {
+            // Taken out first: a place below it is one less.
+            let to = if to > from { to - 1 } else { to };
+            if to != from {
+                edit = Some(ListEdit::Move(from, to));
+            }
+            dragging = None;
+        }
+    }
+    ui.data_mut(|d| match dragging {
+        Some(i) => {
+            d.insert_temp(drag_id, i);
+        }
+        None => d.remove::<usize>(drag_id),
+    });
+    edit
+}
+
+/// `text` cut at its start to `max` characters, an ellipsis in front.
+fn shorten_start(text: &str, max: usize) -> String {
+    let n = text.chars().count();
+    if n <= max {
+        return text.to_owned();
+    }
+    let tail: String = text.chars().skip(n - max + 1).collect();
+    format!("…{tail}")
 }
 
 #[cfg(test)]

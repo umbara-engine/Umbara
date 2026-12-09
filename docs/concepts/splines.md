@@ -5,7 +5,7 @@ rail, the line cars or a camera follow. With a **Spline Mesh** on the same entit
 laid along it (a road's surface, or a mesh repeated and bent along the curve: barriers,
 kerbs, fences), drawn by the entity's Mesh Renderer and made solid by its Collider.
 
-**Entity > Spline > Spline** makes a curve; **Entity > Spline > Road** makes a curve with a
+**Entity > World > Spline** makes a curve; **Entity > World > Road** makes a curve with a
 road along it: a Spline, a Spline Mesh, a Mesh Renderer (give it a material) and a Collider
 whose shape is *Mesh*, so cars drive on it.
 

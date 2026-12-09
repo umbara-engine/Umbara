@@ -197,7 +197,11 @@ fn chooser(
     picked
 }
 
-/// The thumbnail of a choice's file, or its icon (asked for when it can have one).
+/// The thumbnail of a choice's file, the Project panel's own, or its icon. A part of a file (a
+/// model's mesh or material, a sprite sheet's frame) shows its file's, as the Project panel
+/// does; a model's embedded image, which its render isn't, shows its kind's icon. Every
+/// thumbnail shown is asked for each frame, so one remade there (a material changed) is the
+/// one shown here too.
 fn picture(
     ui: &Ui,
     rect: Rect,
@@ -215,10 +219,12 @@ fn picture(
         icons::paint(ui, rect, own, rect.height() * 0.8, t.icon);
         return;
     }
-    let file = c.path.as_ref().filter(|_| !c.value.contains('#'));
+    let embedded_image = c.value.contains("#t");
+    let file = c.path.as_ref().filter(|_| !embedded_image);
     if let Some(p) = file
         && crate::project_browser::has_thumbnail(umbara_assets::AssetKind::of(p))
     {
+        wanted.push(p.clone());
         if let Some(&(tex, disc)) = thumbs.and_then(|m| m.get(p)) {
             if disc {
                 let r = crate::preview::thumbnail_disc() * rect.height() * 0.5;
@@ -230,13 +236,12 @@ fn picture(
             }
             return;
         }
-        wanted.push(p.clone());
     }
     let (name, color) = match &c.path {
         Some(p) => crate::project_browser::file_icon(&p.to_string_lossy(), &t),
         None => (icon, t.icon),
     };
-    let name = if c.value.starts_with("builtin:") || c.value.contains('#') {
+    let name = if c.value.starts_with("builtin:") || embedded_image {
         icon
     } else {
         name

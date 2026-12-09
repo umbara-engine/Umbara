@@ -57,6 +57,7 @@ impl OcclusionPanel {
         ui: &mut Ui,
         scene: &mut Scene,
         baked: Option<&str>,
+        line: &crate::bake_state::BakeLine,
         culled: Option<usize>,
         camera: Option<&str>,
     ) -> Option<Action> {
@@ -147,10 +148,13 @@ impl OcclusionPanel {
                         });
                         ui.add(egui::Label::new(RichText::new(shown).color(t.text)).truncate());
                     });
+                    crate::bake_state::line_ui(ui, line);
                     ui.add_space(6.0);
                     ui.checkbox(&mut self.visualize, "Visualize in the Scene view")
                         .on_hover_text(
-                            "The Scene view leaves out what the selected camera wouldn't draw                              (outside its view, or hidden from its cell), or, with no camera                              selected, what a camera where the Scene view is wouldn't see",
+                            "The Scene view leaves out what the selected camera wouldn't draw \
+                             (outside its view, or hidden from its cell), or, with no camera \
+                             selected, what a camera where the Scene view is wouldn't see",
                         );
                     if self.visualize
                         && let Some(n) = culled

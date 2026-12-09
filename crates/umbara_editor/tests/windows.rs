@@ -46,7 +46,7 @@ fn build_settings_keep_scenes_and_options() {
         "{}",
         project_toml(&dir)
     );
-    click_label(&mut h, "Remove");
+    click_label(&mut h, "Leave it out of the build");
     assert!(!project_toml(&dir).contains(&main_guid), "taken out");
     let _ = std::fs::remove_dir_all(dir);
 }

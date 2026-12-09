@@ -40,6 +40,9 @@ pub struct Shell {
     layer: Option<egui::LayerId>,
 }
 
+/// What the graph editors' status bars say of their gestures (the same in each).
+pub const HINT: &str = "Space or right-click: add a node · Del: delete · F: frame · Drag a linked input away or Alt-click a pin: unlink";
+
 /// What the toolbar, the status bar or a key asks of the view.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ViewOp {

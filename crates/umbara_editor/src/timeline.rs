@@ -33,6 +33,8 @@ pub enum TimelineAction {
 pub struct Timeline {
     /// The playhead, in seconds.
     pub time: f32,
+    /// The tracks scrolled past (whole rows), when there are more than fit.
+    scroll: usize,
     /// Pixels per second.
     zoom: f32,
     pub preview: Option<Preview>,
@@ -52,6 +54,7 @@ impl Default for Timeline {
     fn default() -> Self {
         Timeline {
             time: 0.0,
+            scroll: 0,
             zoom: 160.0,
             preview: None,
             playing: false,
@@ -403,9 +406,22 @@ impl Timeline {
 
         // ---- Tracks and keys ----
         let avail = ui.available_rect_before_wrap();
-        let rows = clip.tracks.len().max(1) as f32;
-        let height = (RULER + rows * ROW + 6.0).max(avail.height() - 60.0);
+        // As tall as the panel has room for, never taller (the panel would grow past the
+        // window): tracks that don't fit scroll with the wheel.
+        let height = (avail.height() - 60.0).max(RULER + ROW + 6.0);
         let (area, _) = ui.allocate_exact_size(vec2(avail.width(), height), Sense::hover());
+        let fit = (((height - RULER - 6.0) / ROW).floor() as usize).max(1);
+        let last = clip.tracks.len().saturating_sub(fit);
+        if ui.rect_contains_pointer(area) && !ui.input(|i| i.modifiers.command) {
+            let wheel = ui.input(|i| i.smooth_scroll_delta.y);
+            if wheel < -0.5 {
+                self.scroll += 1;
+            } else if wheel > 0.5 {
+                self.scroll = self.scroll.saturating_sub(1);
+            }
+        }
+        self.scroll = self.scroll.min(last);
+        let first = self.scroll;
         let list = Rect::from_min_size(area.min, vec2(LIST_W, area.height()));
         let lane = Rect::from_min_max(pos2(list.right() + 1.0, area.top()), area.max);
         let p = ui.painter_at(area);
@@ -493,7 +509,11 @@ impl Timeline {
             && ui.rect_contains_pointer(area)
             && !ui.ctx().egui_wants_keyboard_input();
         for (ti, track) in clip.tracks.iter_mut().enumerate() {
-            let y = area.top() + RULER + ti as f32 * ROW;
+            // Those scrolled past, or below the panel: not drawn.
+            if ti < first || ti >= first + fit {
+                continue;
+            }
+            let y = area.top() + RULER + (ti - first) as f32 * ROW;
             let row = Rect::from_min_size(pos2(list.left(), y), vec2(list.width(), ROW));
             if ti % 2 == 1 {
                 p.rect_filled(
