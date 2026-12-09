@@ -858,6 +858,12 @@ impl Scene {
     /// Puts `list` in hierarchy order (as [`Scene::walk`] has them). Entities the scene
     /// doesn't have go last.
     pub fn sort_in_hierarchy_order(&self, list: &mut [Entity]) {
+        self.sort_in_hierarchy_order_by(list, |&e| e);
+    }
+
+    /// Puts `list` in hierarchy order by the entity `key` gives of each (as
+    /// [`Scene::sort_in_hierarchy_order`] does), each one's place looked up once.
+    pub fn sort_in_hierarchy_order_by<T>(&self, list: &mut [T], key: impl Fn(&T) -> Entity) {
         if list.len() < 2 {
             return;
         }
@@ -875,7 +881,7 @@ impl Scene {
             *order = Some((self.structure, places));
         }
         if let Some((_, places)) = order.as_ref() {
-            list.sort_by_key(|e| places.get(e).copied().unwrap_or(u32::MAX));
+            list.sort_by_cached_key(|t| places.get(&key(t)).copied().unwrap_or(u32::MAX));
         }
     }
 

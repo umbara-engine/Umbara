@@ -61,9 +61,105 @@ fn pose(p: Vec3, q: Quat) -> RPose {
     RPose::from_parts(rv(p), rq(q))
 }
 
+/// What's known of an entity from it and what's above it: whether it's active in the
+/// hierarchy, and the nearest entity at or above it with a rigid body.
+#[derive(Clone, Copy)]
+struct Above {
+    active: bool,
+    rigid: Option<Entity>,
+}
+
+/// [`Above`] for `e`, remembered in `memo` for it and what's above it (the colliders under
+/// one parent, a track's tiles, climb no further than it).
+fn above_of(
+    scene: &Scene,
+    want: &umbara_scene::EntityMap<BodyKind>,
+    memo: &mut umbara_scene::EntityMap<Above>,
+    e: Entity,
+) -> Above {
+    if let Some(a) = memo.get(&e) {
+        return *a;
+    }
+    let up = match scene.parent(e) {
+        Some(p) => above_of(scene, want, memo, p),
+        None => Above {
+            active: true,
+            rigid: None,
+        },
+    };
+    let a = Above {
+        active: up.active && scene.is_active(e),
+        rigid: if matches!(want.get(&e), Some(BodyKind::Rigid(_))) {
+            Some(e)
+        } else {
+            up.rigid
+        },
+    };
+    memo.insert(e, a);
+    a
+}
+
+/// Entities' global matrices, each worked out from its parent's (remembered in `known`):
+/// what siblings share is multiplied once.
+struct Matrices<'a> {
+    scene: &'a Scene,
+    known: &'a mut umbara_scene::EntityMap<Mat4>,
+}
+
+impl Matrices<'_> {
+    fn of(&mut self, e: Entity) -> Mat4 {
+        if let Some(m) = self.known.get(&e) {
+            return *m;
+        }
+        let local = self.scene.transform(e).matrix();
+        let m = match self.scene.parent(e) {
+            Some(p) => self.of(p) * local,
+            None => local,
+        };
+        self.known.insert(e, m);
+        m
+    }
+}
+
+/// What [`Physics::sync`] works with, kept from step to step (emptied, its room kept).
+#[derive(Default)]
+struct SyncScratch {
+    /// The bodies the scene wants.
+    want: umbara_scene::EntityMap<BodyKind>,
+    /// What's above each entity asked about.
+    above: umbara_scene::EntityMap<Above>,
+    /// The enabled colliders, with their nearest rigid body.
+    found: Vec<(Entity, Collider, Option<Entity>)>,
+    /// The colliders and the body each goes on.
+    colliders: Vec<(Entity, Collider, Entity)>,
+    keep: umbara_scene::EntitySet,
+    per_body: umbara_scene::EntityMap<usize>,
+    /// Global matrices, and positions, rotations and scales.
+    known: umbara_scene::EntityMap<Mat4>,
+    globals: umbara_scene::EntityMap<(Vec3, Quat, Vec3)>,
+}
+
+impl SyncScratch {
+    fn clear(&mut self) {
+        self.want.clear();
+        self.above.clear();
+        self.found.clear();
+        self.colliders.clear();
+        self.keep.clear();
+        self.per_body.clear();
+        self.known.clear();
+        self.globals.clear();
+    }
+}
+
 /// An entity's global position, rotation and scale.
 fn global(scene: &Scene, e: Entity) -> (Vec3, Quat, Vec3) {
-    let (s, r, t) = scene.global_matrix(e).to_scale_rotation_translation();
+    placed_at(scene, e, scene.global_matrix(e))
+}
+
+/// The position, rotation and scale in `m`, `e`'s global matrix.
+fn placed_at(scene: &Scene, e: Entity, m: Mat4) -> (Vec3, Quat, Vec3) {
+    let (s, r, t) = m.to_scale_rotation_translation();
     if r.is_finite() {
         return (t, r.normalize(), s);
     }
@@ -175,6 +271,9 @@ struct Body {
     /// The global pose last written to the scene (or read from it): anything else means
     /// something else moved the entity.
     written: (Vec3, Quat),
+    /// The global matrix the last sync found it at, with `written` then: found there again
+    /// (and nothing written since), it hasn't moved, without reading the pose from it.
+    seen: Option<(Mat4, (Vec3, Quat))>,
     /// The poses of the last two steps, for interpolation.
     prev: (Vec3, Quat),
     curr: (Vec3, Quat),
@@ -236,6 +335,9 @@ struct ColliderEntry {
     /// The mesh it was made from (which one, by address), if any: a road's is made again as
     /// its spline changes, under the same name.
     mesh: usize,
+    /// Its body's global matrix and its own when it was made: both the same again (and the
+    /// rest), it's as it was, without its pose on the body worked out again.
+    at: (Mat4, Mat4),
 }
 
 struct JointEntry {
@@ -610,8 +712,8 @@ struct ClothEntry {
 pub struct Physics {
     world: rapier3d::pipeline::PhysicsWorld,
     settings: PhysicsSettings,
-    bodies: HashMap<Entity, Body>,
-    colliders: HashMap<Entity, ColliderEntry>,
+    bodies: umbara_scene::EntityMap<Body>,
+    colliders: umbara_scene::EntityMap<ColliderEntry>,
     owners: HashMap<ColliderHandle, Entity>,
     joints: HashMap<Entity, JointEntry>,
     meshes: HashMap<String, Arc<MeshData>>,
@@ -620,6 +722,8 @@ pub struct Physics {
     /// for the host to tell; and the entities told about already.
     problems: Vec<String>,
     told: HashSet<Entity>,
+    /// What `sync` works with, kept for the next.
+    scratch: SyncScratch,
     /// Physics materials by reference, as the host provided them.
     materials: HashMap<String, PhysicsMaterial>,
     wanted_materials: HashSet<String>,
@@ -664,14 +768,15 @@ impl Physics {
         Physics {
             world: rapier3d::pipeline::PhysicsWorld::new(),
             settings,
-            bodies: HashMap::new(),
-            colliders: HashMap::new(),
+            bodies: Default::default(),
+            colliders: Default::default(),
             owners: HashMap::new(),
             joints: HashMap::new(),
             meshes: HashMap::new(),
             wanted: HashSet::new(),
             problems: Vec::new(),
             told: HashSet::new(),
+            scratch: SyncScratch::default(),
             materials: HashMap::new(),
             wanted_materials: HashSet::new(),
             collector: Collector::default(),
@@ -871,7 +976,19 @@ impl Physics {
         // The bodies the scene wants (a character controller over a rigid body).
         // (Maps by entity hashed quickly: this runs every step; nothing here goes in a map's
         // order.)
-        let mut want: umbara_scene::EntityMap<BodyKind> = Default::default();
+        // (Its maps and lists kept from step to step: thousands of entries, not grown again.)
+        let mut scratch = std::mem::take(&mut self.scratch);
+        scratch.clear();
+        let SyncScratch {
+            want,
+            above,
+            found,
+            colliders,
+            keep,
+            per_body,
+            known,
+            globals,
+        } = &mut scratch;
         for e in scene.active_with::<RigidBody>() {
             if let Some(rb) = scene.get::<RigidBody>(e).filter(|r| r.enabled) {
                 want.insert(e, BodyKind::Rigid(rb));
@@ -882,15 +999,24 @@ impl Physics {
                 want.insert(e, BodyKind::Character(c));
             }
         }
-        // Colliders, each on the nearest body above it (or on a static body of its own).
-        let mut colliders: Vec<(Entity, Collider, Entity)> = Vec::new();
-        for e in scene.active_with::<Collider>() {
-            let Some(c) = scene.get::<Collider>(e).filter(|c| c.enabled) else {
-                continue;
-            };
-            let owner = scene
-                .ancestors_and_self(e)
-                .find(|a| matches!(want.get(a), Some(BodyKind::Rigid(_))));
+        // Colliders, each on the nearest body above it (or on a static body of its own), in
+        // hierarchy order. What's above each (whether it's active, its nearest rigid body) is
+        // found once for all the colliders under one parent (a track's tiles).
+        found.extend(
+            scene
+                .world()
+                .query::<(Entity, &Collider)>()
+                .iter()
+                .filter(|(_, c)| c.enabled)
+                .map(|(e, c)| (e, c.clone(), None)),
+        );
+        found.retain_mut(|(e, _, owner)| {
+            let a = above_of(scene, want, above, *e);
+            *owner = a.rigid;
+            a.active
+        });
+        scene.sort_in_hierarchy_order_by(found, |f| f.0);
+        for (e, c, owner) in found.drain(..) {
             match owner {
                 Some(b) => colliders.push((e, c, b)),
                 None if want.contains_key(&e) => {}
@@ -916,7 +1042,7 @@ impl Physics {
             self.remove_body(e);
         }
         // Colliders gone.
-        let keep: umbara_scene::EntitySet = colliders.iter().map(|(e, _, _)| *e).collect();
+        keep.extend(colliders.iter().map(|(e, _, _)| *e));
         let mut stale: Vec<Entity> = self
             .colliders
             .keys()
@@ -928,14 +1054,17 @@ impl Physics {
             self.remove_collider(e);
         }
         // Bodies: made, or kept in line.
-        let mut per_body: umbara_scene::EntityMap<usize> = Default::default();
-        for (_, _, b) in &colliders {
+        for (_, _, b) in colliders.iter() {
             *per_body.entry(*b).or_insert(0) += 1;
         }
         // Where each body and collider is, worked out once (a static collider is its own
-        // body: asked for three times).
-        let mut globals: umbara_scene::EntityMap<(Vec3, Quat, Vec3)> = Default::default();
-        let mut placed = |e: Entity| *globals.entry(e).or_insert_with(|| global(scene, e));
+        // body: asked for three times), each matrix from its parent's.
+        let mut matrices = Matrices { scene, known };
+        let mut placed = |m: &mut Matrices, e: Entity| {
+            *globals
+                .entry(e)
+                .or_insert_with(|| placed_at(scene, e, m.of(e)))
+        };
         // In hierarchy order: the same scene makes the same world.
         let mut bodies: Vec<Entity> = want.keys().copied().collect();
         scene.sort_in_hierarchy_order(&mut bodies);
@@ -943,7 +1072,16 @@ impl Physics {
             let Some(&kind) = want.get(&e) else {
                 continue;
             };
-            let (p, r, s) = placed(e);
+            let m = matrices.of(e);
+            // Where the last sync found it, nothing written since and the same kind: as it was.
+            if let BodyKind::Rigid(_) | BodyKind::Static = kind
+                && let Some(body) = self.bodies.get(&e)
+                && body.kind == kind
+                && body.seen == Some((m, body.written))
+            {
+                continue;
+            }
+            let (p, r, s) = placed(&mut matrices, e);
             match self.bodies.get_mut(&e) {
                 None => self.make_body(e, kind, (p, r)),
                 Some(body) => {
@@ -968,13 +1106,16 @@ impl Physics {
                     }
                 }
             }
+            if let Some(body) = self.bodies.get_mut(&e) {
+                body.seen = Some((m, body.written));
+            }
             if let BodyKind::Character(c) = kind {
                 self.sync_capsule(e, c, s.abs().max_element().max(1e-3), scene.layer(e));
             }
         }
         // Colliders: made again when anything they're made from changed.
         let mut fresh = Vec::new();
-        for (e, c, b) in colliders {
+        for (e, c, b) in colliders.drain(..) {
             let material = self.material_of(&c);
             let mesh = self.meshes_for(scene, e, &c);
             if matches!(mesh, MeshFor::None)
@@ -1002,25 +1143,33 @@ impl Physics {
             let Some(body) = self.bodies.get(&b) else {
                 continue;
             };
-            let (bp, br, _) = placed(b);
-            let (p, r, s) = placed(e);
+            let at = (matrices.of(b), matrices.of(e));
+            let count = per_body.get(&b).copied().unwrap_or(1);
+            let layer = scene.layer(e);
+            // Where it was made, as it was made: nothing to work out.
+            if self.colliders.get(&e).is_some_and(|x| {
+                x.at == at
+                    && x.body == b
+                    && x.mesh == mesh_key
+                    && x.made.0 == c
+                    && x.made.3 == layer
+                    && x.made.4 == count
+                    && x.made.5 == material
+            }) {
+                continue;
+            }
+            let (bp, br, _) = placed(&mut matrices, b);
+            let (p, r, s) = placed(&mut matrices, e);
             // Its pose on the body.
             let rel_r = (br.inverse() * r).normalize();
             let rel_p = br.inverse() * (p - bp) + rel_r * (c.center * s);
-            let count = per_body.get(&b).copied().unwrap_or(1);
-            let made = (
-                c.clone(),
-                (rel_p, rel_r),
-                s,
-                scene.layer(e),
-                count,
-                material,
-            );
-            if self
-                .colliders
-                .get(&e)
-                .is_some_and(|x| same_collider(&x.made, &made) && x.body == b && x.mesh == mesh_key)
+            let made = (c.clone(), (rel_p, rel_r), s, layer, count, material);
+            if let Some(x) = self.colliders.get_mut(&e)
+                && same_collider(&x.made, &made)
+                && x.body == b
+                && x.mesh == mesh_key
             {
+                x.at = at;
                 continue;
             }
             let handle = body.handle;
@@ -1062,6 +1211,7 @@ impl Physics {
                     body: b,
                     made,
                     mesh: mesh_key,
+                    at,
                 },
             );
         }
@@ -1080,6 +1230,7 @@ impl Physics {
         }
         self.sync_joints(scene);
         self.sync_wheels(scene);
+        self.scratch = scratch;
     }
 
     /// Bodies with a centre of mass or inertia of their own: what their colliders would give
@@ -1089,9 +1240,18 @@ impl Physics {
     /// The others' colliders weigh their share of its mass, kept up as the mass changes
     /// while playing (a collider is set again only when its share is another).
     fn sync_mass(&mut self) {
-        let mut entities: Vec<Entity> = self.bodies.keys().copied().collect();
+        // Static bodies (most, in a scene of scenery) have nothing to do here.
+        let mut entities: Vec<Entity> = self
+            .bodies
+            .iter()
+            .filter(|(_, b)| {
+                b.mass_set.is_some()
+                    || matches!(b.kind, BodyKind::Rigid(rb) if rb.body_type == BodyType::Dynamic)
+            })
+            .map(|(e, _)| *e)
+            .collect();
         entities.sort_by_key(|e| e.to_bits());
-        let mut on_body = self.attached_colliders();
+        let mut on_body = self.attached_colliders(&entities);
         for e in entities {
             let Some(body) = self.bodies.get(&e) else {
                 continue;
@@ -1173,10 +1333,13 @@ impl Physics {
 
     /// Each body's colliders (not a character's capsule), in the order of their handles.
     /// Gathered once for all the bodies, not looked for among all the colliders body by body.
-    fn attached_colliders(&self) -> umbara_scene::EntityMap<Vec<ColliderHandle>> {
-        let mut out: umbara_scene::EntityMap<Vec<ColliderHandle>> = Default::default();
+    fn attached_colliders(&self, of: &[Entity]) -> umbara_scene::EntityMap<Vec<ColliderHandle>> {
+        let mut out: umbara_scene::EntityMap<Vec<ColliderHandle>> =
+            of.iter().map(|&e| (e, Vec::new())).collect();
         for c in self.colliders.values() {
-            out.entry(c.body).or_default().push(c.handle);
+            if let Some(v) = out.get_mut(&c.body) {
+                v.push(c.handle);
+            }
         }
         for v in out.values_mut() {
             v.sort_by_key(|h| h.into_raw_parts());
@@ -1408,6 +1571,7 @@ impl Physics {
                 handle,
                 kind,
                 written: (p, r),
+                seen: None,
                 prev: (p, r),
                 curr: (p, r),
                 grounded: false,
@@ -3171,3 +3335,4 @@ fn write_global(scene: &mut Scene, e: Entity, (p, r): (Vec3, Quat)) {
 
 #[cfg(test)]
 mod tests;
+

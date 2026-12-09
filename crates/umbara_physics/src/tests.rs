@@ -2535,7 +2535,8 @@ fn bodies_colliders_are_gathered_as_by_searching() {
     }
     let mut physics = Physics::default();
     run(&mut physics, &mut scene, 30);
-    let gathered = physics.attached_colliders();
+    let all: Vec<Entity> = physics.bodies.keys().copied().collect();
+    let gathered = physics.attached_colliders(&all);
     for e in physics.bodies.keys() {
         let mut searched: Vec<ColliderHandle> = physics
             .colliders
