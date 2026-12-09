@@ -972,6 +972,11 @@ pub fn ui(
                     materials.push(mr.material.0);
                 }
             }
+            // What scripts set on this renderer's material, over the material's own values.
+            if !many && let Some(a) = crate::asset_inspector::script_values_block(ui, scene, e, ctx)
+            {
+                *action = Some(a);
+            }
             for r in &materials {
                 if let Some(a) = crate::asset_inspector::material_block(ui, r, ctx) {
                     *action = Some(a);

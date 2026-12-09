@@ -523,6 +523,139 @@ pub fn material_block(ui: &mut Ui, r: &str, ctx: &mut Context) -> Option<Action>
     action
 }
 
+/// What scripts set on one renderer's material while the game runs (`renderer:set_color`…,
+/// the scene's [`MaterialOverrides`](umbara_scene::MaterialOverrides)): the values it's drawn
+/// with over its material's, which the material's own block below doesn't show. Edited here,
+/// they change that renderer alone, until a script sets them again. Nothing when no script set
+/// any.
+pub fn script_values_block(
+    ui: &mut Ui,
+    scene: &mut umbara_scene::Scene,
+    e: umbara_scene::Entity,
+    ctx: &mut Context,
+) -> Option<Action> {
+    use umbara_scene::{MaterialOverrides, ShaderValue};
+    let set = scene.get_ref::<MaterialOverrides>(e).map(|o| o.0.clone())?;
+    let material = scene
+        .get::<umbara_scene::components::MeshRenderer>(e)?
+        .material
+        .0;
+    if set.is_empty() {
+        return None;
+    }
+    let t = Tokens::get(ui.ctx());
+    let decl = ctx
+        .cache
+        .material(ctx.db, &material)
+        .and_then(|m| ctx.cache.shader(ctx.db, &m.shader).ok());
+    let id = egui::Id::new(("script-values", e.to_bits()));
+    let open_id = ui.id().with(("tab-section", "Set by Scripts"));
+    let mut open = ui.data_mut(|d| *d.get_persisted_mut_or(open_id, true));
+    inspector::section_header::<0>(
+        ui,
+        "Set by Scripts",
+        "file-code",
+        &mut open,
+        None,
+        false,
+        [],
+    );
+    ui.data_mut(|d| d.insert_persisted(open_id, open));
+    if !open {
+        return None;
+    }
+    let mut changed: Vec<(String, ShaderValue)> = Vec::new();
+    let mut action = None;
+    inspector::body(ui, |ui| {
+        ui.label(
+            RichText::new(
+                "This renderer's own values, over its material's: what scripts set while the                  game runs (the material below shows its own). Changed here, they last until a                  script sets them again.",
+            )
+            .size(11.5)
+            .color(t.text_faint),
+        );
+        ui.add_space(4.0);
+        // In the shader's order, then any it doesn't have (set, but used by nothing).
+        let props: Vec<&PropertyDecl> = decl
+            .as_ref()
+            .map(|d| {
+                d.properties
+                    .iter()
+                    .filter(|p| set.contains_key(&p.name))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for p in props {
+            let Some(mut v) = set.get(&p.name).and_then(|v| shown_value(&p.kind, v)) else {
+                continue;
+            };
+            let (c, a) = property_ui(ui, id.with(&p.name), p, &mut v, ctx);
+            if c && let Some(sv) = script_value(&p.kind, &v) {
+                changed.push((p.name.clone(), sv));
+            }
+            if a.is_some() {
+                action = a;
+            }
+        }
+        for (name, v) in &set {
+            if decl.as_ref().is_some_and(|d| d.property(name).is_some()) {
+                continue;
+            }
+            inspector::row(
+                ui,
+                &widgets::field_label(name),
+                false,
+                Some("Not a property of the material's shader: nothing uses it"),
+                |ui| {
+                    ui.label(RichText::new(format!("{v:?}")).color(t.text_faint));
+                },
+            );
+        }
+    });
+    if !changed.is_empty()
+        && let Ok(mut o) = scene.world().get::<&mut MaterialOverrides>(e)
+    {
+        for (name, v) in changed {
+            o.0.insert(name, v);
+        }
+    }
+    action
+}
+
+/// A value a script set, as the property's row shows it (what the renderer makes of it).
+fn shown_value(kind: &PropertyKind, v: &umbara_scene::ShaderValue) -> Option<PropertyValue> {
+    use umbara_scene::ShaderValue as V;
+    Some(match (kind, v) {
+        (PropertyKind::Float | PropertyKind::Range(..), V::Number(n)) => PropertyValue::Float(*n),
+        (PropertyKind::Int, V::Number(n)) => PropertyValue::Int(n.round() as i32),
+        (PropertyKind::Toggle, V::Number(n)) => PropertyValue::Bool(*n != 0.0),
+        (PropertyKind::Enum(names), V::Number(n)) => {
+            PropertyValue::Choice(names.get(n.max(0.0) as usize)?.clone())
+        }
+        (PropertyKind::Color { .. }, V::Color(c) | V::Vector(c)) => PropertyValue::Color(*c),
+        (PropertyKind::Vector, V::Vector(c) | V::Color(c)) => PropertyValue::Vector(*c),
+        (PropertyKind::Texture(_), V::Texture(t)) => PropertyValue::Texture(t.clone()),
+        _ => return None,
+    })
+}
+
+/// A row's value back as a script would set it.
+fn script_value(kind: &PropertyKind, v: &PropertyValue) -> Option<umbara_scene::ShaderValue> {
+    use umbara_scene::ShaderValue as V;
+    Some(match (kind, v) {
+        (_, PropertyValue::Float(f)) => V::Number(*f),
+        (_, PropertyValue::Int(i)) => V::Number(*i as f32),
+        (_, PropertyValue::Bool(b)) => V::Number(if *b { 1.0 } else { 0.0 }),
+        (PropertyKind::Enum(names), PropertyValue::Choice(c)) => {
+            V::Number(names.iter().position(|n| n == c)? as f32)
+        }
+        (_, PropertyValue::Color(c)) => V::Color(*c),
+        (_, PropertyValue::Vector(c)) => V::Vector(*c),
+        (_, PropertyValue::Texture(t)) => V::Texture(t.clone()),
+        _ => return None,
+    })
+}
+
 /// The entries of a right-click on an asset's header: it shown in the Project panel, or in the
 /// system's file manager.
 fn locate_menu(ui: &mut Ui, guid: &str, path: &Path) -> Option<Action> {
@@ -2375,6 +2508,38 @@ mod tests {
         fields.sort_unstable();
         sectioned.sort_unstable();
         assert_eq!(sectioned, fields);
+    }
+
+    /// What a script set shows in its property's row and goes back as it was set, for every
+    /// kind a script can set (a choice by its index, a toggle as 0 or 1).
+    #[test]
+    fn script_values_round_trip() {
+        use umbara_scene::ShaderValue as V;
+        let cases = [
+            (PropertyKind::Float, V::Number(1.5)),
+            (PropertyKind::Range(0.0, 1.0), V::Number(0.35)),
+            (PropertyKind::Int, V::Number(3.0)),
+            (PropertyKind::Toggle, V::Number(1.0)),
+            (
+                PropertyKind::Enum(vec!["a".into(), "b".into()]),
+                V::Number(1.0),
+            ),
+            (
+                PropertyKind::Color { hdr: false },
+                V::Color([1.0, 0.2, 0.1, 1.0]),
+            ),
+            (PropertyKind::Vector, V::Vector([1.0, 2.0, 3.0, 4.0])),
+        ];
+        for (kind, v) in cases {
+            let shown = shown_value(&kind, &v);
+            assert!(shown.is_some(), "{kind:?}");
+            assert_eq!(shown.and_then(|s| script_value(&kind, &s)), Some(v));
+        }
+        // A number set on a colour is nothing the renderer uses: not shown as one.
+        assert_eq!(
+            shown_value(&PropertyKind::Color { hdr: false }, &V::Number(1.0)),
+            None
+        );
     }
 
     /// Create > Shader's template reads and compiles, and new materials use Standard.

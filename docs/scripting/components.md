@@ -65,7 +65,9 @@ the names the material's shader declares: the Standard shader's `base_color`, `b
 | `clear_property(name?)` | Back to the material's value (all of them without a name). |
 
 A value of a kind the property isn't (a texture for a number) is left out. They last while
-the game runs.
+the game runs. While it plays, the Inspector shows a selected renderer's in a **Set by
+Scripts** section above its material (the material's own block shows the material as it is,
+for every renderer that uses it); changed there, they change that renderer alone.
 
 ```lua
 function Enemy:hit()
