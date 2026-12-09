@@ -48,28 +48,10 @@ fn release_from_url(url: &str) -> Option<Release> {
     })
 }
 
-/// Whether version `a` comes after `b` (`1.10.0` > `1.9.2`; pre-release suffixes are ignored).
+/// Whether version `a` comes after `b` (`1.10.0` > `1.9.2`), a pre-release before its release
+/// (`0.2.0` > `0.2.0-rc1`: an editor on a release candidate is offered the release).
 pub fn newer(a: &str, b: &str) -> bool {
-    let parts = |v: &str| -> Vec<u64> {
-        v.trim_start_matches('v')
-            .split(['-', '+'])
-            .next()
-            .unwrap_or_default()
-            .split('.')
-            .map(|n| n.parse().unwrap_or(0))
-            .collect()
-    };
-    let (a, b) = (parts(a), parts(b));
-    for i in 0..a.len().max(b.len()) {
-        let (x, y) = (
-            a.get(i).copied().unwrap_or(0),
-            b.get(i).copied().unwrap_or(0),
-        );
-        if x != y {
-            return x > y;
-        }
-    }
-    false
+    umbara_assets::package::compare_versions(a, b).is_gt()
 }
 
 /// Seconds since 1970.
@@ -160,6 +142,11 @@ mod tests {
         assert!(!newer("0.1.0", "0.1.0"));
         assert!(!newer("0.1.0", "0.1.1"));
         assert!(!newer("1.0.0-rc1", "1.0.0"));
+        // A release candidate is offered its release, and a later candidate.
+        assert!(newer("v0.2.0", "0.2.0-rc1"));
+        assert!(newer("0.2.0-rc2", "0.2.0-rc1"));
+        assert!(newer("0.2.0-rc1", "0.1.1"));
+        assert!(!newer("0.2.0-rc1", "0.2.0-rc1"));
     }
 
     #[test]
