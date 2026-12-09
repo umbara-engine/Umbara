@@ -76,6 +76,7 @@ pub use types::{Clouds, DecalDraw, DrawStats, Lookup, PassStats, PlanarView, Ssg
 
 use cache::Caches;
 use lighting::{Bounds, Clusters, Shadows};
+pub use lighting::Reach;
 use post::{PostInput, PostPipelines, PostTextures};
 
 /// The format of finished images: sRGB-encoded bytes (shaders write linear light through an

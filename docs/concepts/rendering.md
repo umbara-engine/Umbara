@@ -7,6 +7,12 @@ Umbara draws with a **Forward+** (clustered forward) renderer in **HDR**. For ea
 1. **Culling**: meshes outside the camera's view, on layers its culling mask leaves out or
    hidden by their LOD group are skipped. What remains is sorted and grouped so that copies
    of the same mesh with the same material are drawn together in one call (instancing).
+   Before that, what the camera can't show at all is left out of its frame: what's neither
+   in its view nor casting a shadow it may show (into the sun's cascades, from anywhere
+   between them and the sun, or within reach of a light with shadows). A scene of thousands
+   of trees costs the CPU only those near the camera. Everything is kept when something draws
+   or traces the scene from elsewhere: a planar reflection, realtime GI or light probes,
+   reflections traced through the scene, and the frame a realtime reflection probe captures.
 2. **Light clusters**: the view is cut into a 16 × 9 × 24 grid of cells; a compute pass lists
    the lights reaching each cell. A pixel then only looks at its cell's lights, so a scene can
    have many point and spot lights without every pixel paying for all of them.

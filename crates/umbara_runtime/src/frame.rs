@@ -118,6 +118,10 @@ pub struct FrameState {
     attachments: EntityMap<Attachment>,
     /// Frames drawn, for realtime probes that capture every frame.
     probe_frame: u64,
+    /// The realtime probes' captures cameras were given everything for (by the probe's key:
+    /// the capture's number). A capture due is drawn from what its camera is given, so the
+    /// frame one is due leaves nothing out.
+    probes_given: HashMap<String, u64>,
     /// Lines' and trails' ribbons, by entity: what they were made from (hashed), and the
     /// mesh (made again only when that changes).
     ribbons: HashMap<Entity, (u64, Arc<MeshData>)>,
@@ -298,6 +302,7 @@ impl FrameState {
         self.cache_clocks.clear();
         self.attachments.clear();
         self.renderers.clear();
+        self.probes_given.clear();
     }
 
     /// The particle systems drawn as they were `seconds` ago (their births spread evenly over
@@ -3439,6 +3444,12 @@ pub fn cameras(
         state.occlusion.take()
     };
     state.occlusion_culled = 0;
+    // A realtime probe due a capture (the renderer captures it from what the camera's given):
+    // no camera leaves anything out this frame.
+    let probe_due = probes.iter().any(|p| {
+        p.realtime
+            .is_some_and(|n| state.probes_given.get(&p.key) != Some(&n))
+    });
     let mut out = Vec::new();
     for (e, cam) in cams {
         let texture = scene.get::<CameraTarget>(e).and_then(|t| {
@@ -3509,6 +3520,27 @@ pub fn cameras(
             )
         };
         let _s = umbara_assets::profile::scope("Frame: Draw Items");
+        view.planar = planar_reflection(scene, &pass, cam.culling_mask, &view);
+        // Realtime light probes, traced with the first camera's view.
+        if out.is_empty() {
+            view.gi = gi_requests(scene, &pass);
+        }
+        // What the view can't show (out of its frustum, casting no shadow it shows) left out,
+        // unless something draws or traces the scene from elsewhere with what it's given: a
+        // mirror, realtime GI or light probes, reflections traced through the scene, a probe's
+        // capture.
+        let everything = probe_due
+            || view.planar.is_some()
+            || view.realtime_gi.is_some()
+            || !view.gi.is_empty()
+            || (view.quality.ssr
+                && view.quality.ray_tracing
+                && view.post.ssr_ray_traced
+                && view.post.ssr_intensity > 0.0);
+        let reach = (!everything).then(|| umbara_render::Reach::of(&view));
+        let shown = |it: &DrawItem, shadow_only: bool| {
+            reach.as_ref().is_none_or(|r| r.keeps(it, shadow_only))
+        };
         let sees = |o: &Object| cam.culling_mask & (1u32 << (o.layer & 31)) != 0;
         // What the baked occlusion culling sees from the camera's cell (none outside it).
         let seen = occlusion
@@ -3542,14 +3574,16 @@ pub fn cameras(
             if culled(o) {
                 left_out += 1;
                 // Its shadow may still fall where the camera sees.
-                if o.item.cast_shadows {
+                if o.item.cast_shadows && shown(&o.item, true) {
                     let mut it = o.item.clone();
                     it.shadow_only = true;
                     items.push(it);
                 }
                 continue;
             }
-            items.push(o.item.clone());
+            if shown(&o.item, o.item.shadow_only) {
+                items.push(o.item.clone());
+            }
         }
         state.occlusion_culled += left_out;
         // Lines and trails this camera sees, facing it.
@@ -3565,11 +3599,6 @@ pub fn cameras(
             cam.culling_mask & (1u32 << (scene.layer(p) & 31)) != 0
         });
         rewind_particles(&mut view.particles, state.particles_back);
-        view.planar = planar_reflection(scene, &pass, cam.culling_mask, &view);
-        // Realtime light probes, traced with the first camera's view.
-        if out.is_empty() {
-            view.gi = gi_requests(scene, &pass);
-        }
         out.push(CameraDraw {
             view,
             items,
@@ -3577,6 +3606,12 @@ pub fn cameras(
             texture,
             entity: e,
         });
+    }
+    if probe_due {
+        state.probes_given = probes
+            .iter()
+            .filter_map(|p| Some((p.key.clone(), p.realtime?)))
+            .collect();
     }
     // Render textures first: screen cameras may show them.
     state.occlusion = occlusion;
@@ -6470,6 +6505,95 @@ fn surface(in: SurfaceInput) -> Surface {
         );
         assert!(!cam.items.is_empty() && !cam.view.lights.is_empty());
         assert!(frame(&Scene::new("empty"), &mut FrameState::default()).is_empty());
+    }
+
+    /// A camera is given what it can show: what's in its view, and what casts a shadow it
+    /// may show (above it, the sun straight overhead); not what's far off to its side. With
+    /// the sun's shadows off, nor what only casts.
+    #[test]
+    fn cameras_are_given_what_they_can_show() {
+        use umbara_scene::components::{Light, ShadowType};
+        let mut scene = Scene::default_3d("t");
+        let cube = first_mesh(&scene);
+        let Some(mr) = scene.get::<MeshRenderer>(cube) else {
+            unreachable!()
+        };
+        let Some(sun) = scene
+            .walk()
+            .into_iter()
+            .find(|&e| scene.get::<Light>(e).is_some())
+        else {
+            unreachable!("the default scene has a sun")
+        };
+        // Shining straight down.
+        scene.set_transform(
+            sun,
+            Transform {
+                rotation: Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2),
+                ..scene.transform(sun)
+            },
+        );
+        let place = |scene: &mut Scene, name: &str, at: Vec3| {
+            let e = scene.spawn(name, None);
+            scene.set_transform(e, Transform::from_position(at));
+            scene.insert(e, mr.clone());
+            entity_id(e)
+        };
+        let aside = place(&mut scene, "Aside", Vec3::new(1000.0, 0.5, 0.0));
+        let overhead = place(&mut scene, "Overhead", Vec3::new(0.0, 300.0, 0.0));
+        let given = |scene: &Scene| -> Vec<u32> {
+            let cams = frame(scene, &mut FrameState::default());
+            let Some(cam) = cams.first() else {
+                unreachable!()
+            };
+            cam.items.iter().map(|i| i.id).collect()
+        };
+        let ids = given(&scene);
+        assert!(
+            frame(&scene, &mut FrameState::default())[0].view.lights[0]
+                .direction
+                .abs_diff_eq(Vec3::NEG_Y, 1e-3),
+            "the sun shines down"
+        );
+        assert!(ids.contains(&entity_id(cube)), "in view");
+        assert!(ids.contains(&overhead), "out of view, its shadow on it");
+        assert!(!ids.contains(&aside), "nowhere near: left out");
+        if let Some(mut l) = scene.get::<Light>(sun) {
+            l.shadows = ShadowType::None;
+            scene.insert(sun, l);
+        }
+        let ids = given(&scene);
+        assert!(ids.contains(&entity_id(cube)));
+        assert!(!ids.contains(&overhead), "no shadows: only what's in view");
+    }
+
+    /// The frame a realtime probe is due a capture (which is drawn from what a camera is
+    /// given), cameras are given everything; after it, what they can show.
+    #[test]
+    fn a_realtime_probes_capture_is_given_everything() {
+        let mut scene = Scene::default_3d("t");
+        let cube = first_mesh(&scene);
+        let Some(mr) = scene.get::<MeshRenderer>(cube) else {
+            unreachable!()
+        };
+        let far = scene.spawn("Far", None);
+        scene.set_transform(far, Transform::from_position(Vec3::new(1000.0, 0.5, 0.0)));
+        scene.insert(far, mr);
+        let probe = scene.spawn("Probe", None);
+        scene.insert(
+            probe,
+            ReflectionProbe {
+                mode: ProbeMode::Realtime,
+                refresh: ProbeRefresh::OnStart,
+                ..Default::default()
+            },
+        );
+        let mut state = FrameState::default();
+        let far = entity_id(far);
+        let has_far = |state: &mut FrameState| frame(&scene, state)[0].items.iter().any(|i| i.id == far);
+        assert!(has_far(&mut state), "captured from everything");
+        assert!(!has_far(&mut state), "then only what's in reach");
+        assert!(!has_far(&mut state));
     }
 
     #[test]

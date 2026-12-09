@@ -150,9 +150,25 @@ fn vogel(i: u32, n: u32, phi: f32) -> vec2<f32> {
 }
 
 // Interleaved gradient noise: a different turn of the disc per pixel (its grain is fine and
-// even, and anti-aliasing smooths it).
+// even). With temporal anti-aliasing (the frame jittered) it moves on each frame, so frames
+// average it away: the same every frame, it stayed as grain, smeared as the view moved.
 fn noise_angle(frag: vec2<f32>) -> f32 {
-    return fract(52.9829189 * fract(dot(frag, vec2<f32>(0.06711056, 0.00583715)))) * 6.2831853;
+    var p = frag;
+    if (any(frame.jitter.xy != vec2<f32>(0.0))) {
+        p = p + 5.588238 * f32(u32(frame.planes.w) % 64u);
+    }
+    return fract(52.9829189 * fract(dot(p, vec2<f32>(0.06711056, 0.00583715)))) * 6.2831853;
+}
+
+// How much taller than wide a directional cascade is on the ground, for each of its uv's units
+// (1, its width over its height): its rectangle, fitted to the view, needn't be square.
+fn tile_aspect(t: ShadowTile) -> vec2<f32> {
+    if (t.params.w < 0.5) {
+        return vec2<f32>(1.0);
+    }
+    let sx = length(vec3<f32>(t.view_proj[0].x, t.view_proj[1].x, t.view_proj[2].x));
+    let sy = length(vec3<f32>(t.view_proj[0].y, t.view_proj[1].y, t.view_proj[2].y));
+    return vec2<f32>(1.0, sy / max(sx, 1e-8));
 }
 
 // A tile of the cascades (layer) or of the atlas, compared at `uv`.
@@ -253,11 +269,13 @@ fn shadow_tile(
     } else {
         search = size * t.params.x * (recv - t.params.y) / max(recv, 1e-4);
     }
-    search = clamp(search * rect.z, texel.x, rect.z * 0.08);
+    // Widths on the ground: in uv, as far across its height as its width.
+    let aspect = tile_aspect(t);
+    let search_uv = clamp(vec2<f32>(search * rect.z) * aspect, texel, vec2<f32>(rect.z * 0.08));
     var blockers = 0.0;
     var count = 0.0;
     for (var i = 0u; i < PCSS_SEARCH_TAPS; i++) {
-        let o = vogel(i, PCSS_SEARCH_TAPS, phi) * search;
+        let o = vogel(i, PCSS_SEARCH_TAPS, phi) * search_uv;
         let d = depth_tap(cascade, layer, clamp(uv + o, lo, hi));
         if (d < depth) {
             blockers = blockers + linear_depth(t, d);
@@ -275,7 +293,11 @@ fn shadow_tile(
         penumbra = size * (recv - blocker) / max(blocker, 1e-4) * t.params.x / max(recv, 1e-4);
     }
     // Never sharper than Soft: at contact, its width (times the softness).
-    let radius = clamp(penumbra * rect.z, texel.x * 2.5 * softness, rect.z * 0.1);
+    let radius = clamp(
+        vec2<f32>(penumbra * rect.z) * aspect,
+        texel * 2.5 * softness,
+        vec2<f32>(rect.z * 0.1),
+    );
     var sum = 0.0;
     for (var i = 0u; i < PCSS_FILTER_TAPS; i++) {
         let o = vogel(i, PCSS_FILTER_TAPS, phi) * radius;
@@ -306,7 +328,9 @@ fn light_shadow(l: GpuLight, world: vec3<f32>, n: vec3<f32>, view_z: f32, frag: 
         }
         c = min(c, cascades - 1u);
         let t = shadow_tiles[u32(first) + c];
-        let texel_world = t.params.x / f32(textureDimensions(shadow_cascades).x);
+        // A texel's widest side on the ground (a cascade's rectangle may be taller).
+        let world_h = t.params.x / tile_aspect(t).y;
+        let texel_world = max(t.params.x, world_h) / f32(textureDimensions(shadow_cascades).x);
         let p = world + n * l.shadow.y * texel_world * 2.0;
         s = shadow_tile(u32(first) + c, true, i32(c), p, filter_mode, l.shadow.z, l.shadow.x * 0.002, frag);
         // Fade out towards the shadow distance.

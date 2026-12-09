@@ -118,6 +118,147 @@ pub(crate) fn cascade_splits(near: f32, distance: f32, cascades: u32, split: f32
     splits
 }
 
+/// One of the sun's cascades: its view from the sun, the sphere round its slice of the view
+/// (`radius`, which sets its depth), and the rectangle it covers seen from the sun.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Cascade {
+    pub light_view: Mat4,
+    pub radius: f32,
+    /// The rectangle's middle and half its width and height, in `light_view`'s x and y.
+    pub center: glam::Vec2,
+    pub half: glam::Vec2,
+}
+
+impl Cascade {
+    /// Whether a sphere at `p` (in `light_view`) casts into it: within its rectangle, and not
+    /// past its far side (whatever is between it and the sun does).
+    fn reaches(&self, p: Vec3, r: f32) -> bool {
+        (p.x - self.center.x).abs() < self.half.x + r
+            && (p.y - self.center.y).abs() < self.half.y + r
+            && p.z > -2.0 * self.radius - r
+    }
+}
+
+/// A cascade's side as seen from the sun: what its slice needs, rounded up to a sixteenth of
+/// its sphere's width (and never more than it). The sphere's width doesn't change as the
+/// camera turns or moves, so the side changes in steps, seldom: texels keep their size, and
+/// snapped to whole ones the shadows hold still.
+fn fitted_side(needed: f32, sphere: f32) -> f32 {
+    const STEPS: f32 = 16.0;
+    let k = (needed / sphere * STEPS).ceil().clamp(2.0, STEPS);
+    k / STEPS * sphere
+}
+
+/// The sun's cascades for `view` (the sun shining along `dir`). Each covers its slice of the
+/// view as closely as it can from the sun (a rectangle, not the square round its sphere): the
+/// same map's texels spread over less ground.
+fn sun_cascades(view: &View, dir: Vec3) -> Vec<Cascade> {
+    let q = &view.quality;
+    let cascades = q.shadow_cascades.clamp(1, MAX_CASCADES);
+    let near = view.near.max(0.01);
+    let distance = q.shadow_distance.min(view.far).max(near * 2.0);
+    let splits = cascade_splits(near, distance, cascades, q.cascade_split);
+    let mut d0 = near;
+    let mut out = Vec::with_capacity(cascades as usize);
+    for c in 0..cascades {
+        let d1 = splits[c as usize];
+        let corners = frustum_slice(view, d0, d1);
+        let center = corners.iter().copied().sum::<Vec3>() / 8.0;
+        let mut radius = corners
+            .iter()
+            .map(|p| p.distance(center))
+            .fold(0.0f32, f32::max);
+        radius = (radius * 16.0).ceil() / 16.0;
+        let eye = center - dir * radius;
+        let light_view = glam::camera::rh::view::look_to_mat4(eye, dir, up_for(dir));
+        let (mut lo, mut hi) = (glam::Vec2::splat(f32::MAX), glam::Vec2::splat(f32::MIN));
+        for p in &corners {
+            let q = light_view.transform_point3(*p).truncate();
+            lo = lo.min(q);
+            hi = hi.max(q);
+        }
+        let sphere = radius * 2.0;
+        let half = glam::Vec2::new(
+            fitted_side(hi.x - lo.x, sphere),
+            fitted_side(hi.y - lo.y, sphere),
+        ) * 0.5;
+        out.push(Cascade {
+            light_view,
+            radius,
+            center: (lo + hi) * 0.5,
+            half,
+        });
+        d0 = d1;
+    }
+    out
+}
+
+/// The light a view uses whose shadows the sun's cascades are: the first directional light
+/// with shadows (of those the plan takes), when shadows are on.
+fn shadowing_sun(view: &View) -> Option<&Light> {
+    if view.quality.shadow_resolution == 0 {
+        return None;
+    }
+    let mut lights: Vec<&Light> = view.lights.iter().collect();
+    lights.sort_by_key(|l| l.kind != LightKind::Directional);
+    lights.truncate(MAX_LIGHTS);
+    lights
+        .into_iter()
+        .find(|l| l.kind == LightKind::Directional && l.shadow.is_some())
+}
+
+/// What a view can show of an object: what's in its frustum, and what casts a shadow it may
+/// show (into the sun's cascades, from anywhere between them and the sun; or within reach of
+/// a light with shadows). Everything else can be left out of what it's given to draw: the
+/// same picture, without the CPU's work for each (thousands of trees out of view).
+pub struct Reach {
+    frustum: [glam::Vec4; 6],
+    cascades: Vec<Cascade>,
+    /// Lights with shadows other than the sun: where they are and how far they reach.
+    lights: Vec<(Vec3, f32)>,
+}
+
+impl Reach {
+    pub fn of(view: &View) -> Reach {
+        let cascades = shadowing_sun(view).map_or_else(Vec::new, |sun| {
+            sun_cascades(view, sun.direction.normalize_or(Vec3::NEG_Y))
+        });
+        let lights = if view.quality.shadow_resolution > 0 {
+            view.lights
+                .iter()
+                .filter(|l| l.kind != LightKind::Directional && l.shadow.is_some())
+                .map(|l| (l.position, l.range))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Reach {
+            frustum: crate::frustum_planes(view.view_proj()),
+            cascades,
+            lights,
+        }
+    }
+
+    /// Whether the view may show `item` (`shadow_only`: only its shadow) or its shadow (the
+    /// renderer's own tests: what it leaves out, the view wouldn't have drawn).
+    pub fn keeps(&self, item: &crate::DrawItem, shadow_only: bool) -> bool {
+        let b = crate::item_bounds(item);
+        if !shadow_only && crate::sphere_visible(&self.frustum, &b) {
+            return true;
+        }
+        if !item.cast_shadows || item.material.blended() {
+            return false;
+        }
+        self.cascades
+            .iter()
+            .any(|c| c.reaches(c.light_view.transform_point3(b.center), b.radius))
+            || self
+                .lights
+                .iter()
+                .any(|(at, range)| b.center.distance(*at) < range + b.radius)
+    }
+}
+
 /// The lights' plan: their data for the GPU, and their shadow maps' tiles with what casts on
 /// each. `casts`: per object, the light layers it casts shadows for (0: none).
 pub(crate) fn plan(view: &View, bounds: &[Bounds], casts: &[u8]) -> LightPlan {
@@ -136,7 +277,7 @@ pub(crate) fn plan(view: &View, bounds: &[Bounds], casts: &[u8]) -> LightPlan {
     let mut tiles: Vec<TilePlan> = Vec::new();
     let mut first_tile = vec![-1.0f32; lights.len()];
 
-    // Directional: the first with shadows gets the cascades.
+    // Directional: the first with shadows gets the cascades (see `sun_cascades`).
     let cascades = q.shadow_cascades.clamp(1, MAX_CASCADES);
     let near = view.near.max(0.01);
     let distance = q.shadow_distance.min(view.far).max(near * 2.0);
@@ -150,26 +291,29 @@ pub(crate) fn plan(view: &View, bounds: &[Bounds], casts: &[u8]) -> LightPlan {
     {
         first_tile[li] = 0.0;
         let dir = sun.direction.normalize_or(Vec3::NEG_Y);
-        let mut d0 = near;
-        for c in 0..cascades {
-            let d1 = splits[c as usize];
-            let corners = frustum_slice(view, d0, d1);
-            let center = corners.iter().copied().sum::<Vec3>() / 8.0;
-            let mut radius = corners
-                .iter()
-                .map(|p| p.distance(center))
-                .fold(0.0f32, f32::max);
-            radius = (radius * 16.0).ceil() / 16.0;
-            let eye = center - dir * radius;
-            let light_view = glam::camera::rh::view::look_to_mat4(eye, dir, up_for(dir));
-            let proj = directx::orthographic(-radius, radius, -radius, radius, 0.0, radius * 2.0);
+        for (c, cascade) in sun_cascades(view, dir).into_iter().enumerate() {
+            let c = c as u32;
+            let Cascade {
+                light_view,
+                radius,
+                center,
+                half,
+            } = cascade;
+            let proj = directx::orthographic(
+                center.x - half.x,
+                center.x + half.x,
+                center.y - half.y,
+                center.y + half.y,
+                0.0,
+                radius * 2.0,
+            );
             let mut vp = proj * light_view;
             // Snapped to whole texels, so the shadows don't shimmer as the camera moves.
             let o = vp * Vec4::new(0.0, 0.0, 0.0, 1.0);
             let texel = glam::Vec2::new(o.x, o.y) * res * 0.5;
             let off = (texel.round() - texel) * 2.0 / res;
             vp = Mat4::from_translation(Vec3::new(off.x, off.y, 0.0)) * vp;
-            // What's in its square seen from the sun and not past its far side: also what's
+            // What's in its rectangle seen from the sun and not past its far side: also what's
             // between the sun and the cascade (behind the camera, with the sun behind it),
             // which pancaking (shadow.wgsl) flattens onto the near plane. Left out, its shadow
             // vanished from the view as soon as it left the cascade's sphere.
@@ -177,19 +321,16 @@ pub(crate) fn plan(view: &View, bounds: &[Bounds], casts: &[u8]) -> LightPlan {
                 .iter()
                 .enumerate()
                 .filter(|(i, b)| {
-                    casts_for(casts[*i], sun) && {
-                        let p = light_view.transform_point3(b.center);
-                        p.x.abs() < radius + b.radius
-                            && p.y.abs() < radius + b.radius
-                            && p.z > -2.0 * radius - b.radius
-                    }
+                    casts_for(casts[*i], sun)
+                        && cascade.reaches(light_view.transform_point3(b.center), b.radius)
                 })
                 .map(|(i, _)| i)
                 .collect();
             let mut gpu = [0.0; TILE_SIZE];
             gpu[..16].copy_from_slice(&vp.to_cols_array());
             gpu[16..20].copy_from_slice(&[0.0, 0.0, 1.0, 1.0]);
-            gpu[20..24].copy_from_slice(&[radius * 2.0, 0.0, radius * 2.0, 1.0]);
+            // Its width (its height, where it differs, the shader reads from its matrix).
+            gpu[20..24].copy_from_slice(&[half.x * 2.0, 0.0, radius * 2.0, 1.0]);
             tiles.push(TilePlan {
                 view_proj: vp,
                 cascade: Some(c),
@@ -198,7 +339,6 @@ pub(crate) fn plan(view: &View, bounds: &[Bounds], casts: &[u8]) -> LightPlan {
                 gpu,
                 eye: (-dir).extend(1.0),
             });
-            d0 = d1;
         }
     }
     // Cascade tiles always take the first slots.
@@ -1002,5 +1142,56 @@ mod tests {
         assert!(casters.contains(&1), "on layer 2 too: {casters:?}");
         view.quality.light_layers = false;
         assert!(first(&view).contains(&0), "layers off: it casts");
+    }
+
+    /// Each cascade covers its whole slice of the view, on a rectangle fitted to it seen from
+    /// the sun: never wider than the square round its sphere, narrower for a low sun (finer
+    /// texels on the same map). Moved without turning, the camera keeps its cascades' sizes
+    /// (so their texels hold still).
+    #[test]
+    fn cascades_fit_their_slices() {
+        let look = |eye: Vec3| {
+            let proj = directx::perspective(1.0, 16.0 / 9.0, 0.1, 500.0);
+            let turn = Mat4::from_rotation_x(-0.2) * Mat4::from_rotation_y(0.3);
+            let mut view = View::new(turn * Mat4::from_translation(-eye), proj, false, 0.1, 500.0);
+            view.quality.shadow_distance = 60.0;
+            view.quality.shadow_cascades = 3;
+            view
+        };
+        let view = look(Vec3::new(0.0, 1.5, 0.0));
+        let dir = Vec3::new(1.0, -0.27, 0.3).normalize();
+        let cascades = sun_cascades(&view, dir);
+        let splits = cascade_splits(0.1, 60.0, 3, view.quality.cascade_split);
+        let mut d0 = 0.1;
+        let mut narrower = 0;
+        for (c, cascade) in cascades.iter().enumerate() {
+            let proj = directx::orthographic(
+                cascade.center.x - cascade.half.x,
+                cascade.center.x + cascade.half.x,
+                cascade.center.y - cascade.half.y,
+                cascade.center.y + cascade.half.y,
+                0.0,
+                cascade.radius * 2.0,
+            );
+            let vp = proj * cascade.light_view;
+            for p in frustum_slice(&view, d0, splits[c]) {
+                let q = vp.project_point3(p);
+                assert!(
+                    q.x.abs() <= 1.0 + 1e-4 && q.y.abs() <= 1.0 + 1e-4,
+                    "{c}: {q}"
+                );
+                assert!((-1e-4..=1.0 + 1e-4).contains(&q.z), "{c}: {q}");
+            }
+            assert!(cascade.half.max_element() <= cascade.radius + 1e-4);
+            if cascade.half.min_element() < cascade.radius * 0.8 {
+                narrower += 1;
+            }
+            d0 = splits[c];
+        }
+        assert_eq!(narrower, cascades.len(), "a low sun: every one narrower");
+        let moved = sun_cascades(&look(Vec3::new(37.3, 1.5, -12.9)), dir);
+        for (a, b) in cascades.iter().zip(&moved) {
+            assert!((a.half - b.half).abs().max_element() < 1e-4, "{a:?} {b:?}");
+        }
     }
 }
