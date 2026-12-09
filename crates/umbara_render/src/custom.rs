@@ -277,10 +277,9 @@ fn material_alpha(si: SurfaceInput) -> f32 {
 }
 "#;
 
-/// The forward passes' light by light and ambient, for a shader with `light()` (and maybe
-/// `ambient()`), and what such shaders may call: the engine's own (Standard) lighting and
-/// what's behind them.
-const LIGHT_ADAPTER: &str = r#"
+/// The surface's tangent and bitangent for `LightInput` and `AmbientInput`: in a forward
+/// module whose shader has `light()` or `ambient()` (either, or both).
+const SURFACE_FRAME: &str = r#"
 // The surface's tangent square to its (bent) normal `n`, from the mesh's `t` (w: the
 // bitangent's sign); any such when the mesh has none.
 fn surface_tangent(n: vec3<f32>, t: vec4<f32>) -> vec3<f32> {
@@ -295,7 +294,12 @@ fn surface_tangent(n: vec3<f32>, t: vec4<f32>) -> vec3<f32> {
 fn surface_bitangent(n: vec3<f32>, t: vec4<f32>) -> vec3<f32> {
     return cross(n, surface_tangent(n, t)) * select(1.0, -1.0, t.w < 0.0);
 }
+"#;
 
+/// The forward passes' light by light and ambient, for a shader with `light()` (and maybe
+/// `ambient()`), and what such shaders may call: the engine's own (Standard) lighting and
+/// what's behind them.
+const LIGHT_ADAPTER: &str = r#"
 fn material_light(s: Lit, si: SurfaceInput, l_dir: vec3<f32>, radiance: vec3<f32>, shadow: f32, kind: u32, highlights: bool) -> vec3<f32> {
     // A surface light goes under: the engine's subsurface lighting.
     if (s.subsurface.w > 0.0) {
@@ -634,10 +638,17 @@ pub fn sources(decl: &ShaderDecl) -> Sources {
     } else {
         DEFAULT_AMBIENT
     };
+    // (an `ambient()` without a `light()` needs the tangents too)
+    let frame = if (decl.has_light || decl.has_ambient) && !unlit(decl) {
+        SURFACE_FRAME
+    } else {
+        ""
+    };
     let (forward, forward_line) = build(
         &[util::STRUCTS, util::VIEW, util::OBJECT],
         &[
             FORWARD_HELPERS,
+            frame,
             light,
             ambient,
             include_str!("shaders/ddgi_sample.wgsl"),
@@ -1151,6 +1162,21 @@ fn surface(in: SurfaceInput) -> Surface {{ return default_surface(); }}
         ))?;
         assert!(lit.has_light && lit.has_ambient);
         check(&lit)
+    }
+
+    /// A shader that changes only the light from its surroundings (`ambient()` without
+    /// `light()`) compiles: the tangents it's given are there without a `light()`'s.
+    #[test]
+    fn ambient_alone_compiles() -> Result<(), ShaderError> {
+        let decl = ShaderDecl::parse(
+            "shader \"Custom/Coat\" { lighting: lit }
+fn surface(in: SurfaceInput) -> Surface { return default_surface(); }
+fn ambient(in: AmbientInput) -> vec3<f32> {
+    return standard_ambient(in) + in.reflection * 0.1;
+}",
+        )?;
+        assert!(decl.has_ambient && !decl.has_light);
+        check(&decl)
     }
 
     /// WGSL's own `saturate` takes vectors as well as numbers in a shader's functions: the
