@@ -1,5 +1,6 @@
 //! The Umbara editor: an egui app.
 
+pub mod agent_server;
 mod animation_editor;
 mod animator_graph;
 pub mod app;
@@ -37,6 +38,7 @@ pub mod preview;
 mod profiler;
 pub mod project;
 mod project_browser;
+pub mod scene_edit;
 mod script_graph;
 pub mod selection;
 mod shader_graph;

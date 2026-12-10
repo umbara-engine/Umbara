@@ -34,6 +34,11 @@ pub struct Profiler {
     pub recording: bool,
     /// The frame looked at, by how many frames before the latest (`None`: the latest).
     selected: Option<usize>,
+    /// Records the game's frames for agents (see `crate::agent_server`), shown or not: set
+    /// once a frame, after it, to whether the game ran in it and an agent may ask.
+    pub for_agents: bool,
+    /// What the game's frames took since Play, for agents: kept while `for_agents`.
+    pub session: PlaySession,
 }
 
 impl Default for Profiler {
@@ -42,7 +47,61 @@ impl Default for Profiler {
             frames: VecDeque::new(),
             recording: true,
             selected: None,
+            for_agents: false,
+            session: PlaySession::default(),
         }
+    }
+}
+
+/// The scope the editor waits in to keep within its frame rate limit: not work.
+pub const WAITING: &str = "Waiting (Frame Rate Limit)";
+
+/// A Play session's frames, as agents see them: how many and their time all told, the slowest
+/// (by the time they worked, the frame rate limit's wait left out) and the last few.
+#[derive(Default)]
+pub struct PlaySession {
+    /// Frames recorded, and the milliseconds they worked.
+    pub frames: usize,
+    pub busy_ms: f64,
+    /// The slowest frames, slowest first, each with its number in the session.
+    pub slowest: Vec<(usize, Record)>,
+    /// The last frames, oldest first.
+    pub last: VecDeque<Record>,
+}
+
+impl PlaySession {
+    /// The slowest frames it keeps.
+    pub const SLOWEST: usize = 20;
+
+    /// A frame's time at work: the whole, less waiting for the frame rate limit.
+    pub fn busy(r: &Record) -> f32 {
+        let wait: f32 = r
+            .cpu
+            .scopes
+            .iter()
+            .filter(|s| s.depth == 0 && s.name == WAITING)
+            .map(|s| s.ms)
+            .sum();
+        (r.cpu.ms - wait).max(0.0)
+    }
+
+    pub fn add(&mut self, r: Record) {
+        let busy = Self::busy(&r);
+        self.frames += 1;
+        self.busy_ms += f64::from(busy);
+        let at = self
+            .slowest
+            .iter()
+            .position(|(_, s)| Self::busy(s) < busy)
+            .unwrap_or(self.slowest.len());
+        if at < Self::SLOWEST {
+            self.slowest.insert(at, (self.frames, r.clone()));
+            self.slowest.truncate(Self::SLOWEST);
+        }
+        if self.last.len() >= KEEP {
+            self.last.pop_front();
+        }
+        self.last.push_back(r);
     }
 }
 
@@ -58,8 +117,10 @@ impl Profiler {
 
     /// Once a frame, first thing: ends the frame recorded since the last call and keeps it
     /// (with the views' latest GPU times), while the panel is `shown` and recording.
+    /// The game's frames are kept for agents as well while [`Profiler::for_agents`].
     pub fn tick(&mut self, shown: bool, gpu: impl FnOnce() -> (GpuView, GpuView)) {
-        let want = shown && self.recording;
+        let panel = shown && self.recording;
+        let want = panel || self.for_agents;
         if want != profile::recording() {
             profile::set_recording(want);
             return;
@@ -68,7 +129,16 @@ impl Profiler {
             return;
         };
         let (scene, game) = gpu();
-        self.push(Record { cpu, scene, game });
+        let r = Record { cpu, scene, game };
+        match (panel, self.for_agents) {
+            (true, true) => {
+                self.session.add(r.clone());
+                self.push(r);
+            }
+            (true, false) => self.push(r),
+            (false, true) => self.session.add(r),
+            (false, false) => {}
+        }
     }
 
     fn push(&mut self, r: Record) {

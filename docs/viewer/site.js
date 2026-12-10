@@ -18,7 +18,10 @@
     {
       title: "Concepts",
       index: "concepts/README.md",
-      also: [{ title: "The command line", path: "command-line.md", anchor: "" }],
+      also: [
+        { title: "The command line", path: "command-line.md", anchor: "" },
+        { title: "AI agents in the editor", path: "ai-agents.md", anchor: "" },
+      ],
     },
     { title: "Scripting", index: "scripting/README.md", also: [] },
   ];

@@ -378,6 +378,12 @@ impl History {
         Some(selected)
     }
 
+    /// Forgets the edit in progress (what it noted, made, wrote and its name) without making
+    /// it an action: the scene was put back as it was before it.
+    pub fn discard(&mut self) {
+        self.discard_open();
+    }
+
     fn discard_open(&mut self) {
         self.open.clear();
         self.open_ids.clear();

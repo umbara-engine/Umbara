@@ -1086,6 +1086,69 @@ fn new_state() -> mlua::Result<(Lua, Table, Table, ModuleSet)> {
     Ok((lua, engine, api, modules))
 }
 
+/// Values as [`Runtime::eval`] says them: comma-separated, `nil` for none.
+fn describe_values(lua: &Lua, values: &mlua::MultiValue) -> String {
+    if values.is_empty() {
+        return "nil".to_owned();
+    }
+    values
+        .iter()
+        .map(|v| describe_value(lua, v, 0))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// A value as text: as `tostring` says it, a string quoted, a table's fields (two levels
+/// deep, the first 32 of each) in braces.
+fn describe_value(lua: &Lua, v: &Value, depth: usize) -> String {
+    const MOST: usize = 32;
+    let tostring = || {
+        lua.globals()
+            .get::<Function>("tostring")
+            .and_then(|f| f.call::<String>(v.clone()))
+            .unwrap_or_else(|_| v.type_name().to_owned())
+    };
+    match v {
+        Value::String(s) => format!("{:?}", s.to_string_lossy()),
+        Value::Table(t) => {
+            // One that says itself (a class's instance with __tostring) does.
+            if t.metatable()
+                .is_some_and(|m| m.contains_key("__tostring").unwrap_or(false))
+            {
+                return tostring();
+            }
+            if depth >= 2 {
+                return "{…}".to_owned();
+            }
+            let mut parts = Vec::new();
+            let mut more = false;
+            let len = t.raw_len();
+            for (i, item) in t.clone().pairs::<Value, Value>().flatten().enumerate() {
+                if i >= MOST {
+                    more = true;
+                    break;
+                }
+                let (k, val) = item;
+                let val = describe_value(lua, &val, depth + 1);
+                match k {
+                    Value::Integer(n) if n >= 1 && (n as usize) <= len => parts.push(val),
+                    Value::String(s) => parts.push(format!("{} = {val}", s.to_string_lossy())),
+                    other => parts.push(format!("[{}] = {val}", describe_value(lua, &other, 2))),
+                }
+            }
+            if more {
+                parts.push("…".to_owned());
+            }
+            if parts.is_empty() {
+                "{}".to_owned()
+            } else {
+                format!("{{{}}}", parts.join(", "))
+            }
+        }
+        _ => tostring(),
+    }
+}
+
 /// Loads a script (source or bytecode): evaluates it and checks it returns a table.
 /// A script's code compiled, not run yet: what running it returns is its class.
 fn compile_class(lua: &Lua, api: &Table, code: &[u8], chunk_name: &str) -> mlua::Result<Function> {
@@ -2055,6 +2118,60 @@ impl Runtime {
         result
     }
 
+    /// Runs a piece of Luau in the game as it is now (an agent's question), with the scene's
+    /// functions there as in a script's update: what it returns, as text (`nil` for nothing;
+    /// several values comma-separated), or its error. An expression is enough:
+    /// `Scene.find("Player").position` returns that. What it logs goes with the game's logs
+    /// ([`Runtime::take_logs`]); what it instantiates gets its scripts, as in a frame.
+    pub fn eval(&mut self, scene: &mut Scene, code: &str) -> Result<String, String> {
+        let function = compile_class(
+            &self.lua,
+            &self.api,
+            format!("return {code}").as_bytes(),
+            "eval",
+        )
+        .or_else(|_| compile_class(&self.lua, &self.api, code.as_bytes(), "eval"))
+        .map_err(|e| e.to_string())?;
+        let input = Input::default();
+        let frame = bindings::Frame {
+            scene: RefCell::new(scene),
+            input: &input,
+            actions: &self.actions,
+            logs: self.logs.clone(),
+            prefabs: &self.prefabs,
+            spawned: RefCell::new(Vec::new()),
+            destroy: &self.destroy,
+            clock: &self.clock,
+            time: self.time,
+            physics: &self.physics,
+            audio: &self.audio,
+            rumbles: &self.rumbles,
+            warned: &self.warned,
+            post: &self.post,
+            anims: &self.anims,
+            nav: &self.nav,
+            dt: std::cell::Cell::new(0.0),
+            api: &self.api,
+            removed: RefCell::new(Vec::new()),
+        };
+        self.arm();
+        let engine = &self.engine;
+        let lua = &self.lua;
+        let result = self
+            .lua
+            .scope(|scope| {
+                bindings::register(scope, engine, &frame)?;
+                let values = function.call::<mlua::MultiValue>(())?;
+                Ok(describe_values(lua, &values))
+            })
+            .map_err(|e| e.to_string());
+        let spawned = frame.spawned.into_inner();
+        let removed = frame.removed.into_inner();
+        let scene = frame.scene.into_inner();
+        self.after_scripts(scene, spawned, removed);
+        result
+    }
+
     /// A fresh budget for the script code about to run (each call has the whole of it).
     fn arm(&self) {
         *self.deadline.borrow_mut() = Instant::now() + BUDGET;
@@ -3019,6 +3136,18 @@ impl Runtime {
         let spawned = frame.spawned.into_inner();
         let removed = frame.removed.into_inner();
         let scene = frame.scene.into_inner();
+        self.after_scripts(scene, spawned, removed);
+    }
+
+    /// After script code ran (a frame, an evaluation): the instances of entities gone or of
+    /// scripts removed dropped, and those of scripts `add_component` added or of what
+    /// `Scene.instantiate` made started (they run from the next frame).
+    fn after_scripts(
+        &mut self,
+        scene: &mut Scene,
+        spawned: Vec<EntityId>,
+        removed: Vec<(EntityId, usize)>,
+    ) {
         // Gone, destroyed, or their script removed: no more calls.
         self.instances
             .retain(|i| scene.entity(i.entity).is_some() && !removed.contains(&(i.entity, i.slot)));

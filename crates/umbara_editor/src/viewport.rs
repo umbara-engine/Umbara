@@ -221,6 +221,9 @@ struct Thumb {
     version: u64,
 }
 
+/// The longest a capture for an agent waits for the GPU (see [`Gpu::finish`]).
+pub const CAPTURE_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 const SCENE_SLOT: usize = 0;
 const GAME_SLOT: usize = 1;
 
@@ -381,6 +384,19 @@ impl Gpu {
             scene,
             vis,
         ))
+    }
+
+    /// Waits up to `timeout` for what was sent to the GPU to be drawn; whether it was. Before
+    /// reading back what's drawn next: the read waits only a few seconds, and a slow GPU (a
+    /// software one) can be further behind than that.
+    pub fn finish(&self, timeout: std::time::Duration) -> bool {
+        self.state
+            .device
+            .poll(umbara_render::wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: Some(timeout),
+            })
+            .is_ok()
     }
 
     /// The scene as the Game view shows it, at `size` pixels (see
@@ -1271,6 +1287,52 @@ fn world_bounds(scene: &Scene, e: Entity, assets: &mut Assets) -> (Vec3, Vec3) {
 }
 
 impl SceneView {
+    /// The view as it shows now, at `size` pixels, read back (an agent's screenshot): the
+    /// world from the editor's camera, lit, with its ground grid, as the user sees it (not the
+    /// icons, handles and outlines drawn over it). Drawn a few times first, so temporal effects
+    /// settle. `None` when it can't be read back.
+    pub fn capture(
+        &self,
+        scene: &Scene,
+        vis: &Visibility,
+        assets: &mut Assets,
+        gpu: &mut Gpu,
+        size: [u32; 2],
+    ) -> Option<umbara_assets::ImageData> {
+        let size = [size[0].max(1), size[1].max(1)];
+        let mut target = Target::new(&gpu.state.device, size);
+        let mut state = FrameState::at(0.0);
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(size[0] as f32, size[1] as f32));
+        let view = self.camera.proj(rect);
+        for _ in 0..8 {
+            let mut cam = scene_camera_draw(
+                scene,
+                assets,
+                &mut state,
+                &self.camera,
+                &view,
+                vis,
+                1.0 / 60.0,
+                None,
+                self.smaa,
+            );
+            debug_look(&mut cam.view, self.debug_view);
+            let gz = self.options.gizmos;
+            if gz.show && gz.reflection_probes {
+                cam.items.extend(probe_balls(scene, vis));
+            }
+            frame::draw(
+                &mut gpu.renderer,
+                &mut target,
+                &mut state,
+                std::slice::from_ref(&cam),
+            );
+        }
+        // Drawn before it's read (the read waits only a few seconds).
+        gpu.finish(CAPTURE_WAIT);
+        gpu.renderer.read_pixels(&target)
+    }
+
     /// Where a point of the world shows in the view as it was drawn last (none: behind the
     /// camera, or not drawn yet).
     pub fn screen_point(&self, world: Vec3) -> Option<Pos2> {

@@ -393,6 +393,8 @@ pub struct App {
     /// A package to show for importing as soon as a project is open (the one the editor was
     /// opened with).
     pending_package: Option<PathBuf>,
+    /// AI agents connected to the editor (Preferences > External Tools > AI Agents).
+    agents: agents::Agents,
 }
 
 /// The sections of Edit > Project Settings.
@@ -627,6 +629,7 @@ impl App {
             game_volume: 1.0,
             shot_requested: false,
             pending_package: package_argument(&std::env::args().collect::<Vec<_>>()),
+            agents: agents::Agents::default(),
         };
         // `UMBARA_PLAY_FPS=<project>`: open it, play for three seconds, print the frames a
         // second and quit (a check of the editor's frame pacing).
@@ -2846,7 +2849,7 @@ impl App {
             let min = min.max(fg_period.unwrap_or_default());
             let since = now.duration_since(self.last_frame);
             if since < min {
-                let _s = umbara_assets::profile::scope("Waiting (Frame Rate Limit)");
+                let _s = umbara_assets::profile::scope(crate::profiler::WAITING);
                 std::thread::sleep(min - since);
             }
         }
@@ -8612,6 +8615,8 @@ impl eframe::App for App {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
         self.advance_loading(&ctx);
+        // What agents connected to the editor ask, between frames.
+        self.serve_agents(&ctx);
         self.open_pending_package();
         self.poll_update();
         // eframe shows the window after the first frame; maximize it on the next one.
@@ -8653,6 +8658,7 @@ impl eframe::App for App {
         // game, to the Inspector.
         self.push_script_fields();
         self.run_game(&ctx);
+        self.answer_agents_after_frame();
         self.pull_script_fields();
         self.watch_play(&ctx);
         // Outside Play, particle systems run too: effects show as they're made.
@@ -9407,6 +9413,8 @@ fn layer_matrix(
             }
         });
 }
+
+mod agents;
 
 #[cfg(test)]
 mod regressions;

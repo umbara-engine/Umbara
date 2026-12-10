@@ -74,6 +74,8 @@ pub struct Console {
     version: u64,
     /// The rows last made: for which version, levels shown and collapse.
     rows: Option<(RowsKey, Vec<(usize, usize)>)>,
+    /// Messages logged since the editor started (cleared ones too).
+    logged: u64,
 }
 
 /// What the rows shown were made for: the console's version, the levels shown and collapse.
@@ -92,6 +94,7 @@ impl Default for Console {
             counts: [0; 3],
             version: 0,
             rows: None,
+            logged: 0,
         }
     }
 }
@@ -108,6 +111,7 @@ impl Console {
         });
         self.counts[level.index()] += 1;
         self.version += 1;
+        self.logged += 1;
         // A tenth over the most: the oldest go, a tenth at a time.
         if self.entries.len() > MAX_ENTRIES + MAX_ENTRIES / 10 {
             self.let_go(self.entries.len() - MAX_ENTRIES);
@@ -149,6 +153,26 @@ impl Console {
     }
 
     /// What it shows, oldest first.
+    /// How many messages came so far: [`Console::since`] it, the ones that come after.
+    pub fn serial(&self) -> u64 {
+        self.logged
+    }
+
+    /// The messages that came after [`Console::serial`] said `serial` (those still kept).
+    pub fn since(&self, serial: u64) -> &[Entry] {
+        let new = usize::try_from(self.logged.saturating_sub(serial)).unwrap_or(usize::MAX);
+        &self.entries[self.entries.len().saturating_sub(new)..]
+    }
+
+    /// The level's name, for text.
+    pub fn level_name(level: Level) -> &'static str {
+        match level {
+            Level::Info => "info",
+            Level::Warning => "warning",
+            Level::Error => "error",
+        }
+    }
+
     pub fn entries(&self) -> &[Entry] {
         &self.entries
     }

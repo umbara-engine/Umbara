@@ -114,7 +114,8 @@ test("the sidebar's sections list the pages of their README tables", () => {
   const pages = site.sectionPages(concepts, read(concepts.index));
   assert.equal(pages[0].title, "Overview");
   assert.equal(pages[0].path, "concepts/overview.md");
-  assert.equal(pages[pages.length - 1].path, "command-line.md");
+  assert.equal(pages[pages.length - 2].path, "command-line.md");
+  assert.equal(pages[pages.length - 1].path, "ai-agents.md");
   const scripts = site.sectionPages(scripting, read(scripting.index));
   const particles = scripts.find((p) => p.title === "Particles");
   assert.deepEqual(particles, { title: "Particles", path: "concepts/particles.md", anchor: "from-scripts" });

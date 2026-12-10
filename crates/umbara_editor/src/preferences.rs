@@ -93,6 +93,10 @@ pub struct Preferences {
     /// computer): breakpoints, stepping, variables. They run interpreted then.
     pub debug_scripts: bool,
     pub debugger_port: u16,
+    /// AI agents (Claude Code, other MCP clients) may connect to the editor: an MCP server on
+    /// this port of this computer (see [`crate::agent_server`]).
+    pub agent_server: bool,
+    pub agent_port: u16,
 }
 
 /// Where the editor listens for Visual Studio Code's debugger, unless told otherwise.
@@ -123,6 +127,8 @@ impl Default for Preferences {
             check_updates: true,
             debug_scripts: true,
             debugger_port: DEBUGGER_PORT,
+            agent_server: false,
+            agent_port: crate::agent_server::DEFAULT_PORT,
         }
     }
 }
@@ -254,6 +260,22 @@ pub struct PreferencesWindow {
     filter: String,
     /// General > Reset Layout was pressed: the editor puts its panels back.
     pub reset_layout: bool,
+    /// The agent server as it is (set by the editor before the window shows).
+    pub agents: AgentsShown,
+    /// External Tools > AI Agents > New Token was pressed: the editor makes another.
+    pub new_agent_token: bool,
+}
+
+/// The agent server as Preferences shows it.
+#[derive(Clone, Debug, Default)]
+pub struct AgentsShown {
+    /// Where it listens, and the command that connects Claude Code (while it runs).
+    pub url: Option<String>,
+    pub command: Option<String>,
+    /// The session's token.
+    pub token: String,
+    /// Why it couldn't start.
+    pub error: Option<String>,
 }
 
 impl PreferencesWindow {
@@ -343,7 +365,9 @@ impl PreferencesWindow {
                             Page::General => {
                                 general_ui(ui, theme_kind, prefs, &t, &mut self.reset_layout)
                             }
-                            Page::ExternalTools => tools_ui(ui, prefs, &t),
+                            Page::ExternalTools => {
+                                tools_ui(ui, prefs, &t, &self.agents, &mut self.new_agent_token)
+                            }
                             Page::SceneView => scene_ui(ui, prefs, &t),
                             Page::Shortcuts => self.shortcuts_ui(ui, prefs, &t),
                         };
@@ -553,7 +577,13 @@ fn general_ui(
     changed
 }
 
-fn tools_ui(ui: &mut Ui, prefs: &mut Preferences, t: &Tokens) -> bool {
+fn tools_ui(
+    ui: &mut Ui,
+    prefs: &mut Preferences,
+    t: &Tokens,
+    agents: &AgentsShown,
+    new_token: &mut bool,
+) -> bool {
     heading(
         ui,
         "External Script Editor",
@@ -650,6 +680,99 @@ fn tools_ui(ui: &mut Ui, prefs: &mut Preferences, t: &Tokens) -> bool {
         None => "Blender wasn't found: .blend models can't be imported.".to_owned(),
     };
     ui.label(RichText::new(found).size(11.5).color(t.text_faint));
+    ui.add_space(14.0);
+    changed |= agents_ui(ui, prefs, t, agents, new_token);
+    changed
+}
+
+/// External Tools > AI Agents: the MCP server, off unless turned on; its address and token,
+/// and the command that connects Claude Code, to copy.
+fn agents_ui(
+    ui: &mut Ui,
+    prefs: &mut Preferences,
+    t: &Tokens,
+    agents: &AgentsShown,
+    new_token: &mut bool,
+) -> bool {
+    heading(
+        ui,
+        "AI Agents",
+        t,
+        "An MCP server for Claude Code and other agents: they see what you select, play and          pause the game, run Luau in it, read the console and the profiler, take screenshots          and change the open scene (each change undoable with Ctrl+Z). Only on this computer,          and only with the token below.",
+    );
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        changed |= ui
+            .checkbox(
+                &mut prefs.agent_server,
+                "Let AI agents connect to the editor",
+            )
+            .changed();
+        ui.add_space(12.0);
+        ui.label("Port");
+        changed |= ui
+            .add(egui::DragValue::new(&mut prefs.agent_port).range(1024..=65535))
+            .on_hover_text("Where the editor listens, on 127.0.0.1")
+            .changed();
+    });
+    if !prefs.agent_server {
+        return changed;
+    }
+    if let Some(e) = &agents.error {
+        ui.label(
+            RichText::new(format!("The server couldn't start: {e}"))
+                .size(11.5)
+                .color(t.danger),
+        );
+        return changed;
+    }
+    let (Some(url), Some(command)) = (&agents.url, &agents.command) else {
+        return changed;
+    };
+    egui::Grid::new("agents")
+        .num_columns(2)
+        .spacing(vec2(12.0, 6.0))
+        .show(ui, |ui| {
+            ui.label("Address");
+            ui.label(RichText::new(url).monospace());
+            ui.end_row();
+            ui.label("Token");
+            ui.horizontal(|ui| {
+                // Shown in part: enough to tell it from another.
+                let tail = agents.token.get(agents.token.len().saturating_sub(4)..);
+                ui.label(RichText::new(format!("••••••••{}", tail.unwrap_or(""))).monospace());
+                if ui
+                    .button("Copy Token")
+                    .on_hover_text("New each time the editor starts")
+                    .clicked()
+                {
+                    ui.ctx().copy_text(agents.token.clone());
+                }
+                if ui
+                    .button("New Token")
+                    .on_hover_text("Agents connected with the old one are let go")
+                    .clicked()
+                {
+                    *new_token = true;
+                }
+            });
+            ui.end_row();
+        });
+    ui.add_space(4.0);
+    if ui
+        .button("Copy the Claude Code Command")
+        .on_hover_text(command.as_str())
+        .clicked()
+    {
+        ui.ctx().copy_text(command.clone());
+    }
+    ui.label(
+        RichText::new(
+            "Run it in a terminal (in the project's folder) to connect Claude Code; run it              again with the new token after the editor restarts.",
+        )
+        .size(11.5)
+        .color(t.text_faint),
+    );
     changed
 }
 

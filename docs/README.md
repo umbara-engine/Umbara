@@ -11,6 +11,8 @@ as a website (**Help > Documentation**):
 - **[The command line](command-line.md)**: `umbara-cli`, for checking a project, looking
   into its scenes, running them without a window and capturing them (for build servers,
   scripts and AI agents).
+- **[AI agents in the editor](ai-agents.md)**: the editor's MCP server, which lets Claude
+  Code and other agents see and change what you have open, live and undoably.
 
 ## Conventions
 

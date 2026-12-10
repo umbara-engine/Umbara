@@ -700,3 +700,45 @@ fn visual_scripts_run_and_reload() {
     assert_eq!(node.map(|n| n.kind.as_str()), Some("callany"), "{}", e.text);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A piece of Luau run in the game as it is: an expression's value, statements' return, the
+/// scene's functions and the scripts' state there, what it logs logged; a mistake is its error,
+/// and the game goes on.
+#[test]
+fn snippets_run_in_the_game_as_it_is() {
+    let (mut scene, e, mut rt) = probe(
+        "eval",
+        r#"local P = GameScript()
+function P:update()
+    self.n = (self.n or 0) + 1
+end
+return P
+"#,
+    );
+    for _ in 0..3 {
+        rt.update(&mut scene, 0.1, &Input::default());
+    }
+    assert_eq!(rt.eval(&mut scene, "1 + 2"), Ok("3".to_owned()));
+    assert_eq!(
+        rt.eval(&mut scene, "Scene.find(\"Box\").name"),
+        Ok("\"Box\"".to_owned())
+    );
+    assert_eq!(
+        rt.eval(&mut scene, "local b = Scene.find(\"Box\")\nb.transform.position = vector.create(1, 2, 3)\nprint(\"moved\")"),
+        Ok("nil".to_owned())
+    );
+    assert_eq!(scene.transform(e).position, glam::Vec3::new(1.0, 2.0, 3.0));
+    assert_eq!(texts(&mut rt), ["moved"]);
+    assert_eq!(
+        rt.eval(&mut scene, "{1, 2, x = true}, nil"),
+        Ok("{1, 2, x = true}, nil".to_owned())
+    );
+    let wrong = rt.eval(&mut scene, "error(\"nope\")");
+    assert!(
+        wrong.as_ref().is_err_and(|e| e.contains("nope")),
+        "{wrong:?}"
+    );
+    assert!(rt.eval(&mut scene, "local = ").is_err());
+    rt.update(&mut scene, 0.1, &Input::default());
+    assert!(texts(&mut rt).is_empty());
+}

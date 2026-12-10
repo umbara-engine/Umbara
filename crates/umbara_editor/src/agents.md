@@ -43,3 +43,11 @@ umbara-cli dump . Main                # its entities and their components
 
 Scenes are changed with `spawn`, `set`, `place`, `prefab`, `scene`, `terrain` and `batch`, and
 the game is built with `umbara-cli build . --platform windows|linux|macos|web`.
+
+## The editor
+
+When the user has the project open in the editor with AI agents let in (Edit > Preferences >
+External Tools > AI Agents; see `docs/ai-agents.md`), its MCP server's tools see what's open
+there: the selection, the game playing, the console and the profiler. Change a scene the editor
+has open with its `edit` tool (undoable, left unsaved for the user), not with `umbara-cli`,
+which writes the file the editor would save over.

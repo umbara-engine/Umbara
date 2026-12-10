@@ -296,8 +296,15 @@ pub(crate) fn edited_scene(s: &mut Session, args: &Args) -> Result<Scene, String
     // it's loaded.
     for file in args.all("edit") {
         let text = std::fs::read_to_string(file).map_err(|e| format!("--edit {file}: {e}"))?;
-        let said = crate::edit::apply_lines(s, &mut scene, ".", "scene", &text, false)
-            .map_err(|e| format!("--edit {file}: {e}"))?;
+        let said = umbara_editor::scene_edit::apply_lines(
+            s,
+            &mut scene,
+            ".",
+            "scene",
+            &text,
+            &umbara_editor::scene_edit::no_file_ops,
+        )
+        .map_err(|e| format!("--edit {file}: {e}"))?;
         if !args.flag("quiet") {
             for line in said {
                 println!("edit: {line}");
