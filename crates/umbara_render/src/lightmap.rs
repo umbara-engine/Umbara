@@ -202,13 +202,31 @@ impl Renderer {
                 ),
             ],
         });
-        let layout1 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("lightmap bake hierarchy"),
-            entries: &[
+        // The scene as the device traces it (`hwrt::module`'s): the hardware's structure with
+        // its triangles, materials and objects where it has ray queries (the bake failed
+        // there, its layout the walked hierarchy's), the walked hierarchy elsewhere.
+        let hierarchy = if crate::hwrt::enabled(&device) {
+            vec![
+                entry(1, buffer(true)),
+                entry(2, buffer(true)),
+                entry(
+                    3,
+                    wgpu::BindingType::AccelerationStructure {
+                        vertex_return: false,
+                    },
+                ),
+                entry(4, buffer(true)),
+            ]
+        } else {
+            vec![
                 entry(0, buffer(true)),
                 entry(1, buffer(true)),
                 entry(2, buffer(true)),
-            ],
+            ]
+        };
+        let layout1 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("lightmap bake hierarchy"),
+            entries: &hierarchy,
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("lightmap bake"),

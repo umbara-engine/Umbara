@@ -10048,10 +10048,38 @@ fn surface(in: SurfaceInput) -> Surface {{ return default_surface(); }}
     /// darker under a box held over it; a floor drawn with it shows it.
     #[test]
     fn lightmaps_bake_the_sky_a_floor_sees() {
-        let Some((device, queue, _gpu)) = device() else {
+        let Some((device, queue, gpu)) = device() else {
             return;
         };
-        let mut renderer = Renderer::new(&device, &queue);
+        bake_the_sky_a_floor_sees(&device, &queue);
+        // On a device with ray queries too (the bake traces its own hierarchy there as well:
+        // it failed, its pipeline reading the hardware's structure at other bindings).
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+            return;
+        };
+        if !adapter
+            .features()
+            .contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
+        {
+            eprintln!("no ray queries on this GPU");
+            return;
+        }
+        let mut d = wgpu::DeviceDescriptor {
+            required_limits: gpu::limits(&adapter.limits()),
+            ..Default::default()
+        };
+        gpu::add_ray_query(&adapter, &mut d);
+        let Ok((device, queue)) = pollster::block_on(adapter.request_device(&d)) else {
+            return;
+        };
+        assert!(hwrt::enabled(&device));
+        bake_the_sky_a_floor_sees(&device, &queue);
+        drop(gpu);
+    }
+
+    fn bake_the_sky_a_floor_sees(device: &wgpu::Device, queue: &wgpu::Queue) {
+        let mut renderer = Renderer::new(device, queue);
         let (mut template, items) = red_cube_view();
         template.lights.clear();
         // An even sky (no sun to be found by a few rays only).
