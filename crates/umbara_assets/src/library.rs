@@ -298,6 +298,26 @@ pub(crate) enum Imported {
 }
 
 impl ImportJob {
+    /// As [`ImportJob::run`], a panic in the importer (a damaged file it didn't expect)
+    /// reported as the asset's error: it stayed "importing" for the session, its worker
+    /// gone.
+    pub(crate) fn run_caught(&self) -> Imported {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run())).unwrap_or_else(
+            |panic| {
+                let why = panic
+                    .downcast_ref::<&str>()
+                    .map(|s| (*s).to_owned())
+                    .or_else(|| panic.downcast_ref::<String>().cloned())
+                    .unwrap_or_default();
+                let e = format!("{}: the importer failed on it ({why})", self.path.display());
+                match self.kind {
+                    ImportKind::Model => Imported::Model(Err(e)),
+                    ImportKind::Image => Imported::Image(Err(e)),
+                }
+            },
+        )
+    }
+
     pub(crate) fn run(&self) -> Imported {
         match (self.kind, &self.cache) {
             (ImportKind::Model, Some(c)) => {
@@ -448,7 +468,7 @@ fn worker(queue: &Queue, stop: &AtomicBool, tx: &Sender<(u64, String, ImportKind
             }
         };
         let (ticket, job) = job;
-        let result = job.run();
+        let result = job.run_caught();
         if tx.send((ticket, job.guid, job.kind, result)).is_err() {
             return;
         }
