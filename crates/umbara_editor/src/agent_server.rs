@@ -15,7 +15,7 @@
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender};
 use std::time::Duration;
 
@@ -27,8 +27,8 @@ pub const DEFAULT_PORT: u16 = 21120;
 /// Where on the server MCP is.
 pub const PATH: &str = "/mcp";
 
-/// How long a call waits for the editor's thread (a modal dialog, a long import, a frozen
-/// editor): then the agent is told.
+/// How long a call waits for the editor's thread to take it (a modal dialog, a long import, a
+/// frozen editor): then the agent is told, and the call is never run.
 const EDITOR_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// The largest request read (a batch of edits is a few kilobytes).
@@ -37,15 +37,32 @@ const MAX_BODY: usize = 8 << 20;
 /// The MCP versions it speaks, the newest first.
 const VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
+/// A call's client waits for the editor's thread to take it.
+const WAITING: u8 = 0;
+/// The editor's thread took it: it runs, and its client waits for its answer.
+const TAKEN: u8 = 1;
+/// Its client stopped waiting before the editor's thread took it: it's never run.
+const GIVEN_UP: u8 = 2;
+
 /// A tool call for the editor's thread to run.
 pub struct Call {
     pub tool: String,
     /// Its arguments (an object).
     pub args: Value,
     reply: SyncSender<Reply>,
+    /// [`WAITING`], [`TAKEN`] or [`GIVEN_UP`]: taken and given up on by one of the two
+    /// threads only, whichever comes first.
+    state: Arc<AtomicU8>,
 }
 
 impl Call {
+    /// Takes it to run, unless its client has given up waiting for it.
+    fn take(&self) -> bool {
+        self.state
+            .compare_exchange(WAITING, TAKEN, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
     /// Sends the answer (to a client that may have gone: then it's dropped).
     pub fn answer(self, reply: Reply) {
         let _ = self.reply.send(reply);
@@ -73,6 +90,7 @@ impl Call {
                 tool: tool.to_owned(),
                 args,
                 reply,
+                state: Arc::new(AtomicU8::new(WAITING)),
             },
             rx,
         )
@@ -144,6 +162,8 @@ struct Shared {
     /// Woken when a call comes: the editor draws a frame only when something happens.
     wake: Option<egui::Context>,
     stop: AtomicBool,
+    /// How long a call waits for the editor's thread to take it ([`EDITOR_TIMEOUT`]).
+    timeout: Duration,
 }
 
 /// The server, listening while it's kept: dropped, it stops.
@@ -170,6 +190,7 @@ impl AgentServer {
             calls: tx,
             wake,
             stop: AtomicBool::new(false),
+            timeout: EDITOR_TIMEOUT,
         });
         let serving = shared.clone();
         std::thread::Builder::new()
@@ -212,9 +233,10 @@ impl AgentServer {
         )
     }
 
-    /// The calls waiting for the editor's thread.
+    /// The calls waiting for the editor's thread, taken to run (not those their clients
+    /// gave up waiting for).
     pub fn take_calls(&self) -> Vec<Call> {
-        self.calls.try_iter().collect()
+        take_calls(&self.calls)
     }
 }
 
@@ -227,6 +249,12 @@ impl Drop for AgentServer {
             Duration::from_millis(200),
         );
     }
+}
+
+/// The calls that came, taken to run: those whose clients gave up waiting are dropped, never
+/// run (a client that retries one would otherwise see it done twice).
+fn take_calls(calls: &Receiver<Call>) -> Vec<Call> {
+    calls.try_iter().filter(Call::take).collect()
 }
 
 /// A token for a session: 128 random bits, as hex.
@@ -485,20 +513,31 @@ fn call_tool(params: &Value, shared: &Shared) -> Result<Value, (i32, String)> {
         _ => json!({}),
     };
     let (call, rx) = Call::new(name, args);
+    let state = call.state.clone();
     if shared.calls.send(call).is_err() {
         return Ok(Reply::error("The editor isn't taking calls (it's closing?)").to_json());
     }
     if let Some(ctx) = &shared.wake {
         ctx.request_repaint();
     }
-    let reply = match rx.recv_timeout(EDITOR_TIMEOUT) {
+    let dropped = || Reply::error("The editor dropped the call (the server was turned off?)");
+    let reply = match rx.recv_timeout(shared.timeout) {
         Ok(r) => r,
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Reply::error(
-            "The editor didn't answer in two minutes (a dialog waiting for the user? frozen?)",
-        ),
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-            Reply::error("The editor dropped the call (the server was turned off?)")
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            let given_up = state
+                .compare_exchange(WAITING, GIVEN_UP, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok();
+            if given_up {
+                Reply::error(
+                    "The editor didn't take the call in two minutes (a dialog waiting for the \
+                     user? frozen?): it won't be run",
+                )
+            } else {
+                // Taken as the time ran out: it runs, its answer comes.
+                rx.recv().unwrap_or_else(|_| dropped())
+            }
         }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => dropped(),
     };
     Ok(reply.to_json())
 }
@@ -745,5 +784,45 @@ mod tests {
             unreachable!("{:?}", req.err())
         };
         assert_eq!(req.body, b"{\"a\":1}");
+    }
+
+    /// A call the editor's thread didn't take in time is answered as such, and never run
+    /// after: the editor finds nothing to take. One taken in time is answered by the editor,
+    /// however long it takes to run.
+    #[test]
+    fn a_call_given_up_on_is_never_run() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let shared = Shared {
+            token: String::new(),
+            port: 0,
+            calls: tx,
+            wake: None,
+            stop: AtomicBool::new(false),
+            timeout: Duration::from_millis(50),
+        };
+        let edit = json!({"name": "edit", "arguments": {"lines": "spawn Lamp"}});
+        let said = call_tool(&edit, &shared);
+        let Ok(said) = said else {
+            unreachable!("{:?}", said.err())
+        };
+        assert_eq!(said["isError"], true, "{said}");
+        assert!(take_calls(&rx).is_empty(), "not run late");
+        // Taken at once, answered after the time a call waits to be taken.
+        let editor = std::thread::spawn(move || {
+            for _ in 0..1000 {
+                if let Some(call) = take_calls(&rx).pop() {
+                    std::thread::sleep(Duration::from_millis(200));
+                    call.answer(Reply::text("spawned Lamp"));
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+        let said = call_tool(&edit, &shared);
+        let Ok(said) = said else {
+            unreachable!("{:?}", said.err())
+        };
+        assert_eq!(said["content"][0]["text"], "spawned Lamp", "{said}");
+        let _ = editor.join();
     }
 }
