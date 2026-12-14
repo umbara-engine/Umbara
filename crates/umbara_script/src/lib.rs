@@ -9116,6 +9116,42 @@ return P
         assert_eq!(logs, ["12  0  false", "0"], "{logs:?}");
     }
 
+    /// Particles emitted with a transform ("at that transform"): its position read through it
+    /// (it read the scene while the scene was borrowed to emit: a panic).
+    #[test]
+    fn particles_emit_at_a_transform() {
+        use umbara_scene::particles::{ParticleSystem, Particles};
+        let (mut scene, e, mut rt) = probe(
+            "particles-at",
+            r#"--!strict
+local P = GameScript()
+function P:start()
+    self.transform.position = vector.create(5, 0, 0)
+    self.particles:emit(2, self.transform :: any)
+end
+return P
+"#,
+        );
+        scene.insert(
+            e,
+            ParticleSystem {
+                rate: 0.0,
+                play_on_start: false,
+                ..Default::default()
+            },
+        );
+        rt.update(&mut scene, 0.1, &Input::default());
+        assert!(rt.take_logs().is_empty());
+        let Some(st) = scene.get::<Particles>(e) else {
+            unreachable!("the system ran");
+        };
+        assert_eq!(st.emissions.len(), 1);
+        assert_eq!(
+            st.emissions[0].params.position,
+            Some(Vec3::new(5.0, 0.0, 0.0))
+        );
+    }
+
     /// Systems paused and resumed, particles emitted with what they start with, and the
     /// system's scripts told when it's done.
     #[test]

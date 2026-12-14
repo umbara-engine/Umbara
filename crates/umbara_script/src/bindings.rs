@@ -2500,6 +2500,22 @@ fn register_particles<'scope, 'env: 'scope>(
         "particles_cmd",
         scope.create_function(
             |_, (id, what, n, with): (f64, String, Option<f64>, Option<Table>)| {
+                // What to emit with, read before the scene is borrowed: a table read through
+                // its metamethods (a transform: `emit(10, other.transform)`) reads the scene,
+                // and did so while it was borrowed here, a panic.
+                let with = with.map(|t| {
+                    let v = |k: &str| t.get::<Value>(k).ok().as_ref().and_then(vec3);
+                    let num = |k: &str| t.get::<Option<f32>>(k).ok().flatten();
+                    let color = v("color")
+                        .map(|c| (Color::rgb(c.x, c.y, c.z), num("alpha").unwrap_or(1.0)));
+                    particles::EmitParams {
+                        position: v("position"),
+                        velocity: v("velocity"),
+                        color,
+                        size: num("size"),
+                        lifetime: num("lifetime"),
+                    }
+                });
                 let mut s = scene.borrow_mut();
                 let Some(e) = entity_of(&s, id) else {
                     return Ok(());
@@ -2507,20 +2523,7 @@ fn register_particles<'scope, 'env: 'scope>(
                 if what == "emit" {
                     let n = n.unwrap_or(1.0).clamp(0.0, 100_000.0) as u32;
                     match with {
-                        Some(t) => {
-                            let v = |k: &str| t.get::<Value>(k).ok().as_ref().and_then(vec3);
-                            let num = |k: &str| t.get::<Option<f32>>(k).ok().flatten();
-                            let color = v("color")
-                                .map(|c| (Color::rgb(c.x, c.y, c.z), num("alpha").unwrap_or(1.0)));
-                            let p = particles::EmitParams {
-                                position: v("position"),
-                                velocity: v("velocity"),
-                                color,
-                                size: num("size"),
-                                lifetime: num("lifetime"),
-                            };
-                            particles::emit_with(&mut s, e, n, p);
-                        }
+                        Some(p) => particles::emit_with(&mut s, e, n, p),
                         None => particles::emit(&mut s, e, n),
                     }
                     return Ok(());
