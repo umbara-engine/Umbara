@@ -6,7 +6,8 @@
 //! that model's first mesh, and entities by name: `"entity:Anchor"` (or a `Parent/Child` path)
 //! is that entity.
 
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -20,9 +21,22 @@ use umbara_scene::registry::ComponentData;
 use umbara_scene::{Entity, Scene};
 
 /// A command's arguments: positional ones, `--name value` options (repeatable) and flags.
+/// Options the command never read (a misspelt one) are reported when it's done with them.
 pub struct Args {
     pub positional: Vec<String>,
     options: HashMap<String, Vec<String>>,
+    read: RefCell<HashSet<String>>,
+}
+
+impl Drop for Args {
+    fn drop(&mut self) {
+        let read = self.read.borrow();
+        let mut unread: Vec<&String> = self.options.keys().filter(|n| !read.contains(*n)).collect();
+        unread.sort();
+        for n in unread {
+            eprintln!("warning: --{n} isn't an option of this command (ignored)");
+        }
+    }
 }
 
 impl Args {
@@ -31,12 +45,29 @@ impl Args {
         let mut out = Args {
             positional: Vec::new(),
             options: HashMap::new(),
+            read: RefCell::new(HashSet::new()),
         };
         let mut it = args.iter();
         while let Some(a) = it.next() {
             let name = a
                 .strip_prefix("--")
                 .or_else(|| a.strip_prefix('-').filter(|n| n.len() == 1));
+            // A flag with a value: `--delete=false` is no flag (it was: any value set it).
+            let flag_value = name
+                .and_then(|n| n.split_once('='))
+                .filter(|(n, _)| flags.contains(n));
+            if let Some((n, v)) = flag_value {
+                match v.to_ascii_lowercase().as_str() {
+                    "true" | "1" | "yes" | "on" => {
+                        out.options.entry(n.to_owned()).or_default();
+                    }
+                    "false" | "0" | "no" | "off" => {
+                        out.options.remove(n);
+                    }
+                    _ => return Err(format!("--{n} is on or off: {v:?} is neither")),
+                }
+                continue;
+            }
             match name {
                 Some(n) if flags.contains(&n) => {
                     out.options.entry(n.to_owned()).or_default();
@@ -60,14 +91,17 @@ impl Args {
     }
 
     pub fn flag(&self, name: &str) -> bool {
+        self.read.borrow_mut().insert(name.to_owned());
         self.options.contains_key(name)
     }
 
     pub fn get(&self, name: &str) -> Option<&str> {
+        self.read.borrow_mut().insert(name.to_owned());
         self.options.get(name)?.last().map(String::as_str)
     }
 
     pub fn all(&self, name: &str) -> &[String] {
+        self.read.borrow_mut().insert(name.to_owned());
         self.options.get(name).map_or(&[], Vec::as_slice)
     }
 
@@ -550,6 +584,30 @@ pub fn split_words(line: &str) -> Result<Vec<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A flag given a value is on or off by it: `--delete=false` doesn't delete (any value
+    /// turned it on); another value is an error. Options are read as given.
+    #[test]
+    fn flags_given_values_are_on_or_off() {
+        let parse = |a: &[&str]| {
+            let a: Vec<String> = a.iter().map(|s| (*s).to_owned()).collect();
+            Args::parse(&a, &["delete"])
+        };
+        let on = |a: &[&str]| parse(a).map(|a| a.flag("delete"));
+        assert_eq!(on(&["--delete"]), Ok(true));
+        assert_eq!(on(&["--delete=true"]), Ok(true));
+        assert_eq!(on(&["--delete=false"]), Ok(false));
+        assert_eq!(on(&["--delete", "--delete=0"]), Ok(false));
+        assert_eq!(on(&[]), Ok(false));
+        assert!(on(&["--delete=maybe"]).is_err());
+        let Ok(a) = parse(&["x", "--name=Bob", "--size", "2x3"]) else {
+            unreachable!()
+        };
+        assert_eq!(a.positional, ["x"]);
+        assert_eq!(a.get("name"), Some("Bob"));
+        assert_eq!(a.get("size"), Some("2x3"));
+        assert!(!a.flag("delete"));
+    }
 
     /// Entities named in a component's RON become their ids: by name, by path; one that
     /// isn't there is an error.
