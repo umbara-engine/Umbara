@@ -322,6 +322,79 @@ fn toggles_sliders_and_input_fields_change_and_say_so() {
     let events = act(&mut scene, SCREEN, &fix, &mut state);
     assert_eq!(events[1].kind, UiEventKind::Submit("Iva".into()));
     assert_eq!(state.editing, None);
+    // Space types a space, and goes on typing: only Enter (or a gamepad's south) submits.
+    if let Some(mut f) = scene.get::<UiInputField>(field) {
+        f.max_length = 0;
+        scene.insert(field, f);
+    }
+    click(&mut scene, &mut state, pos2(960.0, 740.0));
+    let mut keys = umbara_script::Input::default();
+    keys.pressed.insert("space".into());
+    keys.text = " ".into();
+    let events = act(&mut scene, SCREEN, &ui_input(&keys, None), &mut state);
+    assert_eq!(
+        events,
+        [UiEvent {
+            entity: field,
+            kind: UiEventKind::Value(UiValue::Text("Iva ".into()))
+        }]
+    );
+    assert_eq!(state.editing, Some(field));
+    let mut keys = umbara_script::Input::default();
+    keys.pressed.insert("enter".into());
+    let events = act(&mut scene, SCREEN, &ui_input(&keys, None), &mut state);
+    assert_eq!(events[0].kind, UiEventKind::Submit("Iva ".into()));
+    assert_eq!(state.editing, None);
+}
+
+/// A panel over buttons (an image that takes the pointer: a pause menu's backdrop) keeps
+/// them from being clicked or lit through it; a button's own icon clicks the button.
+#[test]
+fn panels_on_top_keep_the_buttons_under_them_from_clicks() {
+    let (mut scene, canvas) = canvas();
+    let button = scene.spawn("Button", Some(canvas));
+    scene.insert(button, UiRect::default());
+    scene.insert(button, UiImage::default());
+    scene.insert(button, UiButton::default());
+    let icon = scene.spawn("Icon", Some(button));
+    scene.insert(
+        icon,
+        UiRect {
+            size: Vec2::new(20.0, 20.0),
+            ..Default::default()
+        },
+    );
+    scene.insert(icon, UiImage::default());
+    let mut state = UiState::default();
+    let on = pos2(960.0, 540.0);
+    assert_eq!(
+        click(&mut scene, &mut state, on).len(),
+        1,
+        "the icon clicks"
+    );
+    let panel = scene.spawn("Panel", Some(canvas));
+    scene.insert(
+        panel,
+        UiRect {
+            anchor_min: Vec2::ZERO,
+            anchor_max: Vec2::ONE,
+            size: Vec2::ZERO,
+            ..Default::default()
+        },
+    );
+    scene.insert(panel, UiImage::default());
+    assert!(click(&mut scene, &mut state, on).is_empty(), "covered");
+    assert_eq!(state.hovered, None);
+    assert!(state.over_ui);
+    // A panel that only shows lets it through.
+    scene.insert(
+        panel,
+        UiImage {
+            raycast_target: false,
+            ..Default::default()
+        },
+    );
+    assert_eq!(click(&mut scene, &mut state, on).len(), 1);
 }
 
 #[test]

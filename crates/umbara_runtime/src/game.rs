@@ -386,12 +386,17 @@ impl Game {
         // The interface first: what happened to its elements reaches their scripts this frame,
         // and the game doesn't see what the interface took.
         let screen = [self.screen[0] as f32, self.screen[1] as f32];
+        // No pointer for it while the mouse is locked (held in the middle for the camera: a
+        // crosshair there mustn't take the game's clicks) or off the view.
         let pointer = egui::pos2(input.mouse[0], input.mouse[1]) * self.pixels_per_point;
+        let on_view =
+            pointer.x >= 0.0 && pointer.y >= 0.0 && pointer.x < screen[0] && pointer.y < screen[1];
+        let pointer = (on_view && !self.runtime.cursor().locked).then_some(pointer);
         let ui_scope = umbara_assets::profile::scope("Interface");
         let events = crate::ui::interact(
             &mut self.scene,
             screen,
-            &crate::ui::ui_input(input, Some(pointer)),
+            &crate::ui::ui_input(input, pointer),
             &mut self.ui,
         );
         crate::ui::send_events(&self.scene, &mut self.runtime, events);

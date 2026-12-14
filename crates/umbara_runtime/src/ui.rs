@@ -451,6 +451,9 @@ pub struct UiInput {
     pub navigate: Option<(i8, i8)>,
     /// Enter, Space or a gamepad's south button.
     pub submit: bool,
+    /// Whether that was Space alone: in a field being typed into, it types a space (the
+    /// text has it) and doesn't end the typing.
+    pub submit_is_space: bool,
 }
 
 /// What happened to an element, for its scripts.
@@ -945,17 +948,27 @@ fn element(
     children(scene, e, content, &inner, out);
 }
 
-/// The interactable element on top at `point` (pixels).
+/// The interactable element that the pointer at `point` (pixels) reaches: the topmost
+/// element there that takes the pointer, or the nearest of its parents that's interactable
+/// (a button's icon clicks the button). None when that is a panel, an image that blocks the
+/// pointer: what's under it can't be clicked through it.
 pub fn button_at(scene: &Scene, items: &[UiItem], point: Pos2) -> Option<Entity> {
     if option_at(items, point).is_some() {
         return None;
     }
-    items
-        .iter()
-        .rev()
-        .filter(|i| i.rect.contains(point) && i.shows(point))
-        .find(|i| matches!(i.kind, UiKind::Hit) && interactable(scene, i.entity))
-        .map(|i| i.entity)
+    let hits = |e: Entity| {
+        items
+            .iter()
+            .any(|i| i.entity == e && matches!(i.kind, UiKind::Hit))
+    };
+    let mut at = pointer_target(items, point);
+    while let Some(e) = at {
+        if hits(e) && interactable(scene, e) {
+            return Some(e);
+        }
+        at = scene.parent(e);
+    }
+    None
 }
 
 /// The open dropdown's option at `point`: the dropdown and the option (from 0).
@@ -1259,7 +1272,7 @@ pub fn interact(
                     });
                     scene.insert(e, f.clone());
                 }
-                if input.submit {
+                if input.submit && !input.submit_is_space {
                     events.push(UiEvent {
                         entity: e,
                         kind: UiEventKind::Submit(f.text.clone()),
@@ -1351,7 +1364,7 @@ pub fn interact(
 
 /// The interface's input from the game's (`pointer` already in pixels): the main button, the
 /// wheel, typed text, Backspace, the arrows or a d-pad to move the focus, Enter, Space or a
-/// gamepad's south button to submit.
+/// gamepad's south button to submit (Space not a field being typed into).
 pub fn ui_input(input: &umbara_script::Input, pointer: Option<Pos2>) -> UiInput {
     let pressed = |k: &str| {
         input.pressed.contains(k)
@@ -1362,6 +1375,9 @@ pub fn ui_input(input: &umbara_script::Input, pointer: Option<Pos2>) -> UiInput 
     };
     let dx = i8::from(pressed("right")) - i8::from(pressed("left"));
     let dy = i8::from(pressed("down")) - i8::from(pressed("up"));
+    let ends = input.pressed.contains("enter")
+        || input.gamepads.iter().any(|g| g.pressed.contains("south"));
+    let space = input.pressed.contains("space");
     UiInput {
         pointer,
         down: input.buttons[0],
@@ -1369,9 +1385,8 @@ pub fn ui_input(input: &umbara_script::Input, pointer: Option<Pos2>) -> UiInput 
         text: input.text.clone(),
         backspace: u32::from(input.pressed.contains("backspace")),
         navigate: (dx != 0 || dy != 0).then_some((dx, dy)),
-        submit: input.pressed.contains("enter")
-            || input.pressed.contains("space")
-            || input.gamepads.iter().any(|g| g.pressed.contains("south")),
+        submit: ends || space,
+        submit_is_space: space && !ends,
     }
 }
 

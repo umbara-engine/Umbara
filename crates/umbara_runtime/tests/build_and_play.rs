@@ -772,11 +772,16 @@ fn the_pak_carries_only_what_the_game_uses_and_textures_compressed() {
     let _ = std::fs::write(assets.join("Scripts/Wobble.luau"), "return {}\n");
     let _ = std::fs::write(
         assets.join("Scripts/Spinner.luau"),
-        SPINNER.replace("print(", "self.entity:add_component(\"Wobble\")\n    print("),
+        SPINNER.replace(
+            "print(",
+            "self.entity:add_component(\"Wobble\")\n    print(",
+        ),
     );
     let (db2, _) = AssetDb::open(&assets);
     let used2 = export::used_assets(&db2, &[]);
-    let wobble = db2.guid(&assets.join("Scripts/Wobble.luau")).unwrap_or_default();
+    let wobble = db2
+        .guid(&assets.join("Scripts/Wobble.luau"))
+        .unwrap_or_default();
     assert!(used2.contains(wobble) && !used2.contains(&guid("Scripts/Unused.luau")));
     let pak = export::make_pak(&db, m).map(|w| Pak::from_bytes(w.to_bytes()));
     let Ok(Ok(pak)) = pak else {
@@ -895,11 +900,12 @@ Counter.clicks = 0
 function Counter:on_click()
     self.clicks += 1
     Log.info(`clicked {self.clicks}`)
+    Screen.cursor_locked = true
 end
 return Counter
 ";
     let (_, main) = project(&dir, script);
-    // The cube (with the script) becomes a button on a canvas.
+    // The cube (with the script) becomes a button on a canvas; clicked, it locks the mouse.
     let path = dir.join("Assets/Scenes/Main.uscene");
     let text = std::fs::read_to_string(&path).unwrap_or_default();
     let Ok(mut scene) = Scene::from_ron("Main", &text) else {
@@ -945,6 +951,17 @@ return Counter
     input.mouse = [20.0, 20.0];
     input.buttons[0] = true;
     game.update(1.0 / 60.0, &input);
+    input.buttons[0] = false;
+    game.update(1.0 / 60.0, &input);
+    // The mouse locked (held in the middle, over the button, for the camera): the interface
+    // has no pointer, and the game keeps its clicks.
+    assert!(game.cursor().locked);
+    input.mouse = [480.0, 270.0];
+    game.update(1.0 / 60.0, &input);
+    assert_eq!(game.ui.hovered, None);
+    input.buttons[0] = true;
+    game.update(1.0 / 60.0, &input);
+    assert!(!game.ui.over_ui, "the game takes the click");
     input.buttons[0] = false;
     game.update(1.0 / 60.0, &input);
     let logs: Vec<String> = game.take_logs().into_iter().map(|l| l.text).collect();
