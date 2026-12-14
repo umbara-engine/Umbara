@@ -1406,10 +1406,12 @@ impl ScriptGraphEditor {
             }
         }
         changed |= self.picker_ui(ui, area);
-        // Delete removes the selected node.
+        // Delete over the graph removes the selected node (the key is the whole window's:
+        // deleting an entity in the Hierarchy took the node with it).
         if let Some(id) = self.selected
             && !typing
             && ui.input(|i| i.key_pressed(egui::Key::Delete))
+            && ui.rect_contains_pointer(area)
         {
             self.graph.remove(id);
             self.selected = None;

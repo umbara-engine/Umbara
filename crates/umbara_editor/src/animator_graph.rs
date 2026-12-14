@@ -1003,7 +1003,12 @@ impl AnimatorGraph {
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.wire = None;
         }
-        if !typing && ui.input(|i| i.key_pressed(egui::Key::Delete)) {
+        // Only over the graph: the key is the whole window's (deleting an entity in the
+        // Hierarchy took the state with it).
+        if !typing
+            && ui.input(|i| i.key_pressed(egui::Key::Delete))
+            && ui.rect_contains_pointer(area)
+        {
             match self.selected {
                 Pick::State(i) => {
                     m.remove_state(i);

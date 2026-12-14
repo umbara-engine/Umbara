@@ -783,9 +783,11 @@ impl GraphEditor {
                 self.wire = None;
             }
         }
-        // Delete removes the selected node.
+        // Delete over the graph removes the selected node (the key is the whole window's:
+        // deleting an entity in the Hierarchy took the node with it).
         if let Some(id) = self.selected
             && ui.input(|i| i.key_pressed(egui::Key::Delete))
+            && ui.rect_contains_pointer(area)
             && !typing
         {
             self.graph.remove(id);
@@ -1042,6 +1044,59 @@ pub fn new_unlit_graph_text() -> String {
 mod tests {
     use super::*;
     use umbara_assets::graph::Link;
+
+    /// Delete removes the selected node only with the pointer over the graph: the key is the
+    /// whole window's, and deleting an entity in the Hierarchy took the node with it.
+    #[test]
+    fn delete_elsewhere_keeps_the_selected_node() {
+        let Ok(graph) = ShaderGraph::from_ron(&new_graph_text()) else {
+            unreachable!("the template reads");
+        };
+        let Some(node) = graph.nodes.iter().map(|n| n.id).find(|&id| id != 1) else {
+            unreachable!("the template has nodes");
+        };
+        let mut g = GraphEditor {
+            open: true,
+            graph,
+            zoom: 1.0,
+            selected: Some(node),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx, crate::theme::UiFont::default());
+        let work = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 600.0));
+        let mut frame = |g: &mut GraphEditor, at: Pos2, delete: bool| {
+            let mut events = vec![egui::Event::PointerMoved(at)];
+            if delete {
+                events.push(egui::Event::Key {
+                    key: egui::Key::Delete,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0))),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                let _ = g.ui(ui.ctx(), work, &mut |_| {});
+            });
+            out.textures_delta.clear();
+        };
+        let has = |g: &GraphEditor| g.graph.nodes.iter().any(|n| n.id == node);
+        let away = pos2(1500.0, 950.0);
+        frame(&mut g, away, false);
+        frame(&mut g, away, true);
+        assert!(has(&g), "pressed elsewhere: kept");
+        let canvas = g.shell.canvas;
+        assert!(canvas.width() > 10.0, "drawn: {canvas:?}");
+        frame(&mut g, canvas.center(), false);
+        frame(&mut g, canvas.center(), true);
+        assert!(!has(&g), "pressed over the graph: removed");
+    }
 
     /// The new graphs compile, and so does one using many kinds of node.
     #[test]
