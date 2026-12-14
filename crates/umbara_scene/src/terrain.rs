@@ -580,7 +580,8 @@ impl TerrainSet {
             start = start.max(a.min(b));
             end = end.min(a.max(b));
         }
-        if !(start <= end) {
+        // Missed (or NaN, from a ray that isn't finite).
+        if start.partial_cmp(&end).is_none_or(|o| o.is_gt()) {
             return None;
         }
         // At most a million steps, however long the stretch.
