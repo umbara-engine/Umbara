@@ -5335,6 +5335,7 @@ dependencies = [
  "ron",
  "serde",
  "umbara_scene",
+ "web-time",
 ]
 
 [[package]]

@@ -400,6 +400,45 @@ fn audio_sources_play_synths_scripts_move() {
     assert_eq!(a.times_in(&scene).get(&id), None);
 }
 
+/// A fade goes on over its time while the source's pitch changes every frame (an engine's
+/// hum following its revs); a new volume meanwhile gets there when the fade ends.
+#[test]
+fn fades_go_on_while_other_settings_change() {
+    let (mut scene, e) = scene_with_source(true, true);
+    let id = scene.id(e);
+    let mut a = audio();
+    let hum = synth_file(None);
+    let mut clips = |g: &str| (g == "beep").then(|| hum.clone());
+    a.update(&scene, Vec::new(), &mut clips);
+    let fade = AudioCommand::Fade {
+        id,
+        to: 0.5,
+        seconds: 2.0,
+        stop: false,
+    };
+    a.update(&scene, vec![fade], &mut clips);
+    let volume = |a: &Audio<MockBackend>| synth_of(a, e).map(SynthHandle::volume);
+    assert_eq!(volume(&a), Some((0.5, 2.0)));
+    let Some(mut s) = scene.get::<AudioSource>(e) else {
+        unreachable!("it has its source");
+    };
+    for pitch in [1.1, 1.2, 1.3] {
+        s.pitch = pitch;
+        scene.insert(e, s.clone());
+        a.update(&scene, Vec::new(), &mut clips);
+        assert_eq!(volume(&a), Some((0.5, 2.0)), "pitch {pitch}");
+    }
+    // Turned down halfway through: half the fade's share, by when the fade ends.
+    s.volume = 0.5;
+    scene.insert(e, s);
+    a.update(&scene, Vec::new(), &mut clips);
+    let Some((to, seconds)) = volume(&a) else {
+        unreachable!("it plays");
+    };
+    assert_eq!(to, 0.25);
+    assert!(seconds > 1.5 && seconds <= 2.0, "{seconds}");
+}
+
 #[test]
 fn synths_with_a_length_end_and_play_once() {
     let (scene, e) = scene_with_source(true, false);

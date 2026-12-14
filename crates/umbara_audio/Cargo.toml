@@ -16,6 +16,7 @@ mint = "0.5"
 ron.workspace = true
 serde.workspace = true
 umbara_scene.workspace = true
+web-time.workspace = true
 
 [lints]
 workspace = true

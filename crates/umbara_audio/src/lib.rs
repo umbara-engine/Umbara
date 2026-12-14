@@ -32,6 +32,7 @@ use kira::{AudioManager, AudioManagerSettings, Decibels, Easing, Mix, Tween};
 use umbara_scene::audio::{AudioCommand, BusFilter};
 use umbara_scene::components::{AudioBus, AudioListener, AudioSource, EntityId};
 use umbara_scene::{Entity, Scene};
+use web_time::Instant;
 
 use synth::{Program, SynthData, SynthHandle};
 
@@ -192,10 +193,14 @@ impl Playing {
         }
     }
 
-    fn apply(&mut self, a: &Applied, fade: f32, looping_changed: bool) {
+    /// Applies what `a` says: its volume (by the fade's share) over `volume`, only when the
+    /// volume changed, so that a fade going on isn't cut short by another change.
+    fn apply(&mut self, a: &Applied, fade: f32, volume: Option<Tween>, looping_changed: bool) {
+        if let Some(tween) = volume {
+            self.volume_over(a.volume * fade, tween);
+        }
         match self {
             Playing::Static(h) => {
-                h.set_volume(decibels(a.volume * fade), QUICK);
                 h.set_playback_rate(f64::from(a.pitch), NOW);
                 if looping_changed {
                     if a.looping {
@@ -207,7 +212,6 @@ impl Playing {
             }
             #[cfg(not(target_arch = "wasm32"))]
             Playing::Stream(h) => {
-                h.set_volume(decibels(a.volume * fade), QUICK);
                 h.set_playback_rate(f64::from(a.pitch), NOW);
                 if looping_changed {
                     if a.looping {
@@ -218,7 +222,6 @@ impl Playing {
                 }
             }
             Playing::Synth(h) => {
-                h.set_volume(a.volume * fade, QUICK.duration.as_secs_f32());
                 h.set_pitch(a.pitch);
                 h.set_looping(a.looping);
             }
@@ -307,6 +310,8 @@ struct Source {
     applied: Applied,
     /// A fade's share of its volume (1 without one).
     fade: f32,
+    /// When the fade going on ends: a new volume meanwhile gets there by then too.
+    fade_ends: Option<Instant>,
     /// How long its clip is, in seconds (0 until it plays).
     length: f64,
     /// Its synth's parameters as scripts last set them: what it starts with when it plays.
@@ -602,6 +607,7 @@ where
                             Some(_) => self.sources.get(&e).map_or(1.0, |s| s.fade),
                             None => 1.0,
                         },
+                        fade_ends: None,
                         length: 0.0,
                         // A script's settings outlast a change of clip.
                         params: self
@@ -637,8 +643,22 @@ where
             }
             if src.applied != applied {
                 let looping_changed = src.applied.looping != applied.looping;
+                // A new volume: at once, or by when the fade going on ends (which goes on
+                // to its share of the new volume). Nothing else touches the volume.
+                let volume = (src.applied.volume != applied.volume).then(|| {
+                    let left = src
+                        .fade_ends
+                        .map(|end| end.saturating_duration_since(Instant::now()));
+                    match left {
+                        Some(left) if left > QUICK.duration => Tween {
+                            duration: left,
+                            ..QUICK
+                        },
+                        _ => QUICK,
+                    }
+                });
                 if let Some(h) = src.sound.as_mut() {
-                    h.apply(&applied, src.fade, looping_changed);
+                    h.apply(&applied, src.fade, volume, looping_changed);
                 }
                 src.applied = applied;
             }
@@ -774,6 +794,8 @@ where
             if let Some(h) = src.sound.as_mut() {
                 h.stop();
             }
+            // It starts at its fade's share, no fade going on.
+            src.fade_ends = None;
             src.sound = match src.track.as_mut() {
                 Some(t) => t.play(data).ok(),
                 None => self.bus_track(applied.bus).and_then(|g| g.play(data).ok()),
@@ -807,6 +829,8 @@ where
         if let Some(h) = src.sound.as_mut() {
             h.stop();
         }
+        // It starts at its fade's share, no fade going on.
+        src.fade_ends = None;
         src.sound = match data {
             Clip::Recorded(data) => {
                 src.synth = None;
@@ -880,6 +904,7 @@ where
                 }
                 // Stopped by a fade: the next play is at its volume again.
                 s.fade = if stop { 1.0 } else { finite(to, 0.0).max(0.0) };
+                s.fade_ends = (!stop).then(|| Instant::now() + over(seconds).duration);
             }
             AudioCommand::Bus {
                 bus,

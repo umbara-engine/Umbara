@@ -1828,6 +1828,11 @@ impl SynthHandle {
         self.shared.volume_count.fetch_add(1, Ordering::AcqRel);
     }
 
+    /// The volume it was last set to (0 to 1), and over how many seconds.
+    pub fn volume(&self) -> (f32, f32) {
+        (load(&self.shared.volume), load(&self.shared.volume_seconds))
+    }
+
     pub fn set_pitch(&self, p: f32) {
         if p.is_finite() {
             store(&self.shared.pitch, p.clamp(0.05, 8.0));
