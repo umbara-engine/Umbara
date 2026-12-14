@@ -119,6 +119,31 @@ impl Default for History {
 impl History {
     pub const DEFAULT_LIMIT: usize = 100;
 
+    /// Files moved (`moved` gives where a path went, for those under what moved): undo and
+    /// redo write them there, not at the old place.
+    pub fn follow_move(&mut self, moved: &dyn Fn(&Path) -> Option<PathBuf>) {
+        let follow = |p: &mut PathBuf| {
+            if let Some(to) = moved(p) {
+                *p = to;
+            }
+        };
+        for a in self.undo.iter_mut().chain(self.redo.iter_mut()) {
+            a.files.iter_mut().for_each(|f| follow(&mut f.path));
+        }
+        self.open_files.iter_mut().for_each(|(p, _)| follow(p));
+        self.open_created.iter_mut().for_each(follow);
+    }
+
+    /// Files under `gone` deleted: undo and redo leave them alone (they'd come back from the
+    /// trash's other side, as new assets nothing refers to).
+    pub fn forget_files_under(&mut self, gone: &Path) {
+        for a in self.undo.iter_mut().chain(self.redo.iter_mut()) {
+            a.files.retain(|f| !f.path.starts_with(gone));
+        }
+        self.open_files.retain(|(p, _)| !p.starts_with(gone));
+        self.open_created.retain(|p| !p.starts_with(gone));
+    }
+
     /// A history keeping the last `limit` actions.
     pub fn new(limit: usize) -> Self {
         History {
@@ -791,6 +816,31 @@ mod tests {
             std::fs::read_to_string(&made).ok().as_deref(),
             Some("heights")
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A file renamed after its edit: undo writes it at its new place, not a copy at the old
+    /// one. Deleted: undo leaves it gone.
+    #[test]
+    fn files_moved_or_deleted_are_followed() {
+        let dir = std::env::temp_dir().join(format!("umbara-history-moved-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let (old, new) = (dir.join("Red.umat"), dir.join("Crimson.umat"));
+        let _ = std::fs::write(&old, "red");
+        let (mut scene, _, _, _) = scene();
+        let mut h = History::default();
+        h.touch_file(&old, Some("red".into()));
+        let _ = std::fs::write(&old, "darker");
+        assert!(h.commit(&scene, &[]));
+        let _ = std::fs::rename(&old, &new);
+        h.follow_move(&|p: &Path| (p == old).then(|| new.clone()));
+        assert!(h.undo(&mut scene).is_some());
+        assert!(!old.exists(), "no copy at the old place");
+        assert_eq!(std::fs::read_to_string(&new).ok().as_deref(), Some("red"));
+        let _ = std::fs::remove_file(&new);
+        h.forget_files_under(&dir);
+        assert!(h.redo(&mut scene).is_some());
+        assert!(!new.exists(), "deleted: not brought back");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

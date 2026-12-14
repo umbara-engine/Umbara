@@ -2438,7 +2438,7 @@ Connections:  {
             .unwrap_or_default();
         assert_eq!(left, ["a.uscene"]);
         // A folder that isn't there: an error, nothing made.
-        assert!(write_atomic(&dir.join("no/b.uscene"), "x").is_err());
+        assert!(write_atomic(dir.join("no/b.uscene"), "x").is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

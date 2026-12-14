@@ -3753,6 +3753,13 @@ impl App {
         if let Some(p) = self.inspected_asset.as_deref().and_then(moved) {
             self.inspected_asset = Some(p);
         }
+        // The editors with a file open, and undo's files: where they went (they wrote the old
+        // place again, a copy with a new GUID that nothing referred to).
+        self.input_editor.follow_move(&moved);
+        self.graph_editor.follow_move(&moved);
+        self.script_graph.follow_move(&moved);
+        self.animator_graph.follow_move(&moved);
+        self.history.follow_move(&moved);
     }
 
     /// A file or folder moved to the trash: the open scene, if it was there, is left without
@@ -3781,6 +3788,12 @@ impl App {
         {
             self.inspected_asset = None;
         }
+        self.input_editor.forget_deleted(path);
+        self.graph_editor.forget_deleted(path);
+        self.script_graph.forget_deleted(path);
+        self.animator_graph.forget_deleted(path);
+        // Undo doesn't bring them back (with new GUIDs, what used them still missing them).
+        self.history.forget_files_under(path);
     }
 
     /// The References window: what uses an asset. Before a delete, it asks.

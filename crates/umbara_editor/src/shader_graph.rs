@@ -78,6 +78,21 @@ impl GraphEditor {
         self.path.as_deref()
     }
 
+    /// Its file (or a folder it's in) moved: it saves to where it went (`moved` gives that,
+    /// for a path under what moved), not again at the old place with a new GUID.
+    pub fn follow_move(&mut self, moved: &dyn Fn(&Path) -> Option<PathBuf>) {
+        if let Some(p) = self.path.as_deref().and_then(moved) {
+            self.path = Some(p);
+        }
+    }
+
+    /// Its file (or a folder it's in) went to the trash: closed, so nothing writes it back.
+    pub fn forget_deleted(&mut self, gone: &Path) {
+        if self.path.as_deref().is_some_and(|p| p.starts_with(gone)) {
+            self.path = None;
+        }
+    }
+
     /// Reads the open graph's file again (after an undo wrote it), keeping the view.
     pub fn reload(&mut self) -> Result<(), String> {
         let Some(path) = self.path.clone() else {
