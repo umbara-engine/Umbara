@@ -30,10 +30,12 @@ pub struct CameraView {
 /// A camera's viewport as a part of the image: x, y, width, height from 0 to 1, from the top
 /// left (its fields count y up from the bottom).
 pub fn viewport(cam: &Camera) -> [f32; 4] {
-    let x = cam.viewport_x.clamp(0.0, 1.0);
-    let y = cam.viewport_y.clamp(0.0, 1.0);
-    let w = cam.viewport_width.clamp(0.0, 1.0 - x);
-    let h = cam.viewport_height.clamp(0.0, 1.0 - y);
+    // max then min, not clamp: a NaN (from a script or a scene edited by hand) is 0 there
+    // rather than a panic in the next bound.
+    let unit = |v: f32| if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) };
+    let (x, y) = (unit(cam.viewport_x), unit(cam.viewport_y));
+    let w = cam.viewport_width.max(0.0).min(1.0 - x);
+    let h = cam.viewport_height.max(0.0).min(1.0 - y);
     [x, 1.0 - y - h, w, h]
 }
 
@@ -159,6 +161,20 @@ impl CameraView {
 mod tests {
     use super::*;
     use crate::components::Transform;
+
+    /// A viewport with no number in it (NaN, from a script or a scene edited by hand) is
+    /// drawn somewhere, not a panic.
+    #[test]
+    fn viewports_of_nan_are_still_viewports() {
+        let cam = Camera {
+            viewport_x: f32::NAN,
+            viewport_width: f32::NAN,
+            ..Camera::default()
+        };
+        let [x, y, w, h] = viewport(&cam);
+        assert_eq!([x, w], [0.0, 0.0]);
+        assert!(y.is_finite() && h.is_finite());
+    }
 
     #[test]
     fn segments_behind_the_camera_are_cut_at_its_near_plane() {

@@ -382,6 +382,11 @@ fn fixed_from_lua(f: &mut dyn PartialReflect, t: &Table) -> bool {
 
 /// Sets a component's field from a Lua value. False when the value doesn't fit.
 fn field_from_lua(f: &mut dyn PartialReflect, v: &Value) -> bool {
+    // NaN and infinities are no field's value (a camera's viewport or a spot angle clamped
+    // with one panics, a collider's radius breaks the physics).
+    if !is_finite_value(v) {
+        return false;
+    }
     let number = match v {
         Value::Number(n) => Some(*n),
         Value::Integer(n) => Some(*n as f64),
@@ -610,6 +615,38 @@ fn not_finite(what: &str) -> String {
     format!("{what}: not a finite number (NaN or infinite), so it's left as it was")
 }
 
+/// Whether a script's value has no NaN or infinity in it: a number, a vector (or a colour),
+/// anything else as it is (a table's fields are each checked as they're set).
+fn is_finite_value(v: &Value) -> bool {
+    match v {
+        Value::Number(n) => n.is_finite(),
+        Value::Vector(_) => vec3(v).is_some_and(Vec3::is_finite),
+        Value::Table(_) => vec3(v).is_none_or(Vec3::is_finite),
+        _ => true,
+    }
+}
+
+/// A vector a script gives `what` when its numbers are finite; when not, said once and none
+/// (as transforms do: a velocity made from a zero vector normalized froze a body for good).
+fn finite(f: &Frame, v: Vec3, what: &str) -> Option<Vec3> {
+    if v.is_finite() {
+        Some(v)
+    } else {
+        f.warn_once(not_finite(what));
+        None
+    }
+}
+
+/// A number a script gives `what` when finite; when not, said once and none.
+fn finite_num<T: Into<f64> + Copy>(f: &Frame, n: T, what: &str) -> Option<T> {
+    if n.into().is_finite() {
+        Some(n)
+    } else {
+        f.warn_once(not_finite(what));
+        None
+    }
+}
+
 pub(crate) fn register<'scope, 'env: 'scope>(
     scope: &'scope Scope<'scope, 'env>,
     engine: &Table,
@@ -710,7 +747,15 @@ pub(crate) fn register<'scope, 'env: 'scope>(
                 "scale" => t.scale = v,
                 "world_position" => {
                     let parent = s.parent(e).map(|p| s.global_matrix(p));
-                    t.position = parent.map_or(v, |m| m.inverse().transform_point3(v));
+                    let local = parent.map_or(v, |m| m.inverse().transform_point3(v));
+                    // Under a parent scaled to nothing there's no local place for it.
+                    if !local.is_finite() {
+                        f.warn_once(format!(
+                            "transform.{key}: its parent is scaled to 0, so it's left as it was"
+                        ));
+                        return Ok(());
+                    }
+                    t.position = local;
                 }
                 other => {
                     return Err(mlua::Error::runtime(format!(
@@ -977,10 +1022,10 @@ pub(crate) fn register<'scope, 'env: 'scope>(
                     return Ok(None);
                 };
                 let mut t = s.transform(e);
-                if let Some(at) = vec3(&position) {
+                if let Some(at) = vec3(&position).and_then(|v| finite(f, v, "Scene.instantiate")) {
                     t.position = at;
                 }
-                if let Some(r) = vec3(&rotation) {
+                if let Some(r) = vec3(&rotation).and_then(|v| finite(f, v, "Scene.instantiate")) {
                     t.rotation = from_euler_degrees(r);
                 }
                 s.set_transform(e, t);
@@ -1007,10 +1052,10 @@ pub(crate) fn register<'scope, 'env: 'scope>(
                     s.set_parent(copy, Some(p), None);
                 }
                 let mut t = s.transform(copy);
-                if let Some(at) = vec3(&position) {
+                if let Some(at) = vec3(&position).and_then(|v| finite(f, v, "Scene.clone")) {
                     t.position = at;
                 }
-                if let Some(r) = vec3(&rotation) {
+                if let Some(r) = vec3(&rotation).and_then(|v| finite(f, v, "Scene.clone")) {
                     t.rotation = from_euler_degrees(r);
                 }
                 s.set_transform(copy, t);
@@ -1388,6 +1433,10 @@ pub(crate) fn register<'scope, 'env: 'scope>(
             let (Some(e), Some(info)) = (entity_of(&s, id), component_named(&name)) else {
                 return Ok(());
             };
+            if !is_finite_value(&v) {
+                f.warn_once(not_finite(&format!("{name}.{key}")));
+                return Ok(());
+            }
             // Whether it has the component, the component the field, and the field took it.
             let (mut found, mut field_found, mut ok) = (false, false, false);
             info.edit(s.world(), e, &mut |c| {
@@ -2240,6 +2289,15 @@ fn register_audio<'scope, 'env: 'scope>(
         scope.create_function(
             move |_, (id, kind, seconds, to): (f64, String, f32, Option<f32>)| {
                 let id = EntityId(id as u64);
+                // At once when its seconds aren't a time.
+                let seconds = finite_num(f, seconds, "audio:fade").map_or(0.0, |s| s.max(0.0));
+                let to = match to {
+                    Some(v) => match finite_num(f, v, "audio:fade_to") {
+                        Some(v) => Some(v),
+                        None => return Ok(()),
+                    },
+                    None => None,
+                };
                 let mut a = audio.borrow_mut();
                 let c = match kind.as_str() {
                     "in" => {
@@ -2278,8 +2336,11 @@ fn register_audio<'scope, 'env: 'scope>(
                     )));
                 };
                 let mut a = audio.borrow_mut();
-                if let Some(v) = volume {
+                if let Some(v) = volume.and_then(|v| finite_num(f, v, "Audio.bus_volume")) {
                     let v = v.clamp(0.0, 1.0);
+                    let seconds = seconds
+                        .and_then(|s| finite_num(f, s, "Audio.bus_volume"))
+                        .map(|s| s.max(0.0));
                     a.buses.insert(bus, v);
                     a.commands.push(AudioCommand::Bus {
                         bus,
@@ -2400,8 +2461,13 @@ fn register_audio<'scope, 'env: 'scope>(
                     clip,
                     from: id.map(|i| EntityId(i as u64)),
                     at,
-                    volume: volume.unwrap_or(1.0),
-                    pitch: pitch.unwrap_or(1.0),
+                    volume: volume
+                        .and_then(|v| finite_num(f, v, "Audio.play_clip's volume"))
+                        .map_or(1.0, |v| v.max(0.0)),
+                    // Above nothing (a pitch of 0 or less plays nothing, or backwards).
+                    pitch: pitch
+                        .and_then(|p| finite_num(f, p, "Audio.play_clip's pitch"))
+                        .map_or(1.0, |p| p.max(0.01)),
                     params: start,
                 });
                 Ok(())
@@ -2412,7 +2478,7 @@ fn register_audio<'scope, 'env: 'scope>(
         "audio_volume",
         scope.create_function(move |_, v: Option<f32>| {
             let mut a = audio.borrow_mut();
-            if let Some(v) = v {
+            if let Some(v) = v.and_then(|v| finite_num(f, v, "Audio.volume")) {
                 a.volume = v.clamp(0.0, 1.0);
             }
             Ok(a.volume)
@@ -3050,8 +3116,10 @@ fn register_physics<'scope, 'env: 'scope>(
         "physics_gravity",
         scope.create_function(move |_, v: Option<Value>| {
             let mut p = physics.borrow_mut();
-            if let Some(v) = v {
-                p.set_gravity(need_vec(&v, "Physics.gravity")?);
+            if let Some(v) = v
+                && let Some(g) = finite(f, need_vec(&v, "Physics.gravity")?, "Physics.gravity")
+            {
+                p.set_gravity(g);
             }
             Ok(to_lua_vec(p.gravity()))
         })?,
@@ -3126,7 +3194,10 @@ fn register_physics<'scope, 'env: 'scope>(
                 physics.borrow_mut().sync(&s);
                 return Ok(());
             }
-            let v = need_vec(&v, &format!("rigidbody.{key}"))?;
+            let what = format!("rigidbody.{key}");
+            let Some(v) = finite(f, need_vec(&v, &what)?, &what) else {
+                return Ok(());
+            };
             // Its own centre of mass or inertia: on its Rigid Body, and in the world at once.
             if key == "center_of_mass" || key == "inertia" {
                 let mut s = scene.borrow_mut();
@@ -3175,13 +3246,23 @@ fn register_physics<'scope, 'env: 'scope>(
             let Some(e) = entity_of(&s, id) else {
                 return Ok(());
             };
-            let v = need_vec(&v, &format!("rigidbody:{kind}"))?;
+            let what = format!("rigidbody:{kind}");
+            let Some(v) = finite(f, need_vec(&v, &what)?, &what) else {
+                return Ok(());
+            };
+            let at = match at.as_ref().and_then(vec3) {
+                Some(p) => match finite(f, p, &what) {
+                    Some(p) => Some(p),
+                    None => return Ok(()),
+                },
+                None => None,
+            };
             let mode = force_mode(mode.as_deref().unwrap_or("force"))?;
             let mut p = physics.borrow_mut();
             if !p.has_body(e) {
                 p.sync(&s);
             }
-            match (kind.as_str(), at.as_ref().and_then(vec3)) {
+            match (kind.as_str(), at) {
                 ("add_torque", _) => p.add_torque(e, v, mode),
                 (_, Some(point)) => p.add_force_at(e, v, point, mode),
                 _ => p.add_force(e, v, mode),
@@ -3202,8 +3283,15 @@ fn register_physics<'scope, 'env: 'scope>(
                 if !physics.has_body(e) {
                     physics.sync(&s);
                 }
-                let p = pos.as_ref().and_then(vec3);
-                let r = rot.as_ref().and_then(vec3).map(from_euler_degrees);
+                let p = pos
+                    .as_ref()
+                    .and_then(vec3)
+                    .and_then(|v| finite(f, v, "rigidbody:move_position"));
+                let r = rot
+                    .as_ref()
+                    .and_then(vec3)
+                    .and_then(|v| finite(f, v, "rigidbody:move_rotation"))
+                    .map(from_euler_degrees);
                 physics.move_to(e, p, r);
                 Ok(())
             },
@@ -3228,7 +3316,9 @@ fn register_physics<'scope, 'env: 'scope>(
     engine.set(
         "character_move",
         scope.create_function(move |lua, (id, motion): (f64, Value)| {
-            let motion = need_vec(&motion, "character:move")?;
+            // Not finite: it stays where it is (and its result reads as such).
+            let motion = finite(f, need_vec(&motion, "character:move")?, "character:move")
+                .unwrap_or(Vec3::ZERO);
             let mut s = scene.borrow_mut();
             let Some(e) = entity_of(&s, id) else {
                 return Ok(Value::Nil);

@@ -1602,6 +1602,8 @@ api.Graphics = setmetatable({}, {
 			end
 		elseif type(v) ~= type(old) then
 			error(`Graphics.{k} must be a {type(old)}`, 2)
+		elseif type(v) == "number" and not (v > -math.huge and v < math.huge) then
+			error(`Graphics.{k} must be a finite number`, 2)
 		end
 		if k == "render_scale" then
 			v = math.clamp(v, 0.25, 1)

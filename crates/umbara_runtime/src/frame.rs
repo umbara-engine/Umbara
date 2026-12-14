@@ -948,9 +948,15 @@ fn lights_in(
             SceneLightKind::Pyramid => LightKind::Pyramid,
             SceneLightKind::Box => LightKind::Box,
         };
-        let spot = l.spot_angle.clamp(1.0, 179.0);
+        // A NaN angle (a scene edited by hand) is 1 degree: as the inner one's bound, clamp
+        // panics on it.
+        let spot = if l.spot_angle.is_nan() {
+            1.0
+        } else {
+            l.spot_angle.clamp(1.0, 179.0)
+        };
         let outer = (spot * 0.5).to_radians();
-        let inner = (l.inner_spot_angle.clamp(0.0, spot) * 0.5).to_radians();
+        let inner = (l.inner_spot_angle.max(0.0).min(spot) * 0.5).to_radians();
         let filter = match l.shadows {
             ShadowType::None => None,
             _ if filtering == ShadowFiltering::Hard => Some(ShadowFilter::Hard),

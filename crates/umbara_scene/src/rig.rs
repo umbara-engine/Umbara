@@ -293,7 +293,13 @@ fn two_bone(scene: &mut Scene, root: Entity, k: &TwoBoneIk) {
     if l1 < 1e-5 || l2 < 1e-5 {
         return;
     }
-    let d = t.distance(pa).clamp((l1 - l2).abs() + 1e-4, l1 + l2 - 1e-4);
+    // Bones too short to bend between the bounds, or a bone somewhere not finite: left as
+    // they are (clamp panics on either).
+    let (lo, hi) = ((l1 - l2).abs() + 1e-4, l1 + l2 - 1e-4);
+    if lo.is_nan() || hi.is_nan() || lo > hi {
+        return;
+    }
+    let d = t.distance(pa).clamp(lo, hi);
     // The bend at the middle joint: as wide as reaching `d` needs.
     let (ba, bc) = (pa - pb, pc - pb);
     let current = ba.angle_between(bc);
@@ -602,6 +608,18 @@ mod tests {
         scene.set_transform(target, Transform::from_position(Vec3::new(0.0, 2.0, -5.0)));
         solve(&mut scene);
         assert!((at(&scene, foot).distance(Vec3::new(0.0, 2.0, 0.0)) - 2.0).abs() < 1e-2);
+        // Scaled down to bones too short to bend (its bounds crossed), or a bone nowhere
+        // (NaN): left as it is, no panic.
+        scene.set_transform(
+            root,
+            Transform {
+                scale: Vec3::splat(4e-5),
+                ..Transform::default()
+            },
+        );
+        solve(&mut scene);
+        scene.set_transform(root, Transform::from_position(Vec3::NAN));
+        solve(&mut scene);
     }
 
     #[test]

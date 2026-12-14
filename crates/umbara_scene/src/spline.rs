@@ -302,7 +302,7 @@ impl Sampled {
         let d = if self.closed && self.length > 0.0 {
             distance.rem_euclid(self.length)
         } else {
-            distance.clamp(0.0, self.length)
+            distance.max(0.0).min(self.length)
         };
         // The step it's in: the first sample at or past it.
         let i = self

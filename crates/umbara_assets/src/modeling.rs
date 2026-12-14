@@ -91,7 +91,8 @@ fn box_knots(h: f32, r: f32, segments: u32) -> Vec<f32> {
 /// `segments` steps (none: sharp). Each face has its texture's 0 to 1.
 pub fn cuboid(size: Vec3, bevel: f32, segments: u32) -> MeshData {
     let h = (size * 0.5).abs();
-    let r = bevel.clamp(0.0, h.min_element());
+    // max then min: a NaN size or bevel (from a script) is no bevel, not a panic.
+    let r = bevel.max(0.0).min(h.min_element());
     let segments = if r > 0.0 { segments.max(1) } else { 0 };
     let mut b = Builder::default();
     // Each face: its normal and two axes with u × v = n, so its corners go counter-clockwise.
@@ -453,7 +454,7 @@ pub fn extrude(shape: &[Vec2], depth: f32, bevel: f32, segments: u32, caps: bool
     if signed_area(&shape) < 0.0 {
         shape.reverse();
     }
-    let bevel = bevel.clamp(0.0, depth.abs() * 0.5);
+    let bevel = bevel.max(0.0).min(depth.abs() * 0.5);
     // Steps of the rounding: (how far in, how far back), from the front face to the back.
     let mut steps: Vec<(f32, f32)> = Vec::new();
     if bevel > 0.0 && segments > 0 {

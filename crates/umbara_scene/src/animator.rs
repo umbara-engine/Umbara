@@ -76,8 +76,9 @@ impl State {
     pub fn span(&self, len: f32) -> (f32, f32) {
         match self.range {
             Some((a, b)) => {
-                let a = a.clamp(0.0, len);
-                (a, b.clamp(a, len))
+                // max then min: a NaN end (or length) doesn't panic.
+                let a = a.max(0.0).min(len);
+                (a, b.max(a).min(len))
             }
             None => (0.0, len),
         }

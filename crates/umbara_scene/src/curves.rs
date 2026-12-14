@@ -60,7 +60,8 @@ impl Curve {
         let (Some(first), Some(last)) = (k.first(), k.last()) else {
             return 0.0;
         };
-        if t <= first.time {
+        // One key, or no time (NaN): the first key's value (between keys needs two).
+        if k.len() < 2 || t.is_nan() || t <= first.time {
             return first.value;
         }
         if t >= last.time {
@@ -166,7 +167,8 @@ impl Gradient {
         let (Some(first), Some(last)) = (k.first(), k.last()) else {
             return (Color::WHITE, 1.0);
         };
-        if t <= first.time {
+        // One key, or no time (NaN): the first key's.
+        if k.len() < 2 || t.is_nan() || t <= first.time {
             return (first.color, first.opacity);
         }
         if t >= last.time {
@@ -210,6 +212,14 @@ mod tests {
         assert!(c.evaluate(0.25) > 1.0, "smooth rises faster than straight");
         assert_eq!(Curve::default().evaluate(0.3), 0.0);
         assert_eq!(c.range(), (0.0, 2.0));
+        // No time (NaN, from a point made of a zero vector): its first key, not a panic, also
+        // with one key (between keys needs two).
+        assert_eq!(c.evaluate(f32::NAN), 0.0);
+        c.keys.truncate(1);
+        assert_eq!(c.evaluate(f32::NAN), 0.0);
+        let mut g = Gradient::between(Color::rgb(1.0, 0.0, 0.0), Color::WHITE);
+        g.keys.truncate(1);
+        assert_eq!(g.evaluate(f32::NAN).0, Color::rgb(1.0, 0.0, 0.0));
     }
 
     /// Keys in any order give the same values (in order, they're read as they are; out of

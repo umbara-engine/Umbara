@@ -5362,6 +5362,94 @@ return Launcher
         assert!(p.x > 3.0 && p.y < -0.5, "thrown along +X, falling: {p}");
     }
 
+    /// NaN and infinities from scripts reach nothing: a velocity from a zero vector normalized
+    /// by hand, gravity, a component's field (a camera's viewport panicked the next frame),
+    /// audio. Each is said once, and the value is left as it was.
+    #[test]
+    fn values_that_arent_finite_are_left_out() {
+        let dir = temp("notfinite");
+        let path = write(
+            &dir,
+            "chaser.luau",
+            r#"--!strict
+local Chaser = GameScript()
+function Chaser:start()
+    local ball = Scene.spawn("Ball", "sphere")
+    ball:add_component("RigidBody")
+    ball:add_component("Collider")
+    ball.rigidbody.velocity = vector.create(10, 0, 0)
+    local dir = vector.create(0, 0, 0)
+    ball.rigidbody.velocity = dir / vector.magnitude(dir) * 5
+    ball.rigidbody:add_force(vector.create(0/0, 0, 0))
+    Physics.gravity = vector.create(0, math.huge, 0)
+    local cam = Scene.spawn("Cam")
+    cam:add_component("Camera")
+    cam:get_component("Camera").viewport_x = 0/0
+    Audio.volume = 0/0
+end
+function Chaser:update(dt)
+    self.frames = (self.frames or 0) + 1
+    if self.frames == 2 then
+        local ball = Scene.find("Ball")
+        print(ball.rigidbody.velocity.x, Physics.gravity.y, Audio.volume)
+    end
+end
+return Chaser
+"#,
+        );
+        let mut scene = Scene::new("t");
+        let e = scene.spawn("Chaser", None);
+        scene.insert(
+            e,
+            Scripts {
+                slots: vec![ScriptSlot::new(ScriptRef::new("c"))],
+            },
+        );
+        let source = |_: &str| ScriptCode::read(&path, &dir);
+        let rt = Runtime::new(&scene, &source);
+        let Ok(mut rt) = rt else {
+            unreachable!("{:?}", rt.err());
+        };
+        for _ in 0..3 {
+            rt.update(&mut scene, 1.0 / 60.0, &Input::default());
+        }
+        let texts: Vec<String> = rt.take_logs().into_iter().map(|l| l.text).collect();
+        let said = |what: &str| {
+            texts
+                .iter()
+                .any(|t| t.starts_with(what) && t.contains("finite"))
+        };
+        for what in [
+            "rigidbody.velocity",
+            "rigidbody:add_force",
+            "Physics.gravity",
+            "Camera.viewport_x",
+            "Audio.volume",
+        ] {
+            assert!(said(what), "{what} said: {texts:?}");
+        }
+        let Some(line) = texts.iter().find(|t| !t.contains("finite")) else {
+            unreachable!("printed: {texts:?}");
+        };
+        let read: Vec<f32> = line
+            .split_whitespace()
+            .filter_map(|n| n.parse().ok())
+            .collect();
+        assert!(
+            read.len() == 3 && read.iter().all(|n| n.is_finite()),
+            "{line}"
+        );
+        assert!(read[0] > 9.0, "the velocity it had: {line}");
+        assert!(read[1] < 0.0, "gravity as it was: {line}");
+        let Some(cam) = scene.find("Cam") else {
+            unreachable!("spawned");
+        };
+        let Some(c) = scene.get::<umbara_scene::components::Camera>(cam) else {
+            unreachable!("added");
+        };
+        assert_eq!(c.viewport_x, 0.0);
+    }
+
     /// A body's handle (`entity.rigidbody`, or `get_component("RigidBody")`) has its Rigid
     /// Body's fields too, and a character's its Character Controller's.
     #[test]
