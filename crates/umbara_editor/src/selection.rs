@@ -76,14 +76,16 @@ impl Selection {
     /// The selected entities without those under another selected one, in hierarchy order:
     /// what moving, duplicating or deleting acts on.
     pub fn tops(&self, scene: &Scene) -> Vec<Entity> {
+        // Looked up for each entity of the scene: a set, however much is selected.
+        let set: umbara_scene::EntitySet = self.items.iter().copied().collect();
         scene
             .walk()
             .into_iter()
             .filter(|&e| {
-                self.contains(e)
+                set.contains(&e)
                     && !scene
                         .parent(e)
-                        .is_some_and(|p| scene.ancestors_and_self(p).any(|a| self.contains(a)))
+                        .is_some_and(|p| scene.ancestors_and_self(p).any(|a| set.contains(&a)))
             })
             .collect()
     }

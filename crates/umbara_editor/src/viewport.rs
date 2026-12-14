@@ -968,6 +968,59 @@ fn probe_balls(scene: &Scene, vis: &Visibility) -> Vec<umbara_render::DrawItem> 
     out
 }
 
+/// At most this many vertices are put on screen for the selection's outlines each frame,
+/// shared among the selected meshes (however many are selected).
+const OUTLINE_POINTS: usize = 200_000;
+
+/// The outlines of the selected meshes shown (`selected` among `shown`, in one pass over
+/// them): the hull of each one's vertices as `project` puts them on screen. Each mesh gets
+/// its share of [`OUTLINE_POINTS`] (every few of its vertices), or, with so much selected
+/// that a share is too few to outline it, the corners of its box.
+fn outlines(
+    shown: &[Entity],
+    selected: &umbara_scene::EntitySet,
+    mesh_of: &mut dyn FnMut(Entity) -> Option<(Arc<MeshData>, Mat4)>,
+    project: &dyn Fn(Vec3) -> Option<Pos2>,
+) -> Vec<Vec<Pos2>> {
+    let outlined: Vec<Entity> = shown
+        .iter()
+        .copied()
+        .filter(|e| selected.contains(e))
+        .collect();
+    let share = (OUTLINE_POINTS / outlined.len().max(1)).min(6000);
+    let mut out = Vec::new();
+    for e in outlined {
+        let Some((mesh, model)) = mesh_of(e) else {
+            continue;
+        };
+        let world = |p: Vec3| project(model.transform_point3(p));
+        let points: Vec<Pos2> = if share >= 64 {
+            let step = (mesh.positions.len() / share).max(1);
+            mesh.positions
+                .iter()
+                .step_by(step)
+                .filter_map(|&p| world(Vec3::from(p)))
+                .collect()
+        } else {
+            let (lo, hi) = (mesh.min, mesh.max);
+            (0..8)
+                .filter_map(|k| {
+                    world(Vec3::new(
+                        if k & 1 == 0 { lo.x } else { hi.x },
+                        if k & 2 == 0 { lo.y } else { hi.y },
+                        if k & 4 == 0 { lo.z } else { hi.z },
+                    ))
+                })
+                .collect()
+        };
+        let hull = convex_hull(points);
+        if hull.len() >= 3 {
+            out.push(hull);
+        }
+    }
+    out
+}
+
 /// Andrew's monotone chain: the outline of a shape's projected points.
 fn convex_hull(mut points: Vec<Pos2>) -> Vec<Pos2> {
     points.sort_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
@@ -1778,6 +1831,8 @@ impl SceneView {
             .into_iter()
             .filter(|&e| scene.active_in_hierarchy(e) && !vis.is_hidden(scene, e))
             .collect();
+        // Looked up for each entity shown: a set, however much is selected.
+        let selected_set: umbara_scene::EntitySet = selection.as_slice().iter().copied().collect();
         // Colliders: the selection's, or all of them (physics debug).
         let g = self.options.gizmos;
         // What the game's scripts drew (Debug), with the gizmos.
@@ -1790,7 +1845,7 @@ impl SceneView {
             }
         }
         for &e in &shown {
-            let selected = selection.contains(e);
+            let selected = selected_set.contains(&e);
             if !g.show || (!selected && !g.all_colliders) {
                 continue;
             }
@@ -1851,7 +1906,7 @@ impl SceneView {
         for &e in &shown {
             let m = scene.global_matrix(e);
             let pos = m.transform_point3(Vec3::ZERO);
-            let selected = selection.contains(e);
+            let selected = selected_set.contains(&e);
             if !g.show {
                 break;
             }
@@ -2081,26 +2136,10 @@ impl SceneView {
         }
 
         // The selection's outlines: the hull of each mesh on screen.
-        for &e in selection.as_slice() {
-            if !shown.contains(&e) {
-                continue;
-            }
-            let Some(mesh) = assets.mesh(scene, e) else {
-                continue;
-            };
-            let model = scene.global_matrix(e);
-            let step = (mesh.positions.len() / 6000).max(1);
-            let points: Vec<Pos2> = mesh
-                .positions
-                .iter()
-                .step_by(step)
-                .filter_map(|&p| view.project(model.transform_point3(Vec3::from(p))))
-                .collect();
-            let hull = convex_hull(points);
-            if hull.len() >= 3 {
-                ui.painter()
-                    .add(egui::Shape::closed_line(hull, Stroke::new(2.0, SELECTION)));
-            }
+        let mut mesh_of = |e| Some((assets.mesh(scene, e)?, scene.global_matrix(e)));
+        for hull in outlines(&shown, &selected_set, &mut mesh_of, &|p| view.project(p)) {
+            ui.painter()
+                .add(egui::Shape::closed_line(hull, Stroke::new(2.0, SELECTION)));
         }
 
         // Gizmo.
@@ -4018,6 +4057,52 @@ pub(crate) mod tests {
         Some(Gpu::new(&state))
     }
 
+    /// Everything selected in a big scene (Ctrl+A): the outlines put a bounded number of
+    /// vertices on screen, whatever the selection, and each selected mesh still gets one.
+    #[test]
+    fn outlining_a_big_selection_takes_a_bounded_number_of_points() {
+        let mut scene = Scene::new("t");
+        let mut shown: Vec<Entity> = (0..20_000)
+            .map(|k| scene.spawn(&format!("Rock {k}"), None))
+            .collect();
+        let mesh = Arc::new(umbara_assets::modeling::sphere(1.0, 96, 64));
+        assert!(mesh.positions.len() >= 6000);
+        let selected: umbara_scene::EntitySet = shown.iter().copied().collect();
+        // Not shown: no outline.
+        let hidden = scene.spawn("Hidden", None);
+        let projected = std::cell::Cell::new(0usize);
+        let project = |p: Vec3| {
+            projected.set(projected.get() + 1);
+            Some(pos2(p.x * 100.0, p.y * 100.0))
+        };
+        let mut all: umbara_scene::EntitySet = selected.clone();
+        all.insert(hidden);
+        let found = outlines(
+            &shown,
+            &all,
+            &mut |_| Some((mesh.clone(), Mat4::IDENTITY)),
+            &project,
+        );
+        assert_eq!(found.len(), shown.len(), "one each");
+        assert!(found.iter().all(|h| h.len() >= 3));
+        assert!(
+            projected.get() <= OUTLINE_POINTS + 8 * shown.len(),
+            "{} points",
+            projected.get()
+        );
+        // A few selected: each outlined from its vertices, as before.
+        shown.truncate(3);
+        projected.set(0);
+        let found = outlines(
+            &shown,
+            &selected,
+            &mut |_| Some((mesh.clone(), Mat4::IDENTITY)),
+            &project,
+        );
+        assert_eq!(found.len(), 3);
+        assert!(projected.get() >= 3 * 6000, "{} points", projected.get());
+    }
+
     /// A thumbnail drawn again at its size keeps its texture (it isn't registered with egui
     /// once more); at another size the old one is let go.
     #[test]
@@ -4055,7 +4140,11 @@ pub(crate) mod tests {
         // nothing.
         let d = gpu.thumbnail("k", 5, &scene, &mut assets, [32, 32], false);
         assert!(registered(&gpu, d));
-        assert!(gpu.thumbs.get("k").is_some_and(|t| t.target.holds_image_only()));
+        assert!(
+            gpu.thumbs
+                .get("k")
+                .is_some_and(|t| t.target.holds_image_only())
+        );
         gpu.forget_thumbnails();
         assert!(gpu.thumbs.is_empty());
         assert!(!registered(&gpu, d), "let go");
