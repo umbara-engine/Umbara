@@ -33,10 +33,11 @@ fn distance_at(uv: vec2<f32>) -> f32 {
     return near * far / max(far - d * (far - near), 1e-6);
 }
 
-// The colour of the texel at `uv`, as its depth is read (no mixing across an edge).
-fn texel(uv: vec2<f32>) -> vec3<f32> {
+// The colour of the texel at `uv`, as its depth is read (no mixing across an edge), with its
+// alpha: an overlay camera's image is premultiplied, blurred whole.
+fn texel(uv: vec2<f32>) -> vec4<f32> {
     let size = vec2<f32>(textureDimensions(scene));
-    return textureLoad(scene, vec2<i32>(clamp(uv * size, vec2<f32>(0.0), size - 1.0)), 0).rgb;
+    return textureLoad(scene, vec2<i32>(clamp(uv * size, vec2<f32>(0.0), size - 1.0)), 0);
 }
 
 // How blurred `uv` is: the radius of its blur (pixels), 0 in focus.
@@ -62,7 +63,9 @@ fn blur_at(uv: vec2<f32>) -> f32 {
 @fragment
 fn fs_lens(in: FsOut) -> @location(0) vec4<f32> {
     let size = vec2<f32>(textureDimensions(scene));
-    var color = textureSampleLevel(scene, smp, in.uv, 0.0).rgb;
+    // Alpha too: an overlay camera's (a cockpit, a weapon) is laid over the one under it by
+    // it, so it's blurred with the colour (premultiplied), not made opaque.
+    var color = textureSampleLevel(scene, smp, in.uv, 0.0);
     // Depth of field: a golden-angle disc, each sample counted as much as its own blur
     // reaches this pixel (sharp things in front don't smear over what's behind them).
     if (params.focus.w > 0.5) {
@@ -105,10 +108,10 @@ fn fs_lens(in: FsOut) -> @location(0) vec4<f32> {
             var sum = color;
             for (var i = 0; i < n; i++) {
                 let t = (f32(i) + 0.5) / f32(n) - 0.5;
-                sum += textureSampleLevel(scene, smp, in.uv - v * t, 0.0).rgb;
+                sum += textureSampleLevel(scene, smp, in.uv - v * t, 0.0);
             }
             color = sum / f32(n + 1);
         }
     }
-    return vec4<f32>(color, 1.0);
+    return color;
 }

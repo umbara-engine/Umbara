@@ -247,6 +247,7 @@ impl DittoPipelines {
                 &[
                     (0, params()),
                     (1, sampler),
+                    (4, res(color)),
                     (7, state()),
                     (9, res(&t.mda[cur])),
                     (17, res(&t.out)),

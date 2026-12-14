@@ -5266,6 +5266,51 @@ pub(crate) mod tests {
         );
     }
 
+    /// A camera laid over another (clearing depth only: a cockpit, a weapon) with motion blur
+    /// or depth of field shows the one under it where it draws nothing: the lens pass keeps
+    /// its alpha (it wrote 1, blacking the camera under it out).
+    #[test]
+    fn an_overlay_with_a_lens_keeps_the_camera_under_it() {
+        let Some((device, queue, _gpu)) = device() else {
+            return;
+        };
+        let mut renderer = Renderer::new(&device, &queue);
+        let mut target = Target::new(&device, [64, 64]);
+        let (view, items) = red_cube_view();
+        let mut over = view.clone();
+        over.clear = Clear::DepthOnly;
+        over.post.motion_blur = 1.0;
+        over.post.dof_radius = 8.0;
+        over.post.dof_focus_distance = 1.0;
+        over.post.dof_focus_range = 0.0;
+        let full = [0.0, 0.0, 64.0, 64.0];
+        // With the lens, then upscaled by DittoSR (which wrote 1 too, sharpened or not).
+        let mut ditto = over.clone();
+        ditto.post.motion_blur = 0.0;
+        ditto.post.dof_radius = 0.0;
+        ditto.quality.upscaler = Upscaler::DittoSr;
+        ditto.quality.render_scale = 0.5;
+        let mut sharp = ditto.clone();
+        sharp.quality.sharpness = 1.0;
+        for (name, over) in [("lens", &over), ("DittoSR", &ditto), ("sharpened", &sharp)] {
+            for _ in 0..3 {
+                renderer.render_camera(&mut target, 0, &view, &items, full);
+                renderer.render_camera(&mut target, 1, over, &[], full);
+            }
+            let Some(img) = renderer.read_pixels(&target) else {
+                unreachable!("readback works");
+            };
+            let center = [
+                img.rgba[(32 * 64 + 32) * 4],
+                img.rgba[(32 * 64 + 32) * 4 + 1],
+            ];
+            assert!(
+                center[0] > 150 && center[1] < center[0] / 2,
+                "{name}: the cube under it shows: {center:?}"
+            );
+        }
+    }
+
     #[test]
     fn a_cube_in_front_of_the_camera_is_drawn_and_picked() {
         // Machines without a GPU skip this.

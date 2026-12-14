@@ -427,6 +427,14 @@ fn spatial(q: vec2<f32>, t0: vec2<i32>, tw: vec2<i32>) -> vec4<f32> {
     return vec4<f32>(clamp(s, mn, mx), 1.0);
 }
 
+// The coverage at an output pixel: this frame's alpha, scaled up. An overlay camera's image
+// (a cockpit, a weapon) is laid over the one under it by its alpha, which an opaque 1 would
+// black out. (1 for a camera that isn't laid over anything: the composite ignores it.)
+fn coverage(id: vec2<u32>) -> f32 {
+    let uv = (vec2<f32>(id) + 0.5) * u.os_rcp + u.jit * u.rs_rcp;
+    return textureSampleLevel(color_tex, lin, uv, 0.0).a;
+}
+
 fn put(id: vec2<u32>, g0: vec3<f32>, stab: vec4<f32>, e: f32, shown: vec3<f32>) {
     let g = saturate(g0);
     textureStore(out_hist, id, vec4<f32>(g, stab.x));
@@ -434,7 +442,7 @@ fn put(id: vec2<u32>, g0: vec3<f32>, stab: vec4<f32>, e: f32, shown: vec3<f32>) 
     if (u.fused_sharpen <= 0.0 && u.sharpen_mode < 1.5) {
         return;
     }
-    textureStore(out_color, id, vec4<f32>(dec(saturate(shown), e), 1.0));
+    textureStore(out_color, id, vec4<f32>(dec(saturate(shown), e), coverage(id)));
 }
 
 @compute @workgroup_size(16, 8, 1)
@@ -770,5 +778,5 @@ fn cs_sharpen(@builtin(global_invocation_id) id3: vec3<u32>) {
     if (u.sharpen_mode > 0.5) {
         r = clamp(r, mn, mx);
     }
-    textureStore(out_color, id, vec4<f32>(dec(r, e), 1.0));
+    textureStore(out_color, id, vec4<f32>(dec(r, e), coverage(id)));
 }
