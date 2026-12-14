@@ -445,3 +445,34 @@ fn thumbnails_that_cant_be_made_are_not_tried_again() {
     assert!(!h.state().browser.thumbs.contains_key(&empty));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// While a dialog is open (About, Save changes?), the keys are its: Delete doesn't delete the
+/// selection behind it. Once it's closed, Delete deletes again.
+#[test]
+fn shortcuts_wait_behind_a_dialog() {
+    let (mut h, dir) = editor("modal-keys");
+    assert!(h.state_mut().select("Cube"));
+    for open in [
+        |app: &mut App| app.about = true,
+        |app: &mut App| app.pending = Some(Pending::NewScene),
+    ] {
+        open(h.state_mut());
+        frames(&mut h, 2);
+        h.key_press(egui::Key::Delete);
+        frames(&mut h, 2);
+        assert!(
+            h.state().scene.find("Cube").is_some(),
+            "kept behind the dialog"
+        );
+        h.state_mut().about = false;
+        h.state_mut().pending = None;
+    }
+    frames(&mut h, 2);
+    h.key_press(egui::Key::Delete);
+    frames(&mut h, 2);
+    assert!(
+        h.state().scene.find("Cube").is_none(),
+        "deleted with no dialog"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

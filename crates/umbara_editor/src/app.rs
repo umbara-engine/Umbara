@@ -935,7 +935,7 @@ impl App {
         };
         let waiting_for_assets = matches!(loading.step, LoadStep::Assets { .. });
         let mut let_go = false;
-        egui::Modal::new(egui::Id::new("loading-window"))
+        egui::Modal::new(egui::Id::new(LOADING_WINDOW))
             .frame(theme::dialog_frame(ctx))
             .show(ctx, |ui| {
                 ui.set_width(380.0);
@@ -8697,8 +8697,8 @@ impl eframe::App for App {
         self.scene_view.smaa =
             self.prefs.scene_anti_aliasing == crate::preferences::SceneAntiAliasing::Smaa;
         umbara_assets::blender::set_path(Some(self.prefs.blender_path.trim().into()));
-        // Nothing is done with the keys while something opens.
-        if self.loading.is_none() {
+        // Nothing is done with the keys while something opens, nor behind a dialog.
+        if self.loading.is_none() && !modal_open(&ctx) {
             self.shortcuts(&ctx);
         }
         self.poll_build(&ctx);
@@ -9180,6 +9180,18 @@ fn particles_moving(scene: &Scene) -> bool {
                 .get_ref::<Particles>(e)
                 .is_some_and(|p| !p.paused && (p.playing || p.alive() > 0))
     })
+}
+
+/// The window over the editor while a project or scene opens (a modal).
+const LOADING_WINDOW: &str = "loading-window";
+
+/// Whether a modal dialog (Save changes?, New Project, About, the build's progress, an asset
+/// chooser) showed last frame: the keys are its, not the scene's behind it. The window shown
+/// while something opens isn't counted: whether something opens is known as of this frame,
+/// and the keys work again from the frame it's done.
+fn modal_open(ctx: &egui::Context) -> bool {
+    ctx.memory(|m| m.top_modal_layer())
+        .is_some_and(|l| l.id != egui::Id::new(LOADING_WINDOW))
 }
 
 /// Commands that act on the scene's selection: held back while the keyboard is another
