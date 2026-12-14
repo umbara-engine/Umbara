@@ -5410,17 +5410,27 @@ mod tests {
         };
         let mut cache = AssetCache::default();
         let mut texts = crate::text3d::Texts3D::default();
-        texts.update(&scene, &NoAssets, &mut cache);
-        let first = umbara_assets::generated::mesh(&key);
-        texts.update(&scene, &NoAssets, &mut cache);
-        let again = umbara_assets::generated::mesh(&key);
-        assert!(
-            first
-                .as_ref()
-                .zip(again.as_ref())
-                .is_some_and(|(a, b)| Arc::ptr_eq(a, b)),
-            "unchanged: not made again"
-        );
+        // The glyph atlas is shared (tests running alongside add theirs): a text made again
+        // for it changed is right, so looked at between frames it stayed the same in.
+        let mut first = None;
+        for _ in 0..50 {
+            texts.update(&scene, &NoAssets, &mut cache);
+            let atlas = crate::text3d::atlas_version();
+            let made = umbara_assets::generated::mesh(&key);
+            texts.update(&scene, &NoAssets, &mut cache);
+            let again = umbara_assets::generated::mesh(&key);
+            if crate::text3d::atlas_version() == atlas {
+                assert!(
+                    made.as_ref()
+                        .zip(again.as_ref())
+                        .is_some_and(|(a, b)| Arc::ptr_eq(a, b)),
+                    "unchanged: not made again"
+                );
+                first = made;
+                break;
+            }
+        }
+        assert!(first.is_some(), "the atlas stayed the same for a frame");
         scene.insert(
             e,
             Text3D {

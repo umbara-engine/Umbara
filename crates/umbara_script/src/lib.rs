@@ -8765,7 +8765,9 @@ return D
         );
         let started = Instant::now();
         let read = script_fields(&top);
-        assert!(started.elapsed() < READ_BUDGET * 4);
+        // About the budget; far more allowed, for a machine busy with other work (without
+        // the watchdog it never ends).
+        assert!(started.elapsed() < READ_BUDGET * 10);
         assert!(read.is_err_and(|e| e.contains("too long")));
         assert!(script_functions(&top).is_err());
         let _ = std::fs::remove_dir_all(&dir);

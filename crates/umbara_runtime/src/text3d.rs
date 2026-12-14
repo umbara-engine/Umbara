@@ -27,6 +27,12 @@ fn engine() -> &'static Arc<Mutex<TextEngine>> {
     ENGINE.get_or_init(Arc::default)
 }
 
+/// The shared atlas's version (it changes as glyphs are added to it).
+#[cfg(test)]
+pub(crate) fn atlas_version() -> u64 {
+    engine().lock().map_or(0, |e| e.atlas.version)
+}
+
 pub fn mesh_name(id: EntityId) -> String {
     format!("gen:text3d:{}", id.0)
 }
