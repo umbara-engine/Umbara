@@ -2812,6 +2812,10 @@ pub struct PlanarReflection {
     pub intensity: f32,
     /// Meters below the surface still reflected (what touches it, without a gap).
     pub clip_offset: f32,
+    /// How much softer the reflection gets the higher above the surface what it shows is:
+    /// meters of spread for each meter of height (a polished floor: sharp where a tyre
+    /// touches it, soft towards the roof). 0: sharp throughout, a mirror.
+    pub blur: f32,
 }
 
 impl Default for PlanarReflection {
@@ -2821,6 +2825,7 @@ impl Default for PlanarReflection {
             resolution: 0.5,
             intensity: 1.0,
             clip_offset: 0.02,
+            blur: 0.0,
         }
     }
 }

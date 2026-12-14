@@ -44,6 +44,7 @@ pub mod occlusion_bake;
 mod oit;
 mod particles;
 mod pathtrace;
+mod planar;
 mod post;
 pub mod probes;
 mod rtr;
@@ -562,6 +563,9 @@ pub struct Renderer {
     post: PostPipelines,
     ao: ao::AoPipelines,
     ssr: ssr::SsrPipelines,
+    /// A planar reflection's blur.
+    planar: planar::PlanarPipelines,
+    planar_blur: Option<planar::PlanarTextures>,
     /// Ray-traced reflections' passes, made the first time they're on.
     rtr: Option<rtr::RtrPipelines>,
     /// The pictures the view's lights shine through.
@@ -1267,6 +1271,8 @@ impl Renderer {
             post: PostPipelines::new(device, queue),
             ao: ao::AoPipelines::new(device, queue),
             ssr: ssr::SsrPipelines::new(device),
+            planar: planar::PlanarPipelines::new(device),
+            planar_blur: None,
             rtr: None,
             cookies: cookies::Cookies::new(device, queue),
             atmosphere: atmosphere::Atmosphere::new(device, queue),
@@ -2064,11 +2070,35 @@ impl Renderer {
                 .unwrap_or_else(|| Target::new(&self.device, size));
             let shown: Vec<DrawItem> = items.iter().filter(|i| i.id != p.mirror).cloned().collect();
             self.render(&mut t, &p.view, &shown);
-            let color = t
-                .views
-                .first()
-                .and_then(Option::as_ref)
-                .map(|v| v.color.clone());
+            let drawn = t.views.first().and_then(Option::as_ref);
+            let color = match drawn {
+                // softer the higher above the mirror what it reflects is
+                Some(vt) if p.blur > 0.0 => {
+                    let blur = self
+                        .planar_blur
+                        .take()
+                        .filter(|b| b.size() == vt.internal)
+                        .unwrap_or_else(|| planar::PlanarTextures::new(&self.device, vt.internal));
+                    let mut encoder = self.device.create_command_encoder(&Default::default());
+                    self.planar.run(
+                        &self.device,
+                        &self.queue,
+                        &mut encoder,
+                        &blur,
+                        &p.view,
+                        p.blur,
+                        &vt.color,
+                        &vt.depth,
+                        &self.linear_clamp,
+                    );
+                    self.queue.submit([encoder.finish()]);
+                    let out = blur.out().clone();
+                    self.planar_blur = Some(blur);
+                    Some(out)
+                }
+                Some(vt) => Some(vt.color.clone()),
+                None => None,
+            };
             self.planar_target = Some(t);
             color
         });
@@ -6571,6 +6601,7 @@ fn surface(in: SurfaceInput) -> Surface { return default_surface(); }
             mirror: 99,
             intensity: 1.0,
             scale: 1.0,
+            blur: 0.0,
         }));
         view.probes = vec![Probe {
             image: None,
@@ -10987,9 +11018,23 @@ fn ambient(in: AmbientInput) -> vec3<f32> {
             mirror: 2,
             intensity: 1.0,
             scale: 1.0,
+            blur: 0.0,
         }));
         let reflected = red(&view);
         assert!(reflected > plain + 2000, "{plain} -> {reflected}");
+        // Blurred (softer the higher above the floor what it shows): the cube still there,
+        // spread out.
+        if let Some(p) = view.planar.as_mut() {
+            p.blur = 0.5;
+        }
+        let soft = red(&view);
+        assert!(
+            soft > plain + 1000 && soft != reflected,
+            "{plain} -> {reflected} -> {soft}"
+        );
+        if let Some(p) = view.planar.as_mut() {
+            p.blur = 0.0;
+        }
         // Its view leaves out what's under the mirror.
         let m = view.mirrored(Vec3::ZERO, Vec3::Y, 0.0);
         assert!(

@@ -1056,6 +1056,9 @@ pub struct PlanarView {
     pub intensity: f32,
     /// The share of the camera's resolution it's drawn at.
     pub scale: f32,
+    /// How much softer what it reflects gets the higher above it that is: meters of spread
+    /// for each meter (0: sharp throughout).
+    pub blur: f32,
 }
 
 impl View {

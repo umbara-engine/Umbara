@@ -1665,6 +1665,7 @@ pub fn planar_reflection(
         mirror: entity_id(e),
         intensity: p.intensity,
         scale: p.resolution,
+        blur: p.blur,
     }))
 }
 

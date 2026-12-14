@@ -311,6 +311,11 @@ and smooth for a mirror; less for water or a floor that only partly reflects.
   1). It's a whole second view of the scene (without anti-aliasing, ambient occlusion, bloom
   or screen-space reflections): keep it at 0.5 or less where it can be.
 - **Intensity**: how strong the reflection is.
+- **Blur**: how much softer it gets the higher above the surface what it reflects is, in
+  meters of spread for each meter of height: a polished floor is sharp where a tyre touches
+  it and soft towards a car's roof (0.1 to 0.3 for one); 0 keeps it a sharp mirror
+  throughout. The reflection is halved down a few times and each pixel read from the halving
+  as wide as its blur, so a wide blur costs what a narrow one does.
 
 Each camera reflects only the nearest planar reflection it sees (on its culling mask's
 layers); the Scene view draws it too.
