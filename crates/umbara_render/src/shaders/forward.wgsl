@@ -387,7 +387,9 @@ struct Lit {
 fn d_ggx(noh: f32, a: f32) -> f32 {
     let a2 = a * a;
     let d = noh * noh * (a2 - 1.0) + 1.0;
-    return a2 / (PI * d * d + 1e-7);
+    // d is at least a2 (noh at most 1): only a roughness of 0 makes it 0. An epsilon added
+    // (1e-7) held the peak of the smoothest surfaces (roughness 0.03: 393,000) at 8.
+    return a2 / max(PI * d * d, 1e-20);
 }
 
 fn v_smith(nov: f32, nol: f32, a: f32) -> f32 {
@@ -398,7 +400,8 @@ fn v_smith(nov: f32, nol: f32, a: f32) -> f32 {
 }
 
 fn f_schlick(f0: vec3<f32>, voh: f32) -> vec3<f32> {
-    let f = pow(1.0 - voh, 5.0);
+    // pow of a negative number is NaN: voh a hair past 1 (rounding) made one.
+    let f = pow(saturate(1.0 - voh), 5.0);
     return f0 + (vec3<f32>(1.0) - f0) * f;
 }
 

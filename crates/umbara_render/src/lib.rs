@@ -9906,6 +9906,69 @@ fn surface(in: SurfaceInput) -> Surface {{ return default_surface(); }}
         assert!(right > 100, "layer 2, lit: {right}");
     }
 
+    /// The smoothest surfaces' highlights are as bright as GGX has them: a light 100 times too
+    /// dim to light the floor still shows in its mirror direction (an epsilon held their peak
+    /// at 8 where it's 393,000).
+    #[test]
+    fn the_smoothest_highlights_are_whole() {
+        let Some((device, queue, _gpu)) = device() else {
+            return;
+        };
+        let mut renderer = Renderer::new(&device, &queue);
+        let mut target = Target::new(&device, [16, 16]);
+        // Straight down, lit from straight above: every pixel the mirror direction.
+        let eye = Vec3::new(0.0, 4.0, 0.0);
+        let look = glam::camera::rh::view::look_at_mat4(eye, Vec3::ZERO, Vec3::NEG_Z);
+        let proj = glam::camera::rh::proj::directx::orthographic(-1.0, 1.0, -1.0, 1.0, 0.1, 10.0);
+        let mut view = View::new(look, proj, true, 0.1, 10.0);
+        view.clear = Clear::Color(Vec3::ZERO);
+        view.environment.ambient = AmbientMode::Color;
+        view.environment.ambient_color = Vec3::ZERO;
+        view.environment.sky = SkyMode::Color;
+        view.environment.sky_color = Vec3::ZERO;
+        view.quality.anti_aliasing = AntiAliasing::None;
+        view.quality.ambient_occlusion = AmbientOcclusion::Off;
+        view.quality.ssr = false;
+        view.quality.bloom = false;
+        view.quality.shadow_resolution = 0;
+        view.post.tonemapper = Tonemapper::None;
+        view.lights.push(Light {
+            kind: LightKind::Directional,
+            position: Vec3::ZERO,
+            direction: Vec3::NEG_Y,
+            color: Vec3::splat(0.01),
+            range: 0.0,
+            inner_cos: 1.0,
+            outer_cos: 1.0,
+            shadow: None,
+            right: Vec3::X,
+            size: glam::Vec2::ZERO,
+            layers: u8::MAX,
+            cookie: None,
+        });
+        let (_, items) = red_cube_view();
+        let Some(plane) = umbara_assets::mesh::builtin("plane") else {
+            unreachable!()
+        };
+        let mut floor = items[0].clone();
+        floor.mesh_key = "builtin:plane".into();
+        floor.mesh = plane;
+        floor.model = Mat4::from_scale(Vec3::splat(4.0));
+        floor.material = Arc::new(Material {
+            key: "black mirror".into(),
+            base_color: [0.0, 0.0, 0.0, 1.0],
+            metallic: 0.0,
+            smoothness: 1.0,
+            ..Default::default()
+        });
+        renderer.render(&mut target, &view, &[floor]);
+        let Some(img) = renderer.read_pixels(&target) else {
+            unreachable!()
+        };
+        let centre = u32::from(img.rgba[(8 * 16 + 8) * 4]);
+        assert!(centre > 200, "its highlight: {centre}");
+    }
+
     /// Lookup tables finish the image: tonemapping's takes it in LogC (a table that gives back
     /// what it's given shows mid grey at LogC's 0.39), colour grading's last (a table making
     /// everything blue, half of it showing, half blue).
