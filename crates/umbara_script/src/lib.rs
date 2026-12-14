@@ -1227,8 +1227,28 @@ fn lifecycle_taken(class: &Table, name: &str) -> Vec<String> {
 /// functions, nor names starting with `_`.
 /// The functions a script's class has that an interface event can call (in the file's order;
 /// not its lifecycle's own: `init`, `start`, `update`…, nor those starting with `_`).
+/// How long the editor lets a script's top-level code run to read its functions or fields:
+/// a file with an endless loop at its top hung the editor when it was selected.
+const READ_BUDGET: Duration = Duration::from_millis(500);
+
+/// Lua that stops a script running past [`READ_BUDGET`] (each interrupt after it raises, so
+/// a pcall doesn't keep it going).
+fn time_limited(lua: &Lua) {
+    let deadline = Instant::now() + READ_BUDGET;
+    lua.set_interrupt(move |_| {
+        if Instant::now() > deadline {
+            Err(mlua::Error::runtime(
+                "the script ran too long to be read (an endless loop at its top?)",
+            ))
+        } else {
+            Ok(VmState::Continue)
+        }
+    });
+}
+
 pub fn script_functions(path: &Path) -> Result<Vec<String>, String> {
     let (lua, _, api, modules) = new_state().map_err(|e| e.to_string())?;
+    time_limited(&lua);
     modules.borrow_mut().disk = path.parent().map(Path::to_owned);
     let name = path
         .file_name()
@@ -1261,6 +1281,7 @@ pub fn script_functions(path: &Path) -> Result<Vec<String>, String> {
 
 pub fn script_fields(path: &Path) -> Result<Vec<FieldInfo>, String> {
     let (lua, _, api, modules) = new_state().map_err(|e| e.to_string())?;
+    time_limited(&lua);
     // Modules it requires, from the files beside it.
     modules.borrow_mut().disk = path.parent().map(Path::to_owned);
     let name = path
@@ -1322,9 +1343,18 @@ impl Runtime {
         let d = deadline.clone();
         // Asked often (at calls and loops), so the clock is read one time in 256.
         let ticks = std::cell::Cell::new(0u8);
+        // The deadline it ran past: until it's given another, every interrupt raises again.
+        // A pcall catches the error like any other; raised only one time in 256, a loop
+        // round a pcall'd endless loop caught it every time and never ended.
+        let ran_past = std::cell::Cell::new(None::<Instant>);
         lua.set_interrupt(move |_| {
-            ticks.set(ticks.get().wrapping_add(1));
-            if ticks.get() == 0 && Instant::now() > *d.borrow() {
+            let deadline = *d.borrow();
+            let past = ran_past.get() == Some(deadline) || {
+                ticks.set(ticks.get().wrapping_add(1));
+                ticks.get() == 0 && Instant::now() > deadline
+            };
+            if past {
+                ran_past.set(Some(deadline));
                 Err(mlua::Error::runtime(
                     "the script ran too long (an endless loop?)",
                 ))
@@ -8691,6 +8721,53 @@ return D
         assert!(errors[0].contains("ran too long"), "{errors:?}");
         let ticks = logs.iter().filter(|l| l.text.starts_with("tick")).count();
         assert_eq!(ticks, 2, "the others go on");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A loop round a pcall'd endless loop stops too: the pcall catches the error, but it's
+    /// raised again at once (it was raised again only 256 interrupts later, inside the pcall
+    /// once more, and the frame never ended). The Inspector's reading of a script with an
+    /// endless loop at its top stops as well.
+    #[test]
+    fn pcall_doesnt_keep_endless_loops_going() {
+        let dir = temp("endless_pcall");
+        let path = write(
+            &dir,
+            "Stubborn.luau",
+            "local S = GameScript()\nfunction S:update()\n    while true do\n        pcall(function() while true do end end)\n    end\nend\nreturn S\n",
+        );
+        let mut scene = Scene::new("t");
+        let e = scene.spawn("Stubborn", None);
+        scene.insert(
+            e,
+            Scripts {
+                slots: vec![ScriptSlot::new(ScriptRef::new("s"))],
+            },
+        );
+        let source = |_: &str| ScriptCode::read(&path, &dir);
+        let rt = Runtime::new(&scene, &source);
+        let Ok(mut rt) = rt else {
+            unreachable!("{:?}", rt.err());
+        };
+        let started = Instant::now();
+        rt.update(&mut scene, 0.1, &Input::default());
+        assert!(started.elapsed() < BUDGET * 2, "stopped in its budget");
+        let logs = rt.take_logs();
+        assert!(
+            logs.iter()
+                .any(|l| l.level == Level::Error && l.text.contains("ran too long")),
+            "{logs:?}"
+        );
+        let top = write(
+            &dir,
+            "Top.luau",
+            "local T = GameScript()\nT.speed = 1\nwhile true do end\nreturn T\n",
+        );
+        let started = Instant::now();
+        let read = script_fields(&top);
+        assert!(started.elapsed() < READ_BUDGET * 4);
+        assert!(read.is_err_and(|e| e.contains("too long")));
+        assert!(script_functions(&top).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
