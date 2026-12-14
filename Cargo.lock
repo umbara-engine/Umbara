@@ -5456,6 +5456,7 @@ dependencies = [
  "gilrs",
  "glam 0.33.12",
  "image",
+ "owned_ttf_parser",
  "pollster 0.4.0",
  "ron",
  "rustybuzz",

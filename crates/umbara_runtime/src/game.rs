@@ -45,6 +45,13 @@ pub struct Game {
     /// Seconds left of the fade from black the first scene comes in with after the splash
     /// (0: none).
     fade_in: f32,
+    /// The interface as `ui_items` last laid it out, until it's handed back drawn: the screen
+    /// and the state it was laid out for, and how many of the items are its (the rest are
+    /// the fade's).
+    ui_laid: Option<([f32; 2], crate::ui::UiState, usize)>,
+    /// The interface the last frame drew, handed back: the next update reacts to it rather
+    /// than laying it out again, if the screen and the state are still those.
+    ui_drawn: Option<([f32; 2], crate::ui::UiState, Vec<crate::ui::UiItem>)>,
 }
 
 /// How long the first scene takes to come in from black after the splash (seconds).
@@ -265,6 +272,8 @@ impl Game {
                 std::time::Duration::from_millis(50),
             );
         }
+        // Another scene: what the splash drew isn't it.
+        self.ui_drawn = None;
         match load.take() {
             Ok(scene) => self.enter(scene, &load.name, false),
             Err(e) => self.error(format!("{}: {e}", load.name)),
@@ -310,6 +319,8 @@ impl Game {
             rumbles: Vec::new(),
             startup: None,
             fade_in: 0.0,
+            ui_laid: None,
+            ui_drawn: None,
         }
     }
 
@@ -357,6 +368,8 @@ impl Game {
     }
 
     pub fn update(&mut self, dt: f32, input: &Input) {
+        // What `ui_items` laid out before this update is no longer the interface.
+        self.ui_laid = None;
         // The first scene, if it's still loading: the game can't go on without it.
         self.begin();
         // The fade from the splash, in real time (whatever the game's time scale).
@@ -400,12 +413,17 @@ impl Game {
             pointer.x >= 0.0 && pointer.y >= 0.0 && pointer.x < screen[0] && pointer.y < screen[1];
         let pointer = (on_view && !self.runtime.cursor().locked).then_some(pointer);
         let ui_scope = umbara_assets::profile::scope("Interface");
-        let events = crate::ui::interact(
-            &mut self.scene,
-            screen,
-            &crate::ui::ui_input(input, pointer),
-            &mut self.ui,
-        );
+        let ui_input = crate::ui::ui_input(input, pointer);
+        let drawn = self
+            .ui_drawn
+            .take()
+            .filter(|(at, state, _)| *at == screen && *state == self.ui);
+        let events = match drawn {
+            Some((_, _, items)) => {
+                crate::ui::interact_laid(&mut self.scene, screen, &ui_input, &mut self.ui, &items)
+            }
+            None => crate::ui::interact(&mut self.scene, screen, &ui_input, &mut self.ui),
+        };
         crate::ui::send_events(&self.scene, &mut self.runtime, events);
         crate::ui::tell_scripts(&self.scene, &mut self.runtime, &self.ui);
         drop(ui_scope);
@@ -546,7 +564,9 @@ impl Game {
     /// The interface to draw over a `size` frame (pixels).
     pub fn ui_items(&mut self, size: [u32; 2]) -> Vec<crate::ui::UiItem> {
         self.screen = size;
-        let mut items = crate::ui::layout(&self.scene, [size[0] as f32, size[1] as f32], &self.ui);
+        let screen = [size[0] as f32, size[1] as f32];
+        let mut items = crate::ui::layout(&self.scene, screen, &self.ui);
+        self.ui_laid = Some((screen, self.ui.clone(), items.len()));
         // The fade in from the splash: black over everything (the interface too), of no
         // entity, so nothing in the scene shows or hears of it.
         if self.fade_in > 0.0 {
@@ -573,6 +593,16 @@ impl Game {
             });
         }
         items
+    }
+
+    /// The items [`Game::ui_items`] gave, once drawn: the next update reacts to them rather
+    /// than laying the interface out again (nothing changes it between, unless its screen or
+    /// state does). Ignored if an update came between.
+    pub fn drawn_ui_items(&mut self, mut items: Vec<crate::ui::UiItem>) {
+        if let Some((screen, state, n)) = self.ui_laid.take() {
+            items.truncate(n);
+            self.ui_drawn = Some((screen, state, items));
+        }
     }
 
     /// The assets the game reads, for textures the interface shows.
@@ -619,6 +649,7 @@ impl Game {
 
     /// The game stops: scripts hear it (`on_application_quit`) and saves are written.
     pub fn quit(&mut self) {
+        self.ui_drawn = None;
         self.runtime.quit(&mut self.scene);
     }
 

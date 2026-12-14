@@ -702,6 +702,8 @@ impl Player {
                 _ => {}
             }
         }
+        // What the next update reacts to: laid out once a frame, not again.
+        self.game.drawn_ui_items(items);
     }
 
     /// The engine's splash, while it lasts (the game waits, its first scene loading behind

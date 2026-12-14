@@ -547,6 +547,86 @@ impl umbara_assets::AssetSource for FontSource {
     }
 }
 
+/// A source whose font "f" is Inter, or another font once `changed`.
+struct ChangingFont {
+    changed: std::cell::Cell<bool>,
+}
+
+impl umbara_assets::AssetSource for ChangingFont {
+    fn load_model(&self, g: &str) -> Result<umbara_assets::ModelData, String> {
+        Err(g.to_owned())
+    }
+    fn load_image(&self, g: &str) -> Result<umbara_assets::ImageData, String> {
+        Err(g.to_owned())
+    }
+    fn load_material(&self, g: &str) -> Result<umbara_assets::MaterialData, String> {
+        Err(g.to_owned())
+    }
+    fn texture_import(&self, _: &str) -> umbara_assets::TextureImport {
+        Default::default()
+    }
+    fn load_render_texture(&self, g: &str) -> Result<umbara_assets::RenderTextureData, String> {
+        Err(g.to_owned())
+    }
+    fn load_probe(&self, g: &str) -> Result<Vec<u8>, String> {
+        Err(g.to_owned())
+    }
+    fn load_text(&self, g: &str) -> Result<String, String> {
+        Err(g.to_owned())
+    }
+    fn load_font(&self, g: &str) -> Result<Vec<u8>, String> {
+        if g != "f" {
+            return Err(g.to_owned());
+        }
+        if !self.changed.get() {
+            return Ok(INTER.to_vec());
+        }
+        let defaults = egui::FontDefinitions::default();
+        let Some(other) = defaults.font_data.get("Ubuntu-Light") else {
+            unreachable!("egui's fonts");
+        };
+        Ok(other.font.to_vec())
+    }
+}
+
+/// A font is parsed once as it's loaded, and its texts laid out once; changed, it's parsed
+/// again and its texts are laid out again in it.
+#[test]
+fn a_changed_font_is_parsed_and_laid_out_again() {
+    use crate::text::{Fonts, LaidTexts, TextSettings};
+    let src = ChangingFont {
+        changed: std::cell::Cell::new(false),
+    };
+    let mut cache = umbara_assets::AssetCache::default();
+    let mut fonts = Fonts::new();
+    let mut kept = LaidTexts::default();
+    let (Some(family), Some(again)) = (
+        fonts.family(&src, &mut cache, "f"),
+        fonts.family(&src, &mut cache, "f"),
+    ) else {
+        unreachable!("the font loads");
+    };
+    assert_eq!(family, again, "loaded once");
+    let set = |family| TextSettings {
+        text: "Wide text",
+        size: 20.0,
+        family,
+        ..Default::default()
+    };
+    let first = kept.layout(&set(family.clone()), None, &[], &fonts);
+    let _ = kept.layout(&set(family.clone()), None, &[], &fonts);
+    assert_eq!(kept.made, 1);
+    src.changed.set(true);
+    cache.invalidate(&["f".to_owned()]);
+    let Some(changed) = fonts.family(&src, &mut cache, "f") else {
+        unreachable!("the font loads");
+    };
+    assert_ne!(changed.regular, family.regular, "parsed again");
+    let now = kept.layout(&set(changed), None, &[], &fonts);
+    assert_eq!(kept.made, 2);
+    assert_ne!(now.size, first.size, "laid out in the other font");
+}
+
 #[test]
 fn text_takes_its_font_from_the_next_frame() {
     let ctx = egui::Context::default();
@@ -1403,4 +1483,88 @@ fn families_draw_with_their_regular_face_and_broken_fonts_are_left_out() {
     assert!(matches!(&last[0], egui::FontFamily::Name(n) if n.starts_with("ui-font:family:")));
     assert_eq!(last[1], egui::FontFamily::Proportional);
     assert_eq!(last[2], egui::FontFamily::Proportional);
+}
+
+/// Reacting to the interface as it was laid out and drawn (the last frame's items) is
+/// reacting to it laid out again: the same events, the same state after.
+#[test]
+fn reacting_to_the_drawn_interface_is_reacting_to_it_laid_out() {
+    let make = || {
+        let (mut scene, canvas) = canvas();
+        let button = scene.spawn("Button", Some(canvas));
+        scene.insert(button, UiRect::default());
+        scene.insert(button, UiImage::default());
+        scene.insert(button, UiButton::default());
+        let slider = scene.spawn("Slider", Some(canvas));
+        scene.insert(
+            slider,
+            UiRect {
+                position: Vec2::new(0.0, 100.0),
+                ..Default::default()
+            },
+        );
+        scene.insert(slider, UiSlider::default());
+        scene
+    };
+    let (mut fresh, mut drawn) = (make(), make());
+    let (mut fresh_state, mut drawn_state) = (UiState::default(), UiState::default());
+    let steps = [
+        pointer(pos2(960.0, 540.0), false),
+        pointer(pos2(960.0, 540.0), true),
+        pointer(pos2(960.0, 540.0), false),
+        pointer(pos2(900.0, 740.0), true),
+        pointer(pos2(1000.0, 740.0), true),
+        pointer(pos2(1000.0, 740.0), false),
+    ];
+    let mut all = Vec::new();
+    for input in &steps {
+        let a = interact(&mut fresh, SCREEN, input, &mut fresh_state);
+        let items = layout(&drawn, SCREEN, &drawn_state);
+        let b = interact_laid(&mut drawn, SCREEN, input, &mut drawn_state, &items);
+        assert_eq!(a, b);
+        assert_eq!(fresh_state, drawn_state);
+        all.extend(a);
+    }
+    assert!(all.iter().any(|e| e.kind == UiEventKind::Click), "{all:?}");
+    assert!(
+        all.iter().any(|e| matches!(e.kind, UiEventKind::Value(_))),
+        "{all:?}"
+    );
+}
+
+/// What laying out an interface of 60 buttons (an image and a label each) costs (a timing,
+/// run by hand in release: `cargo test --release -p umbara_runtime ui_layout_cost --
+/// --ignored --nocapture`).
+#[test]
+#[ignore = "a timing, run by hand"]
+fn ui_layout_cost() {
+    let (mut scene, canvas) = canvas();
+    for i in 0..60 {
+        let b = scene.spawn(&format!("Button {i}"), Some(canvas));
+        scene.insert(b, UiRect::default());
+        scene.insert(b, UiImage::default());
+        scene.insert(b, UiButton::default());
+        let label = scene.spawn("Label", Some(b));
+        scene.insert(label, UiRect::default());
+        scene.insert(
+            label,
+            UiText {
+                text: format!("Option number {i}, chosen by pressing it"),
+                ..Default::default()
+            },
+        );
+    }
+    let state = UiState::default();
+    let n = 2_000;
+    let each = (0..5)
+        .map(|_| {
+            let start = std::time::Instant::now();
+            for _ in 0..n {
+                std::hint::black_box(layout(&scene, SCREEN, &state));
+            }
+            start.elapsed() / n
+        })
+        .min()
+        .unwrap_or_default();
+    println!("the interface laid out: {each:?}");
 }

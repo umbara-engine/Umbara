@@ -159,7 +159,7 @@ fn make(
         .then(|| cache.text(src, &t.style_sheet.0))
         .flatten()
         .and_then(|s| umbara_scene::text::TextStyleSheet::from_ron(&s).ok());
-    let TextEngine { fonts, atlas } = eng;
+    let TextEngine { fonts, atlas, .. } = eng;
     let family = fonts
         .family(src, cache, &t.font.0)
         .unwrap_or_else(|| fonts.engine_family());

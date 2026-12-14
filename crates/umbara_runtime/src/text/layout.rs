@@ -3,11 +3,15 @@
 //! (at spaces and between ideographs; anywhere in a word too long for a line), laid out
 //! left to right or right to left, aligned, spaced, cut, ellipsized or sized to fit.
 
+use std::any::Any;
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use super::fonts::{FaceId, Family, Fonts, Styled};
 use super::rich::{self, Align, Piece, SpanStyle};
 
 /// Where lines sit in a box taller than they are.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum VAlign {
     #[default]
     Top,
@@ -16,7 +20,7 @@ pub enum VAlign {
 }
 
 /// What happens to text that doesn't fit its box.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Overflow {
     /// Drawn past it.
     #[default]
@@ -28,6 +32,7 @@ pub enum Overflow {
 }
 
 /// What to set and how.
+#[derive(Clone)]
 pub struct TextSettings<'a> {
     pub text: &'a str,
     pub rich: bool,
@@ -133,6 +138,8 @@ pub struct TextLayout {
     pub carets: Vec<[f32; 3]>,
     /// Characters in the text without its tags.
     pub chars: usize,
+    /// It moves with time (wave, shake or rainbow tags): laid out again for each frame.
+    pub animated: bool,
 }
 
 /// A run of shaped glyphs making one character cluster.
@@ -869,7 +876,125 @@ pub fn layout(
         })
         .collect();
     out.size = [max_w, content_h];
+    out.animated = clusters.iter().any(|c| {
+        let st = &styles[c.style];
+        st.rainbow || st.wave != 0.0 || st.shake != 0.0
+    });
     out
+}
+
+/// Everything a text was laid out from: its settings (but the time, which only moves
+/// animated text), its style sheet (by address: the entry keeps it, so the address isn't
+/// another's) and the families its `<font>` tags named.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct LaidKey {
+    text: String,
+    rich: bool,
+    color: [u8; 4],
+    family: Family,
+    style: Option<String>,
+    align: Align,
+    valign: VAlign,
+    wrap: bool,
+    overflow: Overflow,
+    visible: Option<usize>,
+    /// Size, auto size (none: NaN), spacings, the box: their bits.
+    numbers: [u32; 9],
+    sheet: usize,
+    named: Vec<(String, Family)>,
+}
+
+/// A text laid out, and the style sheet it was laid out with (kept while it's here).
+struct Laid {
+    layout: Arc<TextLayout>,
+    _sheet: Option<Arc<dyn Any + Send + Sync>>,
+}
+
+/// Texts laid out, at most (those not asked for since are let go past it: an interface
+/// shows far fewer).
+const LAID_KEPT: usize = 4096;
+
+/// Texts laid out, kept by everything they were laid out from: text shown again as it was
+/// (most of an interface, every frame) isn't laid out again. Text that moves with time is
+/// laid out each time.
+#[derive(Default)]
+pub struct LaidTexts {
+    /// Asked for since the last turn over, and before it: what isn't asked for during a whole
+    /// turn is let go.
+    now: HashMap<LaidKey, Laid>,
+    before: HashMap<LaidKey, Laid>,
+    /// How many times a text was laid out (rather than found).
+    pub made: usize,
+}
+
+impl LaidTexts {
+    /// `s` laid out with `fonts`, as [`layout`] does it. `sheet` is what `s.styles` reads
+    /// (none: no style sheet), `named` the families its `<font>` tags name.
+    pub fn layout(
+        &mut self,
+        s: &TextSettings<'_>,
+        sheet: Option<&Arc<dyn Any + Send + Sync>>,
+        named: &[(String, Family)],
+        fonts: &Fonts,
+    ) -> Arc<TextLayout> {
+        let bits = |v: Option<f32>| v.unwrap_or(f32::NAN).to_bits();
+        let key = LaidKey {
+            text: s.text.to_owned(),
+            rich: s.rich,
+            color: s.color,
+            family: s.family.clone(),
+            style: s.style.map(str::to_owned),
+            align: s.align,
+            valign: s.valign,
+            wrap: s.wrap,
+            overflow: s.overflow,
+            visible: s.visible,
+            numbers: [
+                s.size.to_bits(),
+                bits(s.auto_size.map(|a| a.0)),
+                bits(s.auto_size.map(|a| a.1)),
+                s.char_spacing.to_bits(),
+                s.word_spacing.to_bits(),
+                s.line_spacing.to_bits(),
+                s.paragraph_spacing.to_bits(),
+                s.width.to_bits(),
+                s.height.to_bits(),
+            ],
+            sheet: sheet.map_or(0, |a| Arc::as_ptr(a).cast::<()>() as usize),
+            named: named.to_vec(),
+        };
+        if let Some(laid) = self.now.get(&key) {
+            return laid.layout.clone();
+        }
+        if let Some(laid) = self.before.remove(&key) {
+            let out = laid.layout.clone();
+            self.keep(key, laid);
+            return out;
+        }
+        self.made += 1;
+        let mut font_of = |name: &str| {
+            named
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, f)| f.clone())
+        };
+        let layout = Arc::new(layout(s, fonts, &mut font_of));
+        if !layout.animated {
+            let laid = Laid {
+                layout: layout.clone(),
+                _sheet: sheet.cloned(),
+            };
+            self.keep(key, laid);
+        }
+        layout
+    }
+
+    fn keep(&mut self, key: LaidKey, laid: Laid) {
+        if self.now.len() >= LAID_KEPT / 2 {
+            self.before = std::mem::take(&mut self.now);
+        }
+        self.now.insert(key, laid);
+    }
 }
 
 /// The last line's tail replaced by `…` so it fits `width` (when there is one).
@@ -894,9 +1019,7 @@ fn ellipsize(
     let Some(face) = fonts.face(styled.face) else {
         return;
     };
-    let Some(ttf) = face.ttf() else {
-        return;
-    };
+    let ttf = face.ttf();
     let Some(gid) = ttf.glyph_index('…').or_else(|| ttf.glyph_index('.')) else {
         return;
     };
@@ -956,6 +1079,161 @@ fn ellipsize(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A label of an interface, as most are: a few words, a tag or two, in a box.
+    const LABEL: &str = "<b>Score</b> 12,480 \u{b7} Lap 2/3 \u{b7} Best 1:12.384, press \
+                         <color=#ffcc00>Start</color> to go on";
+
+    /// The best of five runs of `n` calls of `run`: the time of one call. Timings are noisy
+    /// on a busy machine; the best run is the one least disturbed.
+    fn best_of(n: u32, mut run: impl FnMut()) -> std::time::Duration {
+        (0..5)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                for _ in 0..n {
+                    run();
+                }
+                start.elapsed() / n
+            })
+            .min()
+            .unwrap_or_default()
+    }
+
+    /// What a face's "has it this character" and a label laid out cost (a timing, run by
+    /// hand in release: `cargo test --release -p umbara_runtime text_cost -- --ignored
+    /// --nocapture`).
+    #[test]
+    #[ignore = "a timing, run by hand"]
+    fn text_cost() {
+        let fonts = Fonts::new();
+        let Some(face) = fonts.face(fonts.engine_family().regular) else {
+            unreachable!("the engine's face");
+        };
+        let mut c = 0u8;
+        let has = best_of(100_000, || {
+            c = c.wrapping_add(1);
+            std::hint::black_box(face.has(char::from(b'A' + c % 26)));
+        });
+        println!("face.has: {has:?}");
+        let s = TextSettings {
+            text: LABEL,
+            rich: true,
+            size: 20.0,
+            family: fonts.engine_family(),
+            width: 360.0,
+            ..Default::default()
+        };
+        // Its runs shaped already, as from a label's second frame.
+        let _ = layout(&s, &fonts, &mut |_| None);
+        let laid = best_of(2_000, || {
+            std::hint::black_box(layout(&s, &fonts, &mut |_| None));
+        });
+        println!("a label laid out: {laid:?}");
+        let mut kept = LaidTexts::default();
+        let found = best_of(20_000, || {
+            std::hint::black_box(kept.layout(&s, None, &[], &fonts));
+        });
+        println!("a label found laid out: {found:?} ({} laid out)", kept.made);
+    }
+
+    /// A face answers whether it has a character as its tables say (read once, as it's
+    /// loaded).
+    #[test]
+    fn faces_know_their_characters() {
+        let fonts = Fonts::new();
+        let Some(face) = fonts.face(fonts.engine_family().regular) else {
+            unreachable!("the engine's face");
+        };
+        let Ok(fresh) = ttf_parser::Face::parse(crate::ui::INTER, 0) else {
+            unreachable!("Inter parses");
+        };
+        for c in ['A', 'z', '1', '\u{e9}', '\u{2026}', '\u{4e2d}', '\u{1f600}'] {
+            assert_eq!(face.has(c), fresh.glyph_index(c).is_some(), "{c}");
+        }
+        assert!(face.has('A'));
+        assert!(!face.has('\u{4e2d}'), "Inter has no ideographs");
+    }
+
+    /// A text is laid out once while nothing it's laid out from changes (its text, its
+    /// settings, its family, its style sheet); text that moves with time each time.
+    #[test]
+    fn texts_are_laid_out_again_only_when_changed() {
+        let fonts = Fonts::new();
+        let mut kept = LaidTexts::default();
+        let s = TextSettings {
+            text: "Lap 1:12.384",
+            size: 20.0,
+            family: fonts.engine_family(),
+            width: 200.0,
+            ..Default::default()
+        };
+        let first = kept.layout(&s, None, &[], &fonts);
+        let again = kept.layout(&s, None, &[], &fonts);
+        assert!(Arc::ptr_eq(&first, &again), "laid out again");
+        assert_eq!(kept.made, 1);
+        assert_eq!(
+            *first,
+            layout(&s, &fonts, &mut |_| None),
+            "as laid out fresh"
+        );
+        // Its text, its box, its family: laid out again.
+        let other = kept.layout(
+            &TextSettings {
+                text: "Lap 2:12.384",
+                ..s.clone()
+            },
+            None,
+            &[],
+            &fonts,
+        );
+        assert_eq!(kept.made, 2);
+        assert_ne!(other.glyphs, first.glyphs);
+        let _ = kept.layout(
+            &TextSettings {
+                width: 100.0,
+                ..s.clone()
+            },
+            None,
+            &[],
+            &fonts,
+        );
+        assert_eq!(kept.made, 3);
+        let mut family = fonts.engine_family();
+        family.fallbacks.push(1);
+        let _ = kept.layout(
+            &TextSettings {
+                family,
+                ..s.clone()
+            },
+            None,
+            &[],
+            &fonts,
+        );
+        assert_eq!(kept.made, 4);
+        // Another style sheet (one for the same file, read again after it changed).
+        let sheet: Arc<dyn Any + Send + Sync> = Arc::new(());
+        let _ = kept.layout(&s, Some(&sheet), &[], &fonts);
+        let _ = kept.layout(&s, Some(&sheet), &[], &fonts);
+        assert_eq!(kept.made, 5);
+        let changed: Arc<dyn Any + Send + Sync> = Arc::new(());
+        let _ = kept.layout(&s, Some(&changed), &[], &fonts);
+        assert_eq!(kept.made, 6);
+        // As it was: found.
+        let back = kept.layout(&s, None, &[], &fonts);
+        assert!(Arc::ptr_eq(&first, &back));
+        assert_eq!(kept.made, 6);
+        // Waving: laid out each time (it moves with time).
+        let wave = TextSettings {
+            text: "<wave>Hello</wave>",
+            rich: true,
+            ..s.clone()
+        };
+        let a = kept.layout(&wave, None, &[], &fonts);
+        let b = kept.layout(&wave, None, &[], &fonts);
+        assert!(a.animated);
+        assert!(!Arc::ptr_eq(&a, &b));
+        assert_eq!(kept.made, 8);
+    }
 
     fn set(text: &str, width: f32, f: impl FnOnce(&mut TextSettings<'_>)) -> TextLayout {
         let fonts = Fonts::new();
@@ -1099,8 +1377,7 @@ mod tests {
         let fonts = Fonts::new();
         let dots = fonts
             .face(0)
-            .and_then(|f| f.ttf())
-            .and_then(|f| f.glyph_index('…'))
+            .and_then(|f| f.ttf().glyph_index('…'))
             .map(|g| g.0);
         assert_eq!(
             ell.glyphs.last().map(|g| g.glyph),

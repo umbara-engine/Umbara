@@ -235,7 +235,7 @@ pub struct BackdropFx {
 /// `e`'s effects, at `scale` pixels a reference pixel, faded with its groups (`alpha`): a
 /// group at 0 shows none of them, the blurred picture behind included.
 fn effects(scene: &Scene, e: Entity, scale: f32, alpha: f32) -> Option<Box<UiFx>> {
-    let fx: UiEffects = scene.get::<UiEffects>(e).filter(|f| f.enabled)?;
+    let fx = scene.get_ref::<UiEffects>(e).filter(|f| f.enabled)?;
     let alpha = alpha.clamp(0.0, 1.0);
     let straight = |c: Rgba| [c.r, c.g, c.b, c.a.clamp(0.0, 1.0) * alpha];
     let s = scale;
@@ -545,19 +545,19 @@ pub fn place(r: &UiRect, parent: Rect, scale: f32) -> Rect {
 /// toggle, slider or input field).
 pub fn interactable(scene: &Scene, e: Entity) -> bool {
     scene
-        .get::<UiButton>(e)
+        .get_ref::<UiButton>(e)
         .is_some_and(|b| b.enabled && b.interactable)
         || scene
-            .get::<UiToggle>(e)
+            .get_ref::<UiToggle>(e)
             .is_some_and(|b| b.enabled && b.interactable)
         || scene
-            .get::<UiSlider>(e)
+            .get_ref::<UiSlider>(e)
             .is_some_and(|b| b.enabled && b.interactable)
         || scene
-            .get::<UiInputField>(e)
+            .get_ref::<UiInputField>(e)
             .is_some_and(|b| b.enabled && b.interactable)
         || scene
-            .get::<UiDropdown>(e)
+            .get_ref::<UiDropdown>(e)
             .is_some_and(|b| b.enabled && b.interactable)
 }
 
@@ -622,7 +622,7 @@ pub fn layout(scene: &Scene, screen: [f32; 2], state: &UiState) -> Vec<UiItem> {
     }
     // An open dropdown's list, over everything.
     if let Some(d) = state.open_dropdown
-        && let Some(dd) = scene.get::<UiDropdown>(d).filter(|d| d.enabled)
+        && let Some(dd) = scene.get_ref::<UiDropdown>(d).filter(|d| d.enabled)
         && let Some(item) = out
             .iter()
             .find(|i| i.entity == d && matches!(i.kind, UiKind::Dropdown { .. }))
@@ -706,7 +706,7 @@ fn children(scene: &Scene, e: Entity, rect: Rect, f: &Frame, out: &mut Vec<UiIte
         .into_iter()
         .filter(|&c| scene.active_in_hierarchy(c) && !scene.has::<Canvas>(c))
         .collect();
-    let Some(l) = scene.get::<UiLayout>(e).filter(|l| l.enabled) else {
+    let Some(l) = scene.get_ref::<UiLayout>(e).filter(|l| l.enabled) else {
         for c in kids {
             element(scene, c, rect, None, f, out);
         }
@@ -718,7 +718,7 @@ fn children(scene: &Scene, e: Entity, rect: Rect, f: &Frame, out: &mut Vec<UiIte
     let mut at = 0.0;
     for c in kids {
         let size = scene
-            .get::<UiRect>(c)
+            .get_ref::<UiRect>(c)
             .map_or(vec2(100.0, 40.0), |r| vec2(r.size.x, r.size.y))
             * f.scale;
         let (along, across, cross) = match l.direction {
@@ -757,12 +757,12 @@ fn element(
     // Without a UI Rect, an entity groups its children in its parent's rectangle.
     let rect = placed.unwrap_or_else(|| {
         scene
-            .get::<UiRect>(e)
+            .get_ref::<UiRect>(e)
             .map_or(parent, |r| place(&r, parent, f.scale))
     });
     // A group: for it and what's under it.
     let mut g = *f;
-    if let Some(group) = scene.get::<UiGroup>(e).filter(|g| g.enabled) {
+    if let Some(group) = scene.get_ref::<UiGroup>(e).filter(|g| g.enabled) {
         if group.ignore_parent_groups {
             g.alpha = 1.0;
             g.usable = true;
@@ -787,16 +787,16 @@ fn element(
         });
     };
     let usable = interactable(scene, e) && f.usable && f.blocks;
-    if usable || (f.blocks && scene.get::<UiScroll>(e).is_some_and(|s| s.enabled)) {
+    if usable || (f.blocks && scene.get_ref::<UiScroll>(e).is_some_and(|s| s.enabled)) {
         push(UiKind::Hit);
     }
-    let mask = scene.get::<UiMask>(e).filter(|m| m.enabled);
+    let mask = scene.get_ref::<UiMask>(e).filter(|m| m.enabled);
     if let Some(img) = scene
-        .get::<UiImage>(e)
-        .filter(|i| i.enabled && mask.is_none_or(|m| m.show_mask_graphic))
+        .get_ref::<UiImage>(e)
+        .filter(|i| i.enabled && mask.as_ref().is_none_or(|m| m.show_mask_graphic))
     {
         let mut color = img.color;
-        if let Some(b) = scene.get::<UiButton>(e).filter(|b| b.enabled) {
+        if let Some(b) = scene.get_ref::<UiButton>(e).filter(|b| b.enabled) {
             let lit = state.hovered == Some(e) || (state.show_focus && state.focused == Some(e));
             let t = if !b.interactable {
                 b.disabled_color
@@ -843,14 +843,14 @@ fn element(
             &line, rect, f.scale, color32,
         ))));
     }
-    if let Some(t) = scene.get::<UiToggle>(e).filter(|t| t.enabled) {
+    if let Some(t) = scene.get_ref::<UiToggle>(e).filter(|t| t.enabled) {
         push(UiKind::Toggle {
             on: t.is_on,
             color: color32(t.box_color),
             check: color32(t.check_color),
         });
     }
-    if let Some(s) = scene.get::<UiSlider>(e).filter(|s| s.enabled) {
+    if let Some(s) = scene.get_ref::<UiSlider>(e).filter(|s| s.enabled) {
         let span = s.max - s.min;
         let t = if span.abs() > 1e-9 {
             ((s.value - s.min) / span).clamp(0.0, 1.0)
@@ -864,7 +864,7 @@ fn element(
             handle: color32(s.handle_color),
         });
     }
-    if let Some(i) = scene.get::<UiInputField>(e).filter(|i| i.enabled) {
+    if let Some(i) = scene.get_ref::<UiInputField>(e).filter(|i| i.enabled) {
         push(UiKind::Input {
             text: i.text.clone(),
             placeholder: i.placeholder.clone(),
@@ -875,7 +875,7 @@ fn element(
             editing: state.editing == Some(e),
         });
     }
-    if let Some(d) = scene.get::<UiDropdown>(e).filter(|d| d.enabled) {
+    if let Some(d) = scene.get_ref::<UiDropdown>(e).filter(|d| d.enabled) {
         let text = (d.value as usize)
             .checked_sub(1)
             .and_then(|i| d.options.get(i))
@@ -890,7 +890,7 @@ fn element(
             open: state.open_dropdown == Some(e),
         });
     }
-    if let Some(t) = scene.get::<UiText>(e).filter(|t| t.enabled) {
+    if let Some(t) = scene.get_ref::<UiText>(e).filter(|t| t.enabled) {
         push(UiKind::Text {
             text: t.text.clone(),
             font: t.font.0.clone(),
@@ -918,25 +918,25 @@ fn element(
     }
     if state.show_focus
         && state.focused == Some(e)
-        && scene.get::<UiButton>(e).is_none_or(|b| b.focus_ring)
+        && scene.get_ref::<UiButton>(e).is_none_or(|b| b.focus_ring)
     {
         push(UiKind::Focus);
     }
     // A scroll area: its children moved by its offset, cut to it.
     let mut inner = *f;
     let mut content = rect;
-    if let Some(s) = scene.get::<UiScroll>(e).filter(|s| s.enabled) {
+    if let Some(s) = scene.get_ref::<UiScroll>(e).filter(|s| s.enabled) {
         inner.clip = f.clip.intersect(rect);
         inner.scroll = Some(e);
         content = rect.translate(-vec2(s.offset.x, s.offset.y) * f.scale);
     }
     // A mask: its children cut to its rectangle, and to its rounded corners or soft edge.
-    if let Some(m) = mask {
+    if let Some(m) = &mask {
         inner.clip = inner.clip.intersect(rect);
         let shape = MaskShape {
             rect,
             radius: scene
-                .get::<UiImage>(e)
+                .get_ref::<UiImage>(e)
                 .filter(|i| i.enabled)
                 .map_or(0.0, |i| i.corner_radius.max(0.0) * f.scale),
             softness: m.softness.max(0.0) * f.scale,
@@ -1181,8 +1181,20 @@ pub fn interact(
     input: &UiInput,
     state: &mut UiState,
 ) -> Vec<UiEvent> {
-    let mut events = Vec::new();
     let items = layout(scene, screen, state);
+    interact_laid(scene, screen, input, state, &items)
+}
+
+/// [`interact`], with the interface as [`layout`] laid it out on `screen` with `state`, the
+/// scene unchanged since (what the last frame drew): it isn't laid out again.
+pub fn interact_laid(
+    scene: &mut Scene,
+    screen: [f32; 2],
+    input: &UiInput,
+    state: &mut UiState,
+    items: &[UiItem],
+) -> Vec<UiEvent> {
+    let mut events = Vec::new();
     // What's no longer laid out (hidden by a script, switched off, gone) keeps no focus, isn't
     // typed into and doesn't stay open: Submit (Space, Enter, a gamepad's south button) would
     // act on it, and typing would keep the game's keys.
@@ -1192,15 +1204,15 @@ pub fn interact(
     state.open_dropdown = state.open_dropdown.filter(shown);
     state.pressed = state.pressed.filter(shown);
     state.dragging = state.dragging.filter(shown);
-    pointer_events(&items, input, state, &mut events);
+    pointer_events(items, input, state, &mut events);
     let p = input.pointer;
-    let hit = p.and_then(|p| button_at(scene, &items, p));
-    let option = p.and_then(|p| option_at(&items, p));
+    let hit = p.and_then(|p| button_at(scene, items, p));
+    let option = p.and_then(|p| option_at(items, p));
     state.hovered = hit;
     if let Some((_, i)) = option {
         state.highlight = Some(i);
     }
-    state.over_ui = p.is_some_and(|p| pointer_target(&items, p).is_some());
+    state.over_ui = p.is_some_and(|p| pointer_target(items, p).is_some());
     // A press outside an open dropdown (and its list) closes it.
     if input.down
         && !state.down
@@ -1350,7 +1362,7 @@ pub fn interact(
             };
             events.extend(set_slider(scene, e, s.value + step * f32::from(dx)));
         } else {
-            state.focused = next_focus(scene, &items, state.focused, (dx, dy));
+            state.focused = next_focus(scene, items, state.focused, (dx, dy));
         }
     }
     if input.submit
@@ -2399,18 +2411,19 @@ impl crate::text::rich::Styles for umbara_scene::text::TextStyleSheet {
     }
 }
 
-/// Lays `job` out in `rect` and draws it with the interface's own text drawing: its glyphs
-/// sharp at any size, its effects, highlights, lines, sprites and links. None (nothing
-/// drawn) when that drawing isn't there.
+/// Lays `job` out in `rect` (as it was laid out before, when nothing it's laid out from
+/// changed) and draws it with the interface's own text drawing: its glyphs sharp at any
+/// size, its effects, highlights, lines, sprites and links. None (nothing drawn) when that
+/// drawing isn't there.
 pub fn paint_text(
     p: &egui::Painter,
     rect: Rect,
     job: &TextJob<'_>,
     assets: &mut dyn UiAssets,
     entity: Option<Entity>,
-) -> Option<crate::text::TextLayout> {
+) -> Option<std::sync::Arc<crate::text::TextLayout>> {
     use crate::text::rich::Align;
-    use crate::text::{Overflow, TextSettings, VAlign, layout};
+    use crate::text::{Overflow, TextSettings, VAlign};
     let engine = assets.text_engine()?;
     let look = job.look;
     let sheet = assets.style_sheet(&look.style_sheet);
@@ -2442,7 +2455,7 @@ pub fn paint_text(
     }
     let (frame, id) = assets.draw_id();
     let mut guard = engine.lock().ok()?;
-    let crate::text::TextEngine { fonts, atlas } = &mut *guard;
+    let crate::text::TextEngine { fonts, atlas, laid } = &mut *guard;
     let family = family.unwrap_or_else(|| fonts.engine_family());
     let tp = job.to_points;
     let settings = TextSettings {
@@ -2483,8 +2496,12 @@ pub fn paint_text(
         width: rect.width(),
         height: rect.height(),
     };
-    let mut font_of = |name: &str| named.get(name).cloned();
-    let laid = layout(&settings, fonts, &mut font_of);
+    let mut named: Vec<(String, crate::text::Family)> = named.into_iter().collect();
+    named.sort_by(|a, b| a.0.cmp(&b.0));
+    let kept_sheet = sheet
+        .clone()
+        .map(|s| s as std::sync::Arc<dyn std::any::Any + Send + Sync>);
+    let laid = laid.layout(&settings, kept_sheet.as_ref(), &named, fonts);
     // A box without a width: the text runs from its anchor (left, centre or right).
     let origin = if rect.width() <= 0.5 {
         match job.align {

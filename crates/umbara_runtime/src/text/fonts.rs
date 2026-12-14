@@ -4,15 +4,17 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use owned_ttf_parser::{AsFaceRef, OwnedFace, PreParsedSubtables};
 use umbara_assets::identity::Same;
 use umbara_scene::text::FontFamily;
 
 pub type FaceId = usize;
 
-/// A font file's face and the measures text needs (in ems).
+/// A font file's face and the measures text needs (in ems). Its tables (and its character
+/// map's) are read once, as it's loaded: what's asked of it while text is laid out (whether
+/// it has a character, for each one) doesn't read them again.
 pub struct Face {
-    data: Arc<Vec<u8>>,
-    index: u32,
+    parsed: PreParsedSubtables<'static, OwnedFace>,
     pub upem: f32,
     pub ascender: f32,
     /// Below the baseline: negative.
@@ -24,7 +26,9 @@ pub struct Face {
 
 impl Face {
     fn new(data: Arc<Vec<u8>>, index: u32) -> Option<Face> {
-        let f = ttf_parser::Face::parse(&data, index).ok()?;
+        let parsed =
+            PreParsedSubtables::from(OwnedFace::from_vec(Arc::unwrap_or_clone(data), index).ok()?);
+        let f = parsed.as_face_ref();
         let upem = f32::from(f.units_per_em().max(1));
         let em = |v: i16| f32::from(v) / upem;
         let underline = f.underline_metrics().map_or((-0.1, 0.06), |m| {
@@ -40,27 +44,26 @@ impl Face {
             line_gap: em(f.line_gap()),
             underline,
             strike,
-            index,
-            data,
+            parsed,
         })
     }
 
-    /// Its tables, read (cheap: only its header is parsed).
-    pub fn ttf(&self) -> Option<ttf_parser::Face<'_>> {
-        ttf_parser::Face::parse(&self.data, self.index).ok()
+    /// Its tables.
+    pub fn ttf(&self) -> &ttf_parser::Face<'_> {
+        self.parsed.as_face_ref()
     }
 
-    pub fn shaper(&self) -> Option<rustybuzz::Face<'_>> {
-        rustybuzz::Face::from_slice(&self.data, self.index)
+    pub fn shaper(&self) -> rustybuzz::Face<'_> {
+        rustybuzz::Face::from_face(self.ttf().clone())
     }
 
     pub fn has(&self, c: char) -> bool {
-        self.ttf().is_some_and(|f| f.glyph_index(c).is_some())
+        self.parsed.glyph_index(c).is_some()
     }
 }
 
 /// A font's faces (by style), and what fills in for it, in order.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Family {
     pub regular: FaceId,
     pub bold: Option<FaceId>,
@@ -115,7 +118,7 @@ impl Fonts {
         if let Some(s) = kept.get(&(id, rtl)).and_then(|runs| runs.get(run)) {
             return Some(s.clone());
         }
-        let shaper = self.face(id)?.shaper()?;
+        let shaper = self.face(id)?.shaper();
         let mut buf = rustybuzz::UnicodeBuffer::new();
         buf.push_str(run);
         buf.set_direction(if rtl {

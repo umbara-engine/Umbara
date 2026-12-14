@@ -25,6 +25,8 @@ glam.workspace = true
 # its distance-field glyphs), right-to-left text and word boundaries.
 rustybuzz = "0.20"
 ttf-parser = "0.25"
+# A font's tables read once, as it's loaded, and kept with its bytes.
+owned_ttf_parser = "0.25"
 unicode-bidi = "0.3"
 unicode-segmentation = "1.13"
 # Gamepads, for scripts.

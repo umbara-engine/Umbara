@@ -109,10 +109,7 @@ impl Atlas {
         let Some(f) = fonts.face(face) else {
             return false;
         };
-        let Some(ttf) = f.ttf() else {
-            return false;
-        };
-        if msdf::outline(&ttf, glyph).is_none() {
+        if msdf::outline(f.ttf(), glyph).is_none() {
             return false;
         }
         self.glyphs.clear();
@@ -126,8 +123,7 @@ impl Atlas {
 
     fn make(&mut self, fonts: &Fonts, face: FaceId, glyph: u16) -> Option<Entry> {
         let f = fonts.face(face)?;
-        let ttf = f.ttf()?;
-        let shape = msdf::outline(&ttf, glyph)?;
+        let shape = msdf::outline(f.ttf(), glyph)?;
         let [l, b, r, t] = shape.bounds();
         // Texels a font unit, and the glyph's cell with the field's reach around it.
         let scale = EM / f.upem;
@@ -166,7 +162,7 @@ mod tests {
     fn the_atlas_makes_each_glyph_once() {
         let fonts = Fonts::new();
         let mut atlas = Atlas::default();
-        let Some(ttf) = fonts.face(0).and_then(|f| f.ttf()) else {
+        let Some(ttf) = fonts.face(0).map(|f| f.ttf()) else {
             unreachable!()
         };
         let g = |c| ttf.glyph_index(c).map_or(0, |g| g.0);
