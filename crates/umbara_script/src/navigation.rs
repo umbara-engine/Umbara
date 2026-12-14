@@ -131,8 +131,12 @@ pub fn source(
     (Source { tris, volumes }, links(scene), costs)
 }
 
-/// Bakes the scene's navmesh (physics synced with it, its meshes provided).
-pub fn bake(scene: &Scene, physics: &Physics) -> Result<NavMesh, String> {
+/// What [`NavMesh::bake`] takes to bake the scene's navmesh: its [`source`], with the bake's
+/// settings, its links and its areas' costs. Errors when there's nothing to bake it from.
+pub type BakeInput = (Source, BakeSettings, Vec<OffMeshLink>, Vec<f32>);
+
+/// What the scene's navmesh is baked from (physics synced with it, its meshes provided).
+pub fn bake_input(scene: &Scene, physics: &Physics) -> Result<BakeInput, String> {
     let settings = &scene.settings.navigation;
     let (src, links, costs) = source(scene, physics, settings);
     if src.tris.is_empty() {
@@ -140,7 +144,13 @@ pub fn bake(scene: &Scene, physics: &Physics) -> Result<NavMesh, String> {
             "there are no colliders that don't move to bake the navmesh from (give the ground a Collider, without a Rigid Body or with a static one)".to_owned(),
         );
     }
-    NavMesh::bake(&src, bake_settings(settings), links, costs)
+    Ok((src, bake_settings(settings), links, costs))
+}
+
+/// Bakes the scene's navmesh (physics synced with it, its meshes provided).
+pub fn bake(scene: &Scene, physics: &Physics) -> Result<NavMesh, String> {
+    let (src, settings, links, costs) = bake_input(scene, physics)?;
+    NavMesh::bake(&src, settings, links, costs)
 }
 
 struct Tracked {

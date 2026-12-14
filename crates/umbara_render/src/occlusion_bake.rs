@@ -526,11 +526,12 @@ pub fn bake(
             pass.dispatch_workgroups((input.boxes.len() as u32).div_ceil(64), 1, 1);
         }
         encoder.copy_buffer_to_buffer(&seen_buffer, 0, &readback, 0, seen_size);
-        queue.submit([encoder.finish()]);
+        let submitted = queue.submit([encoder.finish()]);
         readback.map_async(wgpu::MapMode::Read, .., |_| {});
+        // Its own work only: run beside the editor, the device takes the editor's frames too.
         device
             .poll(wgpu::PollType::Wait {
-                submission_index: None,
+                submission_index: Some(submitted),
                 timeout: Some(std::time::Duration::from_secs(120)),
             })
             .map_err(|e| e.to_string())?;

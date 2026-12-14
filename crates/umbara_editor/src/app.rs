@@ -29,6 +29,7 @@ use umbara_scene::tags::TagsAndLayers;
 use umbara_scene::{Entity, Scene, SceneData};
 use umbara_script::Runtime;
 
+use crate::bake_state::{BakeKind, BakeProgress};
 use crate::build_window::{self, BuildWindow};
 use crate::console::{Console, Level};
 use crate::hierarchy::{self, Hierarchy, Visibility};
@@ -284,6 +285,8 @@ pub struct App {
     palette: crate::palette::Palette,
     /// The build running, if one is.
     build_job: Option<BuildJob>,
+    /// The occlusion and navmesh bakes running (one of each at most).
+    bake_jobs: Vec<BakeJob>,
     /// Window > Impostor Generator.
     impostor_window: crate::impostor::ImpostorWindow,
     /// Window > Occlusion Culling's tab.
@@ -565,6 +568,7 @@ impl App {
             animator_followed: None,
             palette: crate::palette::Palette::default(),
             build_job: None,
+            bake_jobs: Vec::new(),
             impostor_window: Default::default(),
             occlusion: Default::default(),
             navigation: Default::default(),
@@ -1966,7 +1970,9 @@ impl App {
     fn forget_scene_state(&mut self) {
         self.inspector_lock = None;
         self.references = None;
-        // What the last bakes said was of the scene they were made in.
+        // What the last bakes said was of the scene they were made in; those running for it
+        // stop.
+        self.cancel_bakes("another scene was opened");
         self.navigation.last = None;
         self.navigation.mesh = None;
         self.navigation.failed = None;
@@ -6951,7 +6957,8 @@ impl App {
             .and(self.selection.primary())
             .map(|e| self.scene.name(e));
         let guid = self.scene.settings.occlusion.data.guid().to_owned();
-        let line = self.bake_line(crate::bake_state::BakeKind::Occlusion, &guid);
+        let line = self.bake_line(BakeKind::Occlusion, &guid);
+        self.occlusion.baking = self.bake_progress(BakeKind::Occlusion);
         match self.occlusion.ui(
             ui,
             &mut self.scene,
@@ -6961,20 +6968,12 @@ impl App {
             camera.as_deref(),
         ) {
             Some(Action::Bake) => {
-                let result = self.bake_occlusion();
-                match &result {
-                    Err(e) => self.console.error(format!("Occlusion culling: {e}")),
-                    Ok(_) => {
-                        let guid = self.scene.settings.occlusion.data.guid().to_owned();
-                        self.bakes.baked(
-                            crate::bake_state::BakeKind::Occlusion,
-                            &guid,
-                            &self.scene,
-                        );
-                    }
+                if let Err(e) = self.bake_occlusion() {
+                    self.console.error(format!("Occlusion culling: {e}"));
+                    self.occlusion.last = Some(Err(e));
                 }
-                self.occlusion.last = Some(result);
             }
+            Some(Action::Cancel) => self.cancel_bake(BakeKind::Occlusion),
             Some(Action::Clear) => {
                 self.scene.settings.occlusion.data = Default::default();
                 self.history.label("Clear Occlusion Culling");
@@ -6984,18 +6983,13 @@ impl App {
         }
     }
 
-    /// The scene's occlusion culling baked into "<scene> Occlusion.uocc" beside it, and the
-    /// scene pointed at it: what it says, done.
-    fn bake_occlusion(&mut self) -> Result<String, String> {
-        if self.playing.is_some() {
-            return Err(PLAYING_BAKE.to_owned());
-        }
-        if self.cache.import_progress().is_some() {
-            return Err("Assets are still importing: bake once they're done".to_owned());
-        }
-        let Some(scene_path) = self.scene_path.clone() else {
-            return Err("Save the scene before baking its occlusion culling".to_owned());
-        };
+    /// Starts baking the scene's occlusion culling with the editor's GPU, on a thread of its
+    /// own, into "<scene> Occlusion.uocc" beside it (see [`App::poll_bakes`]).
+    fn bake_occlusion(&mut self) -> Result<(), String> {
+        let scene_path = self.bake_checks(
+            BakeKind::Occlusion,
+            "Save the scene before baking its occlusion culling",
+        )?;
         let o = &self.scene.settings.occlusion;
         let settings = umbara_runtime::occlusion::BakeSettings {
             cell: o.cell_size,
@@ -7004,41 +6998,31 @@ impl App {
         let started = std::time::Instant::now();
         let prepared =
             umbara_runtime::occlusion::prepare(&self.scene, &self.db, &mut self.cache, settings)?;
-        let Some(gpu) = self.gpu.as_mut() else {
+        let Some(gpu) = self.gpu.as_ref() else {
             return Err("Baking needs the GPU".to_owned());
         };
         let (device, queue) = gpu.device_queue();
-        let data = prepared.bake(device, queue, &mut |_, _| true)?;
+        let (device, queue) = (device.clone(), queue.clone());
         let stem = scene_path
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
         let file = scene_path.with_file_name(format!("{stem} Occlusion.uocc"));
-        let bytes = data.to_bytes();
-        umbara_assets::write_atomic(&file, &bytes)
-            .map_err(|e| format!("{}: {e}", file.display()))?;
-        gpu.forget_occlusion();
-        self.refresh_assets();
-        let guid = self
-            .db
-            .guid(&file)
-            .map(str::to_owned)
-            .ok_or_else(|| format!("{}: not an asset", file.display()))?;
-        self.history.touch_settings(&self.scene);
-        self.scene.settings.occlusion.data = umbara_scene::components::OcclusionRef::new(guid);
-        self.history.label("Bake Occlusion Culling");
-        let (cells, _) = prepared.cells();
-        let text = format!(
-            "Baked {cells} cells in {:.1} s: {} occluder triangles, {} occludees, {} different \
-             sets seen ({} KB)",
-            started.elapsed().as_secs_f64(),
-            prepared.occluders(),
-            prepared.occludees(),
-            data.sets.len(),
-            bytes.len() / 1024
-        );
-        self.console.info(text.clone());
-        Ok(text)
+        self.start_bake(BakeKind::Occlusion, scene_path, file, move |progress| {
+            let data = prepared.bake(&device, &queue, &mut |done, all| progress.tell(done, all))?;
+            let bytes = data.to_bytes();
+            let (cells, _) = prepared.cells();
+            let text = format!(
+                "Baked {cells} cells in {:.1} s: {} occluder triangles, {} occludees, {} \
+                 different sets seen ({} KB)",
+                started.elapsed().as_secs_f64(),
+                prepared.occluders(),
+                prepared.occludees(),
+                data.sets.len(),
+                bytes.len() / 1024
+            );
+            Ok((bytes, text))
+        })
     }
 
     /// Window > Navigation's tab: its settings (undoable), and baking.
@@ -7062,26 +7046,19 @@ impl App {
         self.scene_navmesh();
         let tags = self.tags_and_layers();
         let guid = self.scene.settings.navigation.data.guid().to_owned();
-        let line = self.bake_line(crate::bake_state::BakeKind::Navigation, &guid);
+        let line = self.bake_line(BakeKind::Navigation, &guid);
+        self.navigation.baking = self.bake_progress(BakeKind::Navigation);
         match self
             .navigation
             .ui(ui, &mut self.scene, baked.as_deref(), &line, &tags)
         {
             Some(Action::Bake) => {
-                let result = self.bake_navmesh();
-                match &result {
-                    Err(e) => self.console.error(format!("Navigation: {e}")),
-                    Ok(_) => {
-                        let guid = self.scene.settings.navigation.data.guid().to_owned();
-                        self.bakes.baked(
-                            crate::bake_state::BakeKind::Navigation,
-                            &guid,
-                            &self.scene,
-                        );
-                    }
+                if let Err(e) = self.bake_navmesh() {
+                    self.console.error(format!("Navigation: {e}"));
+                    self.navigation.last = Some(Err(e));
                 }
-                self.navigation.last = Some(result);
             }
+            Some(Action::Cancel) => self.cancel_bake(BakeKind::Navigation),
             Some(Action::Clear) => {
                 self.scene.settings.navigation.data = Default::default();
                 self.history.label("Clear Navigation");
@@ -7128,39 +7105,181 @@ impl App {
         self.navigation.mesh.as_ref().map(|(.., m)| m.clone())
     }
 
-    /// The scene's navmesh baked into "<scene> NavMesh.unav" beside it, and the scene
-    /// pointed at it: what it says, done.
-    fn bake_navmesh(&mut self) -> Result<String, String> {
+    /// Starts baking the scene's navmesh on a thread of its own, into "<scene> NavMesh.unav"
+    /// beside it (see [`App::poll_bakes`]).
+    fn bake_navmesh(&mut self) -> Result<(), String> {
+        let scene_path = self.bake_checks(
+            BakeKind::Navigation,
+            "Save the scene before baking its navmesh",
+        )?;
+        let started = std::time::Instant::now();
+        let prepared = umbara_runtime::navigation::prepare(&self.scene, &self.db, &mut self.cache)?;
+        let file = umbara_runtime::navigation::file_for(&scene_path);
+        self.start_bake(BakeKind::Navigation, scene_path, file, move |progress| {
+            let mesh = prepared.bake(&|done, all| progress.tell(done, all))?;
+            let bytes = mesh.to_bytes();
+            let text = format!(
+                "Baked in {:.2} s: {} ({} KB)",
+                started.elapsed().as_secs_f64(),
+                umbara_runtime::navigation::summary(&mesh),
+                bytes.len() / 1024
+            );
+            Ok((bytes, text))
+        })
+    }
+
+    /// The scene's file, if a bake of `kind` can start now (`unsaved`: why not without one).
+    fn bake_checks(&self, kind: BakeKind, unsaved: &str) -> Result<PathBuf, String> {
         if self.playing.is_some() {
             return Err(PLAYING_BAKE.to_owned());
+        }
+        if self.bake_jobs.iter().any(|j| j.kind == kind) {
+            return Err("It's baking already".to_owned());
         }
         if self.cache.import_progress().is_some() {
             return Err("Assets are still importing: bake once they're done".to_owned());
         }
-        let Some(scene_path) = self.scene_path.clone() else {
-            return Err("Save the scene before baking its navmesh".to_owned());
-        };
-        let started = std::time::Instant::now();
-        let mesh = umbara_runtime::navigation::bake(&self.scene, &self.db, &mut self.cache)?;
-        let file = umbara_runtime::navigation::file_for(&scene_path);
-        let bytes = mesh.to_bytes();
-        umbara_assets::write_atomic(&file, &bytes)
-            .map_err(|e| format!("{}: {e}", file.display()))?;
+        self.scene_path.clone().ok_or_else(|| unsaved.to_owned())
+    }
+
+    /// Runs `bake` on a thread of its own for the scene open now (`scene`): told how far along
+    /// it is by the bake, given as it goes, it makes its file's bytes and says what it baked.
+    /// The file goes to `file`, and the scene is pointed at it, once it's done
+    /// ([`App::poll_bakes`]).
+    fn start_bake(
+        &mut self,
+        kind: BakeKind,
+        scene: PathBuf,
+        file: PathBuf,
+        bake: impl FnOnce(&BakeProgress) -> Baked + Send + 'static,
+    ) -> Result<(), String> {
+        let progress = std::sync::Arc::new(BakeProgress::default());
+        let told = progress.clone();
+        let thread = std::thread::Builder::new()
+            .name("bake".to_owned())
+            .spawn(move || bake(&told))
+            .map_err(|e| e.to_string())?;
+        self.bake_jobs.push(BakeJob {
+            kind,
+            thread: Some(thread),
+            progress,
+            project: self.project.as_ref().map(|p| p.root.clone()),
+            scene,
+            file,
+            print: crate::bake_state::fingerprint(&self.scene, kind),
+        });
+        self.set_bake_said(kind, None);
+        Ok(())
+    }
+
+    /// How far along the bake of `kind` running is, if one is.
+    fn bake_progress(&self, kind: BakeKind) -> Option<std::sync::Arc<BakeProgress>> {
+        self.bake_jobs
+            .iter()
+            .find(|j| j.kind == kind)
+            .map(|j| j.progress.clone())
+    }
+
+    /// The bake of `kind` running stops (Cancel in its tab).
+    fn cancel_bake(&mut self, kind: BakeKind) {
+        for job in self.bake_jobs.iter().filter(|j| j.kind == kind) {
+            job.progress.cancel();
+        }
+    }
+
+    /// The bakes running stop, and nothing they made is kept: `why`, as the console says.
+    fn cancel_bakes(&mut self, why: &str) {
+        for job in std::mem::take(&mut self.bake_jobs) {
+            self.console.warn(format!(
+                "{}: the bake was cancelled ({why})",
+                bake_name(job.kind)
+            ));
+        }
+    }
+
+    /// What the tab of `kind` says of its last bake.
+    fn set_bake_said(&mut self, kind: BakeKind, said: Option<Result<String, String>>) {
+        match kind {
+            BakeKind::Occlusion => self.occlusion.last = said,
+            BakeKind::Navigation => self.navigation.last = said,
+            // Baked on the editor's thread, saying so itself.
+            BakeKind::Lightmaps => {}
+        }
+    }
+
+    /// Once a frame: the bakes done put in the scene they were made for (once the game has
+    /// stopped and the Animation window has ended its preview, which put back the scene as it
+    /// was); those whose scene or project isn't open any more cancelled.
+    fn poll_bakes(&mut self, ctx: &egui::Context) {
+        let project = self.project.as_ref().map(|p| p.root.clone());
+        let mut k = 0;
+        while k < self.bake_jobs.len() {
+            let job = &self.bake_jobs[k];
+            if job.project != project || self.scene_path.as_ref() != Some(&job.scene) {
+                let job = self.bake_jobs.remove(k);
+                self.console.warn(format!(
+                    "{}: the bake was cancelled (its scene isn't open any more)",
+                    bake_name(job.kind)
+                ));
+                continue;
+            }
+            let done = job.thread.as_ref().is_none_or(|t| t.is_finished());
+            if !done || self.playing.is_some() || self.timeline.previewing() {
+                ctx.request_repaint_after(Duration::from_millis(100));
+                k += 1;
+                continue;
+            }
+            let mut job = self.bake_jobs.remove(k);
+            let made = job.thread.take().map_or_else(
+                || Err("the bake didn't start".to_owned()),
+                |t| {
+                    t.join()
+                        .unwrap_or_else(|_| Err("the bake stopped unexpectedly".to_owned()))
+                },
+            );
+            let said = if job.progress.cancelled() {
+                Err("Cancelled".to_owned())
+            } else {
+                let said = made.and_then(|(bytes, text)| self.apply_bake(&job, &bytes, text));
+                if let Err(e) = &said {
+                    self.console.error(format!("{}: {e}", bake_name(job.kind)));
+                }
+                said
+            };
+            self.set_bake_said(job.kind, Some(said));
+        }
+    }
+
+    /// A bake done: its file written, and the scene pointed at it (undoably). What it says.
+    fn apply_bake(&mut self, job: &BakeJob, bytes: &[u8], text: String) -> Result<String, String> {
+        umbara_assets::write_atomic(&job.file, bytes)
+            .map_err(|e| format!("{}: {e}", job.file.display()))?;
+        if job.kind == BakeKind::Occlusion
+            && let Some(gpu) = self.gpu.as_mut()
+        {
+            gpu.forget_occlusion();
+        }
         self.refresh_assets();
         let guid = self
             .db
-            .guid(&file)
+            .guid(&job.file)
             .map(str::to_owned)
-            .ok_or_else(|| format!("{}: not an asset", file.display()))?;
+            .ok_or_else(|| format!("{}: not an asset", job.file.display()))?;
         self.history.touch_settings(&self.scene);
-        self.scene.settings.navigation.data = umbara_scene::components::NavMeshRef::new(guid);
-        self.history.label("Bake Navigation");
-        let text = format!(
-            "Baked in {:.2} s: {} ({} KB)",
-            started.elapsed().as_secs_f64(),
-            umbara_runtime::navigation::summary(&mesh),
-            bytes.len() / 1024
-        );
+        match job.kind {
+            BakeKind::Occlusion => {
+                self.scene.settings.occlusion.data =
+                    umbara_scene::components::OcclusionRef::new(guid.clone());
+                self.history.label("Bake Occlusion Culling");
+            }
+            BakeKind::Navigation => {
+                self.scene.settings.navigation.data =
+                    umbara_scene::components::NavMeshRef::new(guid.clone());
+                self.history.label("Bake Navigation");
+            }
+            BakeKind::Lightmaps => {}
+        }
+        self.bakes.baked_from(job.kind, &guid, job.print);
         self.console.info(text.clone());
         Ok(text)
     }
@@ -8703,6 +8822,7 @@ impl eframe::App for App {
             self.shortcuts(&ctx);
         }
         self.poll_build(&ctx);
+        self.poll_bakes(&ctx);
         self.quick_open(&ctx);
         self.references_ui(&ctx);
         self.follow_game_focus(&ctx);
@@ -9111,6 +9231,40 @@ enum Found {
     Command(Command),
     Asset(PathBuf),
     Entity(Entity),
+}
+
+/// An occlusion or navmesh bake running on a thread of its own, for the scene open when it
+/// started. Dropped before it's done, it stops.
+struct BakeJob {
+    kind: BakeKind,
+    /// `None` once joined.
+    thread: Option<std::thread::JoinHandle<Baked>>,
+    progress: std::sync::Arc<BakeProgress>,
+    /// The project and scene it bakes: with another open, it's cancelled.
+    project: Option<PathBuf>,
+    scene: PathBuf,
+    /// Where its file goes.
+    file: PathBuf,
+    /// What the scene was when it started (see [`crate::bake_state::fingerprint`]).
+    print: u64,
+}
+
+/// What a bake made: its file's bytes and what it says; or why it failed.
+type Baked = Result<(Vec<u8>, String), String>;
+
+impl Drop for BakeJob {
+    fn drop(&mut self) {
+        self.progress.cancel();
+    }
+}
+
+/// A bake's name, as its tab and the console say it.
+fn bake_name(kind: BakeKind) -> &'static str {
+    match kind {
+        BakeKind::Lightmaps => "Lightmaps",
+        BakeKind::Occlusion => "Occlusion culling",
+        BakeKind::Navigation => "Navigation",
+    }
 }
 
 /// A build running on a thread of its own.

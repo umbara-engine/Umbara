@@ -14,6 +14,31 @@ pub fn bake(
     src: &dyn AssetSource,
     cache: &mut AssetCache,
 ) -> Result<NavMesh, String> {
+    prepare(scene, src, cache)?.bake(&|_, _| true)
+}
+
+/// What a scene gives a navmesh bake: gathered on the thread that has the scene, baked on any.
+pub struct Prepared(umbara_script::navigation::BakeInput);
+
+impl Prepared {
+    /// The navmesh. `progress` is told the tiles baked and the whole (from the threads baking
+    /// them), and stops the bake when it returns false.
+    pub fn bake(
+        &self,
+        progress: &(dyn Fn(usize, usize) -> bool + Sync),
+    ) -> Result<NavMesh, String> {
+        let (src, settings, links, costs) = &self.0;
+        NavMesh::bake_with(src, *settings, links.clone(), costs.clone(), progress)
+    }
+}
+
+/// What `scene` gives a navmesh bake (see the module's notes). Errors when there's nothing to
+/// bake.
+pub fn prepare(
+    scene: &Scene,
+    src: &dyn AssetSource,
+    cache: &mut AssetCache,
+) -> Result<Prepared, String> {
     crate::terrain::ensure(scene, src);
     let mut physics = umbara_physics::Physics::default();
     physics.ask_meshes(scene);
@@ -23,7 +48,7 @@ pub fn bake(
         }
     }
     physics.sync(scene);
-    umbara_script::navigation::bake(scene, &physics)
+    umbara_script::navigation::bake_input(scene, &physics).map(Prepared)
 }
 
 /// Where a scene's navmesh is written: "<Scene> NavMesh.unav" beside it.

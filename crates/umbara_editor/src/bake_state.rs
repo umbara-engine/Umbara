@@ -1,10 +1,12 @@
 //! What the Lighting, Occlusion and Navigation tabs say of a scene's bakes: when one was
 //! made and how big it is, and whether what it was baked from has changed since (for bakes
-//! made since the editor started).
+//! made since the editor started). And the Occlusion and Navigation tabs' bake buttons, with
+//! how far along a bake running on its own thread is.
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::SystemTime;
 
 use umbara_scene::Scene;
@@ -30,8 +32,13 @@ pub struct BakeState {
 impl BakeState {
     /// A bake of `kind` was just made into `guid`, from `scene` as it is.
     pub fn baked(&mut self, kind: BakeKind, guid: &str, scene: &Scene) {
-        self.baked
-            .insert(kind, (guid.to_owned(), fingerprint(scene, kind)));
+        self.baked_from(kind, guid, fingerprint(scene, kind));
+    }
+
+    /// A bake of `kind` was just made into `guid`, from the scene as it was when its
+    /// [`fingerprint`] was `print` (as the bake started: it may have changed while it ran).
+    pub fn baked_from(&mut self, kind: BakeKind, guid: &str, print: u64) {
+        self.baked.insert(kind, (guid.to_owned(), print));
     }
 
     /// Whether what the bake `guid` of `kind` was made from has changed: `None` when it
@@ -164,6 +171,117 @@ pub fn line_ui(ui: &mut egui::Ui, line: &BakeLine) {
         )
         .on_hover_text("Something the bake was made from moved or changed (or its settings did)");
     }
+}
+
+/// How far along a bake running on a thread of its own is, and whether it's to stop.
+#[derive(Default)]
+pub struct BakeProgress {
+    done: AtomicUsize,
+    total: AtomicUsize,
+    cancel: AtomicBool,
+}
+
+impl BakeProgress {
+    /// The bake has done `done` of `total`: whether it goes on.
+    pub fn tell(&self, done: usize, total: usize) -> bool {
+        self.done.store(done, Ordering::Relaxed);
+        self.total.store(total, Ordering::Relaxed);
+        !self.cancelled()
+    }
+
+    /// How far along it is, from 0 to 1.
+    pub fn fraction(&self) -> f32 {
+        let total = self.total.load(Ordering::Relaxed);
+        if total == 0 {
+            return 0.0;
+        }
+        (self.done.load(Ordering::Relaxed) as f32 / total as f32).min(1.0)
+    }
+
+    /// Stops it (as soon as it next tells how far along it is).
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+
+    pub fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+}
+
+/// What a tab's bake buttons asked for.
+pub enum Pressed {
+    Bake,
+    Clear,
+    Cancel,
+}
+
+/// A tab's Bake and Clear buttons (Clear only with a bake made: `baked`), or, while a bake
+/// runs (`baking`), how far along it is and Cancel; then what the last bake said.
+pub fn buttons_ui(
+    ui: &mut egui::Ui,
+    baked: bool,
+    baking: Option<&BakeProgress>,
+    last: Option<&Result<String, String>>,
+) -> Option<Pressed> {
+    use egui::{RichText, vec2};
+    let t = crate::theme::Tokens::get(ui.ctx());
+    let mut pressed = None;
+    if let Some(b) = baking {
+        let fraction = b.fraction();
+        ui.add(
+            egui::ProgressBar::new(fraction)
+                .desired_width(ui.available_width())
+                .desired_height(8.0)
+                .fill(t.accent),
+        );
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let said = if b.cancelled() {
+                "Cancelling…".to_owned()
+            } else {
+                format!("Baking: {:.0} %", fraction * 100.0)
+            };
+            ui.label(RichText::new(said).size(11.5).color(t.text_faint));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add_enabled(!b.cancelled(), egui::Button::new("Cancel"))
+                    .clicked()
+                {
+                    pressed = Some(Pressed::Cancel);
+                }
+            });
+        });
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(100));
+        return pressed;
+    }
+    ui.horizontal(|ui| {
+        let w = (ui.available_width() - ui.spacing().item_spacing.x) / 2.0;
+        if ui
+            .add_sized(vec2(w, 26.0), egui::Button::new("Bake"))
+            .clicked()
+        {
+            pressed = Some(Pressed::Bake);
+        }
+        let clear = ui.add_enabled_ui(baked, |ui| {
+            ui.add_sized(vec2(w, 26.0), egui::Button::new("Clear"))
+        });
+        if clear.inner.clicked() {
+            pressed = Some(Pressed::Clear);
+        }
+    });
+    match last {
+        Some(Ok(text)) => {
+            ui.add_space(4.0);
+            ui.label(RichText::new(text).size(11.5).color(t.text_dim));
+        }
+        Some(Err(text)) => {
+            ui.add_space(4.0);
+            ui.label(RichText::new(text).size(11.5).color(t.danger));
+        }
+        None => {}
+    }
+    pressed
 }
 
 /// When a bake's file was made and how big it is: "baked 3 hours ago · 2.1 MB".

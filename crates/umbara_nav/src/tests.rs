@@ -85,6 +85,28 @@ fn polys_up(mesh: &NavMesh) {
     }
 }
 
+/// A bake tells how many of its tiles are done, and stops when told to: an error, no mesh.
+#[test]
+fn a_bake_tells_its_progress_and_stops_when_told() {
+    use std::sync::Mutex;
+    let src = Source {
+        tris: floor((0.0, 0.0), (20.0, 20.0), 0.0),
+        volumes: Vec::new(),
+    };
+    let seen = Mutex::new(Vec::new());
+    let mesh = NavMesh::bake_with(&src, settings(), Vec::new(), Vec::new(), &|done, all| {
+        seen.lock().must().push((done, all));
+        true
+    })
+    .must();
+    let seen = seen.into_inner().must();
+    assert_eq!(seen.len(), mesh.tile_count(), "once a tile");
+    assert!(seen.iter().all(|&(_, all)| all == mesh.tile_count()));
+    assert!(seen.iter().any(|&(done, all)| done == all), "to the end");
+    let stopped = NavMesh::bake_with(&src, settings(), Vec::new(), Vec::new(), &|_, _| false);
+    assert!(stopped.is_err());
+}
+
 #[test]
 fn a_floor_is_walkable_but_its_rim() {
     let src = Source {

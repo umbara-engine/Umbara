@@ -503,3 +503,101 @@ fn recording_a_shortcut_runs_nothing() {
     assert!(h.state().clipboard.is_none(), "nothing copied");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A navmesh bakes on a thread of its own: Bake returns at once, the editor drawing its
+/// frames while it runs, and once it's done the scene points at the bake (undoably).
+/// Cancelled, or with another scene opened meanwhile, nothing it made is put in a scene.
+#[test]
+fn navmesh_bakes_run_beside_the_editor() {
+    let (mut h, dir) = editor("bake-nav");
+    let nav = |h: &H| h.state().scene.settings.navigation.data.guid().to_owned();
+    let wait = |h: &mut H| {
+        for _ in 0..1000 {
+            if h.state().bake_jobs.is_empty() {
+                return;
+            }
+            frames(h, 1);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        unreachable!("the bake ends");
+    };
+    let started = h.state_mut().bake_navmesh();
+    assert!(started.is_ok(), "{started:?}");
+    assert!(nav(&h).is_empty(), "not baked as Bake returns");
+    assert!(h.state().bake_progress(BakeKind::Navigation).is_some());
+    wait(&mut h);
+    assert!(!nav(&h).is_empty(), "the scene points at the bake");
+    assert!(
+        matches!(h.state().navigation.last, Some(Ok(_))),
+        "{:?}",
+        h.state().navigation.last
+    );
+    let label = h
+        .state()
+        .history()
+        .undo_actions()
+        .last()
+        .map(|a| a.label.clone());
+    assert_eq!(label.as_deref(), Some("Bake Navigation"));
+    h.state_mut().undo();
+    assert!(nav(&h).is_empty(), "undone");
+    // Cancelled: the scene is left as it is.
+    assert!(h.state_mut().bake_navmesh().is_ok());
+    h.state_mut().cancel_bake(BakeKind::Navigation);
+    wait(&mut h);
+    assert!(nav(&h).is_empty(), "cancelled");
+    assert_eq!(h.state().navigation.last, Some(Err("Cancelled".to_owned())));
+    // Another scene opened: the bake stops, put in neither.
+    let main = dir.join("Test/Assets/Scenes/Main.uscene");
+    assert!(h.state_mut().bake_navmesh().is_ok());
+    h.state_mut().new_scene();
+    assert!(h.state().bake_jobs.is_empty(), "stopped");
+    frames(&mut h, 2);
+    assert!(nav(&h).is_empty());
+    h.state_mut().load_scene(&main);
+    assert!(nav(&h).is_empty(), "nor its own scene");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Occlusion culling bakes with the editor's GPU on a thread of its own, put in the scene
+/// once it's done, as the navmesh does.
+#[test]
+fn occlusion_bakes_run_beside_the_editor() {
+    let (mut h, dir) = editor("bake-occlusion");
+    let Some(gpu) = crate::viewport::tests::test_gpu() else {
+        let _ = std::fs::remove_dir_all(&dir);
+        return; // No GPU here.
+    };
+    h.state_mut().gpu = Some(gpu);
+    for name in ["Cube", "Ground"] {
+        let e = entity(&h, name);
+        h.state_mut()
+            .scene_mut()
+            .set_statics(e, umbara_scene::components::StaticFlags::ALL);
+    }
+    frames(&mut h, 2);
+    let occ = |h: &H| h.state().scene.settings.occlusion.data.guid().to_owned();
+    let started = h.state_mut().bake_occlusion();
+    assert!(started.is_ok(), "{started:?}");
+    assert!(occ(&h).is_empty(), "not baked as Bake returns");
+    // A GPU with no hardware behind it takes many seconds (and frames drawn as fast as they
+    // come, without a window to wait for, would only queue up before it).
+    let since = Instant::now();
+    let baking = |h: &H| {
+        h.state()
+            .bake_jobs
+            .iter()
+            .any(|j| j.thread.as_ref().is_some_and(|t| !t.is_finished()))
+    };
+    while baking(&h) && since.elapsed() < Duration::from_secs(300) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    frames(&mut h, 2);
+    assert!(
+        matches!(h.state().occlusion.last, Some(Ok(_))),
+        "{:?}",
+        h.state().occlusion.last
+    );
+    assert!(!occ(&h).is_empty(), "the scene points at the bake");
+    let _ = std::fs::remove_dir_all(&dir);
+}

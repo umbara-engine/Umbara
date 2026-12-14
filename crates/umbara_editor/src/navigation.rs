@@ -4,17 +4,20 @@
 
 use std::sync::Arc;
 
-use egui::{RichText, Ui, vec2};
+use egui::{RichText, Ui};
 use umbara_nav::NavMesh;
 use umbara_scene::Scene;
 use umbara_scene::navigation::{NavAgent, NavArea, NavLink, NavObstacle};
 
+use crate::bake_state::Pressed;
 use crate::inspector;
 
 /// What the tab asks the editor to do.
 pub enum Action {
     Bake,
     Clear,
+    /// Stop the bake running.
+    Cancel,
 }
 
 pub struct NavigationPanel {
@@ -22,6 +25,8 @@ pub struct NavigationPanel {
     pub show: bool,
     /// What the last bake said.
     pub last: Option<Result<String, String>>,
+    /// The bake running, if one is (set by the editor before the tab shows).
+    pub baking: Option<Arc<crate::bake_state::BakeProgress>>,
     /// The scene's bake, read (by its GUID and the file's change time).
     pub mesh: Option<(String, Option<std::time::SystemTime>, Arc<NavMesh>)>,
     /// A bake that couldn't be read (said once).
@@ -33,6 +38,7 @@ impl Default for NavigationPanel {
         NavigationPanel {
             show: true,
             last: None,
+            baking: None,
             mesh: None,
             failed: None,
         }
@@ -208,32 +214,17 @@ impl NavigationPanel {
                              walls brighter), the links and agents' paths as the game plays",
                         );
                     ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        let w = (ui.available_width() - ui.spacing().item_spacing.x) / 2.0;
-                        if ui
-                            .add_sized(vec2(w, 26.0), egui::Button::new("Bake"))
-                            .clicked()
-                        {
-                            action = Some(Action::Bake);
-                        }
-                        let clear = ui.add_enabled_ui(baked.is_some(), |ui| {
-                            ui.add_sized(vec2(w, 26.0), egui::Button::new("Clear"))
-                        });
-                        if clear.inner.clicked() {
-                            action = Some(Action::Clear);
-                        }
-                    });
-                    match &self.last {
-                        Some(Ok(text)) => {
-                            ui.add_space(4.0);
-                            ui.label(RichText::new(text).size(11.5).color(t.text_dim));
-                        }
-                        Some(Err(text)) => {
-                            ui.add_space(4.0);
-                            ui.label(RichText::new(text).size(11.5).color(t.danger));
-                        }
-                        None => {}
-                    }
+                    action = match crate::bake_state::buttons_ui(
+                        ui,
+                        baked.is_some(),
+                        self.baking.as_deref(),
+                        self.last.as_ref(),
+                    ) {
+                        Some(Pressed::Bake) => Some(Action::Bake),
+                        Some(Pressed::Clear) => Some(Action::Clear),
+                        Some(Pressed::Cancel) => Some(Action::Cancel),
+                        None => None,
+                    };
                 });
             },
         );

@@ -2,16 +2,19 @@
 //! is baked, what it holds, and the Bake button (see `umbara_runtime::occlusion`). The editor
 //! does the baking.
 
-use egui::{RichText, Ui, vec2};
+use egui::{RichText, Ui};
 use umbara_scene::Scene;
 use umbara_scene::components::{MeshRenderer, OcclusionArea};
 
+use crate::bake_state::Pressed;
 use crate::inspector;
 
 /// What the tab asks the editor to do.
 pub enum Action {
     Bake,
     Clear,
+    /// Stop the bake running.
+    Cancel,
 }
 
 pub struct OcclusionPanel {
@@ -20,6 +23,8 @@ pub struct OcclusionPanel {
     pub visualize: bool,
     /// What the last bake said.
     pub last: Option<Result<String, String>>,
+    /// The bake running, if one is (set by the editor before the tab shows).
+    pub baking: Option<std::sync::Arc<crate::bake_state::BakeProgress>>,
 }
 
 impl Default for OcclusionPanel {
@@ -27,6 +32,7 @@ impl Default for OcclusionPanel {
         OcclusionPanel {
             visualize: true,
             last: None,
+            baking: None,
         }
     }
 }
@@ -175,32 +181,17 @@ impl OcclusionPanel {
                             .request_repaint_after(std::time::Duration::from_millis(250));
                     }
                     ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        let w = (ui.available_width() - ui.spacing().item_spacing.x) / 2.0;
-                        if ui
-                            .add_sized(vec2(w, 26.0), egui::Button::new("Bake"))
-                            .clicked()
-                        {
-                            action = Some(Action::Bake);
-                        }
-                        let clear = ui.add_enabled_ui(baked.is_some(), |ui| {
-                            ui.add_sized(vec2(w, 26.0), egui::Button::new("Clear"))
-                        });
-                        if clear.inner.clicked() {
-                            action = Some(Action::Clear);
-                        }
-                    });
-                    match &self.last {
-                        Some(Ok(text)) => {
-                            ui.add_space(4.0);
-                            ui.label(RichText::new(text).size(11.5).color(t.text_dim));
-                        }
-                        Some(Err(text)) => {
-                            ui.add_space(4.0);
-                            ui.label(RichText::new(text).size(11.5).color(t.danger));
-                        }
-                        None => {}
-                    }
+                    action = match crate::bake_state::buttons_ui(
+                        ui,
+                        baked.is_some(),
+                        self.baking.as_deref(),
+                        self.last.as_ref(),
+                    ) {
+                        Some(Pressed::Bake) => Some(Action::Bake),
+                        Some(Pressed::Clear) => Some(Action::Clear),
+                        Some(Pressed::Cancel) => Some(Action::Cancel),
+                        None => None,
+                    };
                 });
             },
         );

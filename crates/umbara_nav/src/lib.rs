@@ -224,6 +224,18 @@ impl NavMesh {
         links: Vec<OffMeshLink>,
         area_costs: Vec<f32>,
     ) -> Result<NavMesh, String> {
+        NavMesh::bake_with(src, settings, links, area_costs, &|_, _| true)
+    }
+
+    /// [`NavMesh::bake`], telling `progress` the tiles baked and the whole as it goes (from the
+    /// threads baking them); when it returns false, the bake stops with an error.
+    pub fn bake_with(
+        src: &Source,
+        settings: BakeSettings,
+        links: Vec<OffMeshLink>,
+        area_costs: Vec<f32>,
+        progress: &(dyn Fn(usize, usize) -> bool + Sync),
+    ) -> Result<NavMesh, String> {
         let (lo, hi) = src
             .bounds()
             .ok_or("there's nothing to bake the navmesh from")?;
@@ -251,13 +263,27 @@ impl NavMesh {
         let all: Vec<(i32, i32)> = (0..tiles_z)
             .flat_map(|z| (0..tiles_x).map(move |x| (x, z)))
             .collect();
-        mesh.rebake(src, &all);
+        if !mesh.rebake_with(src, &all, progress) {
+            return Err("cancelled".to_owned());
+        }
         Ok(mesh)
     }
 
     /// Bakes these tiles again from `src` (the world as it is now: obstacles moved), and
     /// joins them to their neighbours again.
     pub fn rebake(&mut self, src: &Source, tiles: &[(i32, i32)]) {
+        self.rebake_with(src, tiles, &|_, _| true);
+    }
+
+    /// [`NavMesh::rebake`], telling `progress` the tiles baked and the whole. When it returns
+    /// false the tiles left aren't baked and none changes: false is returned.
+    fn rebake_with(
+        &mut self,
+        src: &Source,
+        tiles: &[(i32, i32)],
+        progress: &(dyn Fn(usize, usize) -> bool + Sync),
+    ) -> bool {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         let s = self.settings;
         let tile = s.cell_size * s.tile_size as f32;
         let margin = (s.agent_radius / s.cell_size).ceil() * s.cell_size + 4.0 * s.cell_size;
@@ -276,15 +302,23 @@ impl NavMesh {
         let origin = self.origin;
         let y = self.y_range;
         let nx = self.tiles_x;
+        let (done, stopped) = (AtomicUsize::new(0), AtomicBool::new(false));
         let one = |&(x, z): &(i32, i32)| {
-            bake::bake_tile(
+            if stopped.load(Ordering::Relaxed) {
+                return TileData::default();
+            }
+            let data = bake::bake_tile(
                 &s,
                 origin,
                 (x, z),
                 y,
                 &buckets[(x + z * nx) as usize],
                 &src.volumes,
-            )
+            );
+            if !progress(done.fetch_add(1, Ordering::Relaxed) + 1, tiles.len()) {
+                stopped.store(true, Ordering::Relaxed);
+            }
+            data
         };
         #[cfg(not(target_arch = "wasm32"))]
         let baked: Vec<TileData> = {
@@ -293,6 +327,9 @@ impl NavMesh {
         };
         #[cfg(target_arch = "wasm32")]
         let baked: Vec<TileData> = tiles.iter().map(one).collect();
+        if stopped.load(Ordering::Relaxed) {
+            return false;
+        }
         let mut touched = Vec::new();
         for (&(x, z), data) in tiles.iter().zip(baked) {
             let k = (x + z * nx) as usize;
@@ -301,6 +338,7 @@ impl NavMesh {
             touched.push((x, z));
         }
         self.relink(&touched);
+        true
     }
 
     /// Puts tiles baked elsewhere in (as read from a file).
