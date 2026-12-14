@@ -327,15 +327,18 @@ pub fn move_asset(src: &Path, dir: &Path) -> Result<PathBuf, String> {
     Ok(target)
 }
 
-/// Renames a file (keeping its extension if `name` has none) or a folder, with its `.meta`.
+/// Renames a file or a folder, with its `.meta`. A file keeps its extension unless `name`
+/// ends in one of its own (see [`own_extension`]): `Tree v1.2` makes `Tree v1.2.png`.
 pub fn rename_asset(src: &Path, name: &str) -> Result<PathBuf, String> {
-    let name = name.trim();
+    // Windows drops a name's trailing dots and spaces: dropped here first, the `.meta` is
+    // named as the file ends up.
+    let name = name.trim().trim_end_matches(['.', ' ']);
     if name.is_empty() || name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|']) {
         return Err(format!("\"{name}\" can't be a file name"));
     }
     let (_, ext) = split_name(src);
     let mut file = name.to_owned();
-    if !src.is_dir() && !ext.is_empty() && Path::new(name).extension().is_none() {
+    if !src.is_dir() && !ext.is_empty() && !own_extension(name, &ext) {
         file = format!("{name}.{ext}");
     }
     let target = src.with_file_name(file);
@@ -349,6 +352,15 @@ pub fn rename_asset(src: &Path, name: &str) -> Result<PathBuf, String> {
     }
     rename_with_meta(src, &target)?;
     Ok(target)
+}
+
+/// Whether a file's new `name` ends in an extension of its own: the file's (`ext`, in any
+/// case), or another one assets are known by (`Rock.jpg`). What follows a dot in `Tree v1.2`
+/// or `hero.idle` is part of the name.
+fn own_extension(name: &str, ext: &str) -> bool {
+    let path = Path::new(name);
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case(ext) || AssetKind::of(path) != AssetKind::Other)
 }
 
 /// Whether two paths name the same file (one spelled with other letter case, where the file
@@ -2003,6 +2015,24 @@ mod tests {
         assert_eq!(renamed, sub.join("Stone.png"), "the extension stays");
         assert!(meta_path(&renamed).is_file());
         assert!(rename_asset(&renamed, "a/b").is_err());
+        // A dot in the name is part of it; another asset's extension, or the file's own in
+        // other letters, is the extension.
+        for (name, file) in [
+            ("Stone v1.2", "Stone v1.2.png"),
+            ("Stone.idle", "Stone.idle.png"),
+            ("Stone.", "Stone.png"),
+            ("Stone.PNG", "Stone.PNG"),
+            ("Stone.jpg", "Stone.jpg"),
+            ("Stone", "Stone.png"),
+        ] {
+            let Ok(renamed) = rename_asset(&sub.join("Stone.png"), name) else {
+                unreachable!("{name} renames");
+            };
+            assert_eq!(renamed, sub.join(file), "{name}");
+            assert!(meta_path(&renamed).is_file(), "{name}");
+            let back = rename_asset(&renamed, "Stone.png");
+            assert_eq!(back.ok(), Some(sub.join("Stone.png")), "{name}");
+        }
 
         let Ok(copy) = duplicate_asset(&renamed) else {
             unreachable!("it copies");
