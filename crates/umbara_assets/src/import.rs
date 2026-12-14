@@ -959,7 +959,12 @@ fn sized_as(img: &ImageData, w: u32, h: u32) -> Option<std::borrow::Cow<'_, Imag
 /// A mask map (R metallic, G occlusion, A smoothness) from glTF's metallic/roughness texture
 /// (B metallic, G roughness) and occlusion texture (R), either of which may be missing. The
 /// first gives the size; the other is scaled to it.
-fn mask_from_gltf(mr: Option<&ImageData>, ao: Option<&ImageData>) -> Option<ImageData> {
+///
+/// glTF's roughness is its factor times the texture's; the material's smoothness multiplies
+/// the map's instead, so the factor is baked into the map (`rough`), and the material's
+/// smoothness is then 1. With no metallic/roughness texture the map's smoothness is 1, and
+/// the material's carries the factor.
+fn mask_from_gltf(mr: Option<&ImageData>, ao: Option<&ImageData>, rough: f32) -> Option<ImageData> {
     let base = mr.or(ao)?;
     let (w, h) = (base.width, base.height);
     let n = (w * h) as usize;
@@ -968,12 +973,15 @@ fn mask_from_gltf(mr: Option<&ImageData>, ao: Option<&ImageData>) -> Option<Imag
     let (mr, ao) = (mr.as_deref(), ao.as_deref());
     let mut rgba = vec![0u8; n * 4];
     for p in 0..n {
-        let (metal, rough) = mr.map_or((255, 255), |i| (i.rgba[p * 4 + 2], i.rgba[p * 4 + 1]));
+        let (metal, smooth) = mr.map_or((255, 255), |i| {
+            let r = f32::from(i.rgba[p * 4 + 1]) * rough.clamp(0.0, 1.0);
+            (i.rgba[p * 4 + 2], 255 - r.round() as u8)
+        });
         let occ = ao.map_or(255, |i| i.rgba[p * 4]);
         rgba[p * 4] = metal;
         rgba[p * 4 + 1] = occ;
         rgba[p * 4 + 2] = 0;
-        rgba[p * 4 + 3] = 255 - rough;
+        rgba[p * 4 + 3] = smooth;
     }
     Some(ImageData {
         width: w,
@@ -1143,7 +1151,7 @@ fn load_gltf(path: &Path) -> Result<ModelData, String> {
     };
     let images = &model.images.clone();
     // Mask maps made from (metallic/roughness, occlusion) pairs, once each.
-    let mut masks: HashMap<(Option<usize>, Option<usize>), usize> = HashMap::new();
+    let mut masks: HashMap<(Option<usize>, Option<usize>, u32), usize> = HashMap::new();
     // glTF meshes → our meshes, one per primitive: where each glTF mesh's start.
     let mut first_of_mesh = Vec::new();
     for mesh in doc.meshes() {
@@ -1233,16 +1241,20 @@ fn load_gltf(path: &Path) -> Result<ModelData, String> {
             };
             let mr = image_of(pbr.metallic_roughness_texture().map(|t| t.texture()));
             let ao = image_of(mat.occlusion_texture().map(|t| t.texture()));
+            // The roughness factor is baked into the map when the map has roughness (see
+            // `mask_from_gltf`): one map per factor.
+            let rough = pbr.roughness_factor();
             let mask = match (mr, ao) {
                 (None, None) => None,
                 _ => {
-                    let key = (mr, ao);
+                    let key = (mr, ao, mr.map_or(0, |_| rough.to_bits()));
                     if let Some(&i) = masks.get(&key) {
                         Some(i)
                     } else {
                         let made = mask_from_gltf(
                             mr.and_then(|i| images.get(i)).map(|a| a.as_ref()),
                             ao.and_then(|i| images.get(i)).map(|a| a.as_ref()),
+                            rough,
                         );
                         made.map(|img| {
                             model.images.push(Arc::new(img));
@@ -1307,7 +1319,12 @@ fn load_gltf(path: &Path) -> Result<ModelData, String> {
                     ),
                     remap: None,
                     metallic: pbr.metallic_factor(),
-                    roughness: pbr.roughness_factor(),
+                    // Baked into the mask map when it has the roughness texture.
+                    roughness: if mr.is_some() && mask.is_some() {
+                        0.0
+                    } else {
+                        rough
+                    },
                     emission: mat.emissive_factor().map(|c| c * strength),
                     normal_map,
                     normal_scale: normal.as_ref().map_or(1.0, |n| n.scale()),
@@ -1825,12 +1842,13 @@ fn load_ufbx(path: &Path) -> Result<ModelData, String> {
                         model.images.push(Arc::new(mask));
                         model.image_kinds.push(TextureKind::Data);
                         look.mask_map = Some(model.images.len() - 1);
-                        // The map holds them; the factors don't scale them down.
+                        // The map holds them; the factors don't scale them down (smoothness
+                        // is 1 - roughness and multiplies the map's: roughness 0).
                         if metal.is_some() {
                             look.metallic = 1.0;
                         }
                         if rough.is_some() {
-                            look.roughness = 1.0;
+                            look.roughness = 0.0;
                         }
                     }
                 }
@@ -2467,7 +2485,7 @@ mod tests {
         let small_ao = flat(2, [100, 100, 100, 255]);
         let same_ao = flat(4, [100, 100, 100, 255]);
         for ao in [&small_ao, &same_ao] {
-            let mask = mask_from_gltf(Some(&mr), Some(ao));
+            let mask = mask_from_gltf(Some(&mr), Some(ao), 1.0);
             let Some(mask) = mask else {
                 unreachable!("a mask")
             };
@@ -2484,6 +2502,25 @@ mod tests {
             let maps = mask_from_maps(Some(&mr), None, false, Some(ao));
             assert!(maps.is_some_and(|m| m.rgba.as_chunks::<4>().0.iter().all(|p| p[1] == 100)));
         }
+    }
+
+    /// glTF's roughness factor scales the texture's roughness, and lands in the map: the
+    /// material's smoothness (which multiplies the map's) is then 1. An occlusion map alone
+    /// leaves the smoothness to the material (it used to be 0 there, every object matte).
+    #[test]
+    fn gltf_roughness_factors_are_baked_into_the_mask() {
+        let flat = |px: [u8; 4]| ImageData {
+            width: 2,
+            height: 2,
+            rgba: px.repeat(4),
+            bc: None,
+            hdr: Vec::new(),
+        };
+        let alpha = |m: Option<ImageData>| m.map(|m| m.rgba[3]);
+        let mr = flat([0, 200, 0, 255]);
+        assert_eq!(alpha(mask_from_gltf(Some(&mr), None, 1.0)), Some(55));
+        assert_eq!(alpha(mask_from_gltf(Some(&mr), None, 0.5)), Some(155));
+        assert_eq!(alpha(mask_from_gltf(None, Some(&mr), 0.3)), Some(255));
     }
 
     /// A mesh made again as import settings used to make every mesh (at its own size, with
