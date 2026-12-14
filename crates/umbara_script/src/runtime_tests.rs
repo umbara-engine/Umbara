@@ -742,3 +742,71 @@ return P
     rt.update(&mut scene, 0.1, &Input::default());
     assert!(texts(&mut rt).is_empty());
 }
+
+/// The engine's functions are made once, with the state, and kept from frame to frame;
+/// between frames they answer with an error rather than reach a frame that's over.
+#[test]
+fn engine_functions_are_kept_and_need_a_frame() {
+    let (mut scene, e, mut rt) = probe("engine-kept", "return GameScript()\n");
+    let get = |rt: &Runtime| rt.engine.get::<mlua::Function>("get");
+    let Ok(first) = get(&rt) else {
+        unreachable!("no engine.get");
+    };
+    for _ in 0..3 {
+        rt.update(&mut scene, 0.1, &Input::default());
+    }
+    let Ok(now) = get(&rt) else {
+        unreachable!("no engine.get");
+    };
+    assert!(first == now, "made again");
+    let id = scene.id(e).0 as f64;
+    let outside = first.call::<mlua::Value>((id, "position"));
+    assert!(
+        outside
+            .as_ref()
+            .is_err_and(|e| e.to_string().contains("only there while it runs")),
+        "{outside:?}"
+    );
+    // In a frame (a snippet run in the game) it works.
+    let mut t = scene.transform(e);
+    t.position = glam::Vec3::new(1.0, 2.0, 3.0);
+    scene.set_transform(e, t);
+    assert_eq!(
+        rt.eval(&mut scene, "Scene.find(\"Box\").transform.position.y"),
+        Ok("2".to_owned())
+    );
+}
+
+/// The best of five runs of `n` calls of `run`: the time of one call. Timings are noisy on a
+/// busy machine; the best run is the one least disturbed.
+fn best_of(n: u32, mut run: impl FnMut()) -> std::time::Duration {
+    (0..5)
+        .map(|_| {
+            let start = std::time::Instant::now();
+            for _ in 0..n {
+                run();
+            }
+            start.elapsed() / n
+        })
+        .min()
+        .unwrap_or_default()
+}
+
+/// What a frame of a scene with one small script costs the host (a timing, run by hand in
+/// release: `cargo test --release -p umbara_script frame_cost -- --ignored --nocapture`).
+#[test]
+#[ignore = "a timing, run by hand"]
+fn frame_cost() {
+    let (mut scene, _, mut rt) = probe(
+        "frame-cost",
+        r#"local P = GameScript()
+function P:update()
+    self.n = (self.n or 0) + 1
+end
+return P
+"#,
+    );
+    let input = Input::default();
+    let each = best_of(5000, || rt.update(&mut scene, 1.0 / 60.0, &input));
+    println!("a frame: {each:?}");
+}

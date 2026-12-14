@@ -464,6 +464,8 @@ pub struct Runtime {
     /// Run with a debugger (`new_debugged`).
     debugging: bool,
     engine: Table,
+    /// Where the engine's functions find the frame running.
+    frame_slot: bindings::FrameSlot,
     api: Table,
     classes: HashMap<String, Result<Class, String>>,
     instances: Vec<Instance>,
@@ -1377,6 +1379,7 @@ impl Runtime {
             wasm: wasm::Modules::new(logs.clone()),
             lua,
             engine,
+            frame_slot: bindings::FrameSlot::default(),
             api,
             classes: HashMap::new(),
             instances: Vec::new(),
@@ -1424,6 +1427,7 @@ impl Runtime {
             debugger::attach(&rt.lua, d.shared.clone(), rt.deadline.clone(), BUDGET);
         }
         rt.made.borrow_mut().assets = source.assets_folder();
+        bindings::register(&rt.lua, &rt.engine, &rt.frame_slot).map_err(|e| e.to_string())?;
         save::register(&rt.lua, &rt.engine, &rt.saves, &rt.logs).map_err(|e| e.to_string())?;
         net::register(&rt.lua, &rt.engine, rt.net.clone()).map_err(|e| e.to_string())?;
         page::register(&rt.lua, &rt.engine, rt.page.clone()).map_err(|e| e.to_string())?;
@@ -2140,9 +2144,8 @@ impl Runtime {
         };
         let engine = &self.engine;
         let result = self
-            .lua
-            .scope(|scope| {
-                bindings::register(scope, engine, &frame)?;
+            .frame_slot
+            .run(&frame, || {
                 for k in ["dt", "unscaled_dt", "time", "unscaled_time", "frame"] {
                     engine.set(k, 0.0)?;
                 }
@@ -2193,12 +2196,10 @@ impl Runtime {
             removed: RefCell::new(Vec::new()),
         };
         self.arm();
-        let engine = &self.engine;
         let lua = &self.lua;
         let result = self
-            .lua
-            .scope(|scope| {
-                bindings::register(scope, engine, &frame)?;
+            .frame_slot
+            .run(&frame, || -> mlua::Result<String> {
                 let values = function.call::<mlua::MultiValue>(())?;
                 Ok(describe_values(lua, &values))
             })
@@ -2554,8 +2555,7 @@ impl Runtime {
             None
         };
         let callback = |inst: &Instance, name: &str| callback(trap.as_ref(), inst, name);
-        let result = self.lua.scope(|scope| {
-            bindings::register(scope, engine, &frame)?;
+        let result = self.frame_slot.run(&frame, || -> mlua::Result<()> {
             engine.set("dt", dt)?;
             frame.dt.set(dt as f32);
             engine.set("unscaled_dt", unscaled)?;

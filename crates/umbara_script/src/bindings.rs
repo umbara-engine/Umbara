@@ -1,14 +1,16 @@
-//! The engine functions scripts reach through the prelude, made for one frame: they borrow the
-//! scene and the input only while the frame runs (mlua's scope), so nothing outlives them.
+//! The engine functions scripts reach through the prelude. They're made once, with the state,
+//! and work on the frame that's running ([`FrameSlot`]): the scene and the input are theirs
+//! only while a frame runs, and outside one they answer with an error.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::ptr::NonNull;
 use std::rc::Rc;
 
 use bevy_reflect::enums::{DynamicEnum, DynamicVariant};
 use bevy_reflect::{GetPath, PartialReflect, ReflectRef};
 use glam::{Quat, Vec3};
-use mlua::{FromLua, Lua, Scope, Table, Value};
+use mlua::{FromLua, FromLuaMulti, Function, IntoLuaMulti, Lua, Table, Value};
 use umbara_scene::components::{
     AudioClipRef, Color, EntityId, MaterialRef, MeshRef, MeshRenderer, PhysicsMaterialRef,
     PostProfileRef, ScriptRef, ScriptSlot, Scripts, TextureRef, look_rotation,
@@ -22,7 +24,7 @@ use crate::input::{Input, Phase, display_name};
 use crate::quat::LuaQuat;
 use crate::{Clock, Level, LogLine, euler_degrees, from_euler_degrees, to_lua_vec, vec3};
 
-/// What one frame's functions work on.
+/// What the engine's functions work on while a frame runs.
 pub(crate) struct Frame<'s, 'a> {
     pub scene: RefCell<&'s mut Scene>,
     pub input: &'a Input,
@@ -56,6 +58,60 @@ pub(crate) struct Frame<'s, 'a> {
     pub api: &'a Table,
     /// Script slots `remove_component` emptied: their instances go at the frame's end.
     pub removed: RefCell<Vec<(EntityId, usize)>>,
+}
+
+/// Where the engine's functions find the frame that's running: a frame (an `eval`, a
+/// generator) is put here for as long as it runs ([`FrameSlot::run`]), nothing otherwise. The
+/// functions are made once, with the state, and kept from frame to frame.
+#[derive(Clone, Default)]
+pub(crate) struct FrameSlot(Rc<Cell<Option<NonNull<()>>>>);
+
+impl FrameSlot {
+    /// Runs `body` with `frame` as the one the engine's functions work on. What was there
+    /// before (nothing, or the frame running when this one nests in it) is put back after,
+    /// a panic's unwinding included.
+    pub fn run<R>(&self, frame: &Frame<'_, '_>, body: impl FnOnce() -> R) -> R {
+        struct Restore<'c>(&'c Cell<Option<NonNull<()>>>, Option<NonNull<()>>);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.1);
+            }
+        }
+        let before = self.0.replace(Some(NonNull::from(frame).cast()));
+        let _restore = Restore(&self.0, before);
+        body()
+    }
+
+    /// An engine function: `body` gets the frame that's running. Called outside a frame (at
+    /// a script's top level, as its file loads), it's an error.
+    pub fn function<A, R>(
+        &self,
+        lua: &Lua,
+        body: impl Fn(&Lua, &Frame<'_, '_>, A) -> mlua::Result<R> + 'static,
+    ) -> mlua::Result<Function>
+    where
+        A: FromLuaMulti,
+        R: IntoLuaMulti,
+    {
+        let slot = self.0.clone();
+        lua.create_function(move |lua, args: A| {
+            let Some(frame) = slot.get() else {
+                return Err(mlua::Error::runtime(
+                    "the game's functions are only there while it runs (in a script's \
+                     functions, not as its file loads)",
+                ));
+            };
+            // SAFETY: the slot holds a frame only inside `run`, which borrows that frame for
+            // as long as it's there and puts back what was before when it ends (or unwinds),
+            // so the frame is alive. Lua runs on this thread only (the state isn't `Send`),
+            // and every reference to the frame is shared: what's changed in it goes through
+            // its cells. `body` is given the frame for the call only (it can't keep it: its
+            // lifetimes are any).
+            #[allow(unsafe_code)]
+            let frame = unsafe { frame.cast::<Frame<'_, '_>>().as_ref() };
+            body(lua, frame, args)
+        })
+    }
 }
 
 impl Frame<'_, '_> {
@@ -647,20 +703,14 @@ fn finite_num<T: Into<f64> + Copy>(f: &Frame, n: T, what: &str) -> Option<T> {
     }
 }
 
-pub(crate) fn register<'scope, 'env: 'scope>(
-    scope: &'scope Scope<'scope, 'env>,
-    engine: &Table,
-    f: &'scope Frame<'_, '_>,
-) -> mlua::Result<()> {
-    let scene = &f.scene;
-    let input = f.input;
-    let actions = f.actions;
+/// Puts the engine's functions in `engine`, working on the frames `slot` is given.
+pub(crate) fn register(lua: &Lua, engine: &Table, slot: &FrameSlot) -> mlua::Result<()> {
     engine.set(
         "get",
         // The key borrowed (no string made each time), and the world matrix worked out only
         // for what's in the world's space: scripts read transforms all the time.
-        scope.create_function(|lua, (id, key): (f64, mlua::LuaString)| {
-            let s = scene.borrow();
+        slot.function(lua, |lua, f, (id, key): (f64, mlua::LuaString)| {
+            let s = f.scene.borrow();
             let Some(e) = entity_of(&s, id) else {
                 return Ok(Value::Nil);
             };
@@ -694,84 +744,87 @@ pub(crate) fn register<'scope, 'env: 'scope>(
     )?;
     engine.set(
         "set",
-        scope.create_function(|lua, (id, key, v): (f64, mlua::LuaString, Value)| {
-            let mut s = scene.borrow_mut();
-            let Some(e) = entity_of(&s, id) else {
-                return Ok(());
-            };
-            let bytes = key.as_bytes();
-            let key = String::from_utf8_lossy(&bytes);
-            // Only what's set in the world's space needs the parent's.
-            let parent_rot = |s: &Scene| {
-                s.parent(e)
-                    .map(|p| s.global_matrix(p).to_scale_rotation_translation().1)
-                    .unwrap_or(Quat::IDENTITY)
-            };
-            // Rotations as quaternions.
-            if key == "quaternion" || key == "world_quaternion" {
-                let Ok(LuaQuat(q)) = LuaQuat::from_lua(v, lua) else {
+        slot.function(
+            lua,
+            |lua, f, (id, key, v): (f64, mlua::LuaString, Value)| {
+                let mut s = f.scene.borrow_mut();
+                let Some(e) = entity_of(&s, id) else {
+                    return Ok(());
+                };
+                let bytes = key.as_bytes();
+                let key = String::from_utf8_lossy(&bytes);
+                // Only what's set in the world's space needs the parent's.
+                let parent_rot = |s: &Scene| {
+                    s.parent(e)
+                        .map(|p| s.global_matrix(p).to_scale_rotation_translation().1)
+                        .unwrap_or(Quat::IDENTITY)
+                };
+                // Rotations as quaternions.
+                if key == "quaternion" || key == "world_quaternion" {
+                    let Ok(LuaQuat(q)) = LuaQuat::from_lua(v, lua) else {
+                        return Err(mlua::Error::runtime(format!(
+                            "transform.{key} needs a Quat"
+                        )));
+                    };
+                    if !q.is_finite() {
+                        f.warn_once(not_finite(&format!("transform.{key}")));
+                        return Ok(());
+                    }
+                    let q = if key == "quaternion" {
+                        q
+                    } else {
+                        parent_rot(&s).inverse() * q
+                    };
+                    let mut t = s.transform(e);
+                    t.rotation = q.normalize();
+                    s.set_transform(e, t);
+                    return Ok(());
+                }
+                let Some(v) = vec3(&v) else {
                     return Err(mlua::Error::runtime(format!(
-                        "transform.{key} needs a Quat"
+                        "transform.{key} needs a vector (vector.create(x, y, z))"
                     )));
                 };
-                if !q.is_finite() {
+                if !v.is_finite() {
                     f.warn_once(not_finite(&format!("transform.{key}")));
                     return Ok(());
                 }
-                let q = if key == "quaternion" {
-                    q
-                } else {
-                    parent_rot(&s).inverse() * q
-                };
                 let mut t = s.transform(e);
-                t.rotation = q.normalize();
-                s.set_transform(e, t);
-                return Ok(());
-            }
-            let Some(v) = vec3(&v) else {
-                return Err(mlua::Error::runtime(format!(
-                    "transform.{key} needs a vector (vector.create(x, y, z))"
-                )));
-            };
-            if !v.is_finite() {
-                f.warn_once(not_finite(&format!("transform.{key}")));
-                return Ok(());
-            }
-            let mut t = s.transform(e);
-            match &*key {
-                "world_rotation" => {
-                    t.rotation = (parent_rot(&s).inverse() * from_euler_degrees(v)).normalize();
-                }
-                "position" => t.position = v,
-                "rotation" => t.rotation = from_euler_degrees(v),
-                "scale" => t.scale = v,
-                "world_position" => {
-                    let parent = s.parent(e).map(|p| s.global_matrix(p));
-                    let local = parent.map_or(v, |m| m.inverse().transform_point3(v));
-                    // Under a parent scaled to nothing there's no local place for it.
-                    if !local.is_finite() {
-                        f.warn_once(format!(
-                            "transform.{key}: its parent is scaled to 0, so it's left as it was"
-                        ));
-                        return Ok(());
+                match &*key {
+                    "world_rotation" => {
+                        t.rotation = (parent_rot(&s).inverse() * from_euler_degrees(v)).normalize();
                     }
-                    t.position = local;
+                    "position" => t.position = v,
+                    "rotation" => t.rotation = from_euler_degrees(v),
+                    "scale" => t.scale = v,
+                    "world_position" => {
+                        let parent = s.parent(e).map(|p| s.global_matrix(p));
+                        let local = parent.map_or(v, |m| m.inverse().transform_point3(v));
+                        // Under a parent scaled to nothing there's no local place for it.
+                        if !local.is_finite() {
+                            f.warn_once(format!(
+                                "transform.{key}: its parent is scaled to 0, so it's left as it was"
+                            ));
+                            return Ok(());
+                        }
+                        t.position = local;
+                    }
+                    other => {
+                        return Err(mlua::Error::runtime(format!(
+                            "transform.{other} can't be set"
+                        )));
+                    }
                 }
-                other => {
-                    return Err(mlua::Error::runtime(format!(
-                        "transform.{other} can't be set"
-                    )));
-                }
-            }
-            s.set_transform(e, t);
-            Ok(())
-        })?,
+                s.set_transform(e, t);
+                Ok(())
+            },
+        )?,
     )?;
     // Points and directions between the entity's space and the world's.
     engine.set(
         "tf_apply",
-        scope.create_function(|_, (id, kind, v): (f64, String, Value)| {
-            let s = scene.borrow();
+        slot.function(lua, |_, f, (id, kind, v): (f64, String, Value)| {
+            let s = f.scene.borrow();
             let Some(e) = entity_of(&s, id) else {
                 return Ok(Value::Nil);
             };
@@ -790,8 +843,8 @@ pub(crate) fn register<'scope, 'env: 'scope>(
     )?;
     engine.set(
         "translate",
-        scope.create_function(|_, (id, v): (f64, Value)| {
-            let mut s = scene.borrow_mut();
+        slot.function(lua, |_, f, (id, v): (f64, Value)| {
+            let mut s = f.scene.borrow_mut();
             if let (Some(e), Some(v)) = (entity_of(&s, id), vec3(&v)) {
                 if !v.is_finite() {
                     f.warn_once(not_finite("transform:translate"));
@@ -806,8 +859,8 @@ pub(crate) fn register<'scope, 'env: 'scope>(
     )?;
     engine.set(
         "rotate",
-        scope.create_function(|_, (id, v): (f64, Value)| {
-            let mut s = scene.borrow_mut();
+        slot.function(lua, |_, f, (id, v): (f64, Value)| {
+            let mut s = f.scene.borrow_mut();
             if let (Some(e), Some(v)) = (entity_of(&s, id), vec3(&v)) {
                 if !v.is_finite() {
                     f.warn_once(not_finite("transform:rotate"));
@@ -822,8 +875,8 @@ pub(crate) fn register<'scope, 'env: 'scope>(
     )?;
     engine.set(
         "look_at",
-        scope.create_function(|_, (id, target): (f64, Value)| {
-            let mut s = scene.borrow_mut();
+        slot.function(lua, |_, f, (id, target): (f64, Value)| {
+            let mut s = f.scene.borrow_mut();
             if let (Some(e), Some(target)) = (entity_of(&s, id), vec3(&target)) {
                 if !target.is_finite() {
                     f.warn_once(not_finite("transform:look_at"));
@@ -845,15 +898,15 @@ pub(crate) fn register<'scope, 'env: 'scope>(
     )?;
     engine.set(
         "get_name",
-        scope.create_function(|_, id: f64| {
-            let s = scene.borrow();
+        slot.function(lua, |_, f, id: f64| {
+            let s = f.scene.borrow();
             Ok(entity_of(&s, id).map(|e| s.name(e)).unwrap_or_default())
         })?,
     )?;
     engine.set(
         "set_name",
-        scope.create_function(|_, (id, name): (f64, String)| {
-            let mut s = scene.borrow_mut();
+        slot.function(lua, |_, f, (id, name): (f64, String)| {
+            let mut s = f.scene.borrow_mut();
             if let Some(e) = entity_of(&s, id) {
                 s.set_name(e, &name);
             }
@@ -862,12 +915,14 @@ pub(crate) fn register<'scope, 'env: 'scope>(
     )?;
     engine.set(
         "exists",
-        scope.create_function(|_, id: f64| Ok(entity_of(&scene.borrow(), id).is_some()))?,
+        slot.function(lua, |_, f, id: f64| {
+            Ok(entity_of(&f.scene.borrow(), id).is_some())
+        })?,
     )?;
     engine.set(
         "get_active",
-        scope.create_function(|_, (id, hierarchy): (f64, bool)| {
-            let s = scene.borrow();
+        slot.function(lua, |_, f, (id, hierarchy): (f64, bool)| {
+            let s = f.scene.borrow();
             Ok(entity_of(&s, id).is_some_and(|e| {
                 if hierarchy {
                     s.active_in_hierarchy(e)
@@ -879,9 +934,9 @@ pub(crate) fn register<'scope, 'env: 'scope>(
     )?;
     engine.set(
         "set_active",
-        scope.create_function(|_, (id, on): (f64, bool)| {
+        slot.function(lua, |_, f, (id, on): (f64, bool)| {
             f.physics.borrow_mut().mark_stale();
-            let mut s = scene.borrow_mut();
+            let mut s = f.scene.borrow_mut();
             if let Some(e) = entity_of(&s, id) {
                 s.set_active(e, on);
             }
@@ -890,15 +945,15 @@ pub(crate) fn register<'scope, 'env: 'scope>(
     )?;
     engine.set(
         "get_tag",
-        scope.create_function(|_, id: f64| {
-            let s = scene.borrow();
+        slot.function(lua, |_, f, id: f64| {
+            let s = f.scene.borrow();
             Ok(entity_of(&s, id).map(|e| s.tag(e)).unwrap_or_default())
         })?,
     )?;
     engine.set(
         "set_tag",
-        scope.create_function(|_, (id, tag): (f64, String)| {
-            let mut s = scene.borrow_mut();
+        slot.function(lua, |_, f, (id, tag): (f64, String)| {
+            let mut s = f.scene.borrow_mut();
             if let Some(e) = entity_of(&s, id) {
                 s.set_tag(e, &tag);
             }
@@ -907,18 +962,18 @@ pub(crate) fn register<'scope, 'env: 'scope>(
     )?;
     engine.set(
         "get_layer",
-        scope.create_function(|_, id: f64| {
-            let s = scene.borrow();
+        slot.function(lua, |_, f, id: f64| {
+            let s = f.scene.borrow();
             Ok(entity_of(&s, id).map(|e| s.layer(e)).unwrap_or(0))
         })?,
     )?;
     engine.set(
         "set_layer",
-        scope.create_function(|_, (id, layer): (f64, f64)| {
+        slot.function(lua, |_, f, (id, layer): (f64, f64)| {
             if !(0.0..32.0).contains(&layer) {
                 return Err(mlua::Error::runtime("a layer is a number from 0 to 31"));
             }
-            let mut s = scene.borrow_mut();
+            let mut s = f.scene.borrow_mut();
             if let Some(e) = entity_of(&s, id) {
                 s.set_layer(e, layer as u8);
             }
@@ -927,8 +982,8 @@ pub(crate) fn register<'scope, 'env: 'scope>(
     )?;
     engine.set(
         "find_with_tag",
-        scope.create_function(|_, tag: String| {
-            let s = scene.borrow();
+        slot.function(lua, |_, f, tag: String| {
+            let s = f.scene.borrow();
             Ok(s.with_tag(&tag)
                 .into_iter()
                 .map(|e| s.id(e).0 as f64)
@@ -937,8 +992,8 @@ pub(crate) fn register<'scope, 'env: 'scope>(
     )?;
     engine.set(
         "parent",
-        scope.create_function(|_, id: f64| {
-            let s = scene.borrow();
+        slot.function(lua, |_, f, id: f64| {
+            let s = f.scene.borrow();
             Ok(entity_of(&s, id)
                 .and_then(|e| s.parent(e))
                 .map(|p| s.id(p).0 as f64))
@@ -946,9 +1001,9 @@ pub(crate) fn register<'scope, 'env: 'scope>(
     )?;
     engine.set(
         "set_parent",
-        scope.create_function(|_, (id, parent): (f64, Option<f64>)| {
+        slot.function(lua, |_, f, (id, parent): (f64, Option<f64>)| {
             f.physics.borrow_mut().mark_stale();
-            let mut s = scene.borrow_mut();
+            let mut s = f.scene.borrow_mut();
             let Some(e) = entity_of(&s, id) else {
                 return Ok(false);
             };
@@ -958,8 +1013,8 @@ pub(crate) fn register<'scope, 'env: 'scope>(
     )?;
     engine.set(
         "children",
-        scope.create_function(|_, id: f64| {
-            let s = scene.borrow();
+        slot.function(lua, |_, f, id: f64| {
+            let s = f.scene.borrow();
             Ok(entity_of(&s, id)
                 .map(|e| {
                     s.children(e)
@@ -972,15 +1027,15 @@ pub(crate) fn register<'scope, 'env: 'scope>(
     )?;
     engine.set(
         "find",
-        scope.create_function(|_, name: String| {
-            let s = scene.borrow();
+        slot.function(lua, |_, f, name: String| {
+            let s = f.scene.borrow();
             Ok(s.find(&name).map(|e| s.id(e).0 as f64))
         })?,
     )?;
     engine.set(
         "find_all",
-        scope.create_function(|_, name: String| {
-            let s = scene.borrow();
+        slot.function(lua, |_, f, name: String| {
+            let s = f.scene.borrow();
             Ok(s.walk()
                 .into_iter()
                 .filter(|&e| s.has_name(e, &name))
@@ -990,9 +1045,9 @@ pub(crate) fn register<'scope, 'env: 'scope>(
     )?;
     engine.set(
         "spawn",
-        scope.create_function(|_, (name, mesh): (String, Option<String>)| {
+        slot.function(lua, |_, f, (name, mesh): (String, Option<String>)| {
             f.physics.borrow_mut().mark_stale();
-            let mut s = scene.borrow_mut();
+            let mut s = f.scene.borrow_mut();
             let e = s.spawn(&name, None);
             if let Some(mesh) = mesh {
                 let r = if mesh.contains(':') || mesh.contains('#') {
@@ -1007,15 +1062,16 @@ pub(crate) fn register<'scope, 'env: 'scope>(
     )?;
     engine.set(
         "instantiate",
-        scope.create_function(
-            |_, (guid, position, rotation, parent): (String, Value, Value, Option<f64>)| {
+        slot.function(
+            lua,
+            |_, f, (guid, position, rotation, parent): (String, Value, Value, Option<f64>)| {
                 f.physics.borrow_mut().mark_stale();
                 let Some(p) = f.prefabs.get(&guid) else {
                     return Err(mlua::Error::runtime(format!(
                         "the prefab {guid} isn't in the game"
                     )));
                 };
-                let mut s = scene.borrow_mut();
+                let mut s = f.scene.borrow_mut();
                 // Under `parent`, its position and rotation then its own (local).
                 let parent = parent.and_then(|p| entity_of(&s, p));
                 let Some(e) = prefab::instantiate(&mut s, p, parent, None) else {
@@ -1038,10 +1094,11 @@ pub(crate) fn register<'scope, 'env: 'scope>(
     // A copy of an entity and what's under it, placed right after it (or under `parent`).
     engine.set(
         "clone_entity",
-        scope.create_function(
-            |_, (id, position, rotation, parent): (f64, Value, Value, Option<f64>)| {
+        slot.function(
+            lua,
+            |_, f, (id, position, rotation, parent): (f64, Value, Value, Option<f64>)| {
                 f.physics.borrow_mut().mark_stale();
-                let mut s = scene.borrow_mut();
+                let mut s = f.scene.borrow_mut();
                 let Some(e) = entity_of(&s, id) else {
                     return Ok(None);
                 };
@@ -1068,8 +1125,8 @@ pub(crate) fn register<'scope, 'env: 'scope>(
     // Entities' ids: an entity's and those under it (in order), or every active one's.
     engine.set(
         "subtree_ids",
-        scope.create_function(|_, id: f64| {
-            let s = scene.borrow();
+        slot.function(lua, |_, f, id: f64| {
+            let s = f.scene.borrow();
             Ok(entity_of(&s, id).map_or_else(Vec::new, |e| {
                 s.subtree(e).into_iter().map(|x| s.id(x).0 as f64).collect()
             }))
@@ -1077,8 +1134,8 @@ pub(crate) fn register<'scope, 'env: 'scope>(
     )?;
     engine.set(
         "walk_ids",
-        scope.create_function(|_, ()| {
-            let s = scene.borrow();
+        slot.function(lua, |_, f, ()| {
+            let s = f.scene.borrow();
             Ok(s.walk_active()
                 .into_iter()
                 .map(|e| s.id(e).0 as f64)
@@ -1089,8 +1146,8 @@ pub(crate) fn register<'scope, 'env: 'scope>(
     // few with a script, without walking every entity.
     engine.set(
         "order_active",
-        scope.create_function(|_, ids: Vec<f64>| {
-            let s = scene.borrow();
+        slot.function(lua, |_, f, ids: Vec<f64>| {
+            let s = f.scene.borrow();
             let mut found: Vec<_> = ids
                 .into_iter()
                 .filter_map(|id| s.entity(EntityId(id as u64)))
@@ -1107,8 +1164,8 @@ pub(crate) fn register<'scope, 'env: 'scope>(
     // (Scene.instantiate's, so the caller can reach them the same frame).
     engine.set(
         "script_specs",
-        scope.create_function(|lua, id: f64| {
-            let s = scene.borrow();
+        slot.function(lua, |lua, f, id: f64| {
+            let s = f.scene.borrow();
             let out = lua.create_table()?;
             let Some(root) = entity_of(&s, id) else {
                 return Ok(out);
@@ -1142,51 +1199,57 @@ pub(crate) fn register<'scope, 'env: 'scope>(
     // The screen and cameras.
     engine.set(
         "screen_size",
-        scope.create_function(|_, ()| Ok((input.screen[0], input.screen[1])))?,
+        slot.function(lua, |_, f, ()| Ok((f.input.screen[0], f.input.screen[1])))?,
     )?;
     engine.set(
         "main_camera",
-        scope.create_function(|_, ()| {
-            let s = scene.borrow();
+        slot.function(lua, |_, f, ()| {
+            let s = f.scene.borrow();
             Ok(s.main_camera().map(|e| s.id(e).0 as f64))
         })?,
     )?;
     // A camera (the main one without an id) as it looks at the screen.
-    let camera_view = |id: Option<f64>| -> mlua::Result<umbara_scene::camera::CameraView> {
-        let s = scene.borrow();
-        let e = match id {
-            Some(id) => entity_of(&s, id),
-            None => s.main_camera(),
+    let camera_view =
+        |f: &Frame<'_, '_>, id: Option<f64>| -> mlua::Result<umbara_scene::camera::CameraView> {
+            let s = f.scene.borrow();
+            let e = match id {
+                Some(id) => entity_of(&s, id),
+                None => s.main_camera(),
+            };
+            e.filter(|&e| s.has::<umbara_scene::components::Camera>(e))
+                .and_then(|e| umbara_scene::camera::CameraView::of(&s, e, f.input.screen))
+                .ok_or_else(|| mlua::Error::runtime("there is no camera to look through"))
         };
-        e.filter(|&e| s.has::<umbara_scene::components::Camera>(e))
-            .and_then(|e| umbara_scene::camera::CameraView::of(&s, e, input.screen))
-            .ok_or_else(|| mlua::Error::runtime("there is no camera to look through"))
-    };
     engine.set(
         "screen_to_ray",
-        scope.create_function(move |_, (x, y, cam): (f32, f32, Option<f64>)| {
-            let (o, d) = camera_view(cam)?.screen_to_ray(x, y);
+        slot.function(lua, move |_, f, (x, y, cam): (f32, f32, Option<f64>)| {
+            let (o, d) = camera_view(f, cam)?.screen_to_ray(x, y);
             Ok((to_lua_vec(o), to_lua_vec(d)))
         })?,
     )?;
     engine.set(
         "screen_to_world",
-        scope.create_function(move |_, (x, y, depth, cam): (f32, f32, f32, Option<f64>)| {
-            Ok(to_lua_vec(camera_view(cam)?.screen_to_world(x, y, depth)))
-        })?,
+        slot.function(
+            lua,
+            move |_, f, (x, y, depth, cam): (f32, f32, f32, Option<f64>)| {
+                Ok(to_lua_vec(
+                    camera_view(f, cam)?.screen_to_world(x, y, depth),
+                ))
+            },
+        )?,
     )?;
     engine.set(
         "world_to_screen",
-        scope.create_function(move |_, (p, cam): (Value, Option<f64>)| {
+        slot.function(lua, move |_, f, (p, cam): (Value, Option<f64>)| {
             let p =
                 vec3(&p).ok_or_else(|| mlua::Error::runtime("a position (vector) is needed"))?;
-            Ok(camera_view(cam)?.world_to_screen(p).map(to_lua_vec))
+            Ok(camera_view(f, cam)?.world_to_screen(p).map(to_lua_vec))
         })?,
     )?;
     engine.set(
         "probe_render",
-        scope.create_function(|_, id: f64| {
-            let mut s = scene.borrow_mut();
+        slot.function(lua, |_, f, id: f64| {
+            let mut s = f.scene.borrow_mut();
             if let Some(e) = entity_of(&s, id) {
                 let n = s
                     .get::<umbara_scene::components::ProbeRenders>(e)
@@ -1198,8 +1261,8 @@ pub(crate) fn register<'scope, 'env: 'scope>(
     )?;
     engine.set(
         "trail_clear",
-        scope.create_function(|_, id: f64| {
-            let mut s = scene.borrow_mut();
+        slot.function(lua, |_, f, id: f64| {
+            let mut s = f.scene.borrow_mut();
             if let Some(e) = entity_of(&s, id) {
                 umbara_scene::lines::clear_trail(&mut s, e);
             }
@@ -1208,8 +1271,8 @@ pub(crate) fn register<'scope, 'env: 'scope>(
     )?;
     engine.set(
         "scene_dont_destroy",
-        scope.create_function(|_, id: f64| {
-            let mut s = scene.borrow_mut();
+        slot.function(lua, |_, f, id: f64| {
+            let mut s = f.scene.borrow_mut();
             if let Some(e) = entity_of(&s, id) {
                 let root = s.root_of(e);
                 s.insert(root, umbara_scene::Persistent);
@@ -1219,8 +1282,8 @@ pub(crate) fn register<'scope, 'env: 'scope>(
     )?;
     engine.set(
         "scene_unload",
-        scope.create_function(|_, name: String| {
-            let s = scene.borrow();
+        slot.function(lua, |_, f, name: String| {
+            let s = f.scene.borrow();
             let gone: Vec<EntityId> = s
                 .roots()
                 .iter()
@@ -1239,8 +1302,8 @@ pub(crate) fn register<'scope, 'env: 'scope>(
     )?;
     engine.set(
         "scene_names",
-        scope.create_function(|_, ()| {
-            let s = scene.borrow();
+        slot.function(lua, |_, f, ()| {
+            let s = f.scene.borrow();
             let mut names = vec![s.name.clone()];
             for &r in s.roots() {
                 if let Some(l) = s.get::<umbara_scene::LoadedScene>(r)
@@ -1254,7 +1317,7 @@ pub(crate) fn register<'scope, 'env: 'scope>(
     )?;
     engine.set(
         "destroy",
-        scope.create_function(|_, (id, delay): (f64, Option<f64>)| {
+        slot.function(lua, |_, f, (id, delay): (f64, Option<f64>)| {
             let at = f.time + delay.unwrap_or(0.0).max(0.0);
             f.destroy.borrow_mut().push((EntityId(id as u64), at));
             Ok(())
@@ -1263,12 +1326,12 @@ pub(crate) fn register<'scope, 'env: 'scope>(
     // Components.
     engine.set(
         "component_known",
-        scope.create_function(|_, name: String| Ok(component_named(&name).is_some()))?,
+        lua.create_function(|_, name: String| Ok(component_named(&name).is_some()))?,
     )?;
     engine.set(
         "has_component",
-        scope.create_function(|_, (id, name): (f64, String)| {
-            let s = scene.borrow();
+        slot.function(lua, |_, f, (id, name): (f64, String)| {
+            let s = f.scene.borrow();
             Ok(match (entity_of(&s, id), component_named(&name)) {
                 (Some(e), Some(info)) => info.has(s.world(), e),
                 _ => false,
@@ -1278,41 +1341,44 @@ pub(crate) fn register<'scope, 'env: 'scope>(
     let nested = engine.clone();
     engine.set(
         "component_get",
-        scope.create_function(move |lua, (id, name, key): (f64, String, String)| {
-            let s = scene.borrow();
-            let (Some(e), Some(info)) = (entity_of(&s, id), component_named(&name)) else {
-                return Ok(Value::Nil);
-            };
-            let mut out = Ok(Value::Nil);
-            let mut live = false;
-            info.edit(s.world(), e, &mut |c| {
-                let field = c
-                    .reflect_path(key.as_str())
-                    .ok()
-                    .or_else(|| c.reflect_path(alpha_path(&key)?.as_str()).ok());
-                if let Some(field) = field {
-                    live = is_nested(field);
-                    if !live {
-                        out = field_to_lua(lua, field);
+        slot.function(
+            lua,
+            move |lua, f, (id, name, key): (f64, String, String)| {
+                let s = f.scene.borrow();
+                let (Some(e), Some(info)) = (entity_of(&s, id), component_named(&name)) else {
+                    return Ok(Value::Nil);
+                };
+                let mut out = Ok(Value::Nil);
+                let mut live = false;
+                info.edit(s.world(), e, &mut |c| {
+                    let field = c
+                        .reflect_path(key.as_str())
+                        .ok()
+                        .or_else(|| c.reflect_path(alpha_path(&key)?.as_str()).ok());
+                    if let Some(field) = field {
+                        live = is_nested(field);
+                        if !live {
+                            out = field_to_lua(lua, field);
+                        }
                     }
+                });
+                drop(s);
+                // Settings of its own: live, read and set through the component.
+                if live {
+                    let make: mlua::Function = nested.get("nested")?;
+                    return make.call((id, name, key));
                 }
-            });
-            drop(s);
-            // Settings of its own: live, read and set through the component.
-            if live {
-                let make: mlua::Function = nested.get("nested")?;
-                return make.call((id, name, key));
-            }
-            out
-        })?,
+                out
+            },
+        )?,
     )?;
     // The scene's own lighting (`Lighting.fog`, `Lighting.sky`…): read, or set (false when
     // it has no such setting or can't take that value).
     engine.set(
         "lighting",
-        scope.create_function(|lua, (op, key, v): (String, String, Value)| {
+        slot.function(lua, |lua, f, (op, key, v): (String, String, Value)| {
             use bevy_reflect::GetPath;
-            let mut s = scene.borrow_mut();
+            let mut s = f.scene.borrow_mut();
             // The scene's realtime global illumination, on or off (a cinematic going from a
             // lit hall out into space).
             if key == "realtime_gi" {
@@ -1345,10 +1411,11 @@ pub(crate) fn register<'scope, 'env: 'scope>(
     // Material properties: a mesh renderer's own (`id`), or every material's (`id` nil).
     engine.set(
         "material_prop",
-        scope.create_function(
-            |lua, (id, op, name, a, b): (Option<f64>, String, String, Value, Option<f64>)| {
+        slot.function(
+            lua,
+            |lua, f, (id, op, name, a, b): (Option<f64>, String, String, Value, Option<f64>)| {
                 use umbara_scene::{MaterialOverrides, ShaderValue};
-                let mut s = scene.borrow_mut();
+                let mut s = f.scene.borrow_mut();
                 let e = match id {
                     Some(id) => match entity_of(&s, id) {
                         Some(e) if s.has::<MeshRenderer>(e) => Some(e),
@@ -1428,52 +1495,57 @@ pub(crate) fn register<'scope, 'env: 'scope>(
     )?;
     engine.set(
         "component_set",
-        scope.create_function(|_, (id, name, key, v): (f64, String, String, Value)| {
-            let s = scene.borrow();
-            let (Some(e), Some(info)) = (entity_of(&s, id), component_named(&name)) else {
-                return Ok(());
-            };
-            if !is_finite_value(&v) {
-                f.warn_once(not_finite(&format!("{name}.{key}")));
-                return Ok(());
-            }
-            // Whether it has the component, the component the field, and the field took it.
-            let (mut found, mut field_found, mut ok) = (false, false, false);
-            info.edit(s.world(), e, &mut |c| {
-                found = true;
-                let path = if c.reflect_path(key.as_str()).is_ok() {
-                    Some(key.clone())
-                } else {
-                    alpha_path(&key)
+        slot.function(
+            lua,
+            |_, f, (id, name, key, v): (f64, String, String, Value)| {
+                let s = f.scene.borrow();
+                let (Some(e), Some(info)) = (entity_of(&s, id), component_named(&name)) else {
+                    return Ok(());
                 };
-                if let Some(path) = path
-                    && let Ok(field) = c.reflect_path_mut(path.as_str())
-                {
-                    field_found = true;
-                    ok = field_from_lua(field, &v);
+                if !is_finite_value(&v) {
+                    f.warn_once(not_finite(&format!("{name}.{key}")));
+                    return Ok(());
                 }
-            });
-            let entity = s.name(e);
-            match (found, field_found, ok) {
-                (_, _, true) => Ok(()),
-                (false, _, _) => Err(mlua::Error::runtime(format!(
-                    "{entity} has no {name} to set {key} on (add_component(\"{name}\") first)"
-                ))),
-                (true, false, _) => Err(mlua::Error::runtime(format!("{name} has no field {key}"))),
-                (true, true, false) => Err(mlua::Error::runtime(format!(
-                    "{name}.{key} can't be set to that value"
-                ))),
-            }
-        })?,
+                // Whether it has the component, the component the field, and the field took it.
+                let (mut found, mut field_found, mut ok) = (false, false, false);
+                info.edit(s.world(), e, &mut |c| {
+                    found = true;
+                    let path = if c.reflect_path(key.as_str()).is_ok() {
+                        Some(key.clone())
+                    } else {
+                        alpha_path(&key)
+                    };
+                    if let Some(path) = path
+                        && let Ok(field) = c.reflect_path_mut(path.as_str())
+                    {
+                        field_found = true;
+                        ok = field_from_lua(field, &v);
+                    }
+                });
+                let entity = s.name(e);
+                match (found, field_found, ok) {
+                    (_, _, true) => Ok(()),
+                    (false, _, _) => Err(mlua::Error::runtime(format!(
+                        "{entity} has no {name} to set {key} on (add_component(\"{name}\") first)"
+                    ))),
+                    (true, false, _) => {
+                        Err(mlua::Error::runtime(format!("{name} has no field {key}")))
+                    }
+                    (true, true, false) => Err(mlua::Error::runtime(format!(
+                        "{name}.{key} can't be set to that value"
+                    ))),
+                }
+            },
+        )?,
     )?;
-    let post = f.post;
     engine.set(
         "volume_effect",
-        scope.create_function(
-            move |lua, (id, op, effect, setting, v): (f64, String, String, String, Value)| {
+        slot.function(
+            lua,
+            move |lua, f, (id, op, effect, setting, v): (f64, String, String, String, Value)| {
                 use umbara_scene::components::Volume;
                 use umbara_scene::settings::{PostOverride, PostValue};
-                let mut s = scene.borrow_mut();
+                let mut s = f.scene.borrow_mut();
                 let Some(e) = entity_of(&s, id) else {
                     return Ok(Value::Nil);
                 };
@@ -1484,7 +1556,7 @@ pub(crate) fn register<'scope, 'env: 'scope>(
                 match op.as_str() {
                     // What it has: what a script set, or its profile's.
                     "get" => {
-                        let mut p = post.get(&volume.profile.0);
+                        let mut p = f.post.get(&volume.profile.0);
                         umbara_scene::volume::apply_overrides(&mut p, &volume.overrides);
                         use bevy_reflect::GetPath;
                         match p.reflect_path(path.as_str()) {
@@ -1525,9 +1597,9 @@ pub(crate) fn register<'scope, 'env: 'scope>(
     )?;
     engine.set(
         "add_component",
-        scope.create_function(|_, (id, name): (f64, String)| {
+        slot.function(lua, |_, f, (id, name): (f64, String)| {
             f.physics.borrow_mut().mark_stale();
-            let mut s = scene.borrow_mut();
+            let mut s = f.scene.borrow_mut();
             let (Some(e), Some(info)) = (entity_of(&s, id), component_named(&name)) else {
                 return Ok(false);
             };
@@ -1539,8 +1611,8 @@ pub(crate) fn register<'scope, 'env: 'scope>(
     )?;
     engine.set(
         "remove_component",
-        scope.create_function(|_, (id, name): (f64, String)| {
-            let mut s = scene.borrow_mut();
+        slot.function(lua, |_, f, (id, name): (f64, String)| {
+            let mut s = f.scene.borrow_mut();
             if let (Some(e), Some(info)) = (entity_of(&s, id), component_named(&name)) {
                 info.remove(s.world_mut(), e);
             }
@@ -1549,8 +1621,8 @@ pub(crate) fn register<'scope, 'env: 'scope>(
     )?;
     engine.set(
         "add_script_slot",
-        scope.create_function(|_, (id, guid): (f64, String)| {
-            let mut s = scene.borrow_mut();
+        slot.function(lua, |_, f, (id, guid): (f64, String)| {
+            let mut s = f.scene.borrow_mut();
             let Some(e) = entity_of(&s, id) else {
                 return Ok(None);
             };
@@ -1563,8 +1635,8 @@ pub(crate) fn register<'scope, 'env: 'scope>(
     )?;
     engine.set(
         "remove_script_slot",
-        scope.create_function(|_, (id, slot): (f64, usize)| {
-            let mut s = scene.borrow_mut();
+        slot.function(lua, |_, f, (id, slot): (f64, usize)| {
+            let mut s = f.scene.borrow_mut();
             let Some(e) = entity_of(&s, id) else {
                 return Ok(());
             };
@@ -1585,15 +1657,15 @@ pub(crate) fn register<'scope, 'env: 'scope>(
     )?;
     engine.set(
         "slot_enabled",
-        scope.create_function(|_, (id, slot): (f64, usize)| {
-            let s = scene.borrow();
+        slot.function(lua, |_, f, (id, slot): (f64, usize)| {
+            let s = f.scene.borrow();
             Ok(entity_of(&s, id).is_some_and(|e| crate::slot_enabled(&s, e, slot)))
         })?,
     )?;
     engine.set(
         "set_slot_enabled",
-        scope.create_function(|_, (id, slot, on): (f64, usize, bool)| {
-            let mut s = scene.borrow_mut();
+        slot.function(lua, |_, f, (id, slot, on): (f64, usize, bool)| {
+            let mut s = f.scene.borrow_mut();
             if let Some(e) = entity_of(&s, id)
                 && let Some(mut sc) = s.get::<Scripts>(e)
                 && let Some(x) = sc.slots.get_mut(slot)
@@ -1607,7 +1679,7 @@ pub(crate) fn register<'scope, 'env: 'scope>(
     // Time.
     engine.set(
         "set_time_scale",
-        scope.create_function(|_, v: f64| {
+        slot.function(lua, |_, f, v: f64| {
             let mut clock = f.clock.borrow_mut();
             if v.is_finite() {
                 clock.time_scale = v.max(0.0);
@@ -1619,7 +1691,7 @@ pub(crate) fn register<'scope, 'env: 'scope>(
     )?;
     engine.set(
         "set_fixed_dt",
-        scope.create_function(|_, v: f64| {
+        slot.function(lua, |_, f, v: f64| {
             let mut clock = f.clock.borrow_mut();
             if v.is_finite() {
                 clock.fixed_dt = v.clamp(0.001, 1.0);
@@ -1637,22 +1709,22 @@ pub(crate) fn register<'scope, 'env: 'scope>(
     };
     engine.set(
         "key",
-        scope.create_function(move |_, (name, p): (String, Option<String>)| {
+        slot.function(lua, move |_, f, (name, p): (String, Option<String>)| {
             if !crate::input::is_key_name(&name) {
                 f.warn_once(format!(
                     "Input.key: there's no key \"{name}\" (keys are named \"w\", \"space\", \
                      \"left\", \"shift\", \"f1\", \"mouse0\"…): it's never pressed"
                 ));
             }
-            Ok(input.key(&name, phase(p)))
+            Ok(f.input.key(&name, phase(p)))
         })?,
     )?;
     // Actions (the project's .uinput). Players and bindings count from 1 in Lua.
     engine.set(
         "input_read",
-        scope.create_function(|_, (name, player): (String, usize)| {
+        slot.function(lua, |_, f, (name, player): (String, usize)| {
             f.check_action(&name);
-            let (v, kind) = actions.borrow().value(player.saturating_sub(1), &name);
+            let (v, kind) = f.actions.borrow().value(player.saturating_sub(1), &name);
             let kind = match kind {
                 ActionKind::Button => "button",
                 ActionKind::Axis => "axis",
@@ -1663,21 +1735,24 @@ pub(crate) fn register<'scope, 'env: 'scope>(
     )?;
     engine.set(
         "input_state",
-        scope.create_function(|_, (name, player, which): (String, usize, String)| {
-            f.check_action(&name);
-            let a = actions.borrow();
-            let p = player.saturating_sub(1);
-            Ok(match which.as_str() {
-                "pressed" => a.pressed(p, &name),
-                "released" => a.released(p, &name),
-                _ => a.held(p, &name),
-            })
-        })?,
+        slot.function(
+            lua,
+            |_, f, (name, player, which): (String, usize, String)| {
+                f.check_action(&name);
+                let a = f.actions.borrow();
+                let p = player.saturating_sub(1);
+                Ok(match which.as_str() {
+                    "pressed" => a.pressed(p, &name),
+                    "released" => a.released(p, &name),
+                    _ => a.held(p, &name),
+                })
+            },
+        )?,
     )?;
     engine.set(
         "input_map",
-        scope.create_function(|_, (name, what): (String, String)| {
-            let mut a = actions.borrow_mut();
+        slot.function(lua, |_, f, (name, what): (String, String)| {
+            let mut a = f.actions.borrow_mut();
             Ok(match what.as_str() {
                 "enable" => a.set_map_enabled(&name, true),
                 "disable" => a.set_map_enabled(&name, false),
@@ -1688,19 +1763,20 @@ pub(crate) fn register<'scope, 'env: 'scope>(
     )?;
     engine.set(
         "input_scheme",
-        scope.create_function(|_, player: usize| {
-            Ok(actions.borrow().scheme(player.saturating_sub(1)))
+        slot.function(lua, |_, f, player: usize| {
+            Ok(f.actions.borrow().scheme(player.saturating_sub(1)))
         })?,
     )?;
     engine.set(
         "input_players",
-        scope.create_function(|_, ()| Ok(actions.borrow().players()))?,
+        slot.function(lua, |_, f, ()| Ok(f.actions.borrow().players()))?,
     )?;
     engine.set(
         "input_rebind",
-        scope.create_function(
-            |_, (name, index, path, part): (String, usize, String, Option<String>)| {
-                Ok(actions.borrow_mut().rebind(
+        slot.function(
+            lua,
+            |_, f, (name, index, path, part): (String, usize, String, Option<String>)| {
+                Ok(f.actions.borrow_mut().rebind(
                     &name,
                     index.saturating_sub(1),
                     part.as_deref().unwrap_or(""),
@@ -1711,37 +1787,41 @@ pub(crate) fn register<'scope, 'env: 'scope>(
     )?;
     engine.set(
         "input_start_rebind",
-        scope.create_function(|_, (name, index, part): (String, usize, Option<String>)| {
-            Ok(actions.borrow_mut().start_rebind(
-                &name,
-                index.saturating_sub(1),
-                part.as_deref().unwrap_or(""),
-            ))
-        })?,
+        slot.function(
+            lua,
+            |_, f, (name, index, part): (String, usize, Option<String>)| {
+                Ok(f.actions.borrow_mut().start_rebind(
+                    &name,
+                    index.saturating_sub(1),
+                    part.as_deref().unwrap_or(""),
+                ))
+            },
+        )?,
     )?;
     engine.set(
         "input_cancel_rebind",
-        scope.create_function(|_, ()| {
-            actions.borrow_mut().cancel_rebind();
+        slot.function(lua, |_, f, ()| {
+            f.actions.borrow_mut().cancel_rebind();
             Ok(())
         })?,
     )?;
     engine.set(
         "input_rebinding",
-        scope.create_function(|_, ()| Ok(actions.borrow().rebinding()))?,
+        slot.function(lua, |_, f, ()| Ok(f.actions.borrow().rebinding()))?,
     )?;
     engine.set(
         "input_reset",
-        scope.create_function(|_, name: Option<String>| {
-            actions.borrow_mut().reset_bindings(name.as_deref());
+        slot.function(lua, |_, f, name: Option<String>| {
+            f.actions.borrow_mut().reset_bindings(name.as_deref());
             Ok(())
         })?,
     )?;
     engine.set(
         "input_binding",
-        scope.create_function(
-            |_, (name, index, part, display): (String, usize, Option<String>, bool)| {
-                let path = actions.borrow().binding_path(
+        slot.function(
+            lua,
+            |_, f, (name, index, part, display): (String, usize, Option<String>, bool)| {
+                let path = f.actions.borrow().binding_path(
                     &name,
                     index.saturating_sub(1),
                     part.as_deref().unwrap_or(""),
@@ -1752,41 +1832,49 @@ pub(crate) fn register<'scope, 'env: 'scope>(
     )?;
     engine.set(
         "mouse_button",
-        scope.create_function(|_, n: usize| Ok(input.buttons.get(n).copied().unwrap_or(false)))?,
+        slot.function(lua, |_, f, n: usize| {
+            Ok(f.input.buttons.get(n).copied().unwrap_or(false))
+        })?,
     )?;
     engine.set(
         "mouse_position",
-        scope.create_function(|_, ()| Ok((input.mouse[0], input.mouse[1])))?,
+        slot.function(lua, |_, f, ()| Ok((f.input.mouse[0], f.input.mouse[1])))?,
     )?;
     engine.set(
         "mouse_delta",
-        scope.create_function(|_, ()| Ok((input.mouse_delta[0], input.mouse_delta[1])))?,
+        slot.function(lua, |_, f, ()| {
+            Ok((f.input.mouse_delta[0], f.input.mouse_delta[1]))
+        })?,
     )?;
     engine.set(
         "mouse_wheel",
-        scope.create_function(|_, ()| Ok(input.wheel))?,
+        slot.function(lua, |_, f, ()| Ok(f.input.wheel))?,
     )?;
     engine.set(
         "gamepad_button",
-        scope.create_function(
-            move |_, (name, p, index): (String, Option<String>, Option<usize>)| {
-                Ok(input.gamepad_button(index.unwrap_or(1).saturating_sub(1), &name, phase(p)))
+        slot.function(
+            lua,
+            move |_, f, (name, p, index): (String, Option<String>, Option<usize>)| {
+                Ok(f.input
+                    .gamepad_button(index.unwrap_or(1).saturating_sub(1), &name, phase(p)))
             },
         )?,
     )?;
     engine.set(
         "gamepad_axis",
-        scope.create_function(|_, (name, index): (String, Option<usize>)| {
+        slot.function(lua, |_, f, (name, index): (String, Option<usize>)| {
             Ok(f64::from(
-                input.gamepad_axis(index.unwrap_or(1).saturating_sub(1), &name),
+                f.input
+                    .gamepad_axis(index.unwrap_or(1).saturating_sub(1), &name),
             ))
         })?,
     )?;
-    let rumbles = f.rumbles;
     engine.set(
         "gamepad_rumble",
-        scope.create_function(
+        slot.function(
+            lua,
             move |_,
+                  f,
                   (strong, weak, seconds, index): (
                 f32,
                 Option<f32>,
@@ -1800,7 +1888,7 @@ pub(crate) fn register<'scope, 'env: 'scope>(
                         0.0
                     }
                 };
-                rumbles.borrow_mut().push(crate::Rumble {
+                f.rumbles.borrow_mut().push(crate::Rumble {
                     pad: index.unwrap_or(1).saturating_sub(1),
                     strong: clean(strong),
                     weak: clean(weak.unwrap_or(strong)),
@@ -1812,28 +1900,27 @@ pub(crate) fn register<'scope, 'env: 'scope>(
     )?;
     engine.set(
         "gamepad_connected",
-        scope.create_function(|_, index: Option<usize>| {
-            Ok(input
+        slot.function(lua, |_, f, index: Option<usize>| {
+            Ok(f.input
                 .gamepad(index.unwrap_or(1).saturating_sub(1))
                 .is_some())
         })?,
     )?;
-    register_physics(scope, engine, f)?;
-    register_terrain(scope, engine, f)?;
-    register_audio(scope, engine, f)?;
-    register_animation(scope, engine, f)?;
-    register_particles(scope, engine, f)?;
-    register_navigation(scope, engine, f)?;
-    let logs = f.logs.clone();
+    register_physics(lua, engine, slot)?;
+    register_terrain(lua, engine, slot)?;
+    register_audio(lua, engine, slot)?;
+    register_animation(lua, engine, slot)?;
+    register_particles(lua, engine, slot)?;
+    register_navigation(lua, engine, slot)?;
     engine.set(
         "log",
-        scope.create_function(move |_, (level, text): (String, String)| {
+        slot.function(lua, move |_, f, (level, text): (String, String)| {
             let level = match level.as_str() {
                 "warn" => Level::Warning,
                 "error" => Level::Error,
                 _ => Level::Info,
             };
-            logs.borrow_mut().push(LogLine { level, text });
+            f.logs.borrow_mut().push(LogLine { level, text });
             Ok(())
         })?,
     )?;
@@ -1841,13 +1928,7 @@ pub(crate) fn register<'scope, 'env: 'scope>(
 }
 
 /// Navigation for scripts: the navmesh (`Navigation`) and agents (`self.agent`).
-fn register_navigation<'scope, 'env: 'scope>(
-    scope: &'scope Scope<'scope, 'env>,
-    engine: &Table,
-    f: &'scope Frame<'_, '_>,
-) -> mlua::Result<()> {
-    let scene = &f.scene;
-    let nav = f.nav;
+fn register_navigation(lua: &Lua, engine: &Table, slot: &FrameSlot) -> mlua::Result<()> {
     let points = |lua: &Lua, pts: &mut dyn Iterator<Item = Vec3>| -> mlua::Result<Value> {
         let t = lua.create_table()?;
         for (k, p) in pts.enumerate() {
@@ -1857,12 +1938,12 @@ fn register_navigation<'scope, 'env: 'scope>(
     };
     engine.set(
         "nav_agent_get",
-        scope.create_function(move |lua, (id, key): (f64, String)| {
-            let s = scene.borrow();
+        slot.function(lua, move |lua, f, (id, key): (f64, String)| {
+            let s = f.scene.borrow();
             let Some(e) = entity_of(&s, id) else {
                 return Ok(Value::Nil);
             };
-            let n = nav.borrow();
+            let n = f.nav.borrow();
             let a = n.agent(e);
             Ok(match key.as_str() {
                 "destination" => a
@@ -1896,8 +1977,8 @@ fn register_navigation<'scope, 'env: 'scope>(
     )?;
     engine.set(
         "nav_agent_set_destination",
-        scope.create_function(move |_, (id, to): (f64, Value)| {
-            let s = scene.borrow();
+        slot.function(lua, move |_, f, (id, to): (f64, Value)| {
+            let s = f.scene.borrow();
             let Some(e) = entity_of(&s, id) else {
                 return Ok(());
             };
@@ -1905,19 +1986,19 @@ fn register_navigation<'scope, 'env: 'scope>(
                 Value::Nil => None,
                 v => Some(need_vec(&v, "destination")?),
             };
-            nav.borrow_mut().set_destination(&s, e, to);
+            f.nav.borrow_mut().set_destination(&s, e, to);
             Ok(())
         })?,
     )?;
     engine.set(
         "nav_agent_warp",
-        scope.create_function(move |_, (id, to): (f64, Value)| {
+        slot.function(lua, move |_, f, (id, to): (f64, Value)| {
             let to = need_vec(&to, "warp")?;
-            let mut s = scene.borrow_mut();
+            let mut s = f.scene.borrow_mut();
             let Some(e) = entity_of(&s, id) else {
                 return Ok(());
             };
-            nav.borrow_mut().warp(&mut s, e, to);
+            f.nav.borrow_mut().warp(&mut s, e, to);
             Ok(())
         })?,
     )?;
@@ -1932,14 +2013,14 @@ fn register_navigation<'scope, 'env: 'scope>(
     };
     engine.set(
         "nav_ready",
-        scope.create_function(move |_, ()| Ok(nav.borrow().mesh().is_some()))?,
+        slot.function(lua, move |_, f, ()| Ok(f.nav.borrow().mesh().is_some()))?,
     )?;
     engine.set(
         "nav_path",
-        scope.create_function(move |lua, (from, to): (Value, Value)| {
+        slot.function(lua, move |lua, f, (from, to): (Value, Value)| {
             let from = need_vec(&from, "Navigation.path")?;
             let to = need_vec(&to, "Navigation.path")?;
-            let n = nav.borrow();
+            let n = f.nav.borrow();
             let Some(m) = n.mesh() else {
                 return Ok(mlua::MultiValue::new());
             };
@@ -1954,9 +2035,9 @@ fn register_navigation<'scope, 'env: 'scope>(
     )?;
     engine.set(
         "nav_nearest",
-        scope.create_function(move |_, (p, reach): (Value, Option<f64>)| {
+        slot.function(lua, move |_, f, (p, reach): (Value, Option<f64>)| {
             let p = need_vec(&p, "Navigation.nearest")?;
-            let n = nav.borrow();
+            let n = f.nav.borrow();
             Ok(n.mesh()
                 .and_then(|m| m.nearest(p, reach_of(&n, reach)))
                 .map_or(Value::Nil, |(_, q)| to_lua_vec(q)))
@@ -1964,10 +2045,10 @@ fn register_navigation<'scope, 'env: 'scope>(
     )?;
     engine.set(
         "nav_raycast",
-        scope.create_function(move |lua, (from, to): (Value, Value)| {
+        slot.function(lua, move |lua, f, (from, to): (Value, Value)| {
             let from = need_vec(&from, "Navigation.raycast")?;
             let to = need_vec(&to, "Navigation.raycast")?;
-            let n = nav.borrow();
+            let n = f.nav.borrow();
             let Some((t, normal)) = n
                 .mesh()
                 .and_then(|m| m.raycast(from, to, reach_of(&n, None)))
@@ -1985,8 +2066,9 @@ fn register_navigation<'scope, 'env: 'scope>(
     )?;
     engine.set(
         "nav_random_point",
-        scope.create_function(
-            move |_, (around, radius, seed): (Value, Option<f64>, f64)| {
+        slot.function(
+            lua,
+            move |_, f, (around, radius, seed): (Value, Option<f64>, f64)| {
                 let around = match around {
                     Value::Nil => None,
                     v => Some((
@@ -1994,7 +2076,7 @@ fn register_navigation<'scope, 'env: 'scope>(
                         radius.unwrap_or(10.0) as f32,
                     )),
                 };
-                let n = nav.borrow();
+                let n = f.nav.borrow();
                 let mut state = (seed.to_bits() ^ 0x9e37_79b9_7f4a_7c15).max(1);
                 let rand = move || {
                     state ^= state << 13;
@@ -2085,31 +2167,26 @@ fn hit_table(lua: &Lua, s: &Scene, h: &umbara_physics::Hit) -> mlua::Result<Valu
 /// The ground for scripts (`Terrain`): its heights, which way it faces and its layers'
 /// shares anywhere over the terrains side by side, and brushes that change it while playing
 /// (across their edges, as the editor's do).
-fn register_terrain<'scope, 'env: 'scope>(
-    scope: &'scope Scope<'scope, 'env>,
-    engine: &Table,
-    f: &'scope Frame<'_, '_>,
-) -> mlua::Result<()> {
+fn register_terrain(lua: &Lua, engine: &Table, slot: &FrameSlot) -> mlua::Result<()> {
     use umbara_scene::terrain::{Brush, BrushOp, TerrainSet};
-    let scene = &f.scene;
     engine.set(
         "terrain_height",
-        scope.create_function(move |_, (x, z): (f32, f32)| {
-            Ok(TerrainSet::of(&scene.borrow()).height_at(x, z))
+        slot.function(lua, move |_, f, (x, z): (f32, f32)| {
+            Ok(TerrainSet::of(&f.scene.borrow()).height_at(x, z))
         })?,
     )?;
     engine.set(
         "terrain_normal",
-        scope.create_function(move |_, (x, z): (f32, f32)| {
-            Ok(TerrainSet::of(&scene.borrow())
+        slot.function(lua, move |_, f, (x, z): (f32, f32)| {
+            Ok(TerrainSet::of(&f.scene.borrow())
                 .normal_at(x, z)
                 .map(to_lua_vec))
         })?,
     )?;
     engine.set(
         "terrain_weights",
-        scope.create_function(move |lua, (x, z): (f32, f32)| {
-            let set = TerrainSet::of(&scene.borrow());
+        slot.function(lua, move |lua, f, (x, z): (f32, f32)| {
+            let set = TerrainSet::of(&f.scene.borrow());
             let Some(w) = set.weights_at(x, z) else {
                 return Ok(Value::Nil);
             };
@@ -2122,26 +2199,31 @@ fn register_terrain<'scope, 'env: 'scope>(
     )?;
     engine.set(
         "terrain_raycast",
-        scope.create_function(move |lua, (o, d, max): (Value, Value, Option<f32>)| {
-            let o = need_vec(&o, "Terrain.raycast's origin")?;
-            let d = need_vec(&d, "Terrain.raycast's direction")?;
-            let s = scene.borrow();
-            match TerrainSet::of(&s).raycast(o, d, max.unwrap_or(f32::MAX)) {
-                Some((p, e)) => {
-                    let t = lua.create_table()?;
-                    t.set("id", s.id(e).0 as f64)?;
-                    t.set("point", to_lua_vec(p))?;
-                    t.set("distance", (p - o).length())?;
-                    Ok(Value::Table(t))
+        slot.function(
+            lua,
+            move |lua, f, (o, d, max): (Value, Value, Option<f32>)| {
+                let o = need_vec(&o, "Terrain.raycast's origin")?;
+                let d = need_vec(&d, "Terrain.raycast's direction")?;
+                let s = f.scene.borrow();
+                match TerrainSet::of(&s).raycast(o, d, max.unwrap_or(f32::MAX)) {
+                    Some((p, e)) => {
+                        let t = lua.create_table()?;
+                        t.set("id", s.id(e).0 as f64)?;
+                        t.set("point", to_lua_vec(p))?;
+                        t.set("distance", (p - o).length())?;
+                        Ok(Value::Table(t))
+                    }
+                    None => Ok(Value::Nil),
                 }
-                None => Ok(Value::Nil),
-            }
-        })?,
+            },
+        )?,
     )?;
     engine.set(
         "terrain_brush",
-        scope.create_function(
+        slot.function(
+            lua,
             move |_,
+                  f,
                   (op, at, radius, a, b, falloff): (
                 String,
                 Value,
@@ -2151,7 +2233,7 @@ fn register_terrain<'scope, 'env: 'scope>(
                 Option<f32>,
             )| {
                 let at = need_vec(&at, "Terrain's brush position")?;
-                let set = TerrainSet::of(&scene.borrow());
+                let set = TerrainSet::of(&f.scene.borrow());
                 let number = |v: &Value, what: &str| -> mlua::Result<f32> {
                     match v {
                         Value::Number(n) => Ok(*n as f32),
@@ -2223,17 +2305,11 @@ fn register_terrain<'scope, 'env: 'scope>(
 /// Audio for scripts: an entity's Audio Source (`self.audio`) and one-shot sounds and the
 /// game's volume (`Audio`). Scripts queue commands; the host's audio engine plays them after
 /// the frame.
-fn register_audio<'scope, 'env: 'scope>(
-    scope: &'scope Scope<'scope, 'env>,
-    engine: &Table,
-    f: &'scope Frame<'_, '_>,
-) -> mlua::Result<()> {
+fn register_audio(lua: &Lua, engine: &Table, slot: &FrameSlot) -> mlua::Result<()> {
     use umbara_scene::audio::AudioCommand;
-    let scene = &f.scene;
-    let audio = f.audio;
     engine.set(
         "audio_cmd",
-        scope.create_function(move |_, (id, what): (f64, String)| {
+        slot.function(lua, move |_, f, (id, what): (f64, String)| {
             let id = EntityId(id as u64);
             let c = match what.as_str() {
                 "play" => AudioCommand::Play(id),
@@ -2241,7 +2317,7 @@ fn register_audio<'scope, 'env: 'scope>(
                 "pause" => AudioCommand::Pause(id),
                 _ => AudioCommand::Resume(id),
             };
-            let mut a = audio.borrow_mut();
+            let mut a = f.audio.borrow_mut();
             // What scripts read back this frame, before the engine says.
             match c {
                 AudioCommand::Play(id) | AudioCommand::Resume(id) => {
@@ -2259,8 +2335,9 @@ fn register_audio<'scope, 'env: 'scope>(
     // A synth's parameter moved ("set") or event fired ("trigger").
     engine.set(
         "audio_synth",
-        scope.create_function(
-            move |_, (id, what, name, value): (f64, String, String, Value)| {
+        slot.function(
+            lua,
+            move |_, f, (id, what, name, value): (f64, String, String, Value)| {
                 let id = EntityId(id as u64);
                 let value = match value {
                     Value::Number(n) => Some(n as f32),
@@ -2278,7 +2355,7 @@ fn register_audio<'scope, 'env: 'scope>(
                     }
                     _ => AudioCommand::Trigger { id, name },
                 };
-                audio.borrow_mut().commands.push(c);
+                f.audio.borrow_mut().commands.push(c);
                 Ok(())
             },
         )?,
@@ -2286,8 +2363,9 @@ fn register_audio<'scope, 'env: 'scope>(
     // Fades: in (playing), out (stopping), or to a share of its volume.
     engine.set(
         "audio_fade",
-        scope.create_function(
-            move |_, (id, kind, seconds, to): (f64, String, f32, Option<f32>)| {
+        slot.function(
+            lua,
+            move |_, f, (id, kind, seconds, to): (f64, String, f32, Option<f32>)| {
                 let id = EntityId(id as u64);
                 // At once when its seconds aren't a time.
                 let seconds = finite_num(f, seconds, "audio:fade").map_or(0.0, |s| s.max(0.0));
@@ -2298,7 +2376,7 @@ fn register_audio<'scope, 'env: 'scope>(
                     },
                     None => None,
                 };
-                let mut a = audio.borrow_mut();
+                let mut a = f.audio.borrow_mut();
                 let c = match kind.as_str() {
                     "in" => {
                         a.playing.insert(id);
@@ -2328,14 +2406,15 @@ fn register_audio<'scope, 'env: 'scope>(
     // A bus's volume: set (over some seconds) and read.
     engine.set(
         "audio_bus",
-        scope.create_function(
-            move |_, (name, volume, seconds): (String, Option<f64>, Option<f32>)| {
+        slot.function(
+            lua,
+            move |_, f, (name, volume, seconds): (String, Option<f64>, Option<f32>)| {
                 let Some(bus) = umbara_scene::components::AudioBus::named(&name) else {
                     return Err(mlua::Error::runtime(format!(
                         "there is no audio bus \"{name}\" (effects, music, voice, interface)"
                     )));
                 };
-                let mut a = audio.borrow_mut();
+                let mut a = f.audio.borrow_mut();
                 if let Some(v) = volume.and_then(|v| finite_num(f, v, "Audio.bus_volume")) {
                     let v = v.clamp(0.0, 1.0);
                     let seconds = seconds
@@ -2354,16 +2433,16 @@ fn register_audio<'scope, 'env: 'scope>(
     )?;
     engine.set(
         "audio_playing",
-        scope.create_function(move |_, id: f64| {
-            Ok(audio.borrow().playing.contains(&EntityId(id as u64)))
+        slot.function(lua, move |_, f, id: f64| {
+            Ok(f.audio.borrow().playing.contains(&EntityId(id as u64)))
         })?,
     )?;
     // Where a source is in its clip, and how long the clip is; moving it.
     engine.set(
         "audio_time",
-        scope.create_function(move |_, (id, to): (f64, Option<f32>)| {
+        slot.function(lua, move |_, f, (id, to): (f64, Option<f32>)| {
             let id = EntityId(id as u64);
-            let mut a = audio.borrow_mut();
+            let mut a = f.audio.borrow_mut();
             if let Some(to) = to {
                 a.commands.push(AudioCommand::Seek(id, to.max(0.0)));
                 if let Some(t) = a.times.get_mut(&id) {
@@ -2376,8 +2455,10 @@ fn register_audio<'scope, 'env: 'scope>(
     // A bus's effects: a filter, and reverb.
     engine.set(
         "audio_bus_effect",
-        scope.create_function(
+        slot.function(
+            lua,
             move |_,
+                  f,
                   (name, kind, a1, a2, a3, seconds): (
                 String,
                 String,
@@ -2418,15 +2499,17 @@ fn register_audio<'scope, 'env: 'scope>(
                         )));
                     }
                 };
-                audio.borrow_mut().commands.push(c);
+                f.audio.borrow_mut().commands.push(c);
                 Ok(())
             },
         )?,
     )?;
     engine.set(
         "audio_one_shot",
-        scope.create_function(
+        slot.function(
+            lua,
             move |_,
+                  f,
                   (id, clip, at, volume, pitch, params): (
                 Option<f64>,
                 String,
@@ -2453,11 +2536,11 @@ fn register_audio<'scope, 'env: 'scope>(
                     start.sort_by(|a, b| a.0.cmp(&b.0));
                 }
                 if let Some(id) = id
-                    && entity_of(&scene.borrow(), id).is_none()
+                    && entity_of(&f.scene.borrow(), id).is_none()
                 {
                     return Ok(());
                 }
-                audio.borrow_mut().commands.push(AudioCommand::OneShot {
+                f.audio.borrow_mut().commands.push(AudioCommand::OneShot {
                     clip,
                     from: id.map(|i| EntityId(i as u64)),
                     at,
@@ -2476,8 +2559,8 @@ fn register_audio<'scope, 'env: 'scope>(
     )?;
     engine.set(
         "audio_volume",
-        scope.create_function(move |_, v: Option<f32>| {
-            let mut a = audio.borrow_mut();
+        slot.function(lua, move |_, f, v: Option<f32>| {
+            let mut a = f.audio.borrow_mut();
             if let Some(v) = v.and_then(|v| finite_num(f, v, "Audio.volume")) {
                 a.volume = v.clamp(0.0, 1.0);
             }
@@ -2489,17 +2572,13 @@ fn register_audio<'scope, 'env: 'scope>(
 
 /// Particles for scripts: an entity's Particle System (`self.particles`): play, stop, emit,
 /// clear; how many are alive and whether it's emitting.
-fn register_particles<'scope, 'env: 'scope>(
-    scope: &'scope Scope<'scope, 'env>,
-    engine: &Table,
-    f: &'scope Frame<'_, '_>,
-) -> mlua::Result<()> {
+fn register_particles(lua: &Lua, engine: &Table, slot: &FrameSlot) -> mlua::Result<()> {
     use umbara_scene::particles;
-    let scene = &f.scene;
     engine.set(
         "particles_cmd",
-        scope.create_function(
-            |_, (id, what, n, with): (f64, String, Option<f64>, Option<Table>)| {
+        slot.function(
+            lua,
+            |_, f, (id, what, n, with): (f64, String, Option<f64>, Option<Table>)| {
                 // What to emit with, read before the scene is borrowed: a table read through
                 // its metamethods (a transform: `emit(10, other.transform)`) reads the scene,
                 // and did so while it was borrowed here, a panic.
@@ -2516,7 +2595,7 @@ fn register_particles<'scope, 'env: 'scope>(
                         lifetime: num("lifetime"),
                     }
                 });
-                let mut s = scene.borrow_mut();
+                let mut s = f.scene.borrow_mut();
                 let Some(e) = entity_of(&s, id) else {
                     return Ok(());
                 };
@@ -2546,8 +2625,8 @@ fn register_particles<'scope, 'env: 'scope>(
     )?;
     engine.set(
         "particles_get",
-        scope.create_function(|_, (id, what): (f64, String)| {
-            let s = scene.borrow();
+        slot.function(lua, |_, f, (id, what): (f64, String)| {
+            let s = f.scene.borrow();
             let state = entity_of(&s, id).and_then(|e| s.get_ref::<particles::Particles>(e));
             Ok(match what.as_str() {
                 "count" => Value::Number(state.map_or(0.0, |p| p.alive() as f64)),
@@ -2565,18 +2644,12 @@ fn register_particles<'scope, 'env: 'scope>(
 
 /// Animation for scripts: an entity's Animation component (`self.animation`): play, stop,
 /// pause, resume, its time and length.
-fn register_animation<'scope, 'env: 'scope>(
-    scope: &'scope Scope<'scope, 'env>,
-    engine: &Table,
-    f: &'scope Frame<'_, '_>,
-) -> mlua::Result<()> {
-    let scene = &f.scene;
-    let anims = f.anims;
+fn register_animation(lua: &Lua, engine: &Table, slot: &FrameSlot) -> mlua::Result<()> {
     engine.set(
         "anim_cmd",
-        scope.create_function(move |_, (id, what): (f64, String)| {
-            let s = scene.borrow();
-            let mut a = anims.borrow_mut();
+        slot.function(lua, move |_, f, (id, what): (f64, String)| {
+            let s = f.scene.borrow();
+            let mut a = f.anims.borrow_mut();
             let Some(head) = a.head(&s, EntityId(id as u64)) else {
                 return Ok(());
             };
@@ -2598,9 +2671,9 @@ fn register_animation<'scope, 'env: 'scope>(
     )?;
     engine.set(
         "anim_get",
-        scope.create_function(move |_, (id, key): (f64, String)| {
-            let s = scene.borrow();
-            let mut a = anims.borrow_mut();
+        slot.function(lua, move |_, f, (id, key): (f64, String)| {
+            let s = f.scene.borrow();
+            let mut a = f.anims.borrow_mut();
             let Some(head) = a.head(&s, EntityId(id as u64)).cloned() else {
                 return Ok(Value::Nil);
             };
@@ -2614,9 +2687,9 @@ fn register_animation<'scope, 'env: 'scope>(
     )?;
     engine.set(
         "animator_set",
-        scope.create_function(move |_, (id, name, v): (f64, String, Value)| {
-            let s = scene.borrow();
-            let mut a = anims.borrow_mut();
+        slot.function(lua, move |_, f, (id, name, v): (f64, String, Value)| {
+            let s = f.scene.borrow();
+            let mut a = f.anims.borrow_mut();
             let Some((c, run)) = a.run(&s, EntityId(id as u64)) else {
                 return Ok(false);
             };
@@ -2637,9 +2710,9 @@ fn register_animation<'scope, 'env: 'scope>(
     )?;
     engine.set(
         "animator_get",
-        scope.create_function(move |lua, (id, key): (f64, String)| {
-            let s = scene.borrow();
-            let mut a = anims.borrow_mut();
+        slot.function(lua, move |lua, f, (id, key): (f64, String)| {
+            let s = f.scene.borrow();
+            let mut a = f.anims.borrow_mut();
             let Some((c, run)) = a.run(&s, EntityId(id as u64)) else {
                 return Ok(Value::Nil);
             };
@@ -2664,18 +2737,22 @@ fn register_animation<'scope, 'env: 'scope>(
     };
     engine.set(
         "animator_play",
-        scope.create_function(move |_, (id, state, layer): (f64, String, Value)| {
-            let s = scene.borrow();
-            let mut a = anims.borrow_mut();
-            Ok(a.animator_crossfade(&s, EntityId(id as u64), &layer_name(&layer), &state, 0.0))
-        })?,
+        slot.function(
+            lua,
+            move |_, f, (id, state, layer): (f64, String, Value)| {
+                let s = f.scene.borrow();
+                let mut a = f.anims.borrow_mut();
+                Ok(a.animator_crossfade(&s, EntityId(id as u64), &layer_name(&layer), &state, 0.0))
+            },
+        )?,
     )?;
     engine.set(
         "animator_crossfade",
-        scope.create_function(
-            move |_, (id, state, duration, layer): (f64, String, f32, Value)| {
-                let s = scene.borrow();
-                let mut a = anims.borrow_mut();
+        slot.function(
+            lua,
+            move |_, f, (id, state, duration, layer): (f64, String, f32, Value)| {
+                let s = f.scene.borrow();
+                let mut a = f.anims.borrow_mut();
                 Ok(a.animator_crossfade(
                     &s,
                     EntityId(id as u64),
@@ -2688,9 +2765,9 @@ fn register_animation<'scope, 'env: 'scope>(
     )?;
     engine.set(
         "animator_state",
-        scope.create_function(move |lua, (id, layer): (f64, Value)| {
-            let s = scene.borrow();
-            let mut a = anims.borrow_mut();
+        slot.function(lua, move |lua, f, (id, layer): (f64, Value)| {
+            let s = f.scene.borrow();
+            let mut a = f.anims.borrow_mut();
             let Some((c, run)) = a.run(&s, EntityId(id as u64)) else {
                 return Ok(Value::Nil);
             };
@@ -2705,9 +2782,9 @@ fn register_animation<'scope, 'env: 'scope>(
     )?;
     engine.set(
         "animator_info",
-        scope.create_function(move |lua, (id, layer): (f64, Value)| {
-            let s = scene.borrow();
-            let mut a = anims.borrow_mut();
+        slot.function(lua, move |lua, f, (id, layer): (f64, Value)| {
+            let s = f.scene.borrow();
+            let mut a = f.anims.borrow_mut();
             let Some(i) = a.animator_info(&s, EntityId(id as u64), &layer_name(&layer)) else {
                 return Ok(Value::Nil);
             };
@@ -2726,39 +2803,45 @@ fn register_animation<'scope, 'env: 'scope>(
     )?;
     engine.set(
         "animator_layer_weight",
-        scope.create_function(move |_, (id, layer, w): (f64, Value, Option<f32>)| {
-            let s = scene.borrow();
-            let mut a = anims.borrow_mut();
-            let Some((c, run)) = a.run(&s, EntityId(id as u64)) else {
-                return Ok(None);
-            };
-            let Some(l) = c.layer_index(&layer_name(&layer)) else {
-                return Err(mlua::Error::runtime(format!(
-                    "the animator has no layer {}",
-                    layer_name(&layer)
-                )));
-            };
-            if let Some(w) = w {
-                run.set_weight(l, w);
-            }
-            Ok(Some(run.weight(c, l)))
-        })?,
+        slot.function(
+            lua,
+            move |_, f, (id, layer, w): (f64, Value, Option<f32>)| {
+                let s = f.scene.borrow();
+                let mut a = f.anims.borrow_mut();
+                let Some((c, run)) = a.run(&s, EntityId(id as u64)) else {
+                    return Ok(None);
+                };
+                let Some(l) = c.layer_index(&layer_name(&layer)) else {
+                    return Err(mlua::Error::runtime(format!(
+                        "the animator has no layer {}",
+                        layer_name(&layer)
+                    )));
+                };
+                if let Some(w) = w {
+                    run.set_weight(l, w);
+                }
+                Ok(Some(run.weight(c, l)))
+            },
+        )?,
     )?;
     engine.set(
         "anim_crossfade",
-        scope.create_function(move |_, (id, clip, duration): (f64, String, f32)| {
-            let s = scene.borrow();
-            anims
-                .borrow_mut()
-                .crossfade(&s, EntityId(id as u64), &clip, duration);
-            Ok(())
-        })?,
+        slot.function(
+            lua,
+            move |_, f, (id, clip, duration): (f64, String, f32)| {
+                let s = f.scene.borrow();
+                f.anims
+                    .borrow_mut()
+                    .crossfade(&s, EntityId(id as u64), &clip, duration);
+                Ok(())
+            },
+        )?,
     )?;
     engine.set(
         "anim_set_time",
-        scope.create_function(move |_, (id, t): (f64, f32)| {
-            let s = scene.borrow();
-            if let Some(head) = anims.borrow_mut().head(&s, EntityId(id as u64)) {
+        slot.function(lua, move |_, f, (id, t): (f64, f32)| {
+            let s = f.scene.borrow();
+            if let Some(head) = f.anims.borrow_mut().head(&s, EntityId(id as u64)) {
                 head.time = t.max(0.0);
                 // Where its pose already is: nothing to apply again.
                 head.dirty |= head.posed != Some(head.time);
@@ -2771,18 +2854,13 @@ fn register_animation<'scope, 'env: 'scope>(
 
 /// Physics for scripts: queries (`Physics`), rigid bodies (`self.rigidbody`) and character
 /// controllers (`self.character`).
-fn register_physics<'scope, 'env: 'scope>(
-    scope: &'scope Scope<'scope, 'env>,
-    engine: &Table,
-    f: &'scope Frame<'_, '_>,
-) -> mlua::Result<()> {
-    let scene = &f.scene;
-    let physics = f.physics;
-    let dt = &f.dt;
+fn register_physics(lua: &Lua, engine: &Table, slot: &FrameSlot) -> mlua::Result<()> {
     engine.set(
         "physics_raycast",
-        scope.create_function(
+        slot.function(
+            lua,
             move |lua,
+                  f,
                   (o, d, max, mask, triggers, all): (
                 Value,
                 Value,
@@ -2793,9 +2871,9 @@ fn register_physics<'scope, 'env: 'scope>(
             )| {
                 let o = need_vec(&o, "Physics.raycast's origin")?;
                 let d = need_vec(&d, "Physics.raycast's direction")?;
-                let s = scene.borrow();
-                physics.borrow_mut().ready_queries(&s);
-                let p = physics.borrow();
+                let s = f.scene.borrow();
+                f.physics.borrow_mut().ready_queries(&s);
+                let p = f.physics.borrow();
                 let max = max.unwrap_or(f32::MAX);
                 let triggers = triggers.unwrap_or(false);
                 if all.unwrap_or(false) {
@@ -2818,8 +2896,10 @@ fn register_physics<'scope, 'env: 'scope>(
     )?;
     engine.set(
         "physics_raycast_batch",
-        scope.create_function(
+        slot.function(
+            lua,
             move |lua,
+                  f,
                   (origins, dirs, max, mask, triggers): (
                 Table,
                 Table,
@@ -2841,12 +2921,13 @@ fn register_physics<'scope, 'env: 'scope>(
                     let d = need_vec(&dirs.raw_get(i)?, "Physics.raycast_batch's directions")?;
                     rays.push((o, d, max));
                 }
-                let s = scene.borrow();
-                physics.borrow_mut().ready_queries(&s);
-                let hits =
-                    physics
-                        .borrow()
-                        .raycast_many(&rays, mask_of(mask), triggers.unwrap_or(false));
+                let s = f.scene.borrow();
+                f.physics.borrow_mut().ready_queries(&s);
+                let hits = f.physics.borrow().raycast_many(
+                    &rays,
+                    mask_of(mask),
+                    triggers.unwrap_or(false),
+                );
                 let list = lua.create_table_with_capacity(n, 0)?;
                 for (i, h) in hits.iter().enumerate() {
                     let v = match h {
@@ -2861,8 +2942,10 @@ fn register_physics<'scope, 'env: 'scope>(
     )?;
     engine.set(
         "physics_spherecast",
-        scope.create_function(
+        slot.function(
+            lua,
             move |lua,
+                  f,
                   (o, r, d, max, mask, triggers): (
                 Value,
                 f32,
@@ -2873,9 +2956,9 @@ fn register_physics<'scope, 'env: 'scope>(
             )| {
                 let o = need_vec(&o, "Physics.spherecast's origin")?;
                 let d = need_vec(&d, "Physics.spherecast's direction")?;
-                let s = scene.borrow();
-                physics.borrow_mut().ready_queries(&s);
-                let p = physics.borrow();
+                let s = f.scene.borrow();
+                f.physics.borrow_mut().ready_queries(&s);
+                let p = f.physics.borrow();
                 match p.spherecast(
                     o,
                     r,
@@ -2894,8 +2977,9 @@ fn register_physics<'scope, 'env: 'scope>(
     // size, `b` its rotation) or a capsule (`p` and `a` its ends, `b` its radius).
     engine.set(
         "physics_shape",
-        scope.create_function(
-            move |lua, (op, kind, p, a, b, dir, max, mask, triggers): ShapeQuery| {
+        slot.function(
+            lua,
+            move |lua, f, (op, kind, p, a, b, dir, max, mask, triggers): ShapeQuery| {
                 use umbara_physics::QueryShape;
                 let what = format!("Physics's {kind}");
                 let p = need_vec(&p, &what)?;
@@ -2911,9 +2995,9 @@ fn register_physics<'scope, 'env: 'scope>(
                     }
                 };
                 let (mask, triggers) = (mask_of(mask), triggers.unwrap_or(false));
-                let s = scene.borrow();
-                physics.borrow_mut().ready_queries(&s);
-                let ph = physics.borrow();
+                let s = f.scene.borrow();
+                f.physics.borrow_mut().ready_queries(&s);
+                let ph = f.physics.borrow();
                 match op.as_str() {
                     "cast" => {
                         let d = need_vec(dir.as_ref().unwrap_or(&Value::Nil), &what)?;
@@ -2936,9 +3020,9 @@ fn register_physics<'scope, 'env: 'scope>(
     // A spline (`self.spline`): its length, places along it, the nearest to a point.
     engine.set(
         "spline_query",
-        scope.create_function(move |lua, (id, what, arg): (f64, String, Value)| {
+        slot.function(lua, move |lua, f, (id, what, arg): (f64, String, Value)| {
             use umbara_scene::spline::Spline;
-            let s = scene.borrow();
+            let s = f.scene.borrow();
             let Some(e) = entity_of(&s, id) else {
                 return Ok(mlua::MultiValue::new());
             };
@@ -2985,12 +3069,12 @@ fn register_physics<'scope, 'env: 'scope>(
     // A wheel's state (`self.wheel`), and its pose for its mesh.
     engine.set(
         "wheel_get",
-        scope.create_function(move |lua, (id, key): (f64, String)| {
-            let s = scene.borrow();
+        slot.function(lua, move |lua, f, (id, key): (f64, String)| {
+            let s = f.scene.borrow();
             let Some(e) = entity_of(&s, id) else {
                 return Ok(mlua::MultiValue::new());
             };
-            let p = physics.borrow();
+            let p = f.physics.borrow();
             let one = |v: Value| Ok(mlua::MultiValue::from_iter([v]));
             // Not a wheel of a body yet (made this frame, its body's next step makes it): off
             // the ground, still.
@@ -3037,23 +3121,26 @@ fn register_physics<'scope, 'env: 'scope>(
     )?;
     engine.set(
         "physics_ignore",
-        scope.create_function(move |_, (a, b, ignore): (f64, f64, Option<bool>)| {
-            let s = scene.borrow();
-            let (Some(a), Some(b)) = (entity_of(&s, a), entity_of(&s, b)) else {
-                return Ok(false);
-            };
-            let mut p = physics.borrow_mut();
-            if let Some(on) = ignore {
-                p.ignore_collision(a, b, on);
-            }
-            Ok(p.is_ignoring(a, b))
-        })?,
+        slot.function(
+            lua,
+            move |_, f, (a, b, ignore): (f64, f64, Option<bool>)| {
+                let s = f.scene.borrow();
+                let (Some(a), Some(b)) = (entity_of(&s, a), entity_of(&s, b)) else {
+                    return Ok(false);
+                };
+                let mut p = f.physics.borrow_mut();
+                if let Some(on) = ignore {
+                    p.ignore_collision(a, b, on);
+                }
+                Ok(p.is_ignoring(a, b))
+            },
+        )?,
     )?;
     engine.set(
         "physics_joint",
-        scope.create_function(move |_, id: f64| {
-            let s = scene.borrow();
-            let p = physics.borrow();
+        slot.function(lua, move |_, f, id: f64| {
+            let s = f.scene.borrow();
+            let p = f.physics.borrow();
             let Some(e) = entity_of(&s, id) else {
                 return Ok((None, 0.0, 0.0));
             };
@@ -3063,19 +3150,24 @@ fn register_physics<'scope, 'env: 'scope>(
     )?;
     engine.set(
         "physics_layers",
-        scope.create_function(move |_, (a, b, collide): (f64, f64, Option<bool>)| {
-            let (a, b) = (a.clamp(0.0, 31.0) as u8, b.clamp(0.0, 31.0) as u8);
-            let mut p = physics.borrow_mut();
-            if let Some(on) = collide {
-                p.set_layers_collide(a, b, on);
-            }
-            Ok(p.settings().collides(a, b))
-        })?,
+        slot.function(
+            lua,
+            move |_, f, (a, b, collide): (f64, f64, Option<bool>)| {
+                let (a, b) = (a.clamp(0.0, 31.0) as u8, b.clamp(0.0, 31.0) as u8);
+                let mut p = f.physics.borrow_mut();
+                if let Some(on) = collide {
+                    p.set_layers_collide(a, b, on);
+                }
+                Ok(p.settings().collides(a, b))
+            },
+        )?,
     )?;
     engine.set(
         "physics_overlap",
-        scope.create_function(
+        slot.function(
+            lua,
             move |_,
+                  f,
                   (kind, c, size, rot, mask, triggers): (
                 String,
                 Value,
@@ -3085,9 +3177,9 @@ fn register_physics<'scope, 'env: 'scope>(
                 Option<bool>,
             )| {
                 let c = need_vec(&c, "the overlap's centre")?;
-                let s = scene.borrow();
-                physics.borrow_mut().ready_queries(&s);
-                let p = physics.borrow();
+                let s = f.scene.borrow();
+                f.physics.borrow_mut().ready_queries(&s);
+                let p = f.physics.borrow();
                 let triggers = triggers.unwrap_or(false);
                 let found = if kind == "sphere" {
                     let r = match size {
@@ -3117,8 +3209,8 @@ fn register_physics<'scope, 'env: 'scope>(
     )?;
     engine.set(
         "physics_gravity",
-        scope.create_function(move |_, v: Option<Value>| {
-            let mut p = physics.borrow_mut();
+        slot.function(lua, move |_, f, v: Option<Value>| {
+            let mut p = f.physics.borrow_mut();
             if let Some(v) = v
                 && let Some(g) = finite(f, need_vec(&v, "Physics.gravity")?, "Physics.gravity")
             {
@@ -3129,18 +3221,18 @@ fn register_physics<'scope, 'env: 'scope>(
     )?;
     engine.set(
         "rb_get",
-        scope.create_function(move |_, (id, key): (f64, String)| {
-            let s = scene.borrow();
+        slot.function(lua, move |_, f, (id, key): (f64, String)| {
+            let s = f.scene.borrow();
             let Some(e) = entity_of(&s, id) else {
                 return Ok(Value::Nil);
             };
             // Made this frame (the scene's first, instantiated, its component added): into
             // the world now, as setting does, so its mass and inertia read as they are (before,
             // they read 0 in a script's start).
-            if !physics.borrow().has_body(e) && s.has::<umbara_scene::components::RigidBody>(e) {
-                physics.borrow_mut().sync(&s);
+            if !f.physics.borrow().has_body(e) && s.has::<umbara_scene::components::RigidBody>(e) {
+                f.physics.borrow_mut().sync(&s);
             }
-            let p = physics.borrow();
+            let p = f.physics.borrow();
             Ok(match key.as_str() {
                 "velocity" => to_lua_vec(p.velocity(e)),
                 "angular_velocity" => to_lua_vec(p.angular_velocity(e)),
@@ -3168,7 +3260,7 @@ fn register_physics<'scope, 'env: 'scope>(
     )?;
     engine.set(
         "rb_set",
-        scope.create_function(move |_, (id, key, v): (f64, String, Value)| {
+        slot.function(lua,move |_, f, (id, key, v): (f64, String, Value)| {
             // Its mass: on its Rigid Body, and in the world at once.
             if key == "mass" {
                 let m = match v {
@@ -3185,7 +3277,7 @@ fn register_physics<'scope, 'env: 'scope>(
                         "rigidbody.mass must be more than 0 (not {m})"
                     )));
                 }
-                let mut s = scene.borrow_mut();
+                let mut s = f.scene.borrow_mut();
                 let Some(e) = entity_of(&s, id) else {
                     return Ok(());
                 };
@@ -3194,7 +3286,7 @@ fn register_physics<'scope, 'env: 'scope>(
                 };
                 rb.mass = m as f32;
                 s.insert(e, rb);
-                physics.borrow_mut().sync(&s);
+                f.physics.borrow_mut().sync(&s);
                 return Ok(());
             }
             let what = format!("rigidbody.{key}");
@@ -3203,7 +3295,7 @@ fn register_physics<'scope, 'env: 'scope>(
             };
             // Its own centre of mass or inertia: on its Rigid Body, and in the world at once.
             if key == "center_of_mass" || key == "inertia" {
-                let mut s = scene.borrow_mut();
+                let mut s = f.scene.borrow_mut();
                 let Some(e) = entity_of(&s, id) else {
                     return Ok(());
                 };
@@ -3218,14 +3310,14 @@ fn register_physics<'scope, 'env: 'scope>(
                     rb.inertia = v;
                 }
                 s.insert(e, rb);
-                physics.borrow_mut().sync(&s);
+                f.physics.borrow_mut().sync(&s);
                 return Ok(());
             }
-            let s = scene.borrow();
+            let s = f.scene.borrow();
             let Some(e) = entity_of(&s, id) else {
                 return Ok(());
             };
-            let mut p = physics.borrow_mut();
+            let mut p = f.physics.borrow_mut();
             // Made this frame (instantiated, or its component added): into the world now.
             if !p.has_body(e) {
                 p.sync(&s);
@@ -3244,8 +3336,8 @@ fn register_physics<'scope, 'env: 'scope>(
     )?;
     engine.set(
         "rb_force",
-        scope.create_function(move |_, (id, kind, v, at, mode): (f64, String, Value, Option<Value>, Option<String>)| {
-            let s = scene.borrow();
+        slot.function(lua,move |_, f, (id, kind, v, at, mode): (f64, String, Value, Option<Value>, Option<String>)| {
+            let s = f.scene.borrow();
             let Some(e) = entity_of(&s, id) else {
                 return Ok(());
             };
@@ -3261,7 +3353,7 @@ fn register_physics<'scope, 'env: 'scope>(
                 None => None,
             };
             let mode = force_mode(mode.as_deref().unwrap_or("force"))?;
-            let mut p = physics.borrow_mut();
+            let mut p = f.physics.borrow_mut();
             if !p.has_body(e) {
                 p.sync(&s);
             }
@@ -3275,13 +3367,14 @@ fn register_physics<'scope, 'env: 'scope>(
     )?;
     engine.set(
         "rb_move",
-        scope.create_function(
-            move |_, (id, pos, rot): (f64, Option<Value>, Option<Value>)| {
-                let s = scene.borrow();
+        slot.function(
+            lua,
+            move |_, f, (id, pos, rot): (f64, Option<Value>, Option<Value>)| {
+                let s = f.scene.borrow();
                 let Some(e) = entity_of(&s, id) else {
                     return Ok(());
                 };
-                let mut physics = physics.borrow_mut();
+                let mut physics = f.physics.borrow_mut();
                 // Made this frame: into the world first.
                 if !physics.has_body(e) {
                     physics.sync(&s);
@@ -3302,12 +3395,12 @@ fn register_physics<'scope, 'env: 'scope>(
     )?;
     engine.set(
         "rb_sleep",
-        scope.create_function(move |_, (id, sleep): (f64, bool)| {
-            let s = scene.borrow();
+        slot.function(lua, move |_, f, (id, sleep): (f64, bool)| {
+            let s = f.scene.borrow();
             let Some(e) = entity_of(&s, id) else {
                 return Ok(());
             };
-            let mut p = physics.borrow_mut();
+            let mut p = f.physics.borrow_mut();
             if sleep {
                 p.sleep(e);
             } else {
@@ -3318,17 +3411,18 @@ fn register_physics<'scope, 'env: 'scope>(
     )?;
     engine.set(
         "character_move",
-        scope.create_function(move |lua, (id, motion): (f64, Value)| {
+        slot.function(lua, move |lua, f, (id, motion): (f64, Value)| {
             // Not finite: it stays where it is (and its result reads as such).
             let motion = finite(f, need_vec(&motion, "character:move")?, "character:move")
                 .unwrap_or(Vec3::ZERO);
-            let mut s = scene.borrow_mut();
+            let mut s = f.scene.borrow_mut();
             let Some(e) = entity_of(&s, id) else {
                 return Ok(Value::Nil);
             };
-            let m = physics
+            let m = f
+                .physics
                 .borrow_mut()
-                .move_character(&mut s, e, motion, dt.get());
+                .move_character(&mut s, e, motion, f.dt.get());
             let t = lua.create_table()?;
             t.set("grounded", m.grounded)?;
             t.set("moved", to_lua_vec(m.moved))?;
@@ -3345,12 +3439,12 @@ fn register_physics<'scope, 'env: 'scope>(
     )?;
     engine.set(
         "character_get",
-        scope.create_function(move |lua, (id, key): (f64, String)| {
-            let s = scene.borrow();
+        slot.function(lua, move |lua, f, (id, key): (f64, String)| {
+            let s = f.scene.borrow();
             let Some(e) = entity_of(&s, id) else {
                 return Ok(Value::Nil);
             };
-            let p = physics.borrow();
+            let p = f.physics.borrow();
             Ok(match key.as_str() {
                 "is_grounded" => Value::Boolean(p.is_grounded(e)),
                 "collision_flags" => {
