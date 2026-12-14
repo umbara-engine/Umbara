@@ -93,6 +93,14 @@ fn run() -> Result<(), String> {
         game.restore_bindings(umbara_runtime::game::load_bindings(dir));
         game.set_saves_dir(dir.join("Saves"));
     }
+    // What a panic says, kept for the error it's reported as (and printed as before).
+    let printed = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if let Ok(mut p) = PANICKED.lock() {
+            *p = Some(info.to_string());
+        }
+        printed(info);
+    }));
     let event_loop = EventLoop::new().map_err(|e| e.to_string())?;
     let mut player = Player::new(game, settings);
     player.shot = shot;
@@ -190,6 +198,8 @@ struct Gfx {
     renderer: Renderer,
     target: Option<Target>,
     ui: umbara_runtime::ui::UiPainter,
+    /// Why the GPU was lost, once it is (said by wgpu, from any thread).
+    lost: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 struct Player {
@@ -200,6 +210,8 @@ struct Player {
     gamepads: umbara_runtime::Gamepads,
     last: Instant,
     error: Option<String>,
+    /// Stopped by a panic or a lost GPU (see [`Player::guarded`]).
+    stopped: bool,
     /// Where rebound controls are kept.
     settings: Option<PathBuf>,
     frames: u64,
@@ -277,6 +289,7 @@ impl Player {
             gamepads: umbara_runtime::Gamepads::new(),
             last: Instant::now(),
             error: None,
+            stopped: false,
             settings,
             frames: 0,
             shot: None,
@@ -850,6 +863,16 @@ async fn make_gfx(
         .request_device(&d)
         .await
         .map_err(|e| e.to_string())?;
+    let lost = Arc::new(std::sync::Mutex::new(None));
+    let said = lost.clone();
+    device.set_device_lost_callback(move |reason, message| {
+        // Destroyed: dropped as the game ends.
+        if reason != wgpu::DeviceLostReason::Destroyed
+            && let Ok(mut l) = said.lock()
+        {
+            *l = Some(message);
+        }
+    });
     let caps = surface.get_capabilities(&adapter);
     let format = caps
         .formats
@@ -884,6 +907,7 @@ async fn make_gfx(
         renderer,
         target: None,
         ui,
+        lost,
     })
 }
 
@@ -904,6 +928,67 @@ fn log(level: Level, text: &str) {
 
 impl ApplicationHandler for Player {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        self.guarded(event_loop, |p, l| p.on_resumed(l));
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        self.guarded(event_loop, |p, l| p.on_window_event(l, id, event));
+    }
+
+    fn device_event(&mut self, event_loop: &ActiveEventLoop, id: DeviceId, event: DeviceEvent) {
+        self.guarded(event_loop, |p, _| p.on_device_event(id, event));
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.guarded(event_loop, |p, l| p.on_about_to_wait(l));
+    }
+}
+
+/// What a panic said (its message and where), kept by the hook [`run`] sets for [`guarded`]'s
+/// report: a panic's payload alone has no place.
+///
+/// [`guarded`]: Player::guarded
+static PANICKED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+impl Player {
+    /// Runs one of the window's events; a panic in it (the game's, the engine's, a GPU error
+    /// wgpu raises) stops the game as an error does: said in its error file, what scripts
+    /// saved written. The game closed without a word and lost them.
+    fn guarded(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        f: impl FnOnce(&mut Player, &ActiveEventLoop),
+    ) {
+        // Stopped by a panic or the GPU: nothing more of the game runs (it may be half way
+        // through a frame), only the window closes.
+        if self.stopped {
+            event_loop.exit();
+            return;
+        }
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self, event_loop)));
+        if let Err(payload) = ran {
+            let said = PANICKED.lock().ok().and_then(|mut p| p.take());
+            let why = said
+                .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "an error it couldn't recover from".to_owned());
+            self.fail(format!("The game stopped: {why}"));
+            self.stopped = true;
+            event_loop.exit();
+        }
+        // The GPU gone (its driver reset, the device unplugged): nothing more can be drawn.
+        if let Some(lost) = self
+            .gfx
+            .as_ref()
+            .and_then(|g| g.lost.lock().ok().and_then(|mut l| l.take()))
+        {
+            self.fail(format!("The graphics device was lost: {lost}"));
+            self.stopped = true;
+            event_loop.exit();
+        }
+    }
+
+    fn on_resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_none()
             && let Err(e) = self.start(event_loop)
         {
@@ -912,7 +997,7 @@ impl ApplicationHandler for Player {
         }
     }
 
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+    fn on_window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
         let scale = self.window.as_ref().map_or(1.0, |w| w.scale_factor());
         match event {
             WindowEvent::CloseRequested => self.quit_game(event_loop),
@@ -1025,7 +1110,7 @@ impl ApplicationHandler for Player {
         }
     }
 
-    fn device_event(&mut self, _: &ActiveEventLoop, _: DeviceId, event: DeviceEvent) {
+    fn on_device_event(&mut self, _: DeviceId, event: DeviceEvent) {
         // The mouse's own motion: what moves things while the pointer is locked.
         if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event
             && self.locked()
@@ -1037,7 +1122,7 @@ impl ApplicationHandler for Player {
         }
     }
 
-    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+    fn on_about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         if self.quit {
             self.quit_game(event_loop);
             return;
