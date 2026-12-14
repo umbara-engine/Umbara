@@ -602,9 +602,17 @@ impl Default for AudioState {
     }
 }
 
+/// A vector, or a colour made at run time (`Color(1, 0, 0)`: a field's declaration holding
+/// one), as the vector it holds.
 fn vec3(v: &Value) -> Option<Vec3> {
     match v {
         Value::Vector(v) => Some(Vec3::new(v.x(), v.y(), v.z())),
+        Value::Table(t) if t.raw_get::<bool>("__field").unwrap_or(false) => {
+            match t.raw_get::<Value>("default").ok()? {
+                Value::Vector(v) => Some(Vec3::new(v.x(), v.y(), v.z())),
+                _ => None,
+            }
+        }
         _ => None,
     }
 }
@@ -6813,7 +6821,7 @@ return P
 local P = GameScript()
 function P:update(dt: number)
     if Time.frame == 1 then
-        Debug.draw_line(vector.zero, vector.create(1, 0, 0), vector.create(1, 0, 0))
+        Debug.draw_line(vector.zero, vector.create(1, 0, 0), Color(1, 0, 0))
         Debug.draw_ray(vector.zero, vector.create(0, 2, 0), nil, 0.5)
         Debug.draw_box(vector.zero, vector.one, Quat.identity)
         Debug.draw_sphere(vector.zero, 1)
@@ -6826,7 +6834,7 @@ return P
         rt.update(&mut scene, 0.1, &Input::default());
         let lines = rt.debug_lines();
         assert_eq!(lines[0].to, Vec3::X);
-        assert_eq!(lines[0].color, Vec3::X);
+        assert_eq!(lines[0].color, Vec3::X, "a colour made at run time");
         assert_eq!(lines[1].to, Vec3::new(0.0, 2.0, 0.0));
         assert_eq!(lines[1].color, Vec3::ONE, "white unless said");
         assert!(lines.len() > 2 + 12 + 96, "{}", lines.len());
@@ -8954,7 +8962,7 @@ return P
 local P = GameScript()
 function P:start()
     local ps = self.particles
-    ps:emit(4, { position = vector.create(1, 2, 3), velocity = vector.zero, color = vector.create(1, 0, 0), alpha = 0.5, size = 2, lifetime = 0.25 })
+    ps:emit(4, { position = vector.create(1, 2, 3), velocity = vector.zero, color = Color(1, 0, 0), alpha = 0.5, size = 2, lifetime = 0.25 })
     ps:pause()
     Log.info("paused", ps.is_paused, ps.count, ps.is_alive)
 end
@@ -8989,6 +8997,11 @@ return P
         assert_eq!((em.first, em.count), (0, 4));
         assert_eq!(em.params.position, Some(Vec3::new(1.0, 2.0, 3.0)));
         assert_eq!(em.params.size, Some(2.0));
+        // A colour made at run time is the vector it holds (it was ignored: a table).
+        assert_eq!(
+            em.params.color.map(|(c, a)| ([c.r, c.g, c.b], a)),
+            Some(([1.0, 0.0, 0.0], 0.5))
+        );
         // Paused for frames 1 and 2, resumed in 3 (its step comes after the update): its
         // quarter-second particles go in frame 5.
         assert_eq!(

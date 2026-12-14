@@ -54,6 +54,11 @@ fn markdown(dir: &Path, out: &mut Vec<PathBuf>) {
     };
     for e in entries.flatten() {
         let p = e.path();
+        // `docs/plans`: working notes kept out of the repository (quoting scripts as they
+        // were, with gaps), not the docs.
+        if p.is_dir() && p.file_name().is_some_and(|n| n == "plans") && dir == docs() {
+            continue;
+        }
         if p.is_dir() {
             markdown(&p, out);
         } else if p.extension().is_some_and(|x| x == "md") {

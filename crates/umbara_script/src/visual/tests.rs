@@ -575,3 +575,24 @@ fn every_api_function_has_a_node() {
         )
     );
 }
+
+/// A call's argument named `target` (`Maths.move_towards(current, target, max_delta)`) is
+/// an argument, not what it's called on: it was left out of the call.
+#[test]
+fn arguments_named_target_are_passed() {
+    let src = r#"--!strict
+local Mover = GameScript()
+
+function Mover:start()
+    print(Maths.move_towards(1, 5, 2))
+end
+
+return Mover
+"#;
+    let c = converted(src);
+    let g = &c.graph;
+    assert!(g.nodes.iter().any(|n| n.kind == "call:Maths.move_towards"));
+    let code = compiled(g, "Mover");
+    assert!(code.contains("Maths.move_towards(1, 5, 2)"), "{code}");
+    assert_eq!(run("visual-target", &code, ""), ["3"]);
+}

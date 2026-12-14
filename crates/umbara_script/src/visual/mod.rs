@@ -1018,10 +1018,16 @@ impl<'a> Compiler<'a> {
             return "nil".to_owned();
         };
         let pins = n.pins().map(|p| p.inputs).unwrap_or_default();
+        // What it's called on (`target:m()`, `target.f()`); elsewhere a pin named so is an
+        // argument like the others (`Maths.move_towards(current, target, max_delta)`).
+        let receiver = matches!(
+            def.shape,
+            Shape::Method { .. } | Shape::FieldCall { .. } | Shape::Builtin(Builtin::CallMethod)
+        );
         let mut args: Vec<String> = Vec::new();
         let mut target = None;
         for p in &pins {
-            if p.name == "target" {
+            if receiver && p.name == "target" {
                 target = Some(self.input(n, "target"));
                 continue;
             }
