@@ -241,8 +241,8 @@ Force modes:
 |---|---|
 | `"force"` (the default) | Newtons, over the next physics step. Call it every `physics_update` for a steady push (an engine, wind). |
 | `"impulse"` | All at once (newton-seconds): a hit, a jump, an explosion. |
-| `"acceleration"` | Like `"force"`, whatever the mass. |
-| `"velocity_change"` | Like `"impulse"`, whatever the mass. |
+| `"acceleration"` | Like `"force"`, whatever the mass. For `add_torque`, radians per second², whatever the mass and shape. |
+| `"velocity_change"` | Like `"impulse"`, whatever the mass. For `add_torque`, radians per second at once, whatever the mass and shape. |
 
 ```lua
 local Rocket = GameScript()

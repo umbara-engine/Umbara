@@ -665,6 +665,79 @@ fn characters_move_every_frame_on_flat_ground() {
     }
 }
 
+/// "acceleration" and "velocity_change" move and turn a body the same whatever it weighs,
+/// pushed at a point or turned; a torque turns it by just what's asked whatever its shape.
+#[test]
+fn acceleration_and_velocity_change_are_the_same_whatever_the_mass() {
+    // A turned slab, so its axes aren't the world's.
+    let body = |mass: f32| -> (Scene, Physics, Entity) {
+        let mut scene = Scene::new("t");
+        let e = scene.spawn("Body", None);
+        scene.set_transform(
+            e,
+            Transform {
+                rotation: Quat::from_rotation_x(0.5),
+                ..Transform::from_position(Vec3::new(0.0, 10.0, 0.0))
+            },
+        );
+        scene.insert(
+            e,
+            RigidBody {
+                mass,
+                angular_damping: 0.0,
+                ..Default::default()
+            },
+        );
+        scene.insert(
+            e,
+            Collider {
+                fit_to_mesh: false,
+                size: Vec3::new(2.0, 1.0, 0.5),
+                ..Default::default()
+            },
+        );
+        let mut physics = Physics::default();
+        physics.set_gravity(Vec3::ZERO);
+        run(&mut physics, &mut scene, 1);
+        (scene, physics, e)
+    };
+    let near = |a: Vec3, b: Vec3, within: f32| (a - b).length() <= within * b.length();
+
+    // Pushed off its middle, at once: it moves and turns the same, light or heavy.
+    let pushed = |mass: f32| {
+        let (_, mut physics, e) = body(mass);
+        let at = Vec3::new(1.0, 10.0, 0.0);
+        physics.add_force_at(e, Vec3::Z, at, ForceMode::VelocityChange);
+        (physics.velocity(e), physics.angular_velocity(e))
+    };
+    let (v_light, w_light) = pushed(1.0);
+    let (v_heavy, w_heavy) = pushed(1000.0);
+    assert!(near(v_light, Vec3::Z, 1e-3), "{v_light}");
+    assert!(near(v_heavy, Vec3::Z, 1e-3), "{v_heavy}");
+    assert!(w_light.length() > 0.1, "it turns: {w_light}");
+    assert!(near(w_heavy, w_light, 1e-3), "{w_heavy} against {w_light}");
+
+    for mass in [1.0, 1000.0] {
+        // Turned at once: just as fast as asked.
+        let (_, mut physics, e) = body(mass);
+        let spin = Vec3::new(0.0, 2.0, 1.0);
+        physics.add_torque(e, spin, ForceMode::VelocityChange);
+        let w = physics.angular_velocity(e);
+        assert!(near(w, spin, 1e-3), "{mass} kg: {w}");
+
+        // Over a step.
+        let (mut scene, mut physics, e) = body(mass);
+        let middle = Vec3::new(0.0, 10.0, 0.0);
+        physics.add_force_at(e, Vec3::Z * 6.0, middle, ForceMode::Acceleration);
+        physics.add_torque(e, Vec3::Y * 3.0, ForceMode::Acceleration);
+        run(&mut physics, &mut scene, 1);
+        let v = physics.velocity(e);
+        let w = physics.angular_velocity(e);
+        assert!(near(v, Vec3::Z * 6.0 * DT, 0.02), "{mass} kg: {v}");
+        assert!(near(w, Vec3::Y * 3.0 * DT, 0.02), "{mass} kg: {w}");
+    }
+}
+
 /// A body's own centre of mass and inertia: a push through its middle turns one balanced
 /// elsewhere, a torque turns one four times as hard to turn a quarter as fast; set back to
 /// its colliders', it's as before.

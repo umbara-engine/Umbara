@@ -61,6 +61,15 @@ fn pose(p: Vec3, q: Quat) -> RPose {
     RPose::from_parts(rv(p), rq(q))
 }
 
+/// A body's rotational inertia in the world times `w`: the torque that turns it by `w`
+/// (an angular acceleration or velocity change), whatever its mass and shape.
+fn inertia_times(rb: &rapier3d::prelude::RigidBody, w: Vec3) -> Vec3 {
+    let mprops = &rb.mass_properties().local_mprops;
+    // Its principal axes in the world.
+    let axes = gq(*rb.rotation()) * gq(mprops.principal_inertia_local_frame);
+    axes * (gv(mprops.principal_inertia()) * (axes.inverse() * w))
+}
+
 /// What's known of an entity from it and what's above it: whether it's active in the
 /// hierarchy, and the nearest entity at or above it with a rigid body.
 #[derive(Clone, Copy)]
@@ -389,9 +398,9 @@ pub enum ForceMode {
     Force,
     /// At once (newton-seconds).
     Impulse,
-    /// Meters per second², whatever the mass.
+    /// Meters per second², whatever the mass (radians per second² for a torque).
     Acceleration,
-    /// Meters per second at once, whatever the mass.
+    /// Meters per second at once, whatever the mass (radians per second for a torque).
     VelocityChange,
 }
 
@@ -2667,7 +2676,9 @@ impl Physics {
         }
     }
 
-    /// Pushes at a point (world space): the body turns as well as moves.
+    /// Pushes at a point (world space): the body turns as well as moves. Acceleration and
+    /// velocity change are scaled by its mass, as with `add_force`: it moves the same,
+    /// and turns the same for its shape, whatever it weighs.
     pub fn add_force_at(&mut self, e: Entity, f: Vec3, at: Vec3, mode: ForceMode) {
         let Some(h) = self.bodies.get(&e).map(|b| b.handle) else {
             return;
@@ -2675,17 +2686,24 @@ impl Physics {
         let Some(rb) = self.world.bodies.get_mut(h) else {
             return;
         };
+        let m = rb.mass().max(1e-6);
         match mode {
-            ForceMode::Force | ForceMode::Acceleration => {
+            ForceMode::Force => {
                 rb.add_force_at_point(rv(f), rv(at), true);
                 self.forced.insert(h);
             }
-            ForceMode::Impulse | ForceMode::VelocityChange => {
-                rb.apply_impulse_at_point(rv(f), rv(at), true);
+            ForceMode::Acceleration => {
+                rb.add_force_at_point(rv(f * m), rv(at), true);
+                self.forced.insert(h);
             }
+            ForceMode::Impulse => rb.apply_impulse_at_point(rv(f), rv(at), true),
+            ForceMode::VelocityChange => rb.apply_impulse_at_point(rv(f * m), rv(at), true),
         }
     }
 
+    /// Turns a body. Acceleration (radians per second²) and velocity change (radians per
+    /// second) are scaled by its rotational inertia: it turns the same whatever its mass
+    /// and shape.
     pub fn add_torque(&mut self, e: Entity, t: Vec3, mode: ForceMode) {
         let Some(h) = self.bodies.get(&e).map(|b| b.handle) else {
             return;
@@ -2694,11 +2712,18 @@ impl Physics {
             return;
         };
         match mode {
-            ForceMode::Force | ForceMode::Acceleration => {
+            ForceMode::Force => {
                 rb.add_torque(rv(t), true);
                 self.forced.insert(h);
             }
-            ForceMode::Impulse | ForceMode::VelocityChange => {
+            ForceMode::Acceleration => {
+                let t = inertia_times(rb, t);
+                rb.add_torque(rv(t), true);
+                self.forced.insert(h);
+            }
+            ForceMode::Impulse => rb.apply_torque_impulse(rv(t), true),
+            ForceMode::VelocityChange => {
+                let t = inertia_times(rb, t);
                 rb.apply_torque_impulse(rv(t), true);
             }
         }
