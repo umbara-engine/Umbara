@@ -433,6 +433,65 @@ fn destroyed_entities_end_their_contacts() {
     assert_eq!(heard, [ContactPhase::Exit]);
 }
 
+/// A collider made again goes on touching what it still touches, and ends what it no
+/// longer does: a floor made a little wider keeps its crate; made a trigger, its solid
+/// contact ends and a trigger one begins; a trigger moved away ends its contact.
+#[test]
+fn colliders_made_again_end_the_contacts_they_no_longer_have() {
+    let (mut scene, ground) = floor();
+    let c = crate_at(&mut scene, 0.6);
+    let zone = scene.spawn("Zone", None);
+    scene.insert(
+        zone,
+        Collider {
+            fit_to_mesh: false,
+            size: Vec3::splat(4.0),
+            is_trigger: true,
+            ..Default::default()
+        },
+    );
+    let mut physics = Physics::default();
+    run(&mut physics, &mut scene, 60);
+    let heard = |contacts: &[Contact], other: Entity, trigger: bool| -> Vec<ContactPhase> {
+        contacts
+            .iter()
+            .filter(|k| k.entity == c && k.other == other && k.trigger == trigger)
+            .map(|k| k.phase)
+            .collect()
+    };
+
+    // Wider, still under the crate: it goes on.
+    let Some(mut wide) = scene.get::<Collider>(ground) else {
+        unreachable!("the floor has a collider");
+    };
+    wide.size = Vec3::new(21.0, 1.0, 21.0);
+    scene.insert(ground, wide.clone());
+    let after = run(&mut physics, &mut scene, 3);
+    assert_eq!(heard(&after, ground, false), [ContactPhase::Stay; 3]);
+
+    // Moved off the crate: the trigger's contact ends, once.
+    let Some(mut away) = scene.get::<Collider>(zone) else {
+        unreachable!("the zone has a collider");
+    };
+    away.center = Vec3::new(50.0, 0.0, 0.0);
+    scene.insert(zone, away);
+    let after = run(&mut physics, &mut scene, 3);
+    assert_eq!(heard(&after, zone, true), [ContactPhase::Exit]);
+
+    // A trigger now: the solid contact ends, a trigger one begins and ends as it falls.
+    wide.is_trigger = true;
+    scene.insert(ground, wide);
+    let after = run(&mut physics, &mut scene, 90);
+    assert_eq!(heard(&after, ground, false), [ContactPhase::Exit]);
+    let trigger: Vec<ContactPhase> = heard(&after, ground, true)
+        .into_iter()
+        .filter(|p| *p != ContactPhase::Stay)
+        .collect();
+    assert_eq!(trigger, [ContactPhase::Enter, ContactPhase::Exit]);
+    assert!(scene.transform(c).position.y < -2.0, "fell through");
+    assert_eq!(physics.stats().contacts, 0);
+}
+
 /// A landing says how hard it hit (the impulse) and how fast (the floor coming up at the
 /// crate); a compound body's entity hears its colliders' contacts, each pair once.
 #[test]

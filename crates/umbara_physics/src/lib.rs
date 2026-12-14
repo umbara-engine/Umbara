@@ -737,6 +737,9 @@ pub struct Physics {
     stale: bool,
     /// Pairs touching after the last step: (a, b, trigger), a before b.
     touching: HashSet<(Entity, Entity, bool)>,
+    /// Entities a collider was taken from (made again, or removed) since the last step's
+    /// contacts: the old collider's end can't name them, so their pairs are checked then.
+    remade: HashSet<Entity>,
     /// A compound body's pairs (its entity, the other collider's entity, trigger), and how
     /// many of its colliders make each: it hears of a pair as one, on its own entity too.
     body_touching: HashMap<(Entity, Entity, bool), u32>,
@@ -784,6 +787,7 @@ impl Physics {
             stale: true,
             vehicles: HashMap::new(),
             touching: HashSet::new(),
+            remade: HashSet::new(),
             body_touching: HashMap::new(),
             body_of: HashMap::new(),
             before: HashMap::new(),
@@ -965,6 +969,14 @@ impl Physics {
     /// The entity a collider belongs to.
     fn owner(&self, h: ColliderHandle) -> Option<Entity> {
         self.owners.get(&h).copied()
+    }
+
+    /// Forgets whose collider `h` is (it's being removed): its entity's pairs are checked
+    /// after the next step.
+    fn disown(&mut self, h: ColliderHandle) {
+        if let Some(e) = self.owners.remove(&h) {
+            self.remade.insert(e);
+        }
     }
 
     // ---- Keeping the world in line with the scene ----
@@ -1371,7 +1383,7 @@ impl Physics {
             .user_data(u128::from(e.to_bits().get()))
             .build();
         if let Some(old) = old {
-            self.owners.remove(&old);
+            self.disown(old);
             self.world.remove_collider(old);
         }
         let h = self.world.insert_collider(shape, Some(handle));
@@ -1595,11 +1607,11 @@ impl Physics {
             .collect();
         for x in attached {
             if let Some(c) = self.colliders.remove(&x) {
-                self.owners.remove(&c.handle);
+                self.disown(c.handle);
             }
         }
         if let Some((c, ..)) = body.capsule {
-            self.owners.remove(&c);
+            self.disown(c);
         }
         self.forced.remove(&body.handle);
         self.world.remove_body_with_colliders(body.handle, true);
@@ -1688,14 +1700,14 @@ impl Physics {
 
     fn remove_terrain(&mut self, e: Entity) {
         if let Some(t) = self.terrains.remove(&e) {
-            self.owners.remove(&t.collider);
+            self.disown(t.collider);
             self.world.remove_body_with_colliders(t.body, true);
         }
     }
 
     fn remove_collider(&mut self, e: Entity) {
         if let Some(c) = self.colliders.remove(&e) {
-            self.owners.remove(&c.handle);
+            self.disown(c.handle);
             self.world.remove_collider(c.handle);
         }
     }
@@ -2067,7 +2079,8 @@ impl Physics {
     /// What touches what, from this step's events and the pairs still touching. A pair whose
     /// entity has no collider any more (destroyed, switched off, its collider removed) ends
     /// with an exit: the collider's own events can't name it once it's gone. A collider made
-    /// again (a new scale) is back before this runs, and its pair goes on.
+    /// again (a new scale, now a trigger) is back before this runs: its pair goes on if the
+    /// new one still touches the other as before, and ends with an exit if not.
     fn contacts(&mut self) -> Vec<Contact> {
         let events = self
             .collector
@@ -2150,17 +2163,43 @@ impl Physics {
             });
         }
         // (Nothing touching, nothing to end: the entities with colliders aren't gathered.)
-        let live: HashSet<Entity> = if self.touching.is_empty() {
-            HashSet::new()
-        } else {
-            self.owners.values().copied().collect()
+        let remade = std::mem::take(&mut self.remade);
+        let mut live: HashMap<Entity, Vec<ColliderHandle>> = HashMap::new();
+        if !self.touching.is_empty() {
+            for (&h, &e) in &self.owners {
+                live.entry(e).or_default().push(h);
+            }
+        }
+        // Whether any of `a`'s colliders touches any of `b`'s now, as a trigger or not.
+        let narrow = &self.world.narrow_phase;
+        let touches = |a: &Entity, b: &Entity, trigger: bool| {
+            let (Some(ha), Some(hb)) = (live.get(a), live.get(b)) else {
+                return false;
+            };
+            ha.iter().any(|&h1| {
+                hb.iter().any(|&h2| {
+                    if trigger {
+                        narrow.intersection_pair(h1, h2) == Some(true)
+                    } else {
+                        narrow
+                            .contact_pair(h1, h2)
+                            .is_some_and(|p| p.has_any_active_contact())
+                    }
+                })
+            })
         };
         // In a set order (not the sets'), so scripts hear them the same way every time.
         let pair = |k: &(Entity, Entity, bool)| (k.0.to_bits(), k.1.to_bits(), k.2);
+        // Gone: an entity with no collider left, or one whose collider was made again (a new
+        // size, now a trigger) and no longer touches the other as the pair says.
         let mut gone: Vec<(Entity, Entity, bool)> = self
             .touching
             .iter()
-            .filter(|(a, b, _)| !live.contains(a) || !live.contains(b))
+            .filter(|(a, b, trigger)| {
+                !live.contains_key(a)
+                    || !live.contains_key(b)
+                    || ((remade.contains(a) || remade.contains(b)) && !touches(a, b, *trigger))
+            })
             .copied()
             .collect();
         gone.sort_by_key(pair);
@@ -3335,4 +3374,3 @@ fn write_global(scene: &mut Scene, e: Entity, (p, r): (Vec3, Quat)) {
 
 #[cfg(test)]
 mod tests;
-
