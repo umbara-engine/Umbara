@@ -130,6 +130,9 @@ pub struct FrameState {
     /// Mesh renderers as resolved, by entity: drawn again as they were while the component
     /// and the assets stay the same (only where they are changes).
     renderers: EntityMap<Resolved>,
+    /// Each mesh's key, shared by every renderer of it: the renderer compares keys by pointer
+    /// first (a key each, as they were, compared letter by letter when sorting).
+    mesh_keys: HashMap<String, Arc<str>>,
     /// Frames gathered (what `renderers` were last seen in).
     gathered: u64,
     lod_levels: LodLevels,
@@ -1372,6 +1375,16 @@ fn probes_in(
     out
 }
 
+/// `key` as an `Arc` every user of it shares.
+fn shared_key(keys: &mut HashMap<String, Arc<str>>, key: &str) -> Arc<str> {
+    if let Some(k) = keys.get(key) {
+        return k.clone();
+    }
+    let k: Arc<str> = key.into();
+    keys.insert(key.to_owned(), k.clone());
+    k
+}
+
 /// A drawable mesh renderer, before cameras pick theirs.
 struct Object {
     entity: Entity,
@@ -1448,11 +1461,20 @@ fn objects(
         .iter()
         .next()
         .is_some();
+    // What each is read through, borrowed once for the walk (not looked up an entity at a
+    // time, three times over).
+    let world = scene.world();
+    let read = world.view::<(
+        Option<&MeshRenderer>,
+        Option<&umbara_scene::MaterialOverrides>,
+        Option<&umbara_scene::components::Layer>,
+    )>();
     for e in drawn {
         // A 3D text or a terrain without a renderer of its own: drawn as one, with its mesh.
         let made;
-        let own = scene.get_ref::<MeshRenderer>(e);
-        let mr: &MeshRenderer = match &own {
+        let (own, overridden, layer) = read.get(e).unwrap_or((None, None, None));
+        let layer = layer.map_or(0, |l| l.0);
+        let mr: &MeshRenderer = match own {
             Some(r) => r,
             None => match crate::text3d::renderer(scene, e)
                 .or_else(|| crate::terrain::renderer(scene, e))
@@ -1504,10 +1526,7 @@ fn objects(
             && r.generated.holds()
             && r.globals.holds(&scene.shader_globals)
             && r.renderer == *mr
-            && match (
-                scene.get_ref::<umbara_scene::MaterialOverrides>(e),
-                &r.overrides,
-            ) {
+            && match (overridden, &r.overrides) {
                 (None, None) => true,
                 (Some(o), Some(m)) => o.0 == *m,
                 _ => false,
@@ -1519,7 +1538,7 @@ fn objects(
             item.prev_model = prev_model;
             out.push(Object {
                 entity: e,
-                layer: scene.layer(e),
+                layer,
                 item,
                 batch: None,
             });
@@ -1561,7 +1580,10 @@ fn objects(
         };
         let generated = GeneratedRead::of(cache.watched(watch));
         let item = DrawItem {
-            mesh_key: mesh_key.map_or_else(|| mr.mesh.0.as_str().into(), Into::into),
+            mesh_key: match mesh_key {
+                Some(own) => own.into(),
+                None => shared_key(&mut state.mesh_keys, &mr.mesh.0),
+            },
             mesh,
             material,
             model,
@@ -5041,6 +5063,105 @@ mod tests {
         c.culling_mask = !(1 << 5);
         scene.insert(cam, c);
         assert!(frame(&scene, &mut state)[0].view.particles.is_empty());
+    }
+
+    /// How long building a frame of 3000 renderers takes (in a release build:
+    /// `cargo test --release -p umbara_runtime --lib frame_building_time -- --ignored
+    /// --nocapture`).
+    #[test]
+    #[ignore]
+    fn frame_building_time() {
+        let mut scene = Scene::default_3d("t");
+        let cube = first_mesh(&scene);
+        for g in 0..30 {
+            let group = scene.spawn(&format!("Group {g}"), None);
+            for i in 0..100 {
+                let Some(c) = scene.duplicate(cube) else {
+                    unreachable!("copied");
+                };
+                scene.set_parent(c, Some(group), None);
+                scene.set_transform(
+                    c,
+                    umbara_scene::components::Transform::from_position(Vec3::new(
+                        i as f32, 0.0, g as f32,
+                    )),
+                );
+            }
+        }
+        let mut cache = AssetCache::default();
+        let mut state = FrameState::default();
+        let graphics = GraphicsSettings::default();
+        let mut frame = || {
+            cameras(
+                &scene,
+                &NoAssets,
+                &mut cache,
+                &mut state,
+                &graphics,
+                FrameInput {
+                    size: [1280, 720],
+                    dt: 1.0 / 60.0,
+                },
+                &|_| false,
+            )
+        };
+        for _ in 0..20 {
+            frame();
+        }
+        umbara_assets::profile::set_recording(true);
+        let _ = umbara_assets::profile::end_frame();
+        let start = std::time::Instant::now();
+        let n = 300;
+        let mut scopes: std::collections::BTreeMap<String, f64> = Default::default();
+        for _ in 0..n {
+            let cams = frame();
+            std::hint::black_box(cams);
+            for s in umbara_assets::profile::end_frame()
+                .map(|f| f.scopes)
+                .unwrap_or_default()
+            {
+                *scopes.entry(s.name.to_string()).or_default() += f64::from(s.ms);
+            }
+        }
+        let per = start.elapsed().as_secs_f64() * 1000.0 / f64::from(n);
+        println!("a frame built: {per:.3} ms");
+        for (name, ms) in scopes {
+            println!("  {:.3} ms  {name}", ms / f64::from(n));
+        }
+    }
+
+    /// Renderers of the same mesh share its key (the renderer sorts and groups by it, by
+    /// pointer first): a key each, they were compared letter by letter.
+    #[test]
+    fn renderers_of_a_mesh_share_its_key() {
+        let mut scene = Scene::default_3d("t");
+        let cube = first_mesh(&scene);
+        let Some(twin) = scene.duplicate(cube) else {
+            unreachable!("copied");
+        };
+        let mut cache = AssetCache::default();
+        let cams = cameras(
+            &scene,
+            &NoAssets,
+            &mut cache,
+            &mut FrameState::default(),
+            &GraphicsSettings::default(),
+            FrameInput {
+                size: [64, 64],
+                dt: 0.1,
+            },
+            &|_| false,
+        );
+        let key = |e: Entity| {
+            cams.iter()
+                .flat_map(|c| &c.items)
+                .find(|i| i.id == entity_id(e))
+                .map(|i| i.mesh_key.clone())
+        };
+        let (Some(a), Some(b)) = (key(cube), key(twin)) else {
+            unreachable!("both drawn");
+        };
+        assert!(Arc::ptr_eq(&a, &b), "{a} and {b}");
     }
 
     fn first_mesh(scene: &Scene) -> Entity {

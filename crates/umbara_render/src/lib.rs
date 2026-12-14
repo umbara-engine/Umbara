@@ -2738,7 +2738,8 @@ impl Renderer {
                     let mut n = 1;
                     while let Some(&j) = list.get(k + n) {
                         if slot_of[j] != slot_of[i] + n as u32
-                            || items[j].mesh_key != items[i].mesh_key
+                            || !(Arc::ptr_eq(&items[j].mesh_key, &items[i].mesh_key)
+                                || items[j].mesh_key == items[i].mesh_key)
                             || items[j].material.key != items[i].material.key
                         {
                             break;
