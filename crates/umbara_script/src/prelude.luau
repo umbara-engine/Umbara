@@ -1,5 +1,5 @@
 -- The Lua side of Umbara's script API. Run once per runtime with the `engine` table, whose
--- functions Rust replaces every frame (they reach the scene only while the frame runs).
+-- functions reach the scene only while a frame runs.
 local engine = ...
 
 local api = {}
@@ -857,6 +857,37 @@ local added = {}
 -- The game's scripts no entity has yet, by name: their code compiled, run (and their class
 -- known) the first time add_component adds one.
 local lazy_classes = {}
+
+-- A component's handle holds only its entity's id, so one per id does for every script and
+-- every read (`other.transform`, every frame): made the first time it's asked for, kept while
+-- anything holds it, and forgotten when its entity goes.
+local kept_handles = {}
+local function kept(make)
+	local known = setmetatable({}, { __mode = "v" })
+	table.insert(kept_handles, known)
+	return function(id)
+		local h = known[id]
+		if h == nil then
+			h = make(id)
+			known[id] = h
+		end
+		return h
+	end
+end
+make_transform = kept(make_transform)
+make_rigidbody = kept(make_rigidbody)
+make_renderer = kept(make_renderer)
+make_line = kept(make_line)
+make_trail = kept(make_trail)
+make_spline = kept(make_spline)
+make_wheel = kept(make_wheel)
+make_agent = kept(make_agent)
+make_volume = kept(make_volume)
+make_character = kept(make_character)
+make_audio = kept(make_audio)
+make_animation = kept(make_animation)
+make_animator = kept(make_animator)
+make_particles = kept(make_particles)
 
 -- Built-in components with more than fields (a renderer's material properties, a body's
 -- forces…), by name as written or shown, lower case without spaces: get_component gives
@@ -2503,15 +2534,46 @@ function api.forget(id)
 	instances_of[id] = nil
 	registry[id] = nil
 	ui_handlers[id] = nil
+	for _, known in kept_handles do
+		known[id] = nil
+	end
 end
 
+-- What each instance has: its entity and its components, by name.
+local handles = {
+	entity = make_entity,
+	transform = make_transform,
+	rigidbody = make_rigidbody,
+	renderer = make_renderer,
+	line = make_line,
+	wheel = make_wheel,
+	agent = make_agent,
+	post_volume = make_volume,
+	spline = make_spline,
+	trail = make_trail,
+	character = make_character,
+	audio = make_audio,
+	animation = make_animation,
+	animator = make_animator,
+	particles = make_particles,
+}
+
 -- Reads go to the script's table (declared fields giving their default), then to what every
--- script can do; `enabled` is the script's checkbox.
+-- script can do; `enabled` is the script's checkbox. The entity and its components
+-- (self.transform, self.spline…) are made the first time they're read and kept in the
+-- instance, unless the script declares that name itself: its field
+-- (`LapTimer.spline = DataFile()`) or its own value wins.
 local function metatable_for(class, id, slot)
 	return {
-		__index = function(_, k)
+		__index = function(t, k)
 			if k == "enabled" then
 				return engine.slot_enabled(id, slot)
+			end
+			local make = handles[k]
+			if make ~= nil and rawget(class, k) == nil then
+				local h = make(id)
+				rawset(t, k, h)
+				return h
 			end
 			local v = class[k]
 			if v ~= nil then
@@ -2532,39 +2594,12 @@ local function metatable_for(class, id, slot)
 	}
 end
 
--- What each instance is given: its entity and its components, by name.
-local handles = {
-	entity = make_entity,
-	transform = make_transform,
-	rigidbody = make_rigidbody,
-	renderer = make_renderer,
-	line = make_line,
-	wheel = make_wheel,
-	agent = make_agent,
-	post_volume = make_volume,
-	spline = make_spline,
-	trail = make_trail,
-	character = make_character,
-	audio = make_audio,
-	animation = make_animation,
-	animator = make_animator,
-	particles = make_particles,
-}
-
 -- An instance of a script on an entity: its fields over the script's table.
 function api.instance(class, id, fields, slot, name)
 	local inst = {}
 	for k, v in pairs(class) do
 		if is_field(v) and v.kind == "list" then
 			inst[k] = {}
-		end
-	end
-	-- The entity and its components (self.transform, self.spline…), unless the script
-	-- declares that name itself: its field (`LapTimer.spline = DataFile()`) or its own value
-	-- wins.
-	for k, make in pairs(handles) do
-		if rawget(class, k) == nil then
-			inst[k] = make(id)
 		end
 	end
 	for k, v in pairs(fields) do

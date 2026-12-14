@@ -777,6 +777,58 @@ fn engine_functions_are_kept_and_need_a_frame() {
     );
 }
 
+/// An entity's component handles are made the first time they're read, one per entity for
+/// every reader, and forgotten with the entity; a script's own value by a handle's name wins.
+#[test]
+fn component_handles_are_made_when_read_and_kept() {
+    let (mut scene, e, mut rt) = probe("handles-kept", "return GameScript()\n");
+    rt.update(&mut scene, 0.1, &Input::default());
+    let id = scene.id(e).0 as f64;
+    let (Ok(entity_ref), Ok(instance), Ok(forget), Ok(class), Ok(fields)) = (
+        rt.api.get::<mlua::Function>("entity_ref"),
+        rt.api.get::<mlua::Function>("instance"),
+        rt.api.get::<mlua::Function>("forget"),
+        rt.lua.create_table(),
+        rt.lua.create_table(),
+    ) else {
+        unreachable!("the prelude's functions");
+    };
+    let _ = class.set("spline", 5);
+    let Ok(inst) = instance.call::<mlua::Table>((&class, id, fields, 0, mlua::Value::Nil)) else {
+        unreachable!("no instance");
+    };
+    let handle = |t: &mlua::Table, k: &str| t.get::<mlua::Table>(k).map(|h| h.to_pointer());
+    let Ok(entity) = entity_ref.call::<mlua::Table>(id) else {
+        unreachable!("no entity handle");
+    };
+    assert!(
+        inst.raw_get::<mlua::Value>("rigidbody")
+            .is_ok_and(|v| v.is_nil()),
+        "made before it was read"
+    );
+    let (Ok(mine), Ok(again), Ok(other)) = (
+        handle(&inst, "rigidbody"),
+        handle(&inst, "rigidbody"),
+        handle(&entity, "rigidbody"),
+    ) else {
+        unreachable!("no rigid body handle");
+    };
+    assert_eq!(mine, again);
+    assert_eq!(mine, other, "one per entity");
+    assert!(
+        inst.get::<f64>("spline").is_ok_and(|v| v == 5.0),
+        "the script's own value"
+    );
+    // Held (a weakly kept handle nothing holds may be collected and made again).
+    let Ok(before) = entity.get::<mlua::Table>("transform") else {
+        unreachable!("no transform handle");
+    };
+    assert_eq!(handle(&entity, "transform").ok(), Some(before.to_pointer()));
+    // Its entity gone, the next one with its id (the same scene loaded again) gets its own.
+    let _ = forget.call::<()>(id);
+    assert!(handle(&entity, "transform").is_ok_and(|h| h != before.to_pointer()));
+}
+
 /// The best of five runs of `n` calls of `run`: the time of one call. Timings are noisy on a
 /// busy machine; the best run is the one least disturbed.
 fn best_of(n: u32, mut run: impl FnMut()) -> std::time::Duration {
@@ -809,4 +861,47 @@ return P
     let input = Input::default();
     let each = best_of(5000, || rt.update(&mut scene, 1.0 / 60.0, &input));
     println!("a frame: {each:?}");
+}
+
+/// What scripts' component handles cost: an instance made (its time, and what it keeps) and
+/// another entity's transform read (a timing, run by hand in release:
+/// `cargo test --release -p umbara_script handle_cost -- --ignored --nocapture`).
+#[test]
+#[ignore = "a timing, run by hand"]
+fn handle_cost() {
+    let (mut scene, e, mut rt) = probe("handle-cost", "return GameScript()\n");
+    rt.update(&mut scene, 0.1, &Input::default());
+    let id = scene.id(e).0 as f64;
+    let (Ok(instance), Ok(class)) = (
+        rt.api.get::<mlua::Function>("instance"),
+        rt.lua.create_table(),
+    ) else {
+        unreachable!("no api.instance");
+    };
+    let n = 10_000;
+    let _ = rt.lua.gc_collect();
+    let before = rt.lua.used_memory();
+    let start = std::time::Instant::now();
+    let made: Vec<mlua::Table> = (0..n)
+        .filter_map(|_| {
+            let fields = rt.lua.create_table().ok()?;
+            instance
+                .call::<mlua::Table>((&class, id, fields, 0, mlua::Value::Nil))
+                .ok()
+        })
+        .collect();
+    let each = start.elapsed() / n;
+    let _ = rt.lua.gc_collect();
+    let bytes = rt.lua.used_memory().saturating_sub(before) / n as usize;
+    println!("an instance: {each:?}, {bytes} bytes kept");
+    assert_eq!(made.len(), n as usize);
+
+    let reads = 200_000;
+    let code = format!(
+        "local b = Scene.find(\"Box\")\nfor i = 1, {reads} do\n    local p = b.transform.position\nend"
+    );
+    let each = best_of(1, || {
+        let _ = rt.eval(&mut scene, &code);
+    }) / reads;
+    println!("other.transform.position: {each:?}");
 }
