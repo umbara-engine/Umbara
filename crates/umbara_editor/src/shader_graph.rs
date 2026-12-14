@@ -1065,7 +1065,7 @@ mod tests {
         let ctx = egui::Context::default();
         crate::theme::install_fonts(&ctx, crate::theme::UiFont::default());
         let work = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 600.0));
-        let mut frame = |g: &mut GraphEditor, at: Pos2, delete: bool| {
+        let frame = |g: &mut GraphEditor, at: Pos2, delete: bool| {
             let mut events = vec![egui::Event::PointerMoved(at)];
             if delete {
                 events.push(egui::Event::Key {
