@@ -330,7 +330,12 @@ impl FrameState {
     /// Forgets where things were: the next frame shows no motion (after a scene change).
     pub fn reset(&mut self) {
         self.prev.clear();
-        self.batches.made = false;
+        // Made again for the next scene, whose entities have the last one's numbers: kept,
+        // its static geometry where the last one's moved was left out of the batches.
+        self.batches = StaticBatches {
+            on: self.batches.on,
+            ..StaticBatches::default()
+        };
         // Its cameras cut to (none drew there).
         self.last_cameras.clear();
         self.epoch += 1;
@@ -5850,6 +5855,70 @@ mod tests {
         assert!(cut(a, 40.0), "a jump");
         assert!(cut(b, 40.0), "another camera");
         assert!(!cut(b, 40.5), "going on");
+    }
+
+    /// The next scene's static geometry is batched (its entities have the last one's numbers:
+    /// those that moved in it were left out).
+    #[test]
+    fn the_next_scenes_statics_are_batched() {
+        use umbara_scene::components::StaticFlags;
+        // Its entities have the last one's numbers: the same scene elsewhere.
+        let level = |x: f32| {
+            let mut scene = Scene::default_3d("t");
+            let mut cubes = Vec::new();
+            for i in 0..6 {
+                let c = scene.spawn(&format!("Cube {i}"), None);
+                scene.insert(c, MeshRenderer::with_mesh("builtin:cube"));
+                scene.set_transform(
+                    c,
+                    Transform::from_position(Vec3::new(x + i as f32, 0.0, 0.0)),
+                );
+                scene.set_statics(
+                    c,
+                    StaticFlags {
+                        batching: true,
+                        ..StaticFlags::default()
+                    },
+                );
+                cubes.push(c);
+            }
+            (scene, cubes)
+        };
+        let mut cache = AssetCache::default();
+        let mut state = FrameState::default();
+        state.set_static_batching(true);
+        let mut draw = |scene: &Scene, state: &mut FrameState| {
+            cameras(
+                scene,
+                &NoAssets,
+                &mut cache,
+                state,
+                &GraphicsSettings::default(),
+                FrameInput {
+                    size: [64, 64],
+                    dt: 0.1,
+                },
+                &|_| false,
+            )
+            .into_iter()
+            .flat_map(|c| c.items)
+            .collect::<Vec<_>>()
+        };
+        let (first, before) = level(0.0);
+        draw(&first, &mut state);
+        state.reset();
+        let (next, cubes) = level(2.0);
+        assert_eq!(cubes, before, "the same numbers");
+        let items = draw(&next, &mut state);
+        let items = draw(&next, &mut state)
+            .into_iter()
+            .chain(items)
+            .collect::<Vec<_>>();
+        let alone: Vec<_> = cubes
+            .iter()
+            .filter(|&&e| items.iter().any(|i| i.id == entity_id(e)))
+            .collect();
+        assert!(alone.is_empty(), "drawn alone: {alone:?}");
     }
 
     /// Static entities under something that moves (a rig a timeline plays): the batch is
