@@ -116,7 +116,7 @@ impl Keys {
 /// and Ctrl+V (and Ctrl+Insert, Shift+Delete, Shift+Insert) into those instead of key
 /// presses (a paste only when the system's clipboard holds text), so shortcuts on them would
 /// never fire.
-fn clipboard_keys(i: &InputState) -> Vec<Key> {
+pub(crate) fn clipboard_keys(i: &InputState) -> Vec<Key> {
     let command = i.modifiers.command;
     i.events
         .iter()

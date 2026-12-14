@@ -279,6 +279,17 @@ pub struct AgentsShown {
 }
 
 impl PreferencesWindow {
+    /// Whether a shortcut is being recorded: the keys pressed are for it, not for the
+    /// commands they're bound to.
+    pub fn recording(&self) -> bool {
+        self.open && self.listening.is_some()
+    }
+
+    /// Waits for the keys of `c` (as clicking its shortcut does).
+    pub fn record(&mut self, c: Command) {
+        self.listening = Some(c);
+    }
+
     /// Shows the window. Returns whether anything changed (to save it).
     pub fn ui(
         &mut self,
@@ -291,10 +302,13 @@ impl PreferencesWindow {
         }
         let t = Tokens::get(ctx);
         let mut changed = false;
-        // Keys for the command waiting for them.
+        // Keys for the command waiting for them. Ctrl+C, Ctrl+X and Ctrl+V come as Copy, Cut
+        // and Paste rather than key presses.
         if let Some(c) = self.listening {
             let got = ctx.input_mut(|i| {
-                let mut got = None;
+                let mut got = crate::shortcuts::clipboard_keys(i)
+                    .last()
+                    .map(|&k| (k, i.modifiers));
                 for e in &i.events {
                     if let egui::Event::Key {
                         key,
@@ -441,7 +455,7 @@ impl PreferencesWindow {
                                 r = r.on_hover_text(format!("Also used by {}", names.join(", ")));
                             }
                             if r.clicked() {
-                                self.listening = Some(c);
+                                self.record(c);
                             }
                             ui.horizontal(|ui| {
                                 if ui

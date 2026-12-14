@@ -8697,8 +8697,9 @@ impl eframe::App for App {
         self.scene_view.smaa =
             self.prefs.scene_anti_aliasing == crate::preferences::SceneAntiAliasing::Smaa;
         umbara_assets::blender::set_path(Some(self.prefs.blender_path.trim().into()));
-        // Nothing is done with the keys while something opens, nor behind a dialog.
-        if self.loading.is_none() && !modal_open(&ctx) {
+        // Nothing is done with the keys while something opens, nor behind a dialog, nor
+        // while Preferences records them for a shortcut.
+        if self.loading.is_none() && !modal_open(&ctx) && !self.prefs_window.recording() {
             self.shortcuts(&ctx);
         }
         self.poll_build(&ctx);

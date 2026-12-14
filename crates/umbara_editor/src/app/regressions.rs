@@ -476,3 +476,30 @@ fn shortcuts_wait_behind_a_dialog() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Keys pressed to record a shortcut in Preferences are only recorded: Delete doesn't delete
+/// the selection. Ctrl+C, which the window sends as Copy, can be recorded too.
+#[test]
+fn recording_a_shortcut_runs_nothing() {
+    let (mut h, dir) = editor("record-keys");
+    assert!(h.state_mut().select("Cube"));
+    h.state_mut().prefs_window.open = true;
+    h.state_mut().prefs_window.record(Command::Frame);
+    frames(&mut h, 2);
+    h.key_press(egui::Key::Delete);
+    frames(&mut h, 2);
+    assert!(h.state().scene.find("Cube").is_some(), "not deleted");
+    let keys = |h: &H| h.state().prefs.keymap().get(Command::Frame);
+    assert_eq!(keys(&h), crate::shortcuts::Keys::parse("Del"), "recorded");
+    h.state_mut().prefs_window.record(Command::Frame);
+    frames(&mut h, 2);
+    h.event_modifiers(egui::Event::Copy, egui::Modifiers::COMMAND);
+    frames(&mut h, 2);
+    assert_eq!(
+        keys(&h),
+        crate::shortcuts::Keys::parse("Ctrl+C"),
+        "Ctrl+C recorded"
+    );
+    assert!(h.state().clipboard.is_none(), "nothing copied");
+    let _ = std::fs::remove_dir_all(&dir);
+}
