@@ -161,9 +161,11 @@ fn rasterize(hf: &mut Heightfield, g: &Grid, tri: &[Vec3; 3], area: u8, merge: i
             }
             let lo = lo.max(0.0);
             let hi = hi.min(by);
+            // Spans past the top cell are squeezed into it (a scene over 6,500 m tall at
+            // 0.1 m cells): the bottom kept below the top, so a span is never empty.
             let max = u16::MAX as f32 - 1.0;
-            let smin = (lo / g.ch).floor().clamp(0.0, max) as u16;
-            let smax = ((hi / g.ch).ceil().clamp(smin as f32 + 1.0, max)) as u16;
+            let smin = (lo / g.ch).floor().clamp(0.0, max - 1.0) as u16;
+            let smax = (hi / g.ch).ceil().max(smin as f32 + 1.0).min(max) as u16;
             hf.add_span(x, z, smin, smax, area, merge);
         }
     }
@@ -1229,6 +1231,30 @@ pub(crate) mod tests {
         assert_eq!(filled, 10, "{filled}");
         // Tops are rounded up, at least a cell above their bottoms (as Recast does).
         assert!(hf.cols.iter().flatten().all(|s| s.smax == 3));
+    }
+
+    /// A triangle past the tallest height a span can have (6,553 m over the lowest at 0.1 m
+    /// cells: a kill floor far below) is squeezed into the top cell, not a panic.
+    #[test]
+    fn triangles_past_the_top_are_squeezed_in() {
+        let g = Grid {
+            bmin: Vec3::new(0.0, -10_000.0, 0.0),
+            cs: 1.0,
+            ch: 0.1,
+        };
+        let mut hf = Heightfield {
+            w: 2,
+            h: 2,
+            cols: vec![Vec::new(); 4],
+        };
+        let tri = [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(2.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 2.0),
+        ];
+        rasterize(&mut hf, &g, &tri, WALKABLE, 1, 10.0);
+        let s = hf.cols[0].first().map(|s| (s.smin, s.smax));
+        assert!(s.is_some_and(|(lo, hi)| lo < hi), "{s:?}");
     }
 
     #[test]

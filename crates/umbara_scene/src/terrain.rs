@@ -549,9 +549,45 @@ impl TerrainSet {
             .max(0.05)
             * 0.5;
         let above = |p: Vec3| self.height_at(p.x, p.z).map(|h| p.y - h);
-        let mut t = 0.0;
+        // Straight up or down: the ground under it, if the ray reaches it.
+        if dir.x.abs() < 1e-6 && dir.z.abs() < 1e-6 {
+            let h = self.height_at(origin.x, origin.z)?;
+            let t = (h - origin.y) / dir.y;
+            if !(0.0..=max).contains(&t) {
+                return None;
+            }
+            let hit = Vec3::new(origin.x, h, origin.z);
+            return Some((hit, self.tile_at(hit.x, hit.z)?.entity));
+        }
+        // Only the stretch over the tiles is walked (a ray that misses them, with no
+        // distance given, would walk forever: `t` stops growing past 2^24 steps).
+        let (lo, hi) = self.tiles.iter().fold(
+            (Vec2::splat(f32::MAX), Vec2::splat(f32::MIN)),
+            |(lo, hi), t| {
+                let o = Vec2::new(t.origin.x, t.origin.z);
+                (lo.min(o), hi.max(o + Vec2::new(t.size.x, t.size.z)))
+            },
+        );
+        let (mut start, mut end) = (0.0f32, max);
+        for (o, d, lo, hi) in [(origin.x, dir.x, lo.x, hi.x), (origin.z, dir.z, lo.y, hi.y)] {
+            if d.abs() < 1e-9 {
+                if o < lo - step || o > hi + step {
+                    return None;
+                }
+                continue;
+            }
+            let (a, b) = ((lo - step - o) / d, (hi + step - o) / d);
+            start = start.max(a.min(b));
+            end = end.min(a.max(b));
+        }
+        if !(start <= end) {
+            return None;
+        }
+        // At most a million steps, however long the stretch.
+        let step = step.max((end - start) / 1.0e6);
+        let mut t = start;
         let mut prev: Option<(f32, f32)> = None;
-        while t <= max {
+        while t <= end {
             let p = origin + dir * t;
             match above(p) {
                 Some(a) if a <= 0.0 => {
@@ -948,6 +984,25 @@ mod tests {
         assert!(
             set.raycast(Vec3::new(10.0, 20.0, 10.0), Vec3::Y, 100.0)
                 .is_none()
+        );
+        // Straight down, with no distance given (as scripts ask): the ground under it.
+        let down = set.raycast(Vec3::new(10.0, 20.0, 10.0), Vec3::NEG_Y, f32::MAX);
+        assert!(down.is_some_and(|(p, _)| (p.y - 3.0).abs() < 0.01));
+        // Missing the terrain, with no distance given: no hit, and it ends.
+        for (o, d) in [
+            (Vec3::new(10.0, 20.0, 10.0), Vec3::new(1.0, 0.5, 0.0)),
+            (Vec3::new(-50.0, 20.0, -50.0), Vec3::new(-1.0, -0.1, 0.0)),
+            (Vec3::new(-50.0, 20.0, 10.0), Vec3::Y),
+        ] {
+            assert!(set.raycast(o, d, f32::MAX).is_none(), "{o} {d}");
+        }
+        // From far away, reaching it.
+        let from = Vec3::new(-1000.0, 20.0, 10.0);
+        let far = set.raycast(from, Vec3::new(8.0, 2.99, 10.0) - from, f32::MAX);
+        assert!(
+            far.is_some_and(|(p, _)| (p.y - 3.0).abs() < 0.01),
+            "from afar: {:?}",
+            far.map(|h| h.0)
         );
     }
 

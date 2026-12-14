@@ -428,6 +428,10 @@ pub fn build(items: &[DrawItem]) -> SceneBvh {
             ) else {
                 continue;
             };
+            // A NaN or infinite corner (a script's bad value) splits nowhere: left out.
+            if !(a.is_finite() && b.is_finite() && c.is_finite()) {
+                continue;
+            }
             tris.push(Tri {
                 v: [a, b, c],
                 center: (a + b + c) / 3.0,
@@ -508,7 +512,8 @@ pub fn build(items: &[DrawItem]) -> SceneBvh {
                     best = (cost, split);
                 }
             }
-            if best.0 >= bounds.area() * count as f32 {
+            // No split found, or none cheaper than a leaf.
+            if best.1 == 0 || best.0 >= bounds.area() * count as f32 {
                 leaf(&mut nodes);
                 continue;
             }
@@ -519,6 +524,11 @@ pub fn build(items: &[DrawItem]) -> SceneBvh {
                     part.swap(k, left);
                     left += 1;
                 }
+            }
+            // A side left empty would be split again as it is, forever.
+            if left == 0 || left == count {
+                leaf(&mut nodes);
+                continue;
             }
             let child = nodes.len();
             nodes.push((Aabb::EMPTY, 0, 0));
@@ -796,6 +806,21 @@ pub(crate) mod tests {
         it.model = Mat4::from_translation(Vec3::Y * y);
         it.id = id;
         it
+    }
+
+    /// An object with a NaN or infinite corner (a script's bad value) is left out, not split
+    /// forever: the rest is built and traced as without it.
+    #[test]
+    fn non_finite_objects_are_left_out() {
+        let mut bad = cubes(1).remove(0);
+        bad.model = Mat4::from_translation(Vec3::new(f32::INFINITY, 0.0, 0.0));
+        let mut nan = cubes(1).remove(0);
+        nan.model = Mat4::from_scale(Vec3::splat(f32::NAN));
+        let mut items = cubes(40);
+        let good = build(&items).triangles.len();
+        items.push(bad);
+        items.push(nan);
+        assert_eq!(build(&items).triangles.len(), good);
     }
 
     /// A project shader's material, its properties as they start.
