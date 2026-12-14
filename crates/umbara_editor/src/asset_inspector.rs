@@ -1160,7 +1160,10 @@ fn audio_ui(ui: &mut Ui, guid: &str, ctx: &mut Context) -> Option<AssetAction> {
             false,
             Some("0: the smallest. 1: the best. 0.5 sounds like the original to most ears."),
             |ui| {
-                changed |= widgets::slider(ui, &mut s.quality, 0.0..=1.0, 2).changed();
+                changed |=
+                    dragged_then_set(ui, ("audio-quality", guid), &mut s.quality, |ui, q| {
+                        widgets::slider(ui, q, 0.0..=1.0, 2)
+                    });
             },
         );
     }
@@ -1182,6 +1185,30 @@ fn audio_ui(ui: &mut Ui, guid: &str, ctx: &mut Context) -> Option<AssetAction> {
             .color(t.text_faint),
     );
     changed.then(|| AssetAction::AudioImport(guid.to_owned(), s))
+}
+
+/// A value set by dragging (`widget` draws it), taken once let go: while it's dragged, what
+/// it shows is kept aside under `key`. Setting an asset's import as it's dragged imported it
+/// again every frame (a whole clip encoded each, on the interface's thread). True when it's
+/// set.
+fn dragged_then_set(
+    ui: &mut Ui,
+    key: impl std::hash::Hash + std::fmt::Debug,
+    v: &mut f32,
+    widget: impl FnOnce(&mut Ui, &mut f32) -> egui::Response,
+) -> bool {
+    let id = egui::Id::new(key);
+    let held = ui.data(|d| d.get_temp::<f32>(id));
+    let mut shown = held.unwrap_or(*v);
+    let r = widget(ui, &mut shown);
+    if r.dragged() {
+        ui.data_mut(|d| d.insert_temp(id, shown));
+        return false;
+    }
+    ui.data_mut(|d| d.remove::<f32>(id));
+    let set = (held.is_some() || r.changed()) && shown != *v;
+    *v = shown;
+    set
 }
 
 /// A synth: what scripts can move and fire in it (its parameters and events), how long it
@@ -2466,6 +2493,52 @@ fn custom_effects_ui(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A slider dragged sets its value once, when let go (shown as it moves meanwhile).
+    #[test]
+    fn dragged_values_are_set_when_let_go() {
+        use egui_kittest::Harness;
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(300.0, 40.0))
+            .build_ui_state(
+                |ui, (v, sets): &mut (f32, u32)| {
+                    if dragged_then_set(ui, "q", v, |ui, q| {
+                        widgets::slider_with(
+                            ui,
+                            q,
+                            0.0..=1.0,
+                            widgets::SliderOpts {
+                                width: Some(262.0),
+                                ..Default::default()
+                            },
+                        )
+                    }) {
+                        *sets += 1;
+                    }
+                },
+                (0.0, 0),
+            );
+        h.run();
+        let button = |pressed: bool, x: f32| egui::Event::PointerButton {
+            pos: egui::pos2(x, 20.0),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        h.event(egui::Event::PointerMoved(egui::pos2(20.0, 20.0)));
+        h.event(button(true, 20.0));
+        h.run();
+        for x in [60.0, 100.0, 140.0] {
+            h.event(egui::Event::PointerMoved(egui::pos2(x, 20.0)));
+            h.run();
+        }
+        assert_eq!(*h.state(), (0.0, 0), "dragged: not set yet");
+        h.event(button(false, 140.0));
+        h.run();
+        let (v, sets) = *h.state();
+        assert_eq!(sets, 1, "set once");
+        assert!(v > 0.5, "where it was let go: {v}");
+    }
 
     /// The Inspector lists every effect a profile has (Add Effect offers the rest): a new
     /// effect left out of `post_effects!` could never be added.
