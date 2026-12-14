@@ -415,7 +415,7 @@ impl Environment {
     pub(crate) fn sky_key(&self) -> String {
         let v = |v: Vec3| format!("{:.4},{:.4},{:.4}", v.x, v.y, v.z);
         format!(
-            "{:?}|{}|{}|{:.3}|{:.3}|{:.3}|{:.3}|{}|{}|{}|{}@{:x}|{:.3}|{:.3}|{}|{:?}|{:.3}|{}|{}",
+            "{:?}|{}|{}|{:.3}|{:.3}|{:.3}|{:.3}|{}|{}|{}|{}@{:x}|{:.3}|{:.3}|{}|{}",
             self.sky,
             v(self.sky_tint),
             v(self.ground),
@@ -435,10 +435,18 @@ impl Environment {
             self.hdri_rotation,
             self.hdri_exposure,
             v(self.sky_color),
-            self.ambient,
-            self.ambient_intensity,
-            v(self.ambient_color),
-            v(self.sun.0) + &v(self.sun.1),
+            // The sun, in skies it lights (not the ambient light, which shaders apply over
+            // the capture): in steps of about half a degree, so a sun that moves (a day going
+            // by) captures the sky again now and then, not every frame.
+            if matches!(self.sky, SkyMode::Procedural | SkyMode::Physical) {
+                let step = |v: Vec3| {
+                    let r = (v * 100.0).round();
+                    format!("{},{},{}", r.x, r.y, r.z)
+                };
+                step(self.sun.0.normalize_or_zero()) + "|" + &step(self.sun.1)
+            } else {
+                String::new()
+            },
         )
     }
 }
@@ -1392,6 +1400,29 @@ mod sky_tests {
         env.hdri = Some(hdri());
         assert_ne!(env.sky_key(), before);
         drop(kept);
+    }
+
+    /// The sky is captured again for what changes it: not its ambient light (applied over
+    /// it), not a sun it doesn't show, and not each small step of a sun that moves.
+    #[test]
+    fn skies_are_captured_again_only_for_what_they_show() {
+        let mut env = Environment {
+            sky: SkyMode::Physical,
+            sun: (Vec3::new(0.3, -0.8, 0.2), Vec3::ONE),
+            ..Default::default()
+        };
+        let before = env.sky_key();
+        env.ambient_intensity += 0.5;
+        env.ambient_color = Vec3::new(0.2, 0.3, 0.4);
+        assert_eq!(env.sky_key(), before, "ambient light");
+        env.sun.0 += Vec3::splat(0.0004);
+        assert_eq!(env.sky_key(), before, "a frame's step");
+        env.sun.0 = Vec3::new(0.3, -0.5, 0.6);
+        assert_ne!(env.sky_key(), before, "a sun elsewhere");
+        env.sky = SkyMode::Gradient;
+        let gradient = env.sky_key();
+        env.sun.0 = Vec3::new(-0.9, -0.1, 0.0);
+        assert_eq!(env.sky_key(), gradient, "a sun it doesn't show");
     }
 }
 
