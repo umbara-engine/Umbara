@@ -456,7 +456,7 @@ pub fn write_texture_meta(path: &Path, settings: TextureImport) -> Result<(), St
         audio: None,
     })
     .map_err(|e| e.to_string())?;
-    write_atomic(&meta_path(path), text).map_err(|e| format!("{}: {e}", path.display()))
+    write_atomic(meta_path(path), text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// Whether `write_atomic` put the whole file in place and left nothing beside it.

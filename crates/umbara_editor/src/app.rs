@@ -7478,8 +7478,15 @@ impl App {
         };
         let exported = self.pkg_export.ui(ctx, &self.db);
         self.package_action(exported);
+        // The open scene, when it has changes not saved: a package replacing it asks first.
+        let unsaved = self
+            .scene_path
+            .as_ref()
+            .filter(|_| self.dirty())
+            .and_then(|p| p.strip_prefix(root.join("Assets")).ok())
+            .map(|p| p.to_string_lossy().replace('\\', "/"));
         if let Some(w) = &mut self.pkg_import
-            && let Some(done) = w.ui(ctx, &root)
+            && let Some(done) = w.ui(ctx, &root, unsaved.as_deref())
         {
             self.pkg_import = None;
             self.package_action(done);

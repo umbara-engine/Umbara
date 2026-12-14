@@ -332,6 +332,8 @@ pub struct ImportWindow {
     /// The same package imported before (its version).
     previous: Option<String>,
     error: Option<String>,
+    /// Import was clicked with a ticked file replacing the open scene's unsaved changes: asked.
+    confirm: bool,
 }
 
 impl ImportWindow {
@@ -367,6 +369,7 @@ impl ImportWindow {
             settings: untouched,
             previous,
             error: None,
+            confirm: false,
         })
     }
 
@@ -395,8 +398,28 @@ impl ImportWindow {
         }
     }
 
-    /// Draws it; `Some` once it's done (imported or cancelled), with what to do.
-    pub fn ui(&mut self, ctx: &egui::Context, project_root: &Path) -> Option<Option<PkgAction>> {
+    /// The ticked file that replaces `unsaved` (the open scene, under `Assets/`, when it has
+    /// changes not saved): importing it loads the package's in its place.
+    fn replaces_unsaved(&self, unsaved: Option<&str>) -> Option<&str> {
+        let unsaved = unsaved?;
+        self.planned
+            .iter()
+            .find(|p| {
+                p.status != Status::Same
+                    && self.chosen.contains(&p.path)
+                    && p.target.eq_ignore_ascii_case(unsaved)
+            })
+            .map(|p| p.target.as_str())
+    }
+
+    /// Draws it; `Some` once it's done (imported or cancelled), with what to do. `unsaved`:
+    /// the open scene (its path under `Assets/`) when it has changes not saved.
+    pub fn ui(
+        &mut self,
+        ctx: &egui::Context,
+        project_root: &Path,
+        unsaved: Option<&str>,
+    ) -> Option<Option<PkgAction>> {
         let mut open = true;
         let mut done = None;
         egui::Window::new("Import Package")
@@ -407,7 +430,7 @@ impl ImportWindow {
             .resizable(true)
             .default_size(vec2(540.0, 560.0))
             .show(ctx, |ui| {
-                done = self.contents(ui, project_root);
+                done = self.contents(ui, project_root, unsaved);
             });
         if !open {
             return Some(None);
@@ -415,7 +438,12 @@ impl ImportWindow {
         done
     }
 
-    fn contents(&mut self, ui: &mut Ui, project_root: &Path) -> Option<Option<PkgAction>> {
+    fn contents(
+        &mut self,
+        ui: &mut Ui,
+        project_root: &Path,
+        unsaved: Option<&str>,
+    ) -> Option<Option<PkgAction>> {
         let t = Tokens::get(ui.ctx());
         let m = &self.pkg.manifest;
         ui.horizontal(|ui| {
@@ -520,6 +548,20 @@ impl ImportWindow {
         if let Some(e) = &self.error {
             ui.label(RichText::new(e).color(t.danger).size(11.5));
         }
+        let replaces = self.replaces_unsaved(unsaved).map(str::to_owned);
+        if replaces.is_none() {
+            self.confirm = false;
+        }
+        if let Some(scene) = &replaces {
+            ui.label(
+                RichText::new(format!(
+                    "{scene} is open with changes not saved: importing replaces it, and they're \
+                     lost (untick it to keep them)"
+                ))
+                .color(t.danger)
+                .size(11.5),
+            );
+        }
         ui.separator();
         let mut out = None;
         ui.horizontal(|ui| {
@@ -534,10 +576,24 @@ impl ImportWindow {
                 .color(t.text_faint),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Import").clicked()
-                    && let Some(done) = self.import(project_root)
-                {
-                    out = Some(Some(done));
+                // Replacing unsaved changes is asked once more.
+                if self.confirm {
+                    if ui.button("Replace Unsaved Changes").clicked()
+                        && let Some(done) = self.import(project_root)
+                    {
+                        out = Some(Some(done));
+                    }
+                    if ui.button("Back").clicked() {
+                        self.confirm = false;
+                    }
+                    return;
+                }
+                if ui.button("Import").clicked() {
+                    if replaces.is_some() {
+                        self.confirm = true;
+                    } else if let Some(done) = self.import(project_root) {
+                        out = Some(Some(done));
+                    }
                 }
                 if ui.button("Cancel").clicked() {
                     out = Some(None);
@@ -852,6 +908,54 @@ fn imported_text(secs: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// A ticked file that replaces the open scene, with changes not saved, is the one
+    /// Import asks about; unticked, the same, or no changes: none.
+    #[test]
+    fn imports_replacing_the_unsaved_scene_are_asked() {
+        use super::*;
+        let planned = |path: &str, status| Planned {
+            path: path.into(),
+            target: path.into(),
+            status,
+        };
+        let mut w = ImportWindow {
+            source: PathBuf::from("Game.upkg"),
+            pkg: Package {
+                manifest: Default::default(),
+                icon: None,
+                entries: Vec::new(),
+            },
+            planned: vec![
+                planned("Scenes/Main.uscene", Status::Changed),
+                planned("Scenes/Other.uscene", Status::New),
+                planned("Scenes/Same.uscene", Status::Same),
+            ],
+            chosen: [
+                "Scenes/Main.uscene",
+                "Scenes/Other.uscene",
+                "Scenes/Same.uscene",
+            ]
+            .map(String::from)
+            .into(),
+            settings: false,
+            previous: None,
+            error: None,
+            confirm: false,
+        };
+        assert_eq!(
+            w.replaces_unsaved(Some("Scenes/Main.uscene")),
+            Some("Scenes/Main.uscene")
+        );
+        assert_eq!(w.replaces_unsaved(None), None, "saved");
+        assert_eq!(w.replaces_unsaved(Some("Scenes/Same.uscene")), None);
+        w.chosen.remove("Scenes/Main.uscene");
+        assert_eq!(
+            w.replaces_unsaved(Some("Scenes/Main.uscene")),
+            None,
+            "unticked"
+        );
+    }
+
     #[test]
     fn import_dates_read_as_days() {
         assert_eq!(super::imported_text(0), "—");
