@@ -19,6 +19,8 @@ pub struct Game {
     /// Shared with the threads loading scenes.
     pak: Arc<Pak>,
     cache: AssetCache,
+    /// Frames left before the assets only the last scene read are let go.
+    letting_go: Option<u32>,
     runtime: Runtime,
     /// What went wrong switching scenes, for the log.
     notes: Vec<LogLine>,
@@ -47,6 +49,10 @@ pub struct Game {
 
 /// How long the first scene takes to come in from black after the splash (seconds).
 pub const SPLASH_FADE: f32 = 0.25;
+
+/// Frames a scene runs before the assets only the scene before it read are let go (what it
+/// reads meanwhile, it takes back from them).
+const LET_GO_AFTER: u32 = 120;
 
 /// Scripts and prefabs from the pak.
 struct PakSource<'a>(&'a Pak);
@@ -291,6 +297,7 @@ impl Game {
             pak: Arc::new(pak),
             graphics,
             cache: AssetCache::default(),
+            letting_go: None,
             runtime,
             notes,
             frame: frame::FrameState::default(),
@@ -515,6 +522,10 @@ impl Game {
             // The last scene's sounds stop, and the new one's sources are new (its entities
             // may have the same numbers as the last one's: they'd be taken for them).
             self.audio.reset();
+            // What only the last scene read is let go once this one has run a while: what
+            // it reads meanwhile is kept, not read again.
+            self.cache.set_aside();
+            self.letting_go = Some(LET_GO_AFTER);
         }
         self.prewarm = true;
     }
@@ -635,6 +646,13 @@ impl Game {
     /// the last.
     pub fn frame(&mut self, size: [u32; 2], dt: f32) -> Vec<frame::CameraDraw> {
         self.screen = size;
+        if let Some(n) = &mut self.letting_go {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                self.letting_go = None;
+                self.cache.let_go();
+            }
+        }
         // A game playing: what's static is merged.
         self.frame.set_static_batching(true);
         frame::cameras(

@@ -955,12 +955,101 @@ pub struct AssetCache {
     generation: u64,
     /// Models' import warnings, to be told.
     warnings: Vec<String>,
+    /// What was read before the scene changed ([`AssetCache::set_aside`]): taken back when
+    /// read again, let go with the rest ([`AssetCache::let_go`]).
+    aside: Aside,
     /// The generated assets read while [`AssetCache::watch_generated`] watches.
     generated_read: Vec<String>,
     watching: u32,
 }
 
+/// What an [`AssetCache`] holds, set aside.
+#[derive(Default)]
+struct Aside {
+    models: HashMap<String, Result<Arc<ModelData>, String>>,
+    images: HashMap<String, Result<Arc<ImageData>, String>>,
+    materials: HashMap<String, Result<Arc<MaterialData>, String>>,
+    render_textures: HashMap<String, Option<RenderTextureData>>,
+    probes: HashMap<String, Option<Arc<Vec<u8>>>>,
+    lods: HashMap<String, Arc<MeshData>>,
+    texts: HashMap<String, Option<Arc<String>>>,
+    shaders: HashMap<String, Result<Arc<ShaderDecl>, ShaderError>>,
+    audio: HashMap<String, Option<Arc<Vec<u8>>>>,
+    fonts: HashMap<String, Option<Arc<Vec<u8>>>>,
+}
+
+impl Aside {
+    /// Forgets `g` (its file changed).
+    fn forget(&mut self, g: &str) {
+        self.models.remove(g);
+        self.images.remove(g);
+        self.materials.remove(g);
+        self.render_textures.remove(g);
+        self.probes.remove(g);
+        self.texts.remove(g);
+        self.shaders.remove(g);
+        self.audio.remove(g);
+        self.fonts.remove(g);
+        self.lods.retain(|r, _| !r.starts_with(g));
+    }
+
+    fn len(&self) -> usize {
+        self.models.len()
+            + self.images.len()
+            + self.materials.len()
+            + self.render_textures.len()
+            + self.probes.len()
+            + self.lods.len()
+            + self.texts.len()
+            + self.shaders.len()
+            + self.audio.len()
+            + self.fonts.len()
+    }
+}
+
+/// `key` taken back from `aside` into `held`, if it's there and not held.
+fn back<V>(held: &mut HashMap<String, V>, aside: &mut HashMap<String, V>, key: &str) {
+    if !aside.is_empty()
+        && !held.contains_key(key)
+        && let Some(v) = aside.remove(key)
+    {
+        held.insert(key.to_owned(), v);
+    }
+}
+
 impl AssetCache {
+    /// Sets aside everything read so far (a scene changes): what's read again before
+    /// [`AssetCache::let_go`] is taken back as it was, not read again; the rest is let go
+    /// then. What only the last scene read doesn't stay for the rest of the game.
+    pub fn set_aside(&mut self) {
+        fn put<V>(from: &mut HashMap<String, V>, into: &mut HashMap<String, V>) {
+            if into.is_empty() {
+                std::mem::swap(from, into);
+            } else {
+                into.extend(from.drain());
+            }
+        }
+        let a = &mut self.aside;
+        put(&mut self.models, &mut a.models);
+        put(&mut self.images, &mut a.images);
+        put(&mut self.materials, &mut a.materials);
+        put(&mut self.render_textures, &mut a.render_textures);
+        put(&mut self.probes, &mut a.probes);
+        put(&mut self.lods, &mut a.lods);
+        put(&mut self.texts, &mut a.texts);
+        put(&mut self.shaders, &mut a.shaders);
+        put(&mut self.audio, &mut a.audio);
+        put(&mut self.fonts, &mut a.fonts);
+    }
+
+    /// Lets go of what [`AssetCache::set_aside`] set aside and nothing read since (what the
+    /// scene before needed, the scene now doesn't). Returns how many assets that was.
+    pub fn let_go(&mut self) -> usize {
+        let n = self.aside.len();
+        self.aside = Aside::default();
+        n
+    }
+
     /// Takes in what `other` loaded (on another thread, say) that this hasn't: what this
     /// holds already stays as it is.
     pub fn absorb(&mut self, other: AssetCache) {
@@ -1030,6 +1119,7 @@ impl AssetCache {
         if guid.is_empty() {
             return None;
         }
+        back(&mut self.audio, &mut self.aside.audio, guid);
         self.audio
             .entry(guid.to_owned())
             .or_insert_with(|| src.load_audio(guid).ok().map(Arc::new))
@@ -1041,6 +1131,7 @@ impl AssetCache {
         if guid.is_empty() {
             return None;
         }
+        back(&mut self.fonts, &mut self.aside.fonts, guid);
         self.fonts
             .entry(guid.to_owned())
             .or_insert_with(|| src.load_font(guid).ok().map(Arc::new))
@@ -1108,19 +1199,20 @@ impl AssetCache {
 
     /// Whether the image `r` was read (or failed to be, or is being imported).
     pub fn has_image(&self, r: &str) -> bool {
-        self.images.contains_key(r)
+        self.images.contains_key(r) || self.aside.images.contains_key(r)
     }
 
     /// Lets go of the image `r`, read for a passing use (a thumbnail made from it): read
     /// again if asked again. Whatever was made from it keeps its own (it holds the image).
     pub fn forget_image(&mut self, r: &str) {
         self.images.remove(r);
+        self.aside.images.remove(r);
     }
 
     /// Whether the model `guid` was read (or failed to be): [`model`](Self::model) then gives
     /// it at once.
     pub fn has_model(&self, guid: &str) -> bool {
-        self.models.contains_key(guid)
+        self.models.contains_key(guid) || self.aside.models.contains_key(guid)
     }
 
     /// A model for drawing: imported in the background if that's on (`None` until then).
@@ -1129,6 +1221,7 @@ impl AssetCache {
         src: &dyn AssetSource,
         guid: &str,
     ) -> Option<Arc<ModelData>> {
+        back(&mut self.models, &mut self.aside.models, guid);
         if let Some(m) = self.models.get(guid) {
             return m.as_ref().ok().cloned();
         }
@@ -1160,6 +1253,7 @@ impl AssetCache {
             self.audio.remove(g);
             self.fonts.remove(g);
             self.lods.retain(|r, _| !r.starts_with(g.as_str()));
+            self.aside.forget(g);
         }
     }
 
@@ -1169,6 +1263,7 @@ impl AssetCache {
         let stale: Vec<String> = self
             .models
             .iter()
+            .chain(&self.aside.models)
             .filter(|(_, m)| {
                 m.as_ref()
                     .is_ok_and(|m| m.sources.iter().any(|s| paths.contains(s)))
@@ -1188,6 +1283,11 @@ impl AssetCache {
         if guid.is_empty() || guid.contains('#') {
             return None;
         }
+        back(
+            &mut self.render_textures,
+            &mut self.aside.render_textures,
+            guid,
+        );
         if let Some(r) = self.render_textures.get(guid) {
             return *r;
         }
@@ -1204,6 +1304,7 @@ impl AssetCache {
         src: &dyn AssetSource,
         r: &str,
     ) -> Result<Arc<ShaderDecl>, ShaderError> {
+        back(&mut self.shaders, &mut self.aside.shaders, r);
         if let Some(s) = self.shaders.get(r) {
             return s.clone();
         }
@@ -1231,6 +1332,7 @@ impl AssetCache {
         if guid.is_empty() {
             return None;
         }
+        back(&mut self.texts, &mut self.aside.texts, guid);
         if let Some(t) = self.texts.get(guid) {
             return t.clone();
         }
@@ -1244,6 +1346,7 @@ impl AssetCache {
         if guid.is_empty() {
             return None;
         }
+        back(&mut self.probes, &mut self.aside.probes, guid);
         if let Some(p) = self.probes.get(guid) {
             return p.clone();
         }
@@ -1253,6 +1356,7 @@ impl AssetCache {
     }
 
     pub fn model(&mut self, src: &dyn AssetSource, guid: &str) -> Result<Arc<ModelData>, String> {
+        back(&mut self.models, &mut self.aside.models, guid);
         if let Some(m) = self.models.get(guid) {
             return m.clone();
         }
@@ -1280,6 +1384,7 @@ impl AssetCache {
         }
         if let Some((base, level)) = r.rsplit_once('@') {
             let level: u32 = level.parse().ok()?;
+            back(&mut self.lods, &mut self.aside.lods, r);
             if let Some(m) = self.lods.get(r) {
                 return Some(m.clone());
             }
@@ -1314,6 +1419,7 @@ impl AssetCache {
             let model = self.model_for_drawing(src, guid)?;
             return model.images.get(i).cloned();
         }
+        back(&mut self.images, &mut self.aside.images, r);
         if let Some(img) = self.images.get(r) {
             return img.as_ref().ok().cloned();
         }
@@ -1404,6 +1510,7 @@ impl AssetCache {
             }
             return Some(Arc::new(mesh.material(guid)));
         }
+        back(&mut self.materials, &mut self.aside.materials, r);
         if let Some(m) = self.materials.get(r) {
             return m.as_ref().ok().cloned();
         }
@@ -1422,6 +1529,59 @@ pub fn is_svg_path(path: &std::path::Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Texts and models, counted as they're read.
+    #[derive(Default)]
+    struct Counted(std::cell::Cell<u32>);
+
+    impl AssetSource for Counted {
+        fn load_model(&self, g: &str) -> Result<ModelData, String> {
+            Err(g.to_owned())
+        }
+        fn load_image(&self, g: &str) -> Result<ImageData, String> {
+            Err(g.to_owned())
+        }
+        fn load_material(&self, g: &str) -> Result<MaterialData, String> {
+            Err(g.to_owned())
+        }
+        fn texture_import(&self, _: &str) -> TextureImport {
+            TextureImport::default()
+        }
+        fn load_render_texture(&self, g: &str) -> Result<RenderTextureData, String> {
+            Err(g.to_owned())
+        }
+        fn load_probe(&self, g: &str) -> Result<Vec<u8>, String> {
+            Err(g.to_owned())
+        }
+        fn load_text(&self, g: &str) -> Result<String, String> {
+            self.0.set(self.0.get() + 1);
+            Ok(format!("text of {g}"))
+        }
+    }
+
+    /// Set aside at a scene change: what's read again comes back without being read again;
+    /// the rest is let go, and read again if it's asked for after.
+    #[test]
+    fn assets_set_aside_are_taken_back_or_let_go() {
+        let src = Counted::default();
+        let mut cache = AssetCache::default();
+        for g in ["kept", "left"] {
+            assert!(cache.text(&src, g).is_some());
+        }
+        assert_eq!(src.0.get(), 2);
+        cache.set_aside();
+        assert_eq!(
+            cache.text(&src, "kept").as_deref().map(String::as_str),
+            Some("text of kept")
+        );
+        assert_eq!(src.0.get(), 2, "taken back");
+        assert_eq!(cache.let_go(), 1, "the one not read again");
+        assert_eq!(cache.let_go(), 0);
+        assert!(cache.text(&src, "kept").is_some());
+        assert_eq!(src.0.get(), 2, "still held");
+        assert!(cache.text(&src, "left").is_some());
+        assert_eq!(src.0.get(), 3, "read again");
+    }
 
     #[test]
     fn files_get_a_meta_that_keeps_their_guid() {
