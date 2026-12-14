@@ -5817,6 +5817,41 @@ pub(crate) mod tests {
         );
     }
 
+    /// The post passes' textures are made when their passes are on, and let go a while
+    /// after they're turned off.
+    #[test]
+    fn post_textures_are_made_on_use() {
+        let Some((device, queue, _gpu)) = device() else {
+            return;
+        };
+        let mut renderer = Renderer::new(&device, &queue);
+        let mut target = Target::new(&device, [32, 32]);
+        let (mut view, items) = red_cube_view();
+        let mut draw = |view: &View, times: u32| {
+            for _ in 0..times {
+                renderer.render(&mut target, view, &items);
+            }
+            target.views[0].as_ref().map(|v| v.post.made())
+        };
+        view.quality.bloom = false;
+        view.quality.anti_aliasing = AntiAliasing::None;
+        view.post.sharpening = 0.0;
+        view.post.local_exposure = 0.0;
+        assert_eq!(draw(&view, 1), Some([false; 5]), "none on");
+        view.quality.bloom = true;
+        view.post.bloom_intensity = 1.0;
+        view.quality.anti_aliasing = AntiAliasing::Smaa;
+        view.post.sharpening = 0.5;
+        view.post.local_exposure = 0.5;
+        assert_eq!(draw(&view, 1), Some([true; 5]), "all on");
+        view.quality.bloom = false;
+        view.quality.anti_aliasing = AntiAliasing::None;
+        view.post.sharpening = 0.0;
+        view.post.local_exposure = 0.0;
+        assert_eq!(draw(&view, 2), Some([true; 5]), "kept a while");
+        assert_eq!(draw(&view, 130), Some([false; 5]), "let go");
+    }
+
     /// A camera cut shows no motion from the frame before (it'd blur the whole image, and
     /// temporal passes would bring that frame's image in).
     #[test]
