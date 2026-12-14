@@ -467,7 +467,7 @@ mod websocket {
     use std::net::TcpStream;
     use std::sync::Arc;
     use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use super::NetEvent;
 
@@ -508,6 +508,34 @@ mod websocket {
     trait Stream: Read + Write + Send {}
     impl<T: Read + Write + Send> Stream for T {}
 
+    /// How long a server has to answer each step of opening: the connection, the TLS
+    /// handshake, the WebSocket's own.
+    const ANSWER: Duration = Duration::from_secs(10);
+
+    /// The TLS handshake, waiting for the server as long as `ANSWER` in all.
+    fn tls_handshake(
+        conn: &mut rustls::ClientConnection,
+        tcp: &mut TcpStream,
+    ) -> Result<(), String> {
+        let deadline = Instant::now() + ANSWER;
+        while conn.is_handshaking() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err("the server didn't answer".to_owned());
+            }
+            tcp.set_read_timeout(Some(left))
+                .map_err(|e| e.to_string())?;
+            match conn.complete_io(tcp) {
+                Ok(_) => {}
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    return Err("the server didn't answer".to_owned());
+                }
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        Ok(())
+    }
+
     /// Connects to `url` on a thread of its own: events go to `tx` (as `id`'s), and what to
     /// send comes from what's returned.
     pub fn start(
@@ -542,12 +570,11 @@ mod websocket {
             .map_err(|e| format!("{host}: {e}"))?
             .next()
             .ok_or_else(|| format!("{host}: no such address"))?;
-        let tcp =
-            TcpStream::connect_timeout(&at, Duration::from_secs(10)).map_err(|e| e.to_string())?;
+        let mut tcp = TcpStream::connect_timeout(&at, ANSWER).map_err(|e| e.to_string())?;
         let _ = tcp.set_nodelay(true);
-        // Reads wait a little at a time, so what's to be sent isn't held up by them.
-        tcp.set_read_timeout(Some(Duration::from_millis(15)))
-            .map_err(|e| e.to_string())?;
+        // Reads wait a little at a time, so what's to be sent isn't held up by them (once
+        // the TLS handshake is done: that waits for the server).
+        let briefly = Some(Duration::from_millis(15));
         let mut stream: Box<dyn Stream> = if secure {
             let roots =
                 rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -560,10 +587,13 @@ mod websocket {
             .with_no_client_auth();
             let name = rustls::pki_types::ServerName::try_from(host.to_owned())
                 .map_err(|e| e.to_string())?;
-            let conn =
+            let mut conn =
                 rustls::ClientConnection::new(Arc::new(config), name).map_err(|e| e.to_string())?;
+            tls_handshake(&mut conn, &mut tcp)?;
+            tcp.set_read_timeout(briefly).map_err(|e| e.to_string())?;
             Box::new(rustls::StreamOwned::new(conn, tcp))
         } else {
+            tcp.set_read_timeout(briefly).map_err(|e| e.to_string())?;
             Box::new(tcp)
         };
         // The opening handshake.
@@ -577,13 +607,13 @@ mod websocket {
             .map_err(|e| e.to_string())?;
         let mut head = Vec::new();
         let mut byte = [0u8; 1];
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + ANSWER;
         while !head.ends_with(b"\r\n\r\n") {
             match stream.read(&mut byte) {
                 Ok(0) => return Err("the server closed the connection".to_owned()),
                 Ok(_) => head.push(byte[0]),
                 Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                    if std::time::Instant::now() > deadline {
+                    if Instant::now() > deadline {
                         return Err("the server didn't answer".to_owned());
                     }
                 }
@@ -1250,6 +1280,53 @@ pub(crate) mod tests {
         let head = server.join().unwrap_or_default();
         assert!(head.starts_with("GET /chat HTTP/1.1"), "{head}");
         assert!(head.contains("Upgrade: websocket") && head.contains("Sec-WebSocket-Key: "));
+    }
+
+    /// A `wss://` handshake waits for a server slow to answer (more than the 15 ms reads
+    /// wait once it's open): here what it says at last isn't TLS, and that's why it closes.
+    #[test]
+    fn secure_websockets_wait_for_a_slow_server() {
+        let Ok(l) = TcpListener::bind("127.0.0.1:0") else {
+            unreachable!("a local port");
+        };
+        let port = l.local_addr().map_or(0, |a| a.port());
+        let slow = Duration::from_millis(300);
+        let server = std::thread::spawn(move || {
+            let Ok((mut s, _)) = l.accept() else {
+                return;
+            };
+            // The client's hello, then a long think.
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf);
+            std::thread::sleep(slow);
+            let _ = s.write_all(b"HTTP/1.1 400 Not TLS\r\n\r\n");
+            std::thread::sleep(Duration::from_millis(200));
+        });
+        let mut host = NativeNet::default();
+        let mut seen = Vec::new();
+        let start = Instant::now();
+        assert!(
+            host.open(4, Transport::WebSocket, &format!("wss://127.0.0.1:{port}/"))
+                .is_ok()
+        );
+        let why = until(&mut host, &mut seen, |s| {
+            s.iter().find_map(|(id, e)| match e {
+                NetEvent::Closed(why) if *id == 4 => Some(why.clone()),
+                _ => None,
+            })
+        });
+        let waited = start.elapsed();
+        assert!(waited >= slow, "gave up after {waited:?}: {why:?}");
+        assert!(
+            why.as_ref().is_some_and(|w| w.contains("corrupt")),
+            "{why:?}"
+        );
+        assert!(
+            !seen
+                .iter()
+                .any(|(id, e)| *id == 4 && matches!(e, NetEvent::Open(_)))
+        );
+        let _ = server.join();
     }
 
     #[test]
