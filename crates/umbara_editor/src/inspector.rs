@@ -7,7 +7,8 @@
 //!
 //! With several entities selected it shows the components they all have, as the active one
 //! has them; a field changed there changes in all of them (just that field: moving one X
-//! leaves their Y and Z alone). A component's `enabled`
+//! leaves their Y and Z alone, and an element added to or removed from a list is just that
+//! element added or removed). A component's `enabled`
 //! field is the checkbox in its title bar, and the entity's active state the one before its
 //! name. An entity of a prefab instance shows its prefab, and what it overrides in bold.
 
@@ -828,7 +829,8 @@ pub fn ui(
                                 Vec::new()
                             };
                             let mut changed: Vec<String> = Vec::new();
-                            let mut after: Option<Box<dyn Reflect>> = None;
+                            // The component before and after an edit made here.
+                            let mut edit: Option<(Box<dyn Reflect>, Box<dyn Reflect>)> = None;
                             let mut revert: Option<FieldRequest> = None;
                             // An LOD group: how tall the Scene view's camera sees it now.
                             let seen = (info.name == "LOD Group" && !many)
@@ -870,7 +872,7 @@ pub fn ui(
                                     );
                                 }
                                 if !changed.is_empty() {
-                                    after = value.reflect_clone().ok();
+                                    edit = before.zip(value.reflect_clone().ok());
                                 }
                             });
                             match revert {
@@ -910,31 +912,17 @@ pub fn ui(
                             {
                                 *action = Some(a);
                             }
-                            // The same fields, changed in the rest of the selection. A
-                            // rotation edited by one angle turns each by that angle only.
+                            // The same change, made in the rest of the selection.
                             let eulers = std::mem::take(&mut ctx.euler_edits);
-                            if let Some(after) = after {
-                                let paths: Vec<&str> = changed
-                                    .iter()
-                                    .map(String::as_str)
-                                    .filter(|p| {
-                                        !eulers.iter().any(|(q, _)| {
-                                            *p == q.as_str()
-                                                || p.strip_prefix(q.as_str())
-                                                    .is_some_and(|r| r.starts_with('.'))
-                                        })
-                                    })
-                                    .collect();
+                            if let Some((before, after)) = edit {
                                 for &x in all.iter().filter(|&&x| x != e) {
                                     info.edit(scene.world(), x, &mut |value| {
-                                        registry::apply_paths(value, after.as_ref(), &paths);
-                                        for (path, axes) in &eulers {
-                                            if let Ok(f) = value.reflect_path_mut(path.as_str())
-                                                && let Some(q) = f.try_downcast_mut::<Quat>()
-                                            {
-                                                *q = with_euler_axes(*q, *axes);
-                                            }
-                                        }
+                                        same_change(
+                                            value,
+                                            before.as_ref(),
+                                            after.as_ref(),
+                                            &eulers,
+                                        );
                                     });
                                 }
                             }
@@ -4760,6 +4748,163 @@ fn with_euler_axes(q: Quat, axes: [Option<f32>; 3]) -> Quat {
     from_euler_degrees(Vec3::from_array(e))
 }
 
+/// A change made to one entity's component, at a field's path (`bursts[1].count`), as the
+/// rest of the selection takes it.
+#[derive(Clone, Debug, PartialEq)]
+enum Change {
+    /// The field takes the edited value.
+    Field(String),
+    /// The list gained an element at its end (at this index of the edited one).
+    Added(String, usize),
+    /// The list gained an element at this index.
+    Inserted(String, usize),
+    /// The list lost the element at this index.
+    Removed(String, usize),
+    /// The list changed length by more than one: it's taken whole.
+    List(String),
+}
+
+/// What changed from `a` to `b` (values of one type), each at its path after `path`: the
+/// leaf fields that differ, and in a list, the elements that differ when its length stayed,
+/// or the one element added or removed.
+fn changes(a: &dyn PartialReflect, b: &dyn PartialReflect, path: &str, out: &mut Vec<Change>) {
+    match (a.reflect_ref(), b.reflect_ref()) {
+        (ReflectRef::Struct(sa), ReflectRef::Struct(sb)) => {
+            for i in 0..sb.field_len() {
+                let (Some(name), Some(fb)) = (sb.name_at(i), sb.field_at(i)) else {
+                    continue;
+                };
+                let Some(fa) = sa.field(name) else {
+                    continue;
+                };
+                let sub = if path.is_empty() {
+                    name.to_owned()
+                } else {
+                    format!("{path}.{name}")
+                };
+                changes(fa, fb, &sub, out);
+            }
+        }
+        (ReflectRef::List(la), ReflectRef::List(lb)) if !path.is_empty() => {
+            let same = |i: usize| match (la.get(i), lb.get(i)) {
+                (Some(x), Some(y)) => x.reflect_partial_eq(y) == Some(true),
+                _ => false,
+            };
+            // Where an element was added or removed: the first that differs.
+            let shorter = la.len().min(lb.len());
+            let first = (0..shorter).find(|&i| !same(i)).unwrap_or(shorter);
+            if la.len() == lb.len() {
+                for i in 0..la.len() {
+                    if let (Some(x), Some(y)) = (la.get(i), lb.get(i)) {
+                        changes(x, y, &format!("{path}[{i}]"), out);
+                    }
+                }
+            } else if lb.len() == la.len() + 1 && first == la.len() {
+                out.push(Change::Added(path.to_owned(), first));
+            } else if lb.len() == la.len() + 1 {
+                out.push(Change::Inserted(path.to_owned(), first));
+            } else if la.len() == lb.len() + 1 {
+                out.push(Change::Removed(path.to_owned(), first));
+            } else {
+                out.push(Change::List(path.to_owned()));
+            }
+        }
+        _ => {
+            if a.reflect_partial_eq(b) != Some(true) && !path.is_empty() {
+                out.push(Change::Field(path.to_owned()));
+            }
+        }
+    }
+}
+
+/// Makes in `value` (another selected entity's component) the change from `before` to
+/// `after` made in the active entity's: just the fields that changed. A list whose length
+/// stayed changes element by element; one that gained or lost an element gains or loses
+/// that one. A rotation edited by some of its angles (`eulers`) turns by those angles only.
+fn same_change(
+    value: &mut dyn Reflect,
+    before: &dyn Reflect,
+    after: &dyn Reflect,
+    eulers: &[(String, [Option<f32>; 3])],
+) {
+    let mut found = Vec::new();
+    changes(
+        before.as_partial_reflect(),
+        after.as_partial_reflect(),
+        "",
+        &mut found,
+    );
+    let list = |value: &mut dyn Reflect,
+                path: &str,
+                edit: &mut dyn FnMut(&mut dyn bevy_reflect::list::List)| {
+        if let Ok(f) = value.reflect_path_mut(path)
+            && let ReflectMut::List(l) = f.reflect_mut()
+        {
+            edit(l);
+        }
+    };
+    let element = |path: &str| {
+        after
+            .reflect_path(path)
+            .ok()
+            .and_then(|e| e.reflect_clone().ok())
+            .map(|e| e.into_partial_reflect())
+    };
+    for c in found {
+        match c {
+            Change::Field(path) => {
+                let rotation = eulers.iter().any(|(q, _)| {
+                    path == *q
+                        || path
+                            .strip_prefix(q.as_str())
+                            .is_some_and(|r| r.starts_with('.'))
+                });
+                if !rotation {
+                    registry::apply_paths(value, after, &[path.as_str()]);
+                }
+            }
+            Change::Added(path, i) => {
+                let mut e = element(&format!("{path}[{i}]"));
+                list(value, &path, &mut |l| {
+                    if let Some(e) = e.take() {
+                        l.push(e);
+                    }
+                });
+            }
+            Change::Inserted(path, i) => {
+                let mut e = element(&format!("{path}[{i}]"));
+                list(value, &path, &mut |l| {
+                    if let Some(e) = e.take() {
+                        l.insert(i.min(l.len()), e);
+                    }
+                });
+            }
+            Change::Removed(path, i) => list(value, &path, &mut |l| {
+                if i < l.len() {
+                    let _ = l.remove(i);
+                }
+            }),
+            Change::List(path) => {
+                if let (Ok(s), Ok(d)) = (
+                    after.reflect_path(path.as_str()),
+                    value.reflect_path_mut(path.as_str()),
+                ) && let Ok(whole) = s.reflect_clone()
+                    && let Some(d) = d.try_as_reflect_mut()
+                {
+                    let _ = d.set(whole);
+                }
+            }
+        }
+    }
+    for (path, axes) in eulers {
+        if let Ok(f) = value.reflect_path_mut(path.as_str())
+            && let Some(q) = f.try_downcast_mut::<Quat>()
+        {
+            *q = with_euler_axes(*q, *axes);
+        }
+    }
+}
+
 /// A rotation shown as Euler angles in degrees (applied Z, then X, then Y). The angles
 /// typed are remembered, so editing doesn't make them jump between equivalent forms. When
 /// edited: the angles of the axes changed (the others `None`).
@@ -4954,6 +5099,55 @@ return M
         let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
         registry::apply_paths(&mut other, &after, &refs);
         assert_eq!(other.position, glam::Vec3::new(3.0, 7.0, 9.0));
+    }
+
+    /// With several particle systems selected, a burst's count changed in the active one
+    /// changes just that count in the others; a burst removed or added there is removed or
+    /// added in them, their other bursts left as they were.
+    #[test]
+    fn list_edits_reach_the_rest_of_the_selection_as_made() {
+        use umbara_scene::particles::{Burst, ParticleSystem};
+        let burst = |time, count| Burst { time, count };
+        let active = ParticleSystem {
+            bursts: vec![burst(0.0, 1), burst(1.0, 2)],
+            ..Default::default()
+        };
+        let other = ParticleSystem {
+            bursts: vec![burst(0.5, 10), burst(1.5, 20), burst(2.5, 30)],
+            rate: 99.0,
+            ..Default::default()
+        };
+        let edited = |edit: &dyn Fn(&mut Vec<Burst>)| {
+            let mut after = active.clone();
+            edit(&mut after.bursts);
+            let mut o = other.clone();
+            same_change(&mut o, &active, &after, &[]);
+            assert_eq!(o.rate, 99.0, "untouched");
+            o.bursts
+        };
+        assert_eq!(
+            edited(&|b| b[1].count = 5),
+            [burst(0.5, 10), burst(1.5, 5), burst(2.5, 30)],
+            "just that count"
+        );
+        assert_eq!(
+            edited(&|b| {
+                b.remove(0);
+            }),
+            [burst(1.5, 20), burst(2.5, 30)],
+            "the first removed"
+        );
+        assert_eq!(
+            edited(&|b| b.push(burst(3.0, 7))),
+            [
+                burst(0.5, 10),
+                burst(1.5, 20),
+                burst(2.5, 30),
+                burst(3.0, 7)
+            ],
+            "one added at the end"
+        );
+        assert_eq!(edited(&|b| b.clear()), [], "emptied");
     }
 
     #[test]
