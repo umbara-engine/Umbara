@@ -628,10 +628,53 @@ fn sources_of_another_scene_start_as_new() {
             ..Default::default()
         },
     );
-    a.reset();
+    a.reset(&scene);
     a.update(&next, Vec::new(), &mut clips);
     assert!(a.is_playing(f), "plays on start");
     assert!(synth_of(&a, f).is_some(), "its own clip (the synth)");
+}
+
+/// Music on an entity that lives on into the next scene (`Scene.dont_destroy`) plays on
+/// through the change, from where it was; the other sources stop.
+#[test]
+fn sources_that_live_on_play_on_in_the_next_scene() {
+    let (mut scene, _) = scene_with_source(true, true);
+    let music = scene.spawn("Music", None);
+    scene.insert(
+        music,
+        AudioSource {
+            clip: AudioClipRef::new("beep"),
+            looping: true,
+            bus: AudioBus::Music,
+            ..Default::default()
+        },
+    );
+    scene.insert(music, umbara_scene::Persistent);
+    let mut a = audio();
+    let mut clips = |g: &str| (g == "beep").then(|| beep(2.0));
+    // Started by a script (not on start).
+    a.update(
+        &scene,
+        vec![AudioCommand::Play(scene.id(music))],
+        &mut clips,
+    );
+    run(&mut a, 20);
+    let before = a.position(music).unwrap_or(0.0);
+    assert!(before > 0.2, "{before}");
+    // The change: the music moves into the next scene, the rest is let go.
+    a.reset(&scene);
+    let mut next = Scene::default_3d("next");
+    let Some(&music) = scene.move_into(&[music], &mut next).first() else {
+        unreachable!("it lives on");
+    };
+    a.update(&next, Vec::new(), &mut clips);
+    run(&mut a, 4);
+    a.update(&next, Vec::new(), &mut clips);
+    assert!(a.is_playing(music), "playing on");
+    let now = a.position(music).unwrap_or(0.0);
+    assert!(now > before, "from where it was: {before} → {now}");
+    assert_eq!(a.sources.len(), 1, "the rest forgotten");
+    assert_eq!(a.playing_in(&next), HashSet::from([next.id(music)]));
 }
 
 /// Many spatial sources on one bus: each has its own placed track (kira's default room for
@@ -806,7 +849,7 @@ fn clips_of_scenes_before_last_are_let_go() {
     a.update(&scene, Vec::new(), &mut clips);
     assert!(a.clips.contains_key("beep"));
     // The next scene plays another clip.
-    a.reset();
+    a.reset(&scene);
     let mut next = Scene::default_3d("next");
     let f = next.spawn("Speaker", None);
     next.insert(
@@ -820,7 +863,7 @@ fn clips_of_scenes_before_last_are_let_go() {
     a.update(&next, Vec::new(), &mut clips);
     assert!(a.clips.contains_key("beep") && a.clips.contains_key("boop"));
     // And the one after it the same again: the first scene's clip goes.
-    a.reset();
+    a.reset(&next);
     a.update(&next, Vec::new(), &mut clips);
     assert!(!a.clips.contains_key("beep") && a.clips.contains_key("boop"));
 }

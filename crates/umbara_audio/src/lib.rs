@@ -347,6 +347,9 @@ pub struct Audio<B: Backend = DefaultBackend> {
     frozen: bool,
     listener: Option<ListenerHandle>,
     sources: HashMap<Entity, Source>,
+    /// The sources of entities that live on into the next scene (`Scene.dont_destroy`), by
+    /// their ids: the next update finds them there and they go on.
+    moving: Vec<(EntityId, Source)>,
     one_shots: Vec<OneShot>,
     /// Decoded clips and read synths by GUID (`None`: it couldn't be read).
     clips: HashMap<String, Option<Clip>>,
@@ -388,6 +391,7 @@ where
             frozen: false,
             listener: None,
             sources: HashMap::new(),
+            moving: Vec::new(),
             one_shots: Vec::new(),
             clips: HashMap::new(),
             clips_used: HashSet::new(),
@@ -534,6 +538,19 @@ where
     pub fn update(&mut self, scene: &Scene, commands: Vec<AudioCommand>, clips: &mut ClipSource) {
         if self.manager.is_none() {
             return;
+        }
+        // What lived on from the last scene: its sources go on, on its entities in this one.
+        for (id, mut s) in std::mem::take(&mut self.moving) {
+            match scene.entity(id) {
+                Some(e) => {
+                    self.sources.insert(e, s);
+                }
+                None => {
+                    if let Some(h) = s.sound.as_mut() {
+                        h.stop();
+                    }
+                }
+            }
         }
         // The listener: the first enabled one.
         let listener = scene
@@ -1173,20 +1190,25 @@ where
         }
     }
 
-    /// Stops every sound and forgets the scene's sources: for another scene. Clips the last
-    /// scene didn't play are let go.
-    pub fn reset(&mut self) {
+    /// Leaving `scene` for another (call it before the change): stops its sounds and
+    /// forgets its sources, but for those of entities that live on (`Scene.dont_destroy`),
+    /// which go on in the next scene. Clips the last scene didn't play are let go.
+    pub fn reset(&mut self, scene: &Scene) {
         let used = std::mem::take(&mut self.clips_used);
-        self.clips.retain(|guid, _| used.contains(guid));
-        for s in self.sources.values_mut() {
-            if let Some(h) = s.sound.as_mut() {
+        for (e, mut s) in std::mem::take(&mut self.sources) {
+            if scene.contains(e) && scene.has::<umbara_scene::Persistent>(scene.root_of(e)) {
+                // Its clip is the next scene's too.
+                self.clips_used.insert(s.clip.clone());
+                self.moving.push((scene.id(e), s));
+            } else if let Some(h) = s.sound.as_mut() {
                 h.stop();
             }
         }
+        self.clips
+            .retain(|guid, _| used.contains(guid) || self.clips_used.contains(guid));
         for (_, h) in &mut self.one_shots {
             h.stop();
         }
-        self.sources.clear();
         self.one_shots.clear();
     }
 }

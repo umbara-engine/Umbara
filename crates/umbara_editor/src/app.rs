@@ -3319,6 +3319,11 @@ impl App {
     fn enter_scene_while_playing(&mut self, next: Scene, name: &str, additive: bool) {
         let selected = self.selected_ids();
         let mut scene = std::mem::replace(&mut self.scene, Scene::new(""));
+        // Another scene: its sounds start as new ones, those of what lives on go on (see
+        // `Game::enter`).
+        if !additive && let Some(p) = self.playing.as_mut() {
+            p.audio.reset(&scene);
+        }
         match self.playing.as_mut().and_then(|p| p.runtime.as_mut()) {
             Some(rt) => {
                 let source = crate::project::ProjectSource(&self.db);
@@ -3330,10 +3335,6 @@ impl App {
             }
             None if !additive => scene = next,
             None => {}
-        }
-        // Another scene: its sounds start as new ones (see `Game::enter`).
-        if !additive && let Some(p) = self.playing.as_mut() {
-            p.audio.reset();
         }
         self.replace_scene(scene, &selected);
         self.drain_script_logs();

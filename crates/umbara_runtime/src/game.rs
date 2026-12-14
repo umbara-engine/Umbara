@@ -515,13 +515,14 @@ impl Game {
             self.runtime
                 .add_scene(&mut self.scene, &next, name, &source);
         } else {
+            // The last scene's sounds stop, and the new one's sources are new (its entities
+            // may have the same numbers as the last one's: they'd be taken for them); those
+            // of what lives on go on.
+            self.audio.reset(&self.scene);
             self.runtime.change_scene(&mut self.scene, next, &source);
             self.frame.reset();
             // The interface's focus, typing and open lists were the last scene's elements.
             self.ui = crate::ui::UiState::default();
-            // The last scene's sounds stop, and the new one's sources are new (its entities
-            // may have the same numbers as the last one's: they'd be taken for them).
-            self.audio.reset();
             // What only the last scene read is let go once this one has run a while: what
             // it reads meanwhile is kept, not read again.
             self.cache.set_aside();
