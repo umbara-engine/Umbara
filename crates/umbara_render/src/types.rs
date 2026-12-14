@@ -1038,6 +1038,9 @@ pub struct View {
     pub clip_plane: glam::Vec4,
     /// A flat mirror in view: drawn first, through its own view, then reflected by it.
     pub planar: Option<Box<PlanarView>>,
+    /// Only its lit HDR image is read (a mirror's view, a probe's face): drawn up to there,
+    /// with no temporal resolve, lens, effects or post-processing after it.
+    pub hdr_only: bool,
     /// Realtime light probes to trace once more this frame (see [`crate::gi`]).
     pub gi: Vec<crate::gi::GiProbes>,
     /// The scene's baked lightmap, which items with a place in it read.
@@ -1088,6 +1091,7 @@ impl View {
             self.far,
         );
         v.clear = self.clear;
+        v.hdr_only = true;
         v.environment = self.environment.clone();
         v.lights = self.lights.clone();
         v.probes = self.probes.clone();
@@ -1142,6 +1146,7 @@ impl View {
             decals: Vec::new(),
             clip_plane: glam::Vec4::ZERO,
             planar: None,
+            hdr_only: false,
             gi: Vec::new(),
             lightmap: None,
             realtime_gi: None,

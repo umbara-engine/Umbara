@@ -1522,6 +1522,7 @@ impl Renderer {
             // Only the main view's: a mirror (drawn from the face, it'd take the shared
             // mirror image), particles (stepped six times more), light probes traced again.
             v.planar = None;
+            v.hdr_only = true;
             v.particles.clear();
             v.gi.clear();
             if let Some(g) = &mut v.realtime_gi {
@@ -1607,6 +1608,22 @@ impl Renderer {
         self.pipelines.insert(key, p);
     }
 
+    /// Whether `view`'s opaque passes write reflections' images, and whether they may
+    /// scatter light under the surface (if something that scatters is drawn): what picks
+    /// their pipelines, the same for a frame and for [`Renderer::prewarm`].
+    fn lit_passes(&self, view: &View) -> (bool, bool) {
+        let q = &view.quality;
+        let debug = matches!(view.debug, DebugView::Wireframe | DebugView::Overdraw);
+        let ssr_on = q.ssr && view.post.ssr_intensity > 0.0 && !debug;
+        // Screen-space subsurface: one sample a pixel (and the GPU takes reflections' images
+        // and its own at once).
+        let sss = q.subsurface
+            && !debug
+            && self.samples == 1
+            && (!ssr_on || self.device.limits().max_color_attachment_bytes_per_sample >= 36);
+        (ssr_on, sss)
+    }
+
     /// Readies everything `items` need to be drawn from `view`, so their first frame doesn't
     /// stop to make it: meshes and materials uploaded, and the pipelines of every pass they
     /// go through compiled (on every core). For a scene just loaded.
@@ -1614,10 +1631,19 @@ impl Renderer {
         self.prepare_items(items);
         let q = &view.quality;
         let msaa = self.supported_samples(q.msaa);
-        let main = if q.ssr {
-            PassKind::OpaqueSsr
-        } else {
-            PassKind::Opaque
+        // As the frame picks them: with reflections only if the camera shows some, and, with
+        // something that scatters among them (which, once in view, switches every opaque
+        // material over), the subsurface ones as well.
+        let (ssr_on, sss_can) = self.lit_passes(view);
+        let scatters = sss_can
+            && items
+                .iter()
+                .any(|i| !i.material.blended() && i.material.scatters());
+        let mains: &[PassKind] = match (ssr_on, scatters) {
+            (true, true) => &[PassKind::OpaqueSsr, PassKind::OpaqueSsrSss],
+            (true, false) => &[PassKind::OpaqueSsr],
+            (false, true) => &[PassKind::Opaque, PassKind::OpaqueSss],
+            (false, false) => &[PassKind::Opaque],
         };
         let mut wanted: Vec<(PassKind, bool, Option<std::sync::Arc<Material>>)> = Vec::new();
         // The shadow passes' own, which every frame with shadows makes.
@@ -1638,7 +1664,9 @@ impl Renderer {
             } else if m.blended() {
                 vec![PassKind::Transparent]
             } else {
-                vec![PassKind::Prepass, main]
+                let mut k = vec![PassKind::Prepass];
+                k.extend_from_slice(mains);
+                k
             };
             if it.cast_shadows && q.shadow_resolution > 0 {
                 kinds.push(if m.surface == Surface::Cutout {
@@ -2413,13 +2441,8 @@ impl Renderer {
             DebugView::Overdraw => Some(PassKind::Overdraw),
             _ => None,
         };
-        let ssr_on = q.ssr && view.post.ssr_intensity > 0.0 && debug_kind.is_none();
-        // Screen-space subsurface: while a surface that scatters is drawn, one sample a pixel
-        // (and the GPU takes reflections' images and its own at once).
-        let sss_on = q.subsurface
-            && debug_kind.is_none()
-            && self.samples == 1
-            && (!ssr_on || device.limits().max_color_attachment_bytes_per_sample >= 36)
+        let (ssr_on, sss_can) = self.lit_passes(view);
+        let sss_on = sss_can
             && items
                 .iter()
                 .any(|i| !i.shadow_only && !i.material.blended() && i.material.scatters());
@@ -3829,6 +3852,11 @@ impl Renderer {
         self.stats.material_groups += material_groups;
         self.stats.occluded += self.occluded as u32;
         self.stats.objects_written += self.objects.take_written();
+        // Only the HDR image read (a mirror's, a probe face's): none of what follows.
+        if view.hdr_only {
+            self.submit_view(encoder, made_apart, vt);
+            return;
+        }
 
         // Temporal resolve: TAA at the internal size, or DittoSR up to the output's.
         let (scene, scene_size) = if q.upscaler == Upscaler::DittoSr {
@@ -3932,10 +3960,20 @@ impl Renderer {
             out_plain,
         );
         self.mark(&mut encoder, "Post-processing");
+        self.submit_view(encoder, made_apart, vt);
+    }
+
+    /// Submits a view's commands: those recorded apart first, then `encoder`'s.
+    fn submit_view(
+        &mut self,
+        encoder: wgpu::CommandEncoder,
+        made_apart: Vec<util::Job<Vec<wgpu::CommandBuffer>>>,
+        vt: &mut ViewTextures,
+    ) {
         {
             let _s = umbara_assets::profile::scope("Render: Queue Submit");
             // The draws' arguments, before the commands that read them.
-            self.indirect.upload(&queue);
+            self.indirect.upload(&self.queue);
             let after = encoder.finish();
             let mut all: Vec<wgpu::CommandBuffer> = made_apart
                 .into_iter()
@@ -3943,7 +3981,7 @@ impl Renderer {
                 .flatten()
                 .collect();
             all.push(after);
-            queue.submit(all);
+            self.queue.submit(all);
         }
         vt.occlusion.after_submit();
         vt.cull.after_submit();
@@ -7645,6 +7683,44 @@ fn surface(in: SurfaceInput) -> Surface { return default_surface(); }
         assert!(warmed > before, "{before} → {warmed}");
         renderer.render(&mut target, &view, &items);
         assert_eq!(renderer.pipeline_count(), warmed, "nothing left to make");
+    }
+
+    /// Prewarmed as the frame picks its passes: reflections on in the settings but at
+    /// nothing in the camera's post (none written), and a surface that scatters (every opaque
+    /// material drawn with subsurface while it's in view, and without it once it's out).
+    #[test]
+    fn prewarm_makes_the_passes_the_frame_draws_with() {
+        let Some((device, queue, _gpu)) = device() else {
+            return;
+        };
+        let mut renderer = Renderer::new(&device, &queue);
+        if renderer.samples != 1 {
+            return;
+        }
+        let mut target = Target::new(&device, [64, 64]);
+        let (mut view, mut items) = red_cube_view();
+        view.quality.ssr = true;
+        view.post.ssr_intensity = 0.0;
+        view.quality.subsurface = true;
+        let mut skin = items[0].clone();
+        skin.material = Arc::new(Material {
+            key: "skin".into(),
+            subsurface: Some(Subsurface {
+                color: [1.0, 0.3, 0.2],
+                spread: 0.5,
+                thickness: 0.5,
+            }),
+            ..Default::default()
+        });
+        skin.model = Mat4::from_translation(Vec3::new(0.5, 0.0, 0.0));
+        assert!(skin.material.scatters());
+        items.push(skin);
+        renderer.prewarm(&view, &items);
+        let warmed = renderer.pipeline_count();
+        renderer.render(&mut target, &view, &items);
+        assert_eq!(renderer.pipeline_count(), warmed, "with the skin in view");
+        renderer.render(&mut target, &view, &items[..1]);
+        assert_eq!(renderer.pipeline_count(), warmed, "with it out of view");
     }
 
     /// Culled on the GPU: a cube behind a wall isn't drawn (its draw has no instance in
@@ -12012,6 +12088,30 @@ fn ambient(in: AmbientInput) -> vec3<f32> {
             ms.is_some_and(|ms| (sum - ms).abs() < 0.05 + ms * 0.01),
             "{sum} vs {ms:?}"
         );
+    }
+
+    /// A view only its HDR image is read from (a mirror's, a probe face's) stops there: no
+    /// post-processing into the output, which nobody reads.
+    #[test]
+    fn views_read_in_hdr_skip_the_post_chain() {
+        let Some((device, queue, _gpu)) = device() else {
+            return;
+        };
+        let mut renderer = Renderer::new(&device, &queue);
+        let (mut view, items) = red_cube_view();
+        let red = |renderer: &mut Renderer, view: &View| {
+            let mut target = Target::new(&device, [32, 32]);
+            renderer.render(&mut target, view, &items);
+            let Some(img) = renderer.read_pixels(&target) else {
+                unreachable!("read");
+            };
+            let at = ((16 * 32 + 16) * 4) as usize;
+            img.rgba[at]
+        };
+        assert!(red(&mut renderer, &view) > 100, "drawn whole");
+        assert!(view.mirrored(Vec3::ZERO, Vec3::Y, 0.0).hdr_only);
+        view.hdr_only = true;
+        assert_eq!(red(&mut renderer, &view), 0, "left as it was");
     }
 
     #[test]
