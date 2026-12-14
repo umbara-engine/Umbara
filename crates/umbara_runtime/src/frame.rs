@@ -72,12 +72,6 @@ pub struct FrameState {
     /// The realtime light probe groups' light, as the renderer last read it back (by the
     /// group's entity).
     gi: HashMap<u64, Vec<f32>>,
-    /// The scene's shader globals as last seen, and a number that goes up when they change:
-    /// what's resolved with them is kept until then.
-    globals: (
-        std::collections::BTreeMap<String, umbara_scene::ShaderValue>,
-        u64,
-    ),
     materials: HashMap<u64, Arc<Material>>,
     /// Mesh renderers' materials as resolved, by (material, texture over it); good while the
     /// asset cache's file generation is `resolved_generation` and the generated assets they
@@ -198,8 +192,8 @@ struct StaticBatches {
     /// The asset cache's file generation they were made at, and the generated assets read.
     generation: u64,
     generated: GeneratedRead,
-    /// The shaders' globals they were made with (their number, see `FrameState::globals`).
-    globals: u64,
+    /// The shaders' globals their materials took (kept while those stay).
+    globals: GlobalsRead,
     /// Marked for batching but moved since they were merged: left out, drawn alone.
     moved: EntitySet,
 }
@@ -214,8 +208,9 @@ struct Resolved {
     /// The asset cache's file generation, and the generated assets read.
     generation: u64,
     generated: GeneratedRead,
-    /// The shaders' globals and the renderer's own values it was resolved with.
-    globals: u64,
+    /// The shaders' globals its material took, and the renderer's own values it was resolved
+    /// with.
+    globals: GlobalsRead,
     overrides: Option<std::collections::BTreeMap<String, umbara_scene::ShaderValue>>,
     item: DrawItem,
     seen: u64,
@@ -243,6 +238,40 @@ impl GeneratedRead {
     fn holds(&self) -> bool {
         self.0.is_empty()
             || umbara_assets::generated::stamp(self.0.iter().map(String::as_str)) == self.1
+    }
+}
+
+type Globals = std::collections::BTreeMap<String, umbara_scene::ShaderValue>;
+
+/// The shaders' globals something was resolved with: those its materials took, with their
+/// values, and the others (no property of theirs: their values don't matter). It holds while
+/// the globals are those, the ones taken with the same values: a global a script sets each
+/// frame (a time of day) only makes again what reads it, not every renderer and batch.
+#[derive(Clone, Default)]
+struct GlobalsRead {
+    took: Vec<(String, umbara_scene::ShaderValue)>,
+    ignored: Vec<String>,
+}
+
+impl GlobalsRead {
+    fn holds(&self, globals: &Globals) -> bool {
+        self.took.len() + self.ignored.len() == globals.len()
+            && self.took.iter().all(|(n, v)| globals.get(n) == Some(v))
+            && self.ignored.iter().all(|n| globals.contains_key(n))
+    }
+
+    /// Taken by any of several (a batch's members).
+    fn merge(&mut self, other: &GlobalsRead, globals: &Globals) {
+        for (n, v) in &other.took {
+            if !self.took.iter().any(|(t, _)| t == n) {
+                self.took.push((n.clone(), v.clone()));
+            }
+        }
+        self.ignored = globals
+            .keys()
+            .filter(|n| !self.took.iter().any(|(t, _)| t == *n))
+            .cloned()
+            .collect();
     }
 }
 
@@ -1375,10 +1404,6 @@ fn objects(
     let mut morphed = EntitySet::default();
     state.gathered += 1;
     let frame = state.gathered;
-    if state.globals.0 != scene.shader_globals {
-        state.globals = (scene.shader_globals.clone(), state.globals.1 + 1);
-    }
-    let globals = state.globals.1;
     if state.batches.on {
         let _s = umbara_assets::profile::scope("Frame: Static Batches");
         let b = &mut state.batches;
@@ -1471,7 +1496,7 @@ fn objects(
         if let Some(r) = state.renderers.get_mut(&e)
             && r.generation == generation
             && r.generated.holds()
-            && r.globals == globals
+            && r.globals.holds(&scene.shader_globals)
             && r.renderer == *mr
             && match (
                 scene.get_ref::<umbara_scene::MaterialOverrides>(e),
@@ -1521,11 +1546,12 @@ fn objects(
         // Plain: no morphs, no skin (what changes without the component changing). Kept to
         // draw again, with the values set over its material it was made with.
         let plain = !morphs && skin.is_none();
-        let material = if overrides.is_some() || !scene.shader_globals.is_empty() {
+        let (material, globals) = if overrides.is_some() || !scene.shader_globals.is_empty() {
             let own = overrides.clone().unwrap_or_default();
             changed_material(src, cache, state, mr, &scene.shader_globals, &own)
         } else {
-            resolved_material(src, cache, state, &mr.material.0, &mr.texture.0)
+            let m = resolved_material(src, cache, state, &mr.material.0, &mr.texture.0);
+            (m, GlobalsRead::default())
         };
         let generated = GeneratedRead::of(cache.watched(watch));
         let item = DrawItem {
@@ -1877,7 +1903,7 @@ fn batches_hold(
     let b = &state.batches;
     b.generation == cache.file_generation()
         && b.generated.holds()
-        && b.globals == state.globals.1
+        && b.globals.holds(&scene.shader_globals)
         && b.members.iter().all(|(&e, (renderer, model))| {
             pass.active(e)
                 && !hidden(e)
@@ -1914,6 +1940,7 @@ fn make_batches(
         .flat_map(|(e, _)| scene.subtree(e))
         .collect();
     let mut groups: std::collections::BTreeMap<Key, Parts> = std::collections::BTreeMap::new();
+    let mut globals = GlobalsRead::default();
     let mut left_out = EntitySet::default();
     let mut members = EntityMap::default();
     for e in pass.active_entities() {
@@ -1945,7 +1972,10 @@ fn make_batches(
                 resolved_material(src, cache, state, &mr.material.0, &mr.texture.0)
             } else {
                 let none = std::collections::BTreeMap::new();
-                changed_material(src, cache, state, &mr, &scene.shader_globals, &none)
+                let (m, read) =
+                    changed_material(src, cache, state, &mr, &scene.shader_globals, &none);
+                globals.merge(&read, &scene.shader_globals);
+                m
             };
             // Blended ones are sorted object by object; shaders of their own that move
             // vertices or read the object's space need it to be the object's.
@@ -2024,7 +2054,8 @@ fn make_batches(
     b.batches = batches;
     b.generation = cache.file_generation();
     b.generated = generated;
-    b.globals = state.globals.1;
+    globals.merge(&GlobalsRead::default(), &scene.shader_globals);
+    b.globals = globals;
     b.made = true;
 }
 
@@ -2557,15 +2588,17 @@ fn property_value(
 }
 
 /// A mesh renderer's material with what scripts changed: the shaders' global values for
-/// properties the material doesn't set, then the renderer's own values over all.
+/// properties the material doesn't set, then the renderer's own values over all; and the
+/// globals it took.
 fn changed_material(
     src: &dyn AssetSource,
     cache: &mut AssetCache,
     state: &mut FrameState,
     mr: &umbara_scene::components::MeshRenderer,
-    globals: &std::collections::BTreeMap<String, umbara_scene::ShaderValue>,
-    own: &std::collections::BTreeMap<String, umbara_scene::ShaderValue>,
-) -> Arc<Material> {
+    globals: &Globals,
+    own: &Globals,
+) -> (Arc<Material>, GlobalsRead) {
+    let mut read = GlobalsRead::default();
     let mut data = cache
         .material(src, &mr.material.0)
         .map(|m| (*m).clone())
@@ -2577,9 +2610,12 @@ fn changed_material(
         for (name, v) in globals {
             if !data.properties.contains_key(name)
                 && let Some(p) = decl.property(name)
-                && let Some(v) = property_value(&p.kind, v)
+                && let Some(pv) = property_value(&p.kind, v)
             {
-                data.set(name, v);
+                data.set(name, pv);
+                read.took.push((name.clone(), v.clone()));
+            } else {
+                read.ignored.push(name.clone());
             }
         }
         for (name, v) in own {
@@ -2589,15 +2625,17 @@ fn changed_material(
                 data.set(name, v);
             }
         }
+    } else {
+        read.ignored = globals.keys().cloned().collect();
     }
     let m = material(src, cache, state, &data);
     if m.custom
         .as_ref()
         .is_some_and(|c| c.shader.stage == Stage::Post)
     {
-        return error_material();
+        return (error_material(), read);
     }
-    m
+    (m, read)
 }
 
 /// A mesh renderer's material (`r`, with `texture` over its main one when set) as the
@@ -5569,6 +5607,33 @@ mod tests {
         let items = draw(&scene, &mut state);
         assert_eq!(batch_vertices(&items), vec![24]);
         assert!(smoothness(&items).is_some_and(|s| (s - 0.9).abs() < 1e-6));
+        // A global no material has (a time of day a script sets each frame): made again
+        // once for the new name, then kept as it changes (it was merged again each frame,
+        // every renderer resolved again).
+        let set_time = |scene: &mut Scene, t: f32| {
+            scene
+                .shader_globals
+                .insert("time_of_day".into(), umbara_scene::ShaderValue::Number(t));
+        };
+        set_time(&mut scene, 0.0);
+        let items = draw(&scene, &mut state);
+        for t in 1..4 {
+            set_time(&mut scene, t as f32);
+            let again = draw(&scene, &mut state);
+            let (Some(a), Some(b)) = (mesh(&again), mesh(&items)) else {
+                unreachable!("batched")
+            };
+            assert!(
+                Arc::ptr_eq(&a, &b),
+                "not made again for a global it doesn't take"
+            );
+        }
+        // One it takes, changed: made again with it.
+        scene
+            .shader_globals
+            .insert("smoothness".into(), umbara_scene::ShaderValue::Number(0.5));
+        let items = draw(&scene, &mut state);
+        assert!(smoothness(&items).is_some_and(|s| (s - 0.5).abs() < 1e-6));
         // Values of its own: out of the batch, drawn alone with them.
         let mut own = umbara_scene::MaterialOverrides::default();
         own.0

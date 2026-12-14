@@ -927,7 +927,10 @@ pub struct AssetCache {
     fonts: HashMap<String, Option<Arc<Vec<u8>>>>,
     /// Imports models and images on other threads, when on ([`AssetCache::import_in_background`]).
     importer: Option<library::Importer>,
-    /// Goes up whenever what the cache holds changes (something read, imported or forgotten).
+    /// Goes up whenever what the cache holds changes for something made from it: an import
+    /// finishing in the background, a file forgotten, another cache's assets taken in. Not a
+    /// first read: whatever needed it would have read it then (it made each lazy load, a
+    /// texture shown for the first time, resolve every material and batch again).
     generation: u64,
     /// Models' import warnings, to be told.
     warnings: Vec<String>,
@@ -937,8 +940,6 @@ pub struct AssetCache {
 }
 
 impl AssetCache {
-    /// What goes up whenever an asset is read, imported or forgotten: while it stays the
-    /// same, whatever was made from the cache's assets still holds.
     /// Takes in what `other` loaded (on another thread, say) that this hasn't: what this
     /// holds already stays as it is.
     pub fn absorb(&mut self, other: AssetCache) {
@@ -961,6 +962,9 @@ impl AssetCache {
         self.generation = next_generation();
     }
 
+    /// What goes up whenever an asset is imported (in the background), forgotten or taken
+    /// from another cache, or a generated one changes: while it stays the same, whatever was
+    /// made from the cache's assets still holds.
     pub fn generation(&self) -> u64 {
         // Generated assets (made by scripts, or along splines) count too.
         self.generation.wrapping_add(generated::revision())
@@ -1155,7 +1159,6 @@ impl AssetCache {
         if let Some(r) = self.render_textures.get(guid) {
             return *r;
         }
-        self.generation = next_generation();
         let r = src.load_render_texture(guid).ok();
         self.render_textures.insert(guid.to_owned(), r);
         r
@@ -1188,7 +1191,6 @@ impl AssetCache {
             },
         }
         .map(Arc::new);
-        self.generation = next_generation();
         self.shaders.insert(r.to_owned(), result.clone());
         result
     }
@@ -1200,7 +1202,6 @@ impl AssetCache {
         if let Some(t) = self.texts.get(guid) {
             return t.clone();
         }
-        self.generation = next_generation();
         let t = src.load_text(guid).ok().map(Arc::new);
         self.texts.insert(guid.to_owned(), t.clone());
         t
@@ -1214,7 +1215,6 @@ impl AssetCache {
         if let Some(p) = self.probes.get(guid) {
             return p.clone();
         }
-        self.generation = next_generation();
         let p = src.load_probe(guid).ok().map(Arc::new);
         self.probes.insert(guid.to_owned(), p.clone());
         p
@@ -1228,7 +1228,6 @@ impl AssetCache {
         if let Ok(m) = &result {
             self.warnings.extend(m.warnings.iter().cloned());
         }
-        self.generation = next_generation();
         self.models.insert(guid.to_owned(), result.clone());
         result
     }
@@ -1253,7 +1252,6 @@ impl AssetCache {
                 return Some(m.clone());
             }
             let lod = Arc::new(self.mesh(src, base)?.lod(level));
-            self.generation = next_generation();
             self.lods.insert(r.to_owned(), lod.clone());
             return Some(lod);
         }
@@ -1297,7 +1295,6 @@ impl AssetCache {
         let result = src
             .load_image(r)
             .map(|img| Arc::new(import::fit_size(img, settings.max_size)));
-        self.generation = next_generation();
         self.images.insert(r.to_owned(), result.clone());
         result.ok()
     }
@@ -1379,7 +1376,6 @@ impl AssetCache {
             return m.as_ref().ok().cloned();
         }
         let result = src.load_material(r).map(Arc::new);
-        self.generation = next_generation();
         self.materials.insert(r.to_owned(), result.clone());
         result.ok()
     }
@@ -1530,6 +1526,7 @@ mod tests {
         assert!(cache.mesh(&db, &mesh).is_none(), "not yet");
         assert!(cache.image(&db, &a).is_none(), "not yet");
         assert_eq!(cache.import_progress(), Some((0, 2)));
+        let asked = cache.generation();
         let start = web_time::Instant::now();
         while cache.import_progress().is_some() && start.elapsed().as_secs() < 20 {
             cache.poll();
@@ -1537,11 +1534,19 @@ mod tests {
         }
         assert!(cache.mesh(&db, &mesh).is_some());
         assert_eq!(cache.image(&db, &a).map(|i| i.rgba.clone()), Some(img.rgba));
+        assert_ne!(cache.generation(), asked, "what arrived counts");
         assert!(dir.join(format!("Library/Imported/{tri}.model")).is_file());
         assert!(dir.join(format!("Library/Imported/{a}.image")).is_file());
-        // The next session reads them from the cache (at once, without background imports).
+        // The next session reads them from the cache (at once, without background imports);
+        // a first read changes nothing made before (whatever needed it read it then), a
+        // forgotten one does.
         let mut fresh = AssetCache::default();
+        let before = fresh.generation();
         assert!(fresh.mesh(&db, &mesh).is_some());
+        assert!(fresh.image(&db, &a).is_some());
+        assert_eq!(fresh.generation(), before);
+        fresh.invalidate(std::slice::from_ref(&a));
+        assert_ne!(fresh.generation(), before);
         // Cancelled before starting: missing until the file changes.
         let mut cache = AssetCache::default();
         cache.import_in_background(1);
