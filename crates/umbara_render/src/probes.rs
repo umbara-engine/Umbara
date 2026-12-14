@@ -76,6 +76,12 @@ pub(crate) struct ProbeArray {
 }
 
 impl ProbeArray {
+    /// The array (made again when the probes change).
+    #[cfg(test)]
+    pub(crate) fn texture(&self) -> &wgpu::Texture {
+        &self.texture
+    }
+
     pub fn new(device: &wgpu::Device) -> ProbeArray {
         let (texture, view) = Self::make(device, 1);
         ProbeArray {
@@ -119,7 +125,10 @@ impl ProbeArray {
     ) -> wgpu::TextureView {
         let probes = &probes[..probes.len().min(MAX_PROBES)];
         let keys: Vec<String> = probes.iter().map(|p| p.key.clone()).collect();
-        let remade = keys != self.keys;
+        // A view with none (a probe's capture, a pick) reads none of it: the array stays for
+        // the views that do (it was made again, and every baked probe written again, each
+        // time one came between two frames of the scene).
+        let remade = !probes.is_empty() && keys != self.keys;
         if remade {
             let (t, v) = Self::make(device, probes.len());
             self.texture = t;

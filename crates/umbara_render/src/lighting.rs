@@ -810,9 +810,74 @@ impl Shadows {
         draw: &mut DrawCasters<'_>,
         key: &dyn Fn(usize) -> u64,
     ) {
+        // The atlas's tiles by what they show: one drawn before (for this view or another,
+        // whose lights come in another order: split screen, a mirror, a probe's faces) is
+        // kept where it is, the others drawn into slots no tile of this view keeps.
+        if self.cached.len() < ATLAS_TILES as usize {
+            self.cached = vec![None; ATLAS_TILES as usize];
+        }
+        let atlas: Vec<(usize, &TilePlan)> = plan
+            .tiles
+            .iter()
+            .enumerate()
+            .skip(MAX_CASCADES as usize)
+            .take(ATLAS_TILES as usize)
+            .collect();
+        let prints: Vec<u64> = atlas
+            .iter()
+            .map(|(_, t)| {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                for v in t.view_proj.to_cols_array() {
+                    v.to_bits().hash(&mut h);
+                }
+                t.atlas_rect[2].hash(&mut h);
+                self.resolution.hash(&mut h);
+                for &c in &t.casters {
+                    key(c).hash(&mut h);
+                }
+                h.finish()
+            })
+            .collect();
+        let mut slot_of: Vec<Option<usize>> = vec![None; atlas.len()];
+        let mut taken = [false; ATLAS_TILES as usize];
+        for (k, &fp) in prints.iter().enumerate() {
+            if let Some(s) = (0..taken.len()).find(|&s| !taken[s] && self.cached[s] == Some(fp)) {
+                taken[s] = true;
+                slot_of[k] = Some(s);
+            }
+        }
+        let mut redraw = vec![false; atlas.len()];
+        for k in 0..atlas.len() {
+            if slot_of[k].is_some() {
+                continue;
+            }
+            // Its own place if free, else the first free.
+            let Some(s) = std::iter::once(k)
+                .chain(0..taken.len())
+                .find(|&s| s < taken.len() && !taken[s])
+            else {
+                continue;
+            };
+            taken[s] = true;
+            slot_of[k] = Some(s);
+            redraw[k] = true;
+        }
+        let rect_of = |k: usize, t: &TilePlan| {
+            let s = slot_of[k].unwrap_or(k) as u32;
+            let px = t.atlas_rect[2];
+            [(s % 4) * px, (s / 4) * px, px, px]
+        };
         let mut data = Vec::with_capacity(MAX_TILES * TILE_SIZE);
         for t in plan.tiles.iter().take(MAX_TILES) {
             data.extend_from_slice(&t.gpu);
+        }
+        for (k, &(i, _)) in atlas.iter().enumerate() {
+            let s = slot_of[k].unwrap_or(k) as u32;
+            let at = i * TILE_SIZE + 16;
+            if let Some(r) = data.get_mut(at..at + 4) {
+                r.copy_from_slice(&[(s % 4) as f32 * 0.25, (s / 4) as f32 * 0.25, 0.25, 0.25]);
+            }
         }
         if !data.is_empty() {
             queue.write_buffer(&self.tiles, 0, util::f32s(&data));
@@ -868,36 +933,13 @@ impl Shadows {
             multiview_mask: None,
         });
         self.redrawn = 0;
-        if self.cached.len() < ATLAS_TILES as usize {
-            self.cached = vec![None; ATLAS_TILES as usize];
-        }
-        for (i, t) in plan
-            .tiles
-            .iter()
-            .enumerate()
-            .skip(MAX_CASCADES as usize)
-            .take(ATLAS_TILES as usize)
-        {
-            let slot = i - MAX_CASCADES as usize;
-            let fingerprint = {
-                use std::hash::{Hash, Hasher};
-                let mut h = std::collections::hash_map::DefaultHasher::new();
-                for v in t.view_proj.to_cols_array() {
-                    v.to_bits().hash(&mut h);
-                }
-                t.atlas_rect.hash(&mut h);
-                self.resolution.hash(&mut h);
-                for &c in &t.casters {
-                    key(c).hash(&mut h);
-                }
-                h.finish()
-            };
-            if self.cached[slot] == Some(fingerprint) {
+        for (k, &(i, t)) in atlas.iter().enumerate() {
+            let Some(slot) = slot_of[k].filter(|_| redraw[k]) else {
                 continue;
-            }
-            self.cached[slot] = Some(fingerprint);
+            };
+            self.cached[slot] = Some(prints[k]);
             self.redrawn += 1;
-            let [x, y, w, h] = t.atlas_rect;
+            let [x, y, w, h] = rect_of(k, t);
             pass.set_viewport(x as f32, y as f32, w as f32, h as f32, 0.0, 1.0);
             pass.set_scissor_rect(x, y, w, h);
             pass.set_pipeline(&self.clear_tile);

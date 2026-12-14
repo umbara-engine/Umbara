@@ -2107,7 +2107,8 @@ impl Renderer {
         });
         self.planar_view = planar.flatten();
         // Realtime probes due a capture: drawn first (their views have no probes of their own).
-        self.fresh_probes.clear();
+        // Gathered apart: each capture draws views of its own, which clear the set.
+        let mut fresh = std::collections::HashSet::new();
         let due: Vec<(String, u64, Vec3, u32)> = view
             .probes
             .iter()
@@ -2120,9 +2121,10 @@ impl Renderer {
         for (k, n, center, mask) in due {
             if let Some(t) = self.capture_probe(view, items, center, mask) {
                 self.captured.insert(k.clone(), (n, t));
-                self.fresh_probes.insert(k);
+                fresh.insert(k);
             }
         }
+        self.fresh_probes = fresh;
         for p in view.probes.iter().filter(|p| p.realtime.is_some()) {
             self.captured_seen.insert(p.key.clone(), self.frame);
         }
@@ -2514,6 +2516,9 @@ impl Renderer {
             (true, Some(c)) => c.output().clone(),
             _ => self.white.clone(),
         };
+        // The sky's light it binds: chosen now (another view may have drawn another).
+        self.environment
+            .choose(&device, &view.environment.sky_key());
         let view_group = util::bind(
             &device,
             &self.view_layout,
@@ -2613,14 +2618,8 @@ impl Renderer {
             self.cookies
                 .copy_clouds(&mut encoder, &self.atmosphere.shadow);
         }
-        self.environment.update(
-            &device,
-            &queue,
-            &mut encoder,
-            &env.sky_key(),
-            &view_group,
-            &hdri_group,
-        );
+        self.environment
+            .update(&device, &queue, &mut encoder, &view_group, &hdri_group);
         self.clusters.assign(&queue, &mut encoder, view, &plan);
         self.mark(&mut encoder, "Sky & Lights");
         // Realtime light probes, traced once more (their light read back a frame or two late).
@@ -5311,6 +5310,55 @@ pub(crate) mod tests {
         }
     }
 
+    /// Two views of other skies drawn each frame (a preview beside the scene) keep both
+    /// skies as captured: neither is captured and filtered again each frame; a sky that
+    /// changes is, and still lights what's drawn.
+    #[test]
+    fn views_of_two_skies_keep_both() {
+        let Some((device, queue, _gpu)) = device() else {
+            return;
+        };
+        let mut renderer = Renderer::new(&device, &queue);
+        let mut target = Target::new(&device, [32, 32]);
+        let (mut red, mut items) = red_cube_view();
+        // A white cube lit by the sky alone.
+        red.lights.clear();
+        red.environment.ambient = AmbientMode::Sky;
+        red.environment.sky = SkyMode::Color;
+        red.environment.sky_color = Vec3::new(1.0, 0.0, 0.0);
+        items[0].material = Arc::new(Material {
+            key: "white".into(),
+            base_color: [1.0; 4],
+            ..Default::default()
+        });
+        let mut blue = red.clone();
+        blue.environment.sky_color = Vec3::new(0.0, 0.0, 1.0);
+        renderer.render(&mut target, &red, &items);
+        renderer.render(&mut target, &blue, &items);
+        let captured = renderer.environment.captures;
+        assert_eq!(captured, 2);
+        for _ in 0..3 {
+            renderer.render(&mut target, &red, &items);
+            renderer.render(&mut target, &blue, &items);
+        }
+        assert_eq!(renderer.environment.captures, captured, "kept");
+        let mut green = red.clone();
+        green.environment.sky_color = Vec3::new(0.0, 1.0, 0.0);
+        renderer.render(&mut target, &green, &items);
+        assert_eq!(renderer.environment.captures, captured + 1);
+        // The blue sky, kept aside, still lights the view (not the green one now captured).
+        renderer.render(&mut target, &blue, &items);
+        let Some(img) = renderer.read_pixels(&target) else {
+            unreachable!()
+        };
+        let i = (16 * 32 + 16) * 4;
+        let cube = &img.rgba[i..i + 3];
+        assert!(
+            cube[2] > 20 && u32::from(cube[2]) > 2 * u32::from(cube[1]),
+            "blue: {cube:?}"
+        );
+    }
+
     #[test]
     fn a_cube_in_front_of_the_camera_is_drawn_and_picked() {
         // Machines without a GPU skip this.
@@ -6715,9 +6763,42 @@ fn surface(in: SurfaceInput) -> Surface { return default_surface(); }
         let blind = green(vec![Probe {
             key: "realtime:2".into(),
             culling_mask: !1,
-            ..probe
+            ..probe.clone()
         }]);
         assert!(blind < 30, "the wall left out: {blind}");
+        let mut green = |probes: Vec<Probe>| {
+            view.probes = probes;
+            renderer.render(&mut target, &view, &items);
+            let Some(img) = renderer.read_pixels(&target) else {
+                unreachable!()
+            };
+            let i = (32 * 64 + 32) * 4;
+            let g = i32::from(img.rgba[i + 1]) - i32::from(img.rgba[i]);
+            (g, renderer.probes.texture().clone())
+        };
+        // Captured again each frame (its count moving on), beside another due the same frame:
+        // the capture's faces (views with no probes) leave the array alone (it was made
+        // again, every baked probe written again), and both captures reach it.
+        let both = |n: u64| {
+            vec![
+                Probe {
+                    realtime: Some(n),
+                    ..probe.clone()
+                },
+                Probe {
+                    key: "realtime:3".into(),
+                    realtime: Some(n),
+                    center: Vec3::new(0.0, 0.0, -30.0),
+                    ..probe.clone()
+                },
+            ]
+        };
+        let (_, made) = green(both(1));
+        for n in 2..4 {
+            let (g, array) = green(both(n));
+            assert!(g > 150, "the wall in the mirror: {g}");
+            assert!(array == made, "the same array");
+        }
     }
 
     /// A realtime probe's faces don't draw the view's mirror (from their own place, into
@@ -7271,6 +7352,26 @@ fn surface(in: SurfaceInput) -> Surface { return default_surface(); }
         };
         let i = (32 * 64 + 32) * 4;
         assert!(img.rgba[i] > 100, "{:?}", &img.rgba[i..i + 3]);
+        // Two lights, and two views (split screen, a mirror) whose eyes order them the other
+        // way: each tile is kept where it was drawn (both views drew all twelve, each frame).
+        let Some(mut other) = view.lights.last().copied() else {
+            unreachable!()
+        };
+        other.position = Vec3::new(0.0, 2.0, -4.0);
+        view.lights.push(other);
+        let mut near_first = view.clone();
+        near_first.eye = Vec3::new(0.0, 2.0, 1.0);
+        let mut far_first = view.clone();
+        far_first.eye = Vec3::new(0.0, 2.0, -5.0);
+        for round in 0..3 {
+            renderer.render(&mut target, &near_first, &items);
+            let a = renderer.shadows.redrawn;
+            renderer.render(&mut target, &far_first, &items);
+            let b = renderer.shadows.redrawn;
+            if round > 0 {
+                assert_eq!((a, b), (0, 0), "kept across the views");
+            }
+        }
     }
 
     /// A double-sided sheet seen from behind, lit on its front: its back faces dark as the

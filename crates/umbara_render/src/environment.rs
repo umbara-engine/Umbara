@@ -20,6 +20,14 @@ pub(crate) struct Environment {
     specular: wgpu::Texture,
     pub specular_view: wgpu::TextureView,
     key: String,
+    /// The sky before, as captured (two views of other skies, a preview beside the scene,
+    /// each captured and filtered again every frame without it): made when a second sky
+    /// comes.
+    spare: Option<IblSet>,
+    /// Whether the sky chosen has to be captured.
+    stale: bool,
+    /// How many times a sky was captured and filtered.
+    pub captures: u64,
     capture: wgpu::ComputePipeline,
     downsample: wgpu::ComputePipeline,
     irradiance_pass: wgpu::ComputePipeline,
@@ -40,12 +48,19 @@ pub(crate) struct Environment {
     sampler: wgpu::Sampler,
 }
 
-impl Environment {
-    pub fn new(
-        device: &wgpu::Device,
-        view_layout: &wgpu::BindGroupLayout,
-        sampler: &wgpu::Sampler,
-    ) -> Environment {
+/// A sky as the lighting takes it: what it looks like (its key), captured, and filtered.
+struct IblSet {
+    key: String,
+    env: wgpu::Texture,
+    env_cube: wgpu::TextureView,
+    irradiance: wgpu::Texture,
+    sky_sh: wgpu::Buffer,
+    specular: wgpu::Texture,
+    specular_view: wgpu::TextureView,
+}
+
+impl IblSet {
+    fn new(device: &wgpu::Device) -> IblSet {
         let cube_usage =
             wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING;
         let env = util::texture(
@@ -75,6 +90,30 @@ impl Environment {
             util::HDR_FORMAT,
             cube_usage,
         );
+        IblSet {
+            key: String::new(),
+            env_cube: util::cube_view(&env),
+            env,
+            irradiance,
+            sky_sh: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("sky harmonics"),
+                size: 9 * 16,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            }),
+            specular_view: util::cube_view(&specular),
+            specular,
+        }
+    }
+}
+
+impl Environment {
+    pub fn new(
+        device: &wgpu::Device,
+        view_layout: &wgpu::BindGroupLayout,
+        sampler: &wgpu::Sampler,
+    ) -> Environment {
+        let set = IblSet::new(device);
         let sky_module = util::module(
             device,
             "sky",
@@ -166,18 +205,16 @@ impl Environment {
         let (sky_pipeline, grid_pipeline) =
             sky_and_grid(device, &sky_module, &sky_layout, &grid_layout, 1);
         Environment {
-            env_cube: util::cube_view(&env),
-            env,
-            irradiance,
-            sky_sh: device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("sky harmonics"),
-                size: 9 * 16,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::STORAGE,
-                mapped_at_creation: false,
-            }),
-            specular_view: util::cube_view(&specular),
-            specular,
-            key: String::new(),
+            env_cube: set.env_cube,
+            env: set.env,
+            irradiance: set.irradiance,
+            sky_sh: set.sky_sh,
+            specular_view: set.specular_view,
+            specular: set.specular,
+            key: set.key,
+            spare: None,
+            stale: false,
+            captures: 0,
             capture,
             downsample: util::compute(device, &ibl, "cs_downsample"),
             irradiance_pass: util::compute(device, &ibl, "cs_irradiance"),
@@ -270,25 +307,55 @@ impl Environment {
         });
     }
 
+    /// Its sky and `other` swapped.
+    fn swap(&mut self, other: &mut IblSet) {
+        std::mem::swap(&mut self.key, &mut other.key);
+        std::mem::swap(&mut self.env, &mut other.env);
+        std::mem::swap(&mut self.env_cube, &mut other.env_cube);
+        std::mem::swap(&mut self.irradiance, &mut other.irradiance);
+        std::mem::swap(&mut self.sky_sh, &mut other.sky_sh);
+        std::mem::swap(&mut self.specular, &mut other.specular);
+        std::mem::swap(&mut self.specular_view, &mut other.specular_view);
+    }
+
     /// The pipeline [`ensure_sky_motion`](Environment::ensure_sky_motion) made.
     pub fn sky_motion(&self, samples: u32) -> Option<&wgpu::RenderPipeline> {
         self.motion.get(&samples)
     }
 
-    /// Captures and filters the sky again if `key` (what it looks like) changed.
+    /// The sky `key` (what it looks like) for the view about to be drawn, before its bindings
+    /// are made: the one drawn, or the one kept aside (the views before drew another),
+    /// else the one kept before that, to be captured again ([`update`](Self::update)).
+    pub fn choose(&mut self, device: &wgpu::Device, key: &str) {
+        if self.key == key {
+            return;
+        }
+        if !self.key.is_empty() {
+            let mut aside = self.spare.take().unwrap_or_else(|| IblSet::new(device));
+            self.swap(&mut aside);
+            self.spare = Some(aside);
+            if self.key == key {
+                return;
+            }
+        }
+        self.key = key.to_owned();
+        self.stale = true;
+    }
+
+    /// Captures and filters the sky [`choose`](Self::choose) chose, if it has to be.
     pub fn update(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
-        key: &str,
         view_group: &wgpu::BindGroup,
         hdri_group: &wgpu::BindGroup,
     ) {
-        if self.key == key {
+        if !self.stale {
             return;
         }
-        self.key = key.to_owned();
+        self.stale = false;
+        self.captures += 1;
         let out = |t: &wgpu::Texture, mip| {
             util::bind_at(
                 device,
