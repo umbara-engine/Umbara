@@ -188,6 +188,38 @@ fn the_server_answers_mcp_clients_with_its_token() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// New Token (Preferences > External Tools > AI Agents): the server goes on at the port the
+/// preferences name, answering the new token and no longer the one before.
+#[test]
+fn a_new_token_keeps_the_server_on_its_port() {
+    let (mut h, dir) = editor("agents-token");
+    // A port of its own, as the preferences name one (not a free one each time it starts).
+    let free = std::net::TcpListener::bind(("127.0.0.1", 0)).and_then(|l| l.local_addr());
+    let Ok(free) = free else {
+        unreachable!("{:?}", free.err())
+    };
+    h.state_mut().allow_agents(true, free.port());
+    frames(&mut h, 2);
+    let Some((url, mut old)) = h.state().agent_server() else {
+        unreachable!("the server started")
+    };
+    let ping = json!({"jsonrpc": "2.0", "id": 7, "method": "ping"}).to_string();
+    let bearer = |t: &str| [("Authorization", format!("Bearer {t}"))];
+    for _ in 0..10 {
+        h.state_mut().new_agent_token();
+        frames(&mut h, 2);
+        let Some((again, token)) = h.state().agent_server() else {
+            unreachable!("the server goes on")
+        };
+        assert_eq!(again, url, "at its port");
+        assert_ne!(token, old);
+        assert_eq!(http(free.port(), "POST", &bearer(&token), &ping).0, 200);
+        assert_eq!(http(free.port(), "POST", &bearer(&old), &ping).0, 401);
+        old = token;
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// `editor_state`: the project, the open scene and whether it's saved, the selection with its
 /// ids and paths, the mode, the history and the console's last lines.
 #[test]

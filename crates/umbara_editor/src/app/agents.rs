@@ -49,7 +49,11 @@ impl App {
         }
         if std::mem::take(&mut self.prefs_window.new_agent_token) {
             self.agents.token = crate::agent_server::new_token();
-            self.agents.server = None;
+            // The server goes on listening where it is, answering only the new token (let go
+            // of, the port could still be held as it's taken again).
+            if let Some(server) = &self.agents.server {
+                server.set_token(&self.agents.token);
+            }
         }
         let running = self.agents.server.as_ref().map(AgentServer::port);
         // Port 0 (the tests'): whichever was free.
@@ -98,7 +102,13 @@ impl App {
     /// Where agents connect and the token they need, while the server runs.
     pub fn agent_server(&self) -> Option<(String, String)> {
         let s = self.agents.server.as_ref()?;
-        Some((s.url(), s.token().to_owned()))
+        Some((s.url(), s.token()))
+    }
+
+    /// Asks for another token for agents, as Preferences > New Token does (made at the next
+    /// frame).
+    pub fn new_agent_token(&mut self) {
+        self.prefs_window.new_agent_token = true;
     }
 
     /// Lets agents connect (or not), on `port` (0: a free one), as Preferences does.

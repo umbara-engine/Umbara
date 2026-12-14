@@ -14,9 +14,9 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -156,7 +156,8 @@ impl Reply {
 
 /// What the threads share.
 struct Shared {
-    token: String,
+    /// What clients send to be answered: another one taken while the server listens.
+    token: Mutex<String>,
     port: u16,
     calls: Sender<Call>,
     /// Woken when a call comes: the editor draws a frame only when something happens.
@@ -164,6 +165,12 @@ struct Shared {
     stop: AtomicBool,
     /// How long a call waits for the editor's thread to take it ([`EDITOR_TIMEOUT`]).
     timeout: Duration,
+}
+
+impl Shared {
+    fn token(&self) -> String {
+        self.token.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
 }
 
 /// The server, listening while it's kept: dropped, it stops.
@@ -185,7 +192,7 @@ impl AgentServer {
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
         let (tx, rx) = std::sync::mpsc::channel();
         let shared = Arc::new(Shared {
-            token: token.to_owned(),
+            token: Mutex::new(token.to_owned()),
             port,
             calls: tx,
             wake,
@@ -215,8 +222,14 @@ impl AgentServer {
         self.shared.port
     }
 
-    pub fn token(&self) -> &str {
-        &self.shared.token
+    pub fn token(&self) -> String {
+        self.shared.token()
+    }
+
+    /// Answers clients with `token` from now on (not those with the one before), listening on
+    /// as it was.
+    pub fn set_token(&self, token: &str) {
+        *self.shared.token.lock().unwrap_or_else(|e| e.into_inner()) = token.to_owned();
     }
 
     /// Where clients connect.
@@ -229,7 +242,7 @@ impl AgentServer {
         format!(
             "claude mcp add --transport http umbara {} --header \"Authorization: Bearer {}\"",
             self.url(),
-            self.shared.token
+            self.token()
         )
     }
 
@@ -424,7 +437,7 @@ fn answer(req: &Request, shared: &Shared) -> Response {
     let authorized = req
         .header("authorization")
         .and_then(|a| a.strip_prefix("Bearer "))
-        .is_some_and(|t| same(t.trim().as_bytes(), shared.token.as_bytes()));
+        .is_some_and(|t| same(t.trim().as_bytes(), shared.token().as_bytes()));
     if !authorized {
         return (
             401,
@@ -793,7 +806,7 @@ mod tests {
     fn a_call_given_up_on_is_never_run() {
         let (tx, rx) = std::sync::mpsc::channel();
         let shared = Shared {
-            token: String::new(),
+            token: Mutex::new(String::new()),
             port: 0,
             calls: tx,
             wake: None,
