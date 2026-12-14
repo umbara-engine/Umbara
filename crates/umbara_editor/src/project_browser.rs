@@ -1318,7 +1318,8 @@ impl ProjectBrowser {
         let icon_rect =
             Rect::from_center_size(pos2(rect.center().x, rect.top() + 32.0), vec2(44.0, 44.0));
         let kind = AssetKind::of(&item.path);
-        if !item.is_dir && has_thumbnail(kind) {
+        // Asked for only while it shows (a folder of thousands made them all).
+        if !item.is_dir && has_thumbnail(kind) && ui.is_rect_visible(rect) {
             self.wanted.push(item.path.clone());
         }
         let thumb = self

@@ -224,7 +224,10 @@ fn picture(
     if let Some(p) = file
         && crate::project_browser::has_thumbnail(umbara_assets::AssetKind::of(p))
     {
-        wanted.push(p.clone());
+        // Asked for only while it shows (the chooser lists every asset of its kind).
+        if ui.is_rect_visible(rect) {
+            wanted.push(p.clone());
+        }
         if let Some(&(tex, disc)) = thumbs.and_then(|m| m.get(p)) {
             if disc {
                 let r = crate::preview::thumbnail_disc() * rect.height() * 0.5;

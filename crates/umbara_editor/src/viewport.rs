@@ -498,6 +498,13 @@ impl Gpu {
             .map(|t| t.texture)
     }
 
+    /// Lets go of every thumbnail (another project, or this one closed).
+    pub fn forget_thumbnails(&mut self) {
+        for (_, t) in self.thumbs.drain() {
+            self.state.renderer.write().free_texture(&t.texture);
+        }
+    }
+
     /// A small render of `scene` at `px` pixels, kept as `key` and drawn again only when
     /// `version` (what it shows) or its size changes. A few frames settle exposure.
     /// `cut_out`: with no background (a model's), its edges see-through as they cover it.
@@ -604,6 +611,9 @@ impl Gpu {
                 },
             );
         }
+        // Shown, not drawn each frame: its image alone kept (a render target's every image,
+        // for each of the project's models and materials, stayed for the session).
+        target.keep_image_only();
         let texture = registered.unwrap_or_else(|| {
             self.state.renderer.write().register_native_texture(
                 &self.state.device,
@@ -4041,6 +4051,14 @@ pub(crate) mod tests {
             None
         );
         assert!(!registered(&gpu, c), "let go");
+        // Made, it keeps its image alone (not a view's every image); the project closed,
+        // nothing.
+        let d = gpu.thumbnail("k", 5, &scene, &mut assets, [32, 32], false);
+        assert!(registered(&gpu, d));
+        assert!(gpu.thumbs.get("k").is_some_and(|t| t.target.holds_image_only()));
+        gpu.forget_thumbnails();
+        assert!(gpu.thumbs.is_empty());
+        assert!(!registered(&gpu, d), "let go");
     }
 
     /// Thumbnails cut out: what stays as it was on black and on white is solid, what changed

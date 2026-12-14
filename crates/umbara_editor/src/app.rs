@@ -300,6 +300,9 @@ pub struct App {
     references: Option<References>,
     /// Images' thumbnails in the Project panel: the file's stamp and the texture.
     thumb_images: HashMap<PathBuf, (u64, egui::TextureHandle)>,
+    /// Images read only to make their thumbnails (not in the asset cache before): let go
+    /// once made, unless something else took them meanwhile.
+    thumb_reads: std::collections::HashSet<String>,
     /// Thumbnails that can't be made (models and prefabs with nothing to show): the file's
     /// stamp and the imports' generation then.
     thumb_never: HashMap<PathBuf, (u64, u64)>,
@@ -570,6 +573,7 @@ impl App {
             quick_open_entries: None,
             references: None,
             thumb_images: HashMap::new(),
+            thumb_reads: std::collections::HashSet::new(),
             thumb_never: HashMap::new(),
             thumb_versions: HashMap::new(),
             graphics_read: None,
@@ -2008,8 +2012,13 @@ impl App {
         self.preview.stop();
         self.preview = crate::preview::Preview::default();
         self.thumb_images.clear();
+        self.thumb_reads.clear();
         self.thumb_never.clear();
         self.thumb_versions.clear();
+        self.browser.thumbs.clear();
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.forget_thumbnails();
+        }
     }
 
     /// A scene was opened: nothing to undo, nothing unsaved.
@@ -2499,9 +2508,18 @@ impl App {
                 {
                     continue;
                 }
+                if !self.cache.has_image(&guid) {
+                    self.thumb_reads.insert(guid.clone());
+                }
                 match self.cache.image(&self.db, &guid) {
                     Some(img) => {
                         let small = umbara_assets::import::fit_size((*img).clone(), 128);
+                        // Read for this alone (and held by nothing else): let go, not kept at
+                        // its full size for the session for a 128-pixel picture.
+                        if self.thumb_reads.remove(&guid) && std::sync::Arc::strong_count(&img) == 2
+                        {
+                            self.cache.forget_image(&guid);
+                        }
                         let color = egui::ColorImage::from_rgba_unmultiplied(
                             [small.width as usize, small.height as usize],
                             &small.rgba,

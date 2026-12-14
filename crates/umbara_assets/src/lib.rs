@@ -1085,6 +1085,17 @@ impl AssetCache {
         }
     }
 
+    /// Whether the image `r` was read (or failed to be, or is being imported).
+    pub fn has_image(&self, r: &str) -> bool {
+        self.images.contains_key(r)
+    }
+
+    /// Lets go of the image `r`, read for a passing use (a thumbnail made from it): read
+    /// again if asked again. Whatever was made from it keeps its own (it holds the image).
+    pub fn forget_image(&mut self, r: &str) {
+        self.images.remove(r);
+    }
+
     /// Whether the model `guid` was read (or failed to be): [`model`](Self::model) then gives
     /// it at once.
     pub fn has_model(&self, guid: &str) -> bool {

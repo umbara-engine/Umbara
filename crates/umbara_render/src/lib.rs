@@ -128,6 +128,19 @@ pub struct Target {
 }
 
 impl Target {
+    /// Lets go of everything but its image (each view's depth, normals, effects' imagesâ€¦):
+    /// for an image kept to be shown, not drawn into each frame (a thumbnail). Drawn into
+    /// again, they're made again.
+    pub fn keep_image_only(&mut self) {
+        self.views.clear();
+        self.fg = None;
+    }
+
+    /// Whether it holds its image alone ([`Target::keep_image_only`]).
+    pub fn holds_image_only(&self) -> bool {
+        self.views.is_empty() && self.fg.is_none()
+    }
+
     /// What the latest frame drawn into it (between `Renderer::begin_timing` and
     /// `end_timing`) asked the GPU to draw: draws, state changes, triangles.
     pub fn draw_stats(&self) -> DrawStats {
