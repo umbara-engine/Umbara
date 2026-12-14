@@ -118,9 +118,9 @@ pub use native::NativeNet;
 mod native {
     use std::collections::HashMap;
     use std::io::{ErrorKind, Read, Write};
-    use std::net::{TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
-    use std::sync::mpsc::{Receiver, Sender, channel};
-    use std::time::Duration;
+    use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
+    use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+    use std::time::{Duration, Instant};
 
     use super::*;
 
@@ -138,10 +138,27 @@ mod native {
         WebSocket(Sender<super::websocket::Command>),
     }
 
+    /// A host name UDP datagrams go to, looked up on a thread of its own (a lookup can take
+    /// seconds).
+    enum Lookup {
+        /// Being looked up: the datagrams for it wait, with the socket each goes from.
+        Pending(Receiver<Result<SocketAddr, String>>, Vec<(u64, Vec<u8>)>),
+        /// Found, or not, and when: looked up again once `LOOKUP_KEPT` has passed.
+        Done(Result<SocketAddr, String>, Instant),
+    }
+
+    /// How long a host name's lookup holds.
+    const LOOKUP_KEPT: Duration = Duration::from_secs(60);
+
+    /// How many datagrams may wait for their host name's lookup (more are dropped).
+    const LOOKUP_WAITING: usize = 256;
+
     /// The operating system's sockets: TCP and UDP polled each frame, HTTP requests and
     /// WebSockets on threads of their own.
     pub struct NativeNet {
         conns: HashMap<u64, Conn>,
+        /// UDP's host names, by "host:port".
+        lookups: HashMap<String, Lookup>,
         events: Vec<(u64, NetEvent)>,
         tx: Sender<(u64, NetEvent)>,
         rx: Receiver<(u64, NetEvent)>,
@@ -153,6 +170,7 @@ mod native {
             let (tx, rx) = channel();
             NativeNet {
                 conns: HashMap::new(),
+                lookups: HashMap::new(),
                 events: Vec::new(),
                 tx,
                 rx,
@@ -161,12 +179,31 @@ mod native {
         }
     }
 
-    fn resolve(address: &str) -> Result<std::net::SocketAddr, String> {
-        address
+    /// The address "host:port" stands for (an IPv4 one, if `v4` and it has one). This waits
+    /// for the system's lookup: never on the game's thread.
+    fn resolve(address: &str, v4: bool) -> Result<SocketAddr, String> {
+        let all: Vec<SocketAddr> = address
             .to_socket_addrs()
             .map_err(|e| format!("{address}: {e}"))?
-            .next()
+            .collect();
+        all.iter()
+            .find(|a| !v4 || a.is_ipv4())
+            .or(all.first())
+            .copied()
             .ok_or_else(|| format!("{address}: no such address"))
+    }
+
+    /// Looks up a UDP datagram's "host:port" on a thread of its own (UDP sockets are IPv4).
+    fn look_up(address: &str) -> Result<Receiver<Result<SocketAddr, String>>, String> {
+        let (tx, rx) = channel();
+        let address = address.to_owned();
+        std::thread::Builder::new()
+            .name("udp lookup".to_owned())
+            .spawn(move || {
+                let _ = tx.send(resolve(&address, true));
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(rx)
     }
 
     /// Reads what a stream has now: the bytes, and whether it ended (`Err`: how it broke).
@@ -217,13 +254,16 @@ mod native {
         fn open(&mut self, id: u64, transport: Transport, address: &str) -> Result<(), String> {
             match transport {
                 Transport::Tcp => {
-                    let at = resolve(address)?;
                     let (tx, rx) = channel();
+                    let address = address.to_owned();
+                    // Looked up there too: a host name's lookup can take seconds.
                     std::thread::Builder::new()
                         .name("tcp connect".to_owned())
                         .spawn(move || {
-                            let s = TcpStream::connect_timeout(&at, Duration::from_secs(10))
-                                .map_err(|e| format!("{at}: {e}"));
+                            let s = resolve(&address, false).and_then(|at| {
+                                TcpStream::connect_timeout(&at, Duration::from_secs(10))
+                                    .map_err(|e| format!("{at}: {e}"))
+                            });
                             let _ = tx.send(s);
                         })
                         .map_err(|e| e.to_string())?;
@@ -275,10 +315,36 @@ mod native {
                 }
                 Some(Conn::Udp(socket)) => {
                     let to = to.ok_or("a UDP send needs where to: (data, host, port)")?;
-                    socket
-                        .send_to(data, resolve(to)?)
-                        .map(|_| ())
-                        .map_err(|e| e.to_string())
+                    let send = |at: SocketAddr| {
+                        socket
+                            .send_to(data, at)
+                            .map(|_| ())
+                            .map_err(|e| e.to_string())
+                    };
+                    // An address goes at once; a host name's datagrams wait for its lookup
+                    // (on a thread), then go from `poll`.
+                    if let Ok(at) = to.parse::<SocketAddr>() {
+                        return send(at);
+                    }
+                    match self.lookups.get_mut(to) {
+                        Some(Lookup::Done(found, when)) if when.elapsed() < LOOKUP_KEPT => {
+                            found.clone().and_then(send)
+                        }
+                        Some(Lookup::Pending(_, waiting)) => {
+                            if waiting.len() < LOOKUP_WAITING {
+                                waiting.push((id, data.to_vec()));
+                            }
+                            Ok(())
+                        }
+                        _ => {
+                            let rx = look_up(to)?;
+                            self.lookups.insert(
+                                to.to_owned(),
+                                Lookup::Pending(rx, vec![(id, data.to_vec())]),
+                            );
+                            Ok(())
+                        }
+                    }
                 }
                 Some(Conn::WebSocket(cmd)) => cmd
                     .send(super::websocket::Command::Send(data.to_vec(), text))
@@ -302,6 +368,26 @@ mod native {
         fn poll(&mut self) -> Vec<(u64, NetEvent)> {
             let mut events = std::mem::take(&mut self.events);
             events.extend(self.rx.try_iter());
+            // Host names found: the datagrams that waited for them go (those of one that
+            // wasn't are dropped: its next send says why).
+            for lookup in self.lookups.values_mut() {
+                let Lookup::Pending(rx, waiting) = lookup else {
+                    continue;
+                };
+                let found = match rx.try_recv() {
+                    Ok(found) => found,
+                    Err(TryRecvError::Empty) => continue,
+                    Err(TryRecvError::Disconnected) => Err("the lookup failed".to_owned()),
+                };
+                if let Ok(at) = found {
+                    for (id, data) in waiting.drain(..) {
+                        if let Some(Conn::Udp(socket)) = self.conns.get(&id) {
+                            let _ = socket.send_to(&data, at);
+                        }
+                    }
+                }
+                *lookup = Lookup::Done(found, Instant::now());
+            }
             let mut gone = Vec::new();
             let mut accepted = Vec::new();
             for (&id, conn) in &mut self.conns {
@@ -1280,6 +1366,59 @@ pub(crate) mod tests {
         let head = server.join().unwrap_or_default();
         assert!(head.starts_with("GET /chat HTTP/1.1"), "{head}");
         assert!(head.contains("Upgrade: websocket") && head.contains("Sec-WebSocket-Key: "));
+    }
+
+    /// Host names are looked up off the game's thread: a TCP connection to one that doesn't
+    /// exist opens, then closes saying why; UDP datagrams to a host name wait for its lookup
+    /// and go, and one that doesn't exist is told at a later send.
+    #[test]
+    fn host_names_are_looked_up_on_threads() {
+        let mut host = NativeNet::default();
+        let mut seen = Vec::new();
+        let nowhere = "no-such-host.invalid:7777";
+        assert!(host.open(5, Transport::Tcp, nowhere).is_ok());
+        let why = until(&mut host, &mut seen, |s| {
+            s.iter().find_map(|(id, e)| match e {
+                NetEvent::Closed(why) if *id == 5 => Some(why.clone()),
+                _ => None,
+            })
+        });
+        assert!(
+            why.as_ref()
+                .is_some_and(|w| w.contains("no-such-host.invalid")),
+            "{why:?}"
+        );
+
+        assert!(host.open(1, Transport::Udp, "0").is_ok());
+        assert!(host.open(2, Transport::Udp, "0").is_ok());
+        let to = until(&mut host, &mut seen, |s| {
+            s.iter().find_map(|(id, e)| match e {
+                NetEvent::Open(Some(a)) if *id == 2 => a.rsplit(':').next()?.parse::<u16>().ok(),
+                _ => None,
+            })
+        });
+        let named = format!("localhost:{to}");
+        assert!(host.send(1, b"by name", false, Some(&named)).is_ok());
+        let data = until(&mut host, &mut seen, |s| {
+            s.iter().find_map(|(id, e)| match e {
+                NetEvent::Data { data, .. } if *id == 2 => Some(data.clone()),
+                _ => None,
+            })
+        });
+        assert_eq!(data, b"by name");
+
+        // Taken at once, while it's looked up.
+        assert!(host.send(1, b"lost", false, Some(nowhere)).is_ok());
+        let start = Instant::now();
+        let told = loop {
+            seen.extend(host.poll());
+            if let Err(e) = host.send(1, b"lost", false, Some(nowhere)) {
+                break e;
+            }
+            assert!(start.elapsed() < Duration::from_secs(5), "never told");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(told.contains("no-such-host.invalid"), "{told}");
     }
 
     /// A `wss://` handshake waits for a server slow to answer (more than the 15 ms reads

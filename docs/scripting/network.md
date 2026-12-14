@@ -94,6 +94,11 @@ A TCP connection is a stream: what one end sends in pieces can arrive joined or 
 whole. WebSockets, data channels and UDP keep each message as it was sent (UDP can lose or
 reorder them: for what changes every frame, like positions).
 
+Host names are looked up without stopping the game. A TCP connection to one that can't be
+found closes, with `error` saying why. A UDP `send` to a host name goes once it's found
+(those sent meanwhile wait for it); one that can't be found is lost, and the next `send` to
+it raises the error.
+
 ```lua
 local Chat = GameScript()
 
