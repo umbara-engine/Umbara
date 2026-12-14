@@ -300,13 +300,15 @@ struct ViewTextures {
     normal: wgpu::TextureView,
     velocity: wgpu::TextureView,
     color: wgpu::TextureView,
-    weight: wgpu::TextureView,
-    env: wgpu::TextureView,
+    /// Reflections' weight and environment, made the first time they're on (the images
+    /// below too: a view holds what its effects use, not all of them).
+    reflect: Option<[wgpu::TextureView; 2]>,
     /// The opaque scene's colour and depth, copied for shaders that read what's behind
     /// transparent surfaces (`scene_color`, `scene_depth`).
     scene_color: wgpu::TextureView,
     scene_depth: wgpu::TextureView,
-    history: [wgpu::TextureView; 2],
+    /// TAA's frames, made the first time it's on.
+    history: Option<[wgpu::TextureView; 2]>,
     history_index: usize,
     history_valid: bool,
     post: PostTextures,
@@ -316,7 +318,7 @@ struct ViewTextures {
     frames: u64,
     /// The last frame's jitter, internal pixels ([`Renderer::read_upscaler_inputs`]).
     jitter: [f32; 2],
-    ao: ao::AoTextures,
+    ao: Option<ao::AoTextures>,
     /// Contact shadows, made the first time they're on.
     contact: Option<contact::ContactTextures>,
     /// Volumetric fog, made the first time it's on.
@@ -331,7 +333,7 @@ struct ViewTextures {
     sss: Option<subsurface::SubsurfaceTextures>,
     /// Its particle systems' particles.
     particles: particles::ViewParticles,
-    ssr: ssr::SsrTextures,
+    ssr: Option<ssr::SsrTextures>,
     /// Ray-traced reflections' images and frames kept, made the first time they're on.
     rtr: Option<rtr::RtrTextures>,
     ssgi: Option<ssgi::SsgiTextures>,
@@ -391,14 +393,10 @@ impl ViewTextures {
             normal: t("normals", util::HDR_FORMAT),
             velocity: t("velocity", wgpu::TextureFormat::Rg16Float),
             color: t("scene", util::HDR_FORMAT),
-            weight: t("reflection weight", util::HDR_FORMAT),
-            env: t("reflection env", util::HDR_FORMAT),
+            reflect: None,
             scene_color: copy("scene behind", util::HDR_FORMAT),
             scene_depth: copy("depth behind", util::DEPTH_FORMAT),
-            history: [
-                t("history a", util::HDR_FORMAT),
-                t("history b", util::HDR_FORMAT),
-            ],
+            history: None,
             history_index: 0,
             history_valid: false,
             post: PostTextures::new(device, output, scene_size),
@@ -407,7 +405,7 @@ impl ViewTextures {
             prev_view_proj: None,
             frames: 0,
             jitter: [0.0, 0.0],
-            ao: ao::AoTextures::new(device, internal, false),
+            ao: None,
             contact: None,
             fog: None,
             clouds: None,
@@ -415,7 +413,7 @@ impl ViewTextures {
             oit: None,
             sss: None,
             particles: Default::default(),
-            ssr: ssr::SsrTextures::new(device, internal),
+            ssr: None,
             rtr: None,
             ssgi: None,
             ditto: ditto.then(|| dittosr::DittoTextures::new(device, internal, output)),
@@ -2436,14 +2434,23 @@ impl Renderer {
             &self.fresh_probes,
         );
         // Its textures (made again when its resolution changes) before the lit pass binds them.
-        if ao_on && !vt.ao.fits(internal, view.post.ao_half) {
-            vt.ao = ao::AoTextures::new(&device, internal, view.post.ao_half);
+        if ao_on
+            && vt
+                .ao
+                .as_ref()
+                .is_none_or(|a| !a.fits(internal, view.post.ao_half))
+        {
+            vt.ao = Some(ao::AoTextures::new(&device, internal, view.post.ao_half));
         }
-        let ao_view = if ao_on {
-            vt.ao.output().clone()
-        } else {
-            self.white.clone()
+        let ao_view = match vt.ao.as_ref().filter(|_| ao_on) {
+            Some(a) => a.output().clone(),
+            None => self.white.clone(),
         };
+        // Reflections' images, before the lit pass draws into them.
+        if ssr_on && vt.reflect.is_none() {
+            let t = |label| util::view(&util::target(&device, label, internal, util::HDR_FORMAT));
+            vt.reflect = Some([t("reflection weight"), t("reflection env")]);
+        }
         // Contact shadows of the lights that want them (a channel each); drawn after the
         // prepass, below.
         let wants_contact = !plan.contact.is_empty();
@@ -3258,12 +3265,12 @@ impl Renderer {
             );
             self.mark(&mut encoder, "Occlusion Culling");
         }
-        if ao_on {
+        if ao_on && let Some(ao_textures) = vt.ao.as_mut() {
             self.ao.run(
                 &device,
                 &queue,
                 &mut encoder,
-                &mut vt.ao,
+                ao_textures,
                 &q,
                 &view.post,
                 view,
@@ -3395,14 +3402,14 @@ impl Renderer {
                 ms.map(|m| &m.color),
                 wgpu::LoadOp::Clear(clear_color),
             )];
-            if ssr_on {
+            if ssr_on && let Some([weight, env]) = vt.reflect.as_ref() {
                 colors.push(attach(
-                    &vt.weight,
+                    weight,
                     ms.map(|m| &m.weight),
                     wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                 ));
                 colors.push(attach(
-                    &vt.env,
+                    env,
                     ms.map(|m| &m.env),
                     wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                 ));
@@ -3546,7 +3553,7 @@ impl Renderer {
             if vt.rtr.as_ref().is_none_or(|t| !t.fits(internal)) {
                 vt.rtr = Some(rtr::RtrTextures::new(&device, internal));
             }
-            if let Some(t) = &mut vt.rtr {
+            if let (Some(t), Some([weight, env])) = (&mut vt.rtr, vt.reflect.as_ref()) {
                 pipelines.run(
                     &device,
                     &queue,
@@ -3563,24 +3570,27 @@ impl Renderer {
                         depth: &vt.depth,
                         normals: &vt.normal,
                         color: &vt.color,
-                        weight: &vt.weight,
-                        env: &vt.env,
+                        weight,
+                        env,
                     },
                 );
             }
             self.mark(&mut encoder, "Reflections");
-        } else if ssr_on {
+        } else if ssr_on && let Some([weight, env]) = vt.reflect.as_ref() {
+            let textures = vt
+                .ssr
+                .get_or_insert_with(|| ssr::SsrTextures::new(&device, internal));
             self.ssr.run(
                 &device,
                 &queue,
                 &mut encoder,
-                &mut vt.ssr,
+                textures,
                 view,
                 &vt.depth,
                 &vt.normal,
                 &vt.color,
-                &vt.weight,
-                &vt.env,
+                weight,
+                env,
             );
             self.mark(&mut encoder, "Reflections");
         }
@@ -3825,6 +3835,11 @@ impl Renderer {
             );
             (dt.output().clone(), vt.post.size)
         } else if q.anti_aliasing == AntiAliasing::Taa {
+            let history = vt.history.get_or_insert_with(|| {
+                let t =
+                    |label| util::view(&util::target(&device, label, internal, util::HDR_FORMAT));
+                [t("history a"), t("history b")]
+            });
             let i = vt.history_index;
             let first = !vt.history_valid;
             self.post.taa(
@@ -3833,17 +3848,17 @@ impl Renderer {
                 &mut encoder,
                 &vt.taa_params,
                 &vt.color,
-                &vt.history[1 - i],
+                &history[1 - i],
                 &vt.velocity,
                 &vt.depth,
-                &vt.history[i],
+                &history[i],
                 internal,
                 first,
                 (q.taa_history, q.taa_clip),
             );
             vt.history_valid = true;
             vt.history_index = 1 - i;
-            (vt.history[i].clone(), internal)
+            (history[i].clone(), internal)
         } else {
             vt.history_valid = false;
             (vt.color.clone(), internal)
@@ -5308,6 +5323,39 @@ pub(crate) mod tests {
                 "{name}: the cube under it shows: {center:?}"
             );
         }
+    }
+
+    /// A view holds the images of the effects it draws, made the first time they're on: not
+    /// reflections', AO's or TAA's without them (about 100 MB of a 1080p view).
+    #[test]
+    fn views_make_their_effects_images_when_they_use_them() {
+        let Some((device, queue, _gpu)) = device() else {
+            return;
+        };
+        let mut renderer = Renderer::new(&device, &queue);
+        let mut target = Target::new(&device, [32, 32]);
+        let (mut view, items) = red_cube_view();
+        view.quality.anti_aliasing = AntiAliasing::None;
+        renderer.render(&mut target, &view, &items);
+        let made = |t: &Target| {
+            let Some(Some(vt)) = t.views.first() else {
+                unreachable!("drawn")
+            };
+            (
+                vt.reflect.is_some(),
+                vt.ssr.is_some(),
+                vt.ao.is_some(),
+                vt.history.is_some(),
+            )
+        };
+        assert_eq!(made(&target), (false, false, false, false));
+        view.quality.ssr = true;
+        view.post.ssr_intensity = 1.0;
+        view.quality.ambient_occlusion = AmbientOcclusion::Gtao;
+        view.post.ao_intensity = 1.0;
+        view.quality.anti_aliasing = AntiAliasing::Taa;
+        renderer.render(&mut target, &view, &items);
+        assert_eq!(made(&target), (true, true, true, true));
     }
 
     /// Two views of other skies drawn each frame (a preview beside the scene) keep both
