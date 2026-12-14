@@ -246,7 +246,7 @@ impl Context<'_> {
             self.file_edits
                 .push((path.to_owned(), std::fs::read(path).ok()));
         }
-        std::fs::write(path, text)
+        umbara_assets::write_atomic(path, text)
     }
 }
 

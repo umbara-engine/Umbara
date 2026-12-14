@@ -1475,7 +1475,7 @@ impl App {
             return false;
         };
         match umbara_scene::data_to_ron(&data)
-            .and_then(|t| std::fs::write(&path, t).map_err(|e| e.to_string()))
+            .and_then(|t| umbara_assets::write_atomic(&path, t).map_err(|e| e.to_string()))
         {
             Ok(()) => {
                 let modified = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
@@ -1508,7 +1508,7 @@ impl App {
         let dir = path.parent().map(Path::to_owned).unwrap_or_default();
         let out = project_browser::unique(&dir, &format!("{stem} Variant"), "uprefab");
         match umbara_scene::data_to_ron(&data)
-            .and_then(|t| std::fs::write(&out, t).map_err(|e| e.to_string()))
+            .and_then(|t| umbara_assets::write_atomic(&out, t).map_err(|e| e.to_string()))
         {
             Ok(()) => {
                 self.refresh_assets();
@@ -1642,7 +1642,7 @@ impl App {
             let (data, map) = prefab::make(&self.scene, root);
             let path = project_browser::unique(dir, &name, "uprefab");
             let written = umbara_scene::data_to_ron(&data)
-                .and_then(|t| std::fs::write(&path, t).map_err(|e| e.to_string()));
+                .and_then(|t| umbara_assets::write_atomic(&path, t).map_err(|e| e.to_string()));
             if let Err(e) = written {
                 self.console.error(format!("{}: {e}", path.display()));
                 continue;
@@ -1808,7 +1808,7 @@ impl App {
         self.history
             .touch_file(&path, std::fs::read_to_string(&path).ok());
         match umbara_scene::data_to_ron(&data)
-            .and_then(|t| std::fs::write(&path, t).map_err(|e| e.to_string()))
+            .and_then(|t| umbara_assets::write_atomic(&path, t).map_err(|e| e.to_string()))
         {
             Ok(()) => {
                 // Every other instance follows now, in the same action.
@@ -2160,7 +2160,7 @@ impl App {
             (None, None) => self.scene.to_data(),
         };
         match umbara_scene::data_to_ron(&data).and_then(|text| {
-            std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))
+            umbara_assets::write_atomic(&path, text).map_err(|e| format!("{}: {e}", path.display()))
         }) {
             Ok(()) => {
                 // While playing, what's written is the scene from before Play, whose history
@@ -2221,7 +2221,7 @@ impl App {
             path.set_extension("png");
         }
         let saved = umbara_assets::pak::encode_png(&img)
-            .and_then(|bytes| std::fs::write(&path, bytes).map_err(|e| e.to_string()));
+            .and_then(|bytes| umbara_assets::write_atomic(&path, bytes).map_err(|e| e.to_string()));
         match saved {
             Ok(()) => self.console.info(format!(
                 "Screenshot saved ({} × {}): {}",
@@ -3412,7 +3412,7 @@ impl App {
                     if let (Some(p), Some(d)) = (
                         self.db.path(&t.guid),
                         umbara_scene::terrain::snapshot(&t.guid),
-                    ) && let Err(err) = std::fs::write(p, d.to_bytes())
+                    ) && let Err(err) = umbara_assets::write_atomic(p, d.to_bytes())
                     {
                         self.console.error(format!("{}: {err}", p.display()));
                     }
@@ -4046,7 +4046,7 @@ impl App {
             .file_stem()
             .map_or_else(|| "Sprite".to_owned(), |s| s.to_string_lossy().into_owned());
         let file = crate::project_browser::unique(&dir, &format!("{stem} Frames"), "uanim");
-        match std::fs::write(&file, clip.to_ron()) {
+        match umbara_assets::write_atomic(&file, clip.to_ron()) {
             Ok(()) => {
                 self.refresh_assets();
                 self.browser.ping(&file);
@@ -6770,7 +6770,9 @@ impl App {
             let text = umbara_script::InputActions::default()
                 .to_ron()
                 .unwrap_or_default();
-            match std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, text)) {
+            match std::fs::create_dir_all(&dir)
+                .and_then(|()| umbara_assets::write_atomic(&path, text))
+            {
                 Ok(()) => {
                     self.refresh_assets();
                     edit = Some(path);
@@ -6856,7 +6858,7 @@ impl App {
             let mut m = umbara_assets::MaterialData::from_ron(&before)?;
             m.shader = umbara_assets::write_new_asset(&path, source)?;
             self.history.touch_file(material, Some(before));
-            std::fs::write(material, m.to_ron()?).map_err(|e| e.to_string())?;
+            umbara_assets::write_atomic(material, m.to_ron()?).map_err(|e| e.to_string())?;
             self.history.label(format!("Copy {name} Shader to Project"));
             Ok(())
         })();
@@ -6999,7 +7001,8 @@ impl App {
             .unwrap_or_default();
         let file = scene_path.with_file_name(format!("{stem} Occlusion.uocc"));
         let bytes = data.to_bytes();
-        std::fs::write(&file, &bytes).map_err(|e| format!("{}: {e}", file.display()))?;
+        umbara_assets::write_atomic(&file, &bytes)
+            .map_err(|e| format!("{}: {e}", file.display()))?;
         gpu.forget_occlusion();
         self.refresh_assets();
         let guid = self
@@ -7127,7 +7130,8 @@ impl App {
         let mesh = umbara_runtime::navigation::bake(&self.scene, &self.db, &mut self.cache)?;
         let file = umbara_runtime::navigation::file_for(&scene_path);
         let bytes = mesh.to_bytes();
-        std::fs::write(&file, &bytes).map_err(|e| format!("{}: {e}", file.display()))?;
+        umbara_assets::write_atomic(&file, &bytes)
+            .map_err(|e| format!("{}: {e}", file.display()))?;
         self.refresh_assets();
         let guid = self
             .db
@@ -7970,7 +7974,7 @@ impl App {
                 continue;
             };
             let path = dir.join(format!("Probe {}.uprobe", self.scene.id(e).0));
-            match std::fs::write(&path, image.to_bytes()) {
+            match umbara_assets::write_atomic(&path, image.to_bytes()) {
                 Ok(()) => written.push((e, path)),
                 Err(err) => self.console.error(format!("{}: {err}", path.display())),
             }
@@ -8131,7 +8135,8 @@ impl App {
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
         let file = scene_path.with_file_name(format!("{stem} Lightmap.ulmap"));
-        std::fs::write(&file, data.to_bytes()).map_err(|e| format!("{}: {e}", file.display()))?;
+        umbara_assets::write_atomic(&file, data.to_bytes())
+            .map_err(|e| format!("{}: {e}", file.display()))?;
         self.refresh_assets();
         let guid = self
             .db
@@ -8889,7 +8894,7 @@ pub fn write_script_project(root: &Path) -> Result<bool, String> {
     let old = std::fs::read_to_string(&defs).unwrap_or_default();
     let mut wrote = false;
     if old != umbara_script::DEFINITIONS {
-        std::fs::write(&defs, umbara_script::DEFINITIONS).map_err(io(&defs))?;
+        umbara_assets::write_atomic(&defs, umbara_script::DEFINITIONS).map_err(io(&defs))?;
         wrote = true;
     }
     let vscode = root.join(".vscode");
@@ -8903,10 +8908,10 @@ pub fn write_script_project(root: &Path) -> Result<bool, String> {
     "files.exclude": { "**/*.meta": true }
 }
 "#;
-        std::fs::write(&settings, text).map_err(io(&settings))?;
+        umbara_assets::write_atomic(&settings, text).map_err(io(&settings))?;
         let ext = vscode.join("extensions.json");
         if !ext.exists() {
-            std::fs::write(
+            umbara_assets::write_atomic(
                 &ext,
                 "{\n    \"recommendations\": [\"JohnnyMorganz.luau-lsp\"]\n}\n",
             )
@@ -8918,7 +8923,7 @@ pub fn write_script_project(root: &Path) -> Result<bool, String> {
     let launch = vscode.join("launch.json");
     if !launch.exists() {
         std::fs::create_dir_all(&vscode).map_err(io(&vscode))?;
-        std::fs::write(&launch, LAUNCH_JSON).map_err(io(&launch))?;
+        umbara_assets::write_atomic(&launch, LAUNCH_JSON).map_err(io(&launch))?;
         wrote = true;
     }
     Ok(wrote)
@@ -9028,7 +9033,7 @@ fn install_debug_extension(root: &Path) -> Result<(), String> {
     let vsix = root
         .join(crate::project::LIBRARY)
         .join("umbara-luau-debug.vsix");
-    std::fs::write(&vsix, debug_extension_vsix()?)
+    umbara_assets::write_atomic(&vsix, debug_extension_vsix()?)
         .map_err(|e| format!("{}: {e}", vsix.display()))?;
     let mut cmd = if cfg!(windows) {
         let mut c = std::process::Command::new("cmd");

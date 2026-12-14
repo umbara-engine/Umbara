@@ -431,6 +431,24 @@ impl History {
     }
 }
 
+/// Writes `text` to `path` whole or not at all (beside it first, then in its place: an undo
+/// cut short doesn't leave half a scene). In place when it can't be put over the old one.
+fn write_whole(path: &std::path::Path, text: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut name = path.file_name().unwrap_or_default().to_owned();
+    name.push(format!(".{}.undo.tmp", std::process::id()));
+    let tmp = path.with_file_name(name);
+    let written = std::fs::File::create(&tmp).and_then(|mut f| {
+        f.write_all(text)?;
+        f.sync_all()
+    });
+    if written.is_ok() && std::fs::rename(&tmp, path).is_ok() {
+        return Ok(());
+    }
+    let _ = std::fs::remove_file(&tmp);
+    std::fs::write(path, text)
+}
+
 /// Writes files back to `text`; those that didn't exist are left as they are, unless the
 /// action made them (`created`): those are deleted. Returns the ones written or deleted.
 fn write_files<'a>(
@@ -438,7 +456,7 @@ fn write_files<'a>(
 ) -> Vec<PathBuf> {
     files
         .filter_map(|(path, text, created)| match text {
-            Some(text) => std::fs::write(path, text).ok().map(|()| path.clone()),
+            Some(text) => write_whole(path, text).ok().map(|()| path.clone()),
             None if created => std::fs::remove_file(path).ok().map(|()| path.clone()),
             None => None,
         })
@@ -550,6 +568,21 @@ mod tests {
 
     use super::*;
     use crate::components::MeshRenderer;
+
+    /// Files an undo writes back are put whole in the old one's place: nothing else is left
+    /// in the folder.
+    #[test]
+    fn files_undone_are_written_whole() {
+        let dir = std::env::temp_dir().join(format!("umbara_undo_write_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join("a.scene");
+        let _ = std::fs::write(&file, "old, and longer than the new");
+        assert!(write_whole(&file, b"new").is_ok());
+        assert_eq!(std::fs::read(&file).ok().as_deref(), Some(&b"new"[..]));
+        let names = std::fs::read_dir(&dir).map(|d| d.count()).unwrap_or(0);
+        assert_eq!(names, 1, "no temporary file left");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// The selection stays noted between frames (no new snapshot each frame), and what
     /// changes it later is still caught; `pending` and `changed` tell when there's

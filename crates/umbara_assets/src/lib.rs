@@ -459,6 +459,20 @@ pub fn write_texture_meta(path: &Path, settings: TextureImport) -> Result<(), St
     write_atomic(&meta_path(path), text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// Whether `write_atomic` put the whole file in place and left nothing beside it.
+#[cfg(test)]
+#[test]
+fn atomic_writes_leave_the_file_alone() {
+    let dir = std::env::temp_dir().join(format!("umbara_atomic_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let file = dir.join("Main.scene");
+    let _ = std::fs::write(&file, "old, and longer than the new");
+    assert!(write_atomic(&file, "new").is_ok());
+    assert_eq!(std::fs::read_to_string(&file).ok().as_deref(), Some("new"));
+    assert_eq!(std::fs::read_dir(&dir).map(|d| d.count()).unwrap_or(0), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 pub fn meta_path(path: &Path) -> PathBuf {
     let mut s = path.as_os_str().to_owned();
     s.push(".");
@@ -468,10 +482,13 @@ pub fn meta_path(path: &Path) -> PathBuf {
 
 /// Writes `contents` to `path` whole or not at all: into a hidden file beside it, then put in
 /// its place. A crash or a full disk midway leaves the old file as it was, and what watches
-/// the folder never reads it half written.
-pub fn write_atomic(path: &Path, contents: impl AsRef<[u8]>) -> std::io::Result<()> {
+/// the folder never reads it half written. The new file is on the disk before it takes the
+/// old one's place (a power cut can't leave an empty file where the scene was).
+pub fn write_atomic(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> std::io::Result<()> {
+    use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
+    let path = path.as_ref();
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -481,7 +498,11 @@ pub fn write_atomic(path: &Path, contents: impl AsRef<[u8]>) -> std::io::Result<
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
-    if let Err(e) = std::fs::write(&tmp, contents.as_ref()) {
+    let written = std::fs::File::create(&tmp).and_then(|mut f| {
+        f.write_all(contents.as_ref())?;
+        f.sync_all()
+    });
+    if let Err(e) = written {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }

@@ -441,7 +441,7 @@ impl AnimatorGraph {
             if let Some(path) = &self.path {
                 self.written
                     .push((path.clone(), std::fs::read_to_string(path).ok()));
-                match std::fs::write(path, self.controller.to_ron()) {
+                match umbara_assets::write_atomic(path, self.controller.to_ron()) {
                     Ok(()) => saved = Some(path.clone()),
                     Err(e) => error = Some(format!("{}: {e}", path.display())),
                 }

@@ -887,7 +887,7 @@ impl ProjectBrowser {
                 let text = format!(
                     "--!strict\nlocal {stem} = GameScript()\n\n-- Fields like this one show in the inspector.\n{stem}.speed = 1.0\n\nfunction {stem}:start()\nend\n\nfunction {stem}:update(dt: number)\nend\n\nreturn {stem}\n"
                 );
-                match std::fs::write(&path, text) {
+                match umbara_assets::write_atomic(&path, text) {
                     Ok(()) => {
                         self.selected = Some(path);
                         Some(Action::Changed)
@@ -897,7 +897,7 @@ impl ProjectBrowser {
             }
             Menu::NewScene(dir) => {
                 let path = unique(&dir, "New Scene", "uscene");
-                match std::fs::write(&path, new_scene_text()) {
+                match umbara_assets::write_atomic(&path, new_scene_text()) {
                     Ok(()) => {
                         self.selected = Some(path);
                         Some(Action::Changed)
@@ -910,7 +910,7 @@ impl ProjectBrowser {
                 let text = umbara_script::InputActions::default()
                     .to_ron()
                     .unwrap_or_default();
-                match std::fs::write(&path, text) {
+                match umbara_assets::write_atomic(&path, text) {
                     Ok(()) => {
                         self.selected = Some(path);
                         Some(Action::Changed)
@@ -930,10 +930,9 @@ impl ProjectBrowser {
                             .map(|s| s.to_string_lossy().into_owned())
                             .unwrap_or_default();
                         let path = unique(&dir, &stem, "uscriptgraph");
-                        let written = c
-                            .graph
-                            .to_ron()
-                            .and_then(|t| std::fs::write(&path, t).map_err(|e| e.to_string()));
+                        let written = c.graph.to_ron().and_then(|t| {
+                            umbara_assets::write_atomic(&path, t).map_err(|e| e.to_string())
+                        });
                         match written {
                             Ok(()) => {
                                 self.selected = Some(path.clone());
@@ -963,7 +962,7 @@ impl ProjectBrowser {
             }
             Menu::NewText(dir, name, ext, text) => {
                 let path = unique(&dir, name, ext);
-                match std::fs::write(&path, text()) {
+                match umbara_assets::write_atomic(&path, text()) {
                     Ok(()) => {
                         self.selected = Some(path);
                         Some(Action::Changed)
@@ -973,7 +972,10 @@ impl ProjectBrowser {
             }
             Menu::NewMaterial(dir) => {
                 let path = unique(&dir, "New Material", "umat");
-                match std::fs::write(&path, crate::asset_inspector::new_material_text()) {
+                match umbara_assets::write_atomic(
+                    &path,
+                    crate::asset_inspector::new_material_text(),
+                ) {
                     Ok(()) => {
                         self.selected = Some(path);
                         Some(Action::Changed)
@@ -985,7 +987,8 @@ impl ProjectBrowser {
                 let path = unique(&dir, "Neutral LUT", "png");
                 let written = umbara_assets::pak::encode_png(&umbara_assets::lut::neutral(32))
                     .and_then(|png| {
-                        std::fs::write(&path, png).map_err(|e| format!("{}: {e}", path.display()))
+                        umbara_assets::write_atomic(&path, png)
+                            .map_err(|e| format!("{}: {e}", path.display()))
                     })
                     .and_then(|()| {
                         umbara_assets::write_texture_meta(
@@ -1006,7 +1009,7 @@ impl ProjectBrowser {
                     unique(&dir, "New Render Texture", "urt"),
                     crate::asset_inspector::new_render_texture_text(),
                 );
-                match std::fs::write(&path, text) {
+                match umbara_assets::write_atomic(&path, text) {
                     Ok(()) => {
                         self.selected = Some(path);
                         Some(Action::Changed)

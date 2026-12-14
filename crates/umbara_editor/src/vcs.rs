@@ -41,7 +41,7 @@ pub fn merge_command(args: &[String]) -> Option<i32> {
     })();
     match merged {
         Ok((text, conflicts)) => {
-            if let Err(e) = std::fs::write(ours, text) {
+            if let Err(e) = umbara_assets::write_atomic(ours, text) {
                 eprintln!("umbara merge: {ours}: {e}");
                 return Some(2);
             }
@@ -123,7 +123,7 @@ pub fn write_gitattributes(root: &Path) -> Result<bool, String> {
         t.push('\n');
         t
     };
-    std::fs::write(&file, text).map_err(|e| format!("{}: {e}", file.display()))?;
+    umbara_assets::write_atomic(&file, text).map_err(|e| format!("{}: {e}", file.display()))?;
     Ok(true)
 }
 

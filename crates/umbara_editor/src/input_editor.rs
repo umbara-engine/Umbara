@@ -176,7 +176,7 @@ impl InputEditor {
         let text = self.data.to_ron()?;
         self.written
             .push((path.clone(), std::fs::read_to_string(path).ok()));
-        std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))
+        umbara_assets::write_atomic(path, text).map_err(|e| format!("{}: {e}", path.display()))
     }
 
     /// The open file, while one is.

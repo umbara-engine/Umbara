@@ -187,7 +187,7 @@ impl GraphEditor {
                         // What it held, for undo.
                         self.written
                             .push((path.clone(), std::fs::read_to_string(path).ok()));
-                        match std::fs::write(path, text) {
+                        match umbara_assets::write_atomic(path, text) {
                             Ok(()) => saved = Some(path.clone()),
                             Err(e) => error = Some(format!("{}: {e}", path.display())),
                         }

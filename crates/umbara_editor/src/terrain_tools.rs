@@ -127,7 +127,7 @@ pub fn flush(ctx: &egui::Context, db: &AssetDb, history: &mut History) -> Vec<St
             continue;
         };
         history.touch_file_bytes(path, before.clone());
-        if let Err(e) = std::fs::write(path, data.to_bytes()) {
+        if let Err(e) = umbara_assets::write_atomic(path, data.to_bytes()) {
             errors.push(format!("{}: {e}", path.display()));
         }
     }

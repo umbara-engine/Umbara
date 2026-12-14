@@ -287,16 +287,19 @@ impl Project {
             settings: SettingsAssets::default(),
         };
         let text = toml::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
-        std::fs::write(root.join(PROJECT_FILE), text).map_err(io)?;
-        std::fs::write(root.join(".gitignore"), "/Library\n/Builds\n/Screenshots\n").map_err(io)?;
-        std::fs::write(root.join(".gitattributes"), crate::vcs::GITATTRIBUTES).map_err(io)?;
-        std::fs::write(root.join("AGENTS.md"), agents_md(name)).map_err(io)?;
-        std::fs::write(root.join("Assets/Scripts/Rotator.luau"), STARTER_SCRIPT).map_err(io)?;
+        umbara_assets::write_atomic(root.join(PROJECT_FILE), text).map_err(io)?;
+        umbara_assets::write_atomic(root.join(".gitignore"), "/Library\n/Builds\n/Screenshots\n")
+            .map_err(io)?;
+        umbara_assets::write_atomic(root.join(".gitattributes"), crate::vcs::GITATTRIBUTES)
+            .map_err(io)?;
+        umbara_assets::write_atomic(root.join("AGENTS.md"), agents_md(name)).map_err(io)?;
+        umbara_assets::write_atomic(root.join("Assets/Scripts/Rotator.luau"), STARTER_SCRIPT)
+            .map_err(io)?;
         // The default actions: Gameplay (Move, Look, Jump, Fire, Sprint) and UI.
         let actions = umbara_script::InputActions::default().to_ron()?;
         let settings = root.join(ASSETS).join(SETTINGS_DIR);
         std::fs::create_dir_all(&settings).map_err(io)?;
-        std::fs::write(settings.join("Input.uinput"), actions).map_err(io)?;
+        umbara_assets::write_atomic(settings.join("Input.uinput"), actions).map_err(io)?;
         // The default post-processing profile, which the main scene's global volume names
         // (and the graphics settings, once they're made, put under every volume).
         let profile = umbara_assets::write_new_asset(
@@ -314,7 +317,7 @@ impl Project {
             );
         }
         let main = root.join("Assets/Scenes/Main.uscene");
-        std::fs::write(&main, scene.to_ron().unwrap_or_default()).map_err(io)?;
+        umbara_assets::write_atomic(&main, scene.to_ron().unwrap_or_default()).map_err(io)?;
         let project = Project::open(&root)?;
         project.set_last_scene(&main);
         Ok(project)
@@ -370,7 +373,8 @@ impl Project {
         views.insert(key, camera);
         if let Ok(text) = ron::ser::to_string_pretty(&views, ron::ser::PrettyConfig::default()) {
             let _ = std::fs::create_dir_all(self.root.join(LIBRARY));
-            let _ = std::fs::write(self.root.join(LIBRARY).join("SceneViews.ron"), text);
+            let _ =
+                umbara_assets::write_atomic(self.root.join(LIBRARY).join("SceneViews.ron"), text);
         }
     }
 
@@ -381,7 +385,7 @@ impl Project {
         };
         if let Ok(text) = toml::to_string(&state) {
             let _ = std::fs::create_dir_all(self.root.join(LIBRARY));
-            let _ = std::fs::write(self.state_file(), text);
+            let _ = umbara_assets::write_atomic(self.state_file(), text);
         }
     }
 
@@ -448,7 +452,7 @@ impl Project {
         };
         let text = toml::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
         let file = self.root.join(PROJECT_FILE);
-        std::fs::write(&file, text).map_err(|e| format!("{}: {e}", file.display()))
+        umbara_assets::write_atomic(&file, text).map_err(|e| format!("{}: {e}", file.display()))
     }
 
     /// Whether the project still holds only what a new one starts with (the files of

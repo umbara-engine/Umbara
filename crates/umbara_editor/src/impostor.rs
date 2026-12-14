@@ -289,7 +289,7 @@ pub fn generate(
     std::fs::create_dir_all(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
     let write = |file: &str, bytes: Vec<u8>| -> Result<PathBuf, String> {
         let p = folder.join(file);
-        std::fs::write(&p, bytes).map_err(|e| format!("{}: {e}", p.display()))?;
+        umbara_assets::write_atomic(&p, bytes).map_err(|e| format!("{}: {e}", p.display()))?;
         Ok(p)
     };
     let color = write("Color.png", umbara_assets::pak::encode_png(&baked.color)?)?;
@@ -386,7 +386,7 @@ pub fn generate(
     let (data, _) = umbara_scene::prefab::make(&s, top);
     let prefab = dir.join(format!("{stem}.uprefab"));
     let text = umbara_scene::data_to_ron(&data)?;
-    std::fs::write(&prefab, text).map_err(|e| format!("{}: {e}", prefab.display()))?;
+    umbara_assets::write_atomic(&prefab, text).map_err(|e| format!("{}: {e}", prefab.display()))?;
     db.refresh();
     Ok(Generated {
         prefab,

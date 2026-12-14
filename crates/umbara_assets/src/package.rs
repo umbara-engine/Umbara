@@ -479,10 +479,10 @@ pub fn install(
         {
             swapped.push((old, new.clone()));
         }
-        std::fs::write(&path, &e.bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+        crate::write_atomic(&path, &e.bytes).map_err(|e| format!("{}: {e}", path.display()))?;
         if let Some(meta) = &e.meta {
             let mp = crate::meta_path(&path);
-            std::fs::write(&mp, meta).map_err(|e| format!("{}: {e}", mp.display()))?;
+            crate::write_atomic(&mp, meta).map_err(|e| format!("{}: {e}", mp.display()))?;
         }
         placed.push(target);
     }
@@ -550,7 +550,7 @@ fn refer_anew(project_root: &Path, swapped: &[(String, String)]) -> Result<Vec<S
             new = new.replace(old.as_str(), guid);
         }
         if new != text {
-            std::fs::write(&f, new).map_err(|e| format!("{}: {e}", f.display()))?;
+            crate::write_atomic(&f, new).map_err(|e| format!("{}: {e}", f.display()))?;
             if let Some(r) = f.strip_prefix(project_root).ok().and_then(|r| r.to_str()) {
                 out.push(r.replace('\\', "/"));
             }
