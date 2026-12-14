@@ -404,17 +404,17 @@ fn write_dump(
 ) -> Result<(), String> {
     let px = (inp.size[0] * inp.size[1]) as usize;
     let mut c = Vec::with_capacity(px * 6);
-    for t in inp.color.chunks_exact(8) {
+    for t in inp.color.as_chunks::<8>().0 {
         c.extend_from_slice(&t[0..6]);
     }
     let mut dd = Vec::with_capacity(px * 4);
-    for t in inp.depth.chunks_exact(4) {
-        let v = f32::from_le_bytes([t[0], t[1], t[2], t[3]]);
+    for t in inp.depth.as_chunks::<4>().0 {
+        let v = f32::from_le_bytes(*t);
         dd.extend_from_slice(&(1.0 - v).to_le_bytes());
     }
     let mut m = Vec::with_capacity(px * 4);
-    for t in inp.velocity.chunks_exact(2) {
-        let h = u16::from_le_bytes([t[0], t[1]]) ^ 0x8000;
+    for t in inp.velocity.as_chunks::<2>().0 {
+        let h = u16::from_le_bytes(*t) ^ 0x8000;
         m.extend_from_slice(&h.to_le_bytes());
     }
     write_file(&d.join(format!("c_{n:03}.bin")), &c)?;
