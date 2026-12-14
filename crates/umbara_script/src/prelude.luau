@@ -2467,6 +2467,15 @@ function api.set_lazy_class(name, guid, fn)
 	end
 end
 
+-- Another scene took over with nothing living on: every class is forgotten, to be loaded
+-- again (the new scene's) as on a first load.
+function api.forget_classes()
+	classes = {}
+	class_guids = {}
+	classes_by_guid = {}
+	lazy_classes = {}
+end
+
 function api.register_class(name, guid, class)
 	classes[name] = class
 	class_guids[name] = guid

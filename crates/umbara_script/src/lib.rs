@@ -1409,7 +1409,10 @@ impl Runtime {
     /// Another scene takes over: the scripts of what doesn't live on (`Scene.dont_destroy`)
     /// hear `on_disable` and `on_destroy` and go, what lives on moves into `next` (scripts and
     /// all), and `next`'s scripts start. The runtime goes on: time, saves, settings, the
-    /// scripts' own state on what lived on.
+    /// scripts' own state on what lived on. With nothing living on, the scripts start over as
+    /// on a first load: their code runs again, and so do the modules they require (what those
+    /// kept in their own variables is gone); with something, they're kept, as what lived on
+    /// still holds them.
     pub fn change_scene(&mut self, scene: &mut Scene, mut next: Scene, source: &dyn ScriptSource) {
         let keep: Vec<Entity> = scene
             .roots()
@@ -1432,6 +1435,17 @@ impl Runtime {
         self.update_frame(scene, 0.0, &Input::default(), None);
         self.leaving = None;
         self.instances.retain(|i| kept.contains(&i.entity));
+        let fresh_start = keep.is_empty();
+        if fresh_start {
+            self.classes.clear();
+            self.prefabs.clear();
+            if let Ok(f) = self.api.get::<Function>("forget_classes") {
+                let _ = f.call::<()>(());
+            }
+            if let Err(e) = modules::forget(&self.lua) {
+                self.log(Level::Error, format!("Scene.load: {e}"));
+            }
+        }
         let gone: Vec<EntityId> = scene
             .walk()
             .into_iter()
@@ -1473,6 +1487,9 @@ impl Runtime {
             .filter(|&e| !kept.contains(&scene.id(e)))
             .collect();
         self.load_scripts(scene, &fresh, source);
+        if fresh_start {
+            self.know_scripts(source);
+        }
     }
 
     /// Another scene loaded on top of this one (`Scene.load_additive`): copies of its
@@ -5940,6 +5957,128 @@ return Faller
             ["A  1  1", "B  0  1  A", "false  true", "false  true"],
             "{texts:?}"
         );
+    }
+
+    /// Loading another scene (the same one again too) with nothing living on starts the
+    /// scripts over as on a first load: the modules they require run again, so what a module
+    /// kept (a count, something it found in the last scene) is new, and so do the classes of
+    /// scripts no entity had (`add_component` by name). With something living on
+    /// (`Scene.dont_destroy`) they're kept: what lived on still holds them.
+    #[test]
+    fn modules_start_over_with_a_new_scene_unless_something_lives_on() {
+        struct Source(HashMap<&'static str, &'static str>);
+        impl ScriptSource for Source {
+            fn script(&self, guid: &str) -> Result<ScriptCode, String> {
+                self.modules()
+                    .into_iter()
+                    .find(|c| c.name == guid)
+                    .ok_or_else(|| format!("no {guid}"))
+            }
+            fn modules(&self) -> Vec<ScriptCode> {
+                self.0
+                    .iter()
+                    .map(|(name, code)| ScriptCode {
+                        name: (*name).to_owned(),
+                        code: code.as_bytes().to_vec(),
+                        file: None,
+                    })
+                    .collect()
+            }
+            fn scripts(&self) -> Vec<(String, ScriptCode)> {
+                self.modules()
+                    .into_iter()
+                    .map(|c| (c.name.clone(), c))
+                    .collect()
+            }
+        }
+        let source = Source(HashMap::from([
+            (
+                "Scripts/Count.luau",
+                "local M = { n = 0 }
+return M
+",
+            ),
+            (
+                "Scripts/Tally.luau",
+                "local M = { n = 0 }
+return M
+",
+            ),
+            (
+                "Scripts/Lazy.luau",
+                "local Tally = require(\"./Tally\")
+local L = GameScript()
+function L:start()
+    Tally.n += 10
+    Log.info(\"lazy\", Tally.n)
+end
+return L
+",
+            ),
+            (
+                "Scripts/Adder.luau",
+                "local A = GameScript()
+function A:start()
+    self.entity:add_component(\"Lazy\")
+end
+return A
+",
+            ),
+            (
+                "Scripts/Counter.luau",
+                "local Count = require(\"./Count\")
+local C = GameScript()
+function C:start()
+    Count.n += 1
+    Log.info(\"count\", Count.n)
+end
+return C
+",
+            ),
+        ]));
+        let level = || {
+            let mut scene = Scene::new("Level");
+            for (name, script) in [
+                ("Counter", "Scripts/Counter.luau"),
+                ("Adder", "Scripts/Adder.luau"),
+            ] {
+                let e = scene.spawn(name, None);
+                scene.insert(
+                    e,
+                    Scripts {
+                        slots: vec![ScriptSlot::new(ScriptRef::new(script))],
+                    },
+                );
+            }
+            scene
+        };
+        let mut scene = level();
+        let rt = Runtime::new(&scene, &source);
+        let Ok(mut rt) = rt else {
+            unreachable!("{:?}", rt.err());
+        };
+        let none = Input::default();
+        rt.update(&mut scene, 0.1, &none);
+        rt.update(&mut scene, 0.1, &none);
+        // the same scene again: started over
+        rt.change_scene(&mut scene, level(), &source);
+        rt.update(&mut scene, 0.1, &none);
+        rt.update(&mut scene, 0.1, &none);
+        // something lives on: kept
+        let Some(c) = scene.find("Counter") else {
+            unreachable!("the counter");
+        };
+        scene.insert(c, umbara_scene::Persistent);
+        rt.change_scene(&mut scene, level(), &source);
+        rt.update(&mut scene, 0.1, &none);
+        rt.update(&mut scene, 0.1, &none);
+        rt.update(&mut scene, 0.1, &none);
+        rt.update(&mut scene, 0.1, &none);
+        let texts: Vec<String> = rt.take_logs().into_iter().map(|l| l.text).collect();
+        let lazy: Vec<&String> = texts.iter().filter(|t| t.starts_with("lazy")).collect();
+        let count: Vec<&String> = texts.iter().filter(|t| t.starts_with("count")).collect();
+        assert_eq!(count, ["count  1", "count  1", "count  2"], "{texts:?}");
+        assert_eq!(lazy, ["lazy  10", "lazy  10", "lazy  20"], "{texts:?}");
     }
 
     /// Quaternions in scripts: made as the transform's Euler angles say, composed, turning

@@ -241,7 +241,11 @@ end
 ## Sharing code: modules
 
 A **module** is a script that returns what it shares, usually a table of functions, rather
-than a game script. `require` runs it once and gives every script that asks the same value. The
+than a game script. `require` runs it once and gives every script that asks the same value,
+until another scene takes over with nothing living on through the change (no
+`Scene.dont_destroy`): then everything starts over as on a first load, and the next `require`
+runs it again (what it kept in its own variables is gone). With something living on, modules
+are kept, as what lived on still holds them. The
 path goes from the requiring script's folder (`./` beside it, `../` up one), with or without
 `.luau`; luau-lsp follows the same paths, so types and completion reach into the module.
 

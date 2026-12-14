@@ -1,14 +1,15 @@
 //! `require`: scripts sharing code. A module is a script that returns what it shares (a
 //! table of functions, usually); `require("./Maths")` runs it once and gives every script that
-//! asks the same value. Paths go from the requiring script's folder (`./`, `../`), as luau-lsp
-//! reads them, with or without `.luau`.
+//! asks the same value, until another scene takes over with nothing living on ([`forget`]).
+//! Paths go from the requiring script's folder (`./`, `../`), as luau-lsp reads them, with or
+//! without `.luau`.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use mlua::{Lua, Value};
+use mlua::{Lua, Table, Value};
 
 use crate::ScriptCode;
 
@@ -79,9 +80,19 @@ pub fn requires(source: &str) -> Vec<String> {
 }
 
 /// Puts `require` in the state's globals (before the sandbox freezes them).
+/// Where the modules run so far are kept (by path), in the registry: [`forget`] starts it over.
+const LOADED: &str = "umbara.modules.loaded";
+
+/// The modules run so far are forgotten: the next `require` of each runs it again, as on a
+/// first load.
+pub(crate) fn forget(lua: &Lua) -> mlua::Result<()> {
+    lua.set_named_registry_value(LOADED, lua.create_table()?)
+}
+
 pub(crate) fn register(lua: &Lua, set: Rc<RefCell<Modules>>) -> mlua::Result<()> {
-    let loaded = lua.create_table()?;
+    forget(lua)?;
     let require = lua.create_function(move |lua, path: String| {
+        let loaded: Table = lua.named_registry_value(LOADED)?;
         // The script that asked: the first chunk up the stack that is a script.
         let mut caller = String::new();
         for level in 1..8 {

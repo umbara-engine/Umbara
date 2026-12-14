@@ -158,6 +158,8 @@ end
 Asked for more than once in a frame, the last scene asked for is the one loaded (a
 `Scene.load_async` it replaces is done, with an `error` saying so). The scene playing can be
 loaded again, to start it over: nothing of the last run (destroys still to come, input
-callbacks, animations) reaches the new entities, though they have the same ids. What lives
-on through the change (`Scene.dont_destroy`) keeps its ids; an entity of the new scene with
-one of those ids gets a new one, and its scripts run as the others'.
+callbacks, animations) reaches the new entities, though they have the same ids. With nothing
+living on, the scripts start over as on a first load: their code and the modules they
+`require` run again, so nothing a module kept carries over. What lives on through the change
+(`Scene.dont_destroy`) keeps its ids, and the modules are kept (it still holds them); an entity
+of the new scene with one of those ids gets a new one, and its scripts run as the others'.
