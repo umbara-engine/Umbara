@@ -2257,6 +2257,13 @@ impl Renderer {
         let proj = Mat4::from_translation(Vec3::new(jitter_ndc[0], jitter_ndc[1], 0.0)) * view.proj;
         let view_proj = proj * view.view;
         let clean = view.view_proj();
+        if view.cut {
+            vt.prev_view_proj = None;
+            vt.history_valid = false;
+            if let Some(d) = vt.ditto.as_mut() {
+                d.restart();
+            }
+        }
         let prev = vt.prev_view_proj.unwrap_or(clean);
         vt.prev_view_proj = Some(clean);
 
@@ -5808,6 +5815,31 @@ pub(crate) mod tests {
             corner[0].signum() == cube[0].signum() && corner[0].abs() > cube[0].abs() * 0.5,
             "the background moved as the cube did: {corner:?} vs {cube:?}"
         );
+    }
+
+    /// A camera cut shows no motion from the frame before (it'd blur the whole image, and
+    /// temporal passes would bring that frame's image in).
+    #[test]
+    fn camera_cuts_show_no_motion() {
+        let Some((device, queue, _gpu)) = device() else {
+            return;
+        };
+        let (mut view, items) = red_cube_view();
+        view.quality.anti_aliasing = AntiAliasing::Taa;
+        let mut renderer = Renderer::new(&device, &queue);
+        let mut target = Target::new(&device, [64, 64]);
+        for yaw in [0.0f32, 0.3] {
+            view.view =
+                Mat4::from_rotation_y(yaw) * Mat4::from_translation(Vec3::new(0.0, 0.0, -3.0));
+            view.cut = yaw > 0.0;
+            renderer.render(&mut target, &view, &items);
+        }
+        let Some((motion, _)) = renderer.read_motion(&target) else {
+            unreachable!()
+        };
+        for at in [motion[32 * 64 + 32], motion[2 * 64 + 2]] {
+            assert!(at[0].abs() < 1e-4 && at[1].abs() < 1e-4, "{at:?}");
+        }
     }
 
     /// Where the cube's red is in an image: its pixels' count and their mean x.

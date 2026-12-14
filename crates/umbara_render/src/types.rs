@@ -1049,6 +1049,9 @@ pub struct View {
     /// Only its lit HDR image is read (a mirror's view, a probe's face): drawn up to there,
     /// with no temporal resolve, lens, effects or post-processing after it.
     pub hdr_only: bool,
+    /// The camera cut to elsewhere since its last frame (another camera, a jump): nothing of
+    /// that frame carried over, no motion from it (a frame blurred whole), no history.
+    pub cut: bool,
     /// Realtime light probes to trace once more this frame (see [`crate::gi`]).
     pub gi: Vec<crate::gi::GiProbes>,
     /// The scene's baked lightmap, which items with a place in it read.
@@ -1110,6 +1113,7 @@ impl View {
             .realtime_gi
             .map(|g| crate::RealtimeGi { update: false, ..g });
         v.dt = self.dt;
+        v.cut = self.cut;
         v.time = self.time;
         let mut q = self.quality;
         q.render_scale = 1.0;
@@ -1155,6 +1159,7 @@ impl View {
             clip_plane: glam::Vec4::ZERO,
             planar: None,
             hdr_only: false,
+            cut: false,
             gi: Vec::new(),
             lightmap: None,
             realtime_gi: None,

@@ -109,6 +109,11 @@ impl DittoTextures {
     }
 
     /// The upscaled scene (linear HDR, output size).
+    /// Starts again from the next frame alone (a camera cut: what came before is elsewhere).
+    pub fn restart(&mut self) {
+        self.frame = 0;
+    }
+
     pub fn output(&self) -> &wgpu::TextureView {
         &self.out
     }

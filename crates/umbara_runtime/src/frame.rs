@@ -133,6 +133,9 @@ pub struct FrameState {
     /// Each mesh's key, shared by every renderer of it: the renderer compares keys by pointer
     /// first (a key each, as they were, compared letter by letter when sorting).
     mesh_keys: HashMap<String, Arc<str>>,
+    /// Each place a camera drew last frame (a render texture, or the screen's nth): which
+    /// camera, from where, looking where. Another there, or the same far away, is a cut.
+    last_cameras: HashMap<CameraPlace, (Entity, Vec3, Vec3)>,
     /// Frames gathered (what `renderers` were last seen in).
     gathered: u64,
     lod_levels: LodLevels,
@@ -328,6 +331,8 @@ impl FrameState {
     pub fn reset(&mut self) {
         self.prev.clear();
         self.batches.made = false;
+        // Its cameras cut to (none drew there).
+        self.last_cameras.clear();
         self.epoch += 1;
         // Kept by entity: the next scene's entities have the last one's numbers.
         self.gi.clear();
@@ -1373,6 +1378,42 @@ fn probes_in(
         });
     }
     out
+}
+
+/// Where a camera draws: a render texture (its GUID), or the screen (the nth drawn there).
+type CameraPlace = (Option<String>, usize);
+
+/// Marks the cameras that cut since last frame (see [`View::cut`]): drawn where another
+/// camera drew, or where none did, or jumped (further than a fast car goes in a frame, or
+/// turned round). `last` is where each drew last frame, made this frame's.
+fn cuts(cams: &mut [CameraDraw], last: &mut HashMap<CameraPlace, (Entity, Vec3, Vec3)>) {
+    const JUMP: f32 = 10.0;
+    let turned = 90f32.to_radians().cos();
+    let before = std::mem::take(last);
+    let mut screen = 0;
+    for c in cams {
+        let place = match &c.texture {
+            Some((guid, _)) => (Some(guid.clone()), 0),
+            None => {
+                screen += 1;
+                (None, screen - 1)
+            }
+        };
+        let eye = c.view.eye;
+        let forward = c
+            .view
+            .view
+            .inverse()
+            .transform_vector3(Vec3::NEG_Z)
+            .normalize_or_zero();
+        c.view.cut = match before.get(&place) {
+            Some(&(e, at, looked)) => {
+                e != c.entity || at.distance(eye) > JUMP || looked.dot(forward) < turned
+            }
+            None => true,
+        };
+        last.insert(place, (c.entity, eye, forward));
+    }
 }
 
 /// `key` as an `Arc` every user of it shares.
@@ -3694,6 +3735,7 @@ pub fn cameras(
     // Render textures first: screen cameras may show them.
     state.occlusion = occlusion;
     out.sort_by_key(|c| c.texture.is_none());
+    cuts(&mut out, &mut state.last_cameras);
     // Kept, not made again: thousands of entries a frame, without growing a new map.
     state.prev.clear();
     state
@@ -5775,6 +5817,39 @@ mod tests {
             .find(|i| i.id == entity_id(cubes[0]))
             .map(|i| i.material.smoothness);
         assert!(own.is_some_and(|s| (s - 0.2).abs() < 1e-6), "{own:?}");
+    }
+
+    /// A camera cuts where another drew last frame, where none did, and where it jumped; not
+    /// as it goes on.
+    #[test]
+    fn cameras_cut_where_another_drew_or_they_jumped() {
+        let mut scene = Scene::new("t");
+        let (a, b) = (scene.spawn("A", None), scene.spawn("B", None));
+        let draw = |e: Entity, x: f32| CameraDraw {
+            view: View::new(
+                Mat4::from_translation(Vec3::new(-x, 0.0, 0.0)),
+                Mat4::IDENTITY,
+                false,
+                0.1,
+                100.0,
+            ),
+            items: Vec::new(),
+            resident: Vec::new(),
+            rect: [0.0, 0.0, 1.0, 1.0],
+            texture: None,
+            entity: e,
+        };
+        let mut last = HashMap::new();
+        let mut cut = |e: Entity, x: f32| {
+            let mut cams = [draw(e, x)];
+            cuts(&mut cams, &mut last);
+            cams[0].view.cut
+        };
+        assert!(cut(a, 0.0), "none drew there");
+        assert!(!cut(a, 1.0), "a step");
+        assert!(cut(a, 40.0), "a jump");
+        assert!(cut(b, 40.0), "another camera");
+        assert!(!cut(b, 40.5), "going on");
     }
 
     /// Static entities under something that moves (a rig a timeline plays): the batch is
