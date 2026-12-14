@@ -2154,7 +2154,12 @@ impl App {
             std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))
         }) {
             Ok(()) => {
-                self.saved_version = self.history.version();
+                // While playing, what's written is the scene from before Play, whose history
+                // is the editor's (Play's is apart).
+                self.saved_version = match &self.playing {
+                    Some(p) => p.edit_history.version(),
+                    None => self.history.version(),
+                };
                 if let Some(p) = &self.project {
                     p.set_last_scene(&path);
                 }
@@ -2798,8 +2803,10 @@ impl App {
         let selected = self.selected_ids();
         let scene = Scene::from_data(p.name.clone(), &p.before);
         self.replace_scene(scene, &selected);
-        // The editor's history again, as the scene is (Play's goes with Play's changes).
-        self.history = p.edit_history;
+        // The editor's history again, as the scene is (Play's goes with Play's changes), its
+        // next actions numbered after Play's.
+        let play_history = std::mem::replace(&mut self.history, p.edit_history);
+        self.history.rejoin(&play_history);
         // What scripts did to the terrains doesn't stay: they're read from their files again.
         umbara_scene::terrain::forget_all();
         self.center = Center::Scene;

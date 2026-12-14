@@ -179,6 +179,13 @@ impl History {
         }
     }
 
+    /// Back from a history apart (the editor's Stop): its next actions numbered after
+    /// `apart`'s, so none takes the serial of one done apart (a save made during Play would
+    /// otherwise match the first edit after it, which would look saved).
+    pub fn rejoin(&mut self, apart: &History) {
+        self.next_serial = self.next_serial.max(apart.next_serial);
+    }
+
     /// Forgets the states noted for the edit in progress (not entities it made, files it
     /// wrote or its name), so the next touches note them as they are then: in the editor's
     /// Play, after each of the game's frames, what the game did isn't an edit.
@@ -605,6 +612,25 @@ mod tests {
         play.created(&s, b);
         play.renote();
         assert!(play.pending(), "a made entity isn't forgotten");
+    }
+
+    /// Back from Play, the editor's next edit is numbered after Play's: a version noted
+    /// during Play (a save) never matches it.
+    #[test]
+    fn a_history_rejoined_numbers_after_the_one_apart() {
+        let (mut s, a, _, _) = scene();
+        let ids = [s.id(a)];
+        let mut edit = History::default();
+        let mut play = edit.apart();
+        play.touch(&s, a);
+        s.set_name(a, "in play");
+        assert!(play.commit(&s, &ids));
+        let during = play.version();
+        edit.rejoin(&play);
+        edit.touch(&s, a);
+        s.set_name(a, "after");
+        assert!(edit.commit(&s, &ids));
+        assert_ne!(edit.version(), during, "an edit after Stop is unsaved");
     }
 
     /// The scene's lighting is undone and redone like its entities, and counts as a change of

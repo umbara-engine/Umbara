@@ -562,6 +562,41 @@ fn a_long_press_renames() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Saving during Play writes the scene from before Play; an edit after Stop is still unsaved
+/// (it used to take the number of Play's edit, which the save had noted).
+#[test]
+fn an_edit_after_saving_during_play_is_unsaved() {
+    let (mut h, dir) = editor("playsave");
+    // In the Inspector's name field (in Play, keys go to the game, not the Hierarchy).
+    let rename = |h: &mut Harness<'static, App>, from: &str, to: &str| {
+        assert!(h.state_mut().select(from));
+        frames(h, 2);
+        let field = h.get_all_by_value(from).last().map(|n| n.rect().center());
+        let Some(at) = field else {
+            unreachable!("a field with {from}")
+        };
+        click(h, at.x, at.y);
+        frames(h, 1);
+        h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+        h.event(egui::Event::Text(to.to_owned()));
+        frames(h, 1);
+        press(h, Key::Enter);
+        frames(h, 2);
+        assert!(h.state().scene().find(to).is_some(), "renamed {to}");
+    };
+    ctrl(&mut h, Key::P);
+    assert!(h.state().is_playing());
+    frames(&mut h, 2);
+    rename(&mut h, "Cube", "Played");
+    ctrl(&mut h, Key::S);
+    ctrl(&mut h, Key::P);
+    assert!(!h.state().is_playing());
+    assert!(!h.state().is_dirty(), "the scene as saved");
+    rename(&mut h, "Cube", "Edited");
+    assert!(h.state().is_dirty(), "an edit after Stop isn't saved");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn play_and_stop_leave_the_scene_and_the_history_alone() {
     let (mut h, dir) = editor("play");
