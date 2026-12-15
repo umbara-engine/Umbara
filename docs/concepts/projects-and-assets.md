@@ -103,7 +103,9 @@ What else comes in:
 - From glTF materials: **unlit** ones (`KHR_materials_unlit`) use the Unlit shader, the
   **emission strength** (`KHR_materials_emissive_strength`) is kept, and the base colour
   texture's **transform** (`KHR_texture_transform`, its scale and offset; not its rotation)
-  becomes the material's tiling and offset.
+  becomes the material's tiling and offset. **Clearcoat**, **sheen**, **anisotropy**,
+  **transmission** with its **volume**, **IOR** and **specular** (`KHR_materials_clearcoat`
+  and the others) turn on Standard's [layers](materials-and-textures.md#layers-clearcoat-sheen-anisotropy-transmission-specular).
 - glTF **lights** (`KHR_lights_punctual`) and **cameras** become Light and Camera components
   on their entities when the model is placed. Light intensities are taken as Blender exports
   them (divided by 683 lm/W), so a scene looks as it did there. A light without a range gets

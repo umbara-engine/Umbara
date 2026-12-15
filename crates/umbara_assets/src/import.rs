@@ -296,6 +296,68 @@ pub struct ModelMaterial {
     /// Its textures' coordinates, scaled then moved (glTF's `KHR_texture_transform`).
     pub tiling: [f32; 2],
     pub offset: [f32; 2],
+    /// Standard's optional layers, as glTF's `KHR_materials_*` extensions have them.
+    pub layers: ModelLayers,
+    /// Made from the file's clearcoat, clearcoat roughness, transmission and thickness maps:
+    /// R clearcoat, G clearcoat smoothness, B transmission, A thickness.
+    pub layers_map: Option<usize>,
+}
+
+/// A model material's optional layers (each `None` when off), in linear light.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModelLayers {
+    /// Strength and smoothness (`KHR_materials_clearcoat`; its roughness map baked into the
+    /// layers map, the smoothness then 1).
+    pub clearcoat: Option<[f32; 2]>,
+    /// Colour and roughness (`KHR_materials_sheen`).
+    pub sheen: Option<([f32; 3], f32)>,
+    /// Strength and rotation, in radians from the tangent towards the bitangent
+    /// (`KHR_materials_anisotropy`).
+    pub anisotropy: Option<[f32; 2]>,
+    /// `KHR_materials_transmission`, with `KHR_materials_volume`.
+    pub transmission: Option<ModelTransmission>,
+    /// Strength and colour (`KHR_materials_specular`).
+    pub specular: Option<(f32, [f32; 3])>,
+    /// Index of refraction (`KHR_materials_ior`).
+    pub ior: f32,
+}
+
+impl Default for ModelLayers {
+    fn default() -> Self {
+        ModelLayers {
+            clearcoat: None,
+            sheen: None,
+            anisotropy: None,
+            transmission: None,
+            specular: None,
+            ior: 1.5,
+        }
+    }
+}
+
+/// How much light goes through a model's material, and the volume under it.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModelTransmission {
+    pub amount: f32,
+    /// In meters, at the model's size (0: a thin sheet).
+    pub thickness: f32,
+    /// The colour white light takes going `attenuation_distance` through it (`None`: it
+    /// doesn't change).
+    pub attenuation_color: [f32; 3],
+    pub attenuation_distance: Option<f32>,
+}
+
+impl Default for ModelTransmission {
+    fn default() -> Self {
+        ModelTransmission {
+            amount: 1.0,
+            thickness: 0.0,
+            attenuation_color: [1.0; 3],
+            attenuation_distance: None,
+        }
+    }
 }
 
 impl Default for ModelMaterial {
@@ -318,6 +380,8 @@ impl Default for ModelMaterial {
             unlit: false,
             tiling: [1.0, 1.0],
             offset: [0.0, 0.0],
+            layers: ModelLayers::default(),
+            layers_map: None,
         }
     }
 }
@@ -606,6 +670,13 @@ impl ModelData {
                 m.color = [1.0; 4];
                 m.texture = None;
                 m.material = ModelMaterial::default();
+            }
+            // Thickness is a length: at the size the model comes in.
+            if let Some(t) = &mut m.material.layers.transmission {
+                t.thickness *= scale;
+                if let Some(d) = &mut t.attenuation_distance {
+                    *d *= scale;
+                }
             }
             if !remade {
                 continue;
@@ -900,6 +971,47 @@ impl ModelMesh {
         );
         out.set("emission_intensity", V::Float(intensity));
         out.set("emission_map", V::Texture(t(m.emission_map)));
+        let colour = |c: [f32; 3]| V::Color([to_srgb(c[0]), to_srgb(c[1]), to_srgb(c[2]), 1.0]);
+        let l = &m.layers;
+        if let Some([strength, smoothness]) = l.clearcoat {
+            out.set("clearcoat", V::Bool(true));
+            out.set("clearcoat_strength", V::Float(strength));
+            out.set("clearcoat_smoothness", V::Float(smoothness));
+        }
+        if let Some((color, roughness)) = l.sheen {
+            out.set("sheen", V::Bool(true));
+            out.set("sheen_color", colour(color));
+            out.set("sheen_roughness", V::Float(roughness));
+        }
+        if let Some([strength, rotation]) = l.anisotropy {
+            out.set("anisotropy", V::Bool(true));
+            out.set("anisotropy_strength", V::Float(strength));
+            // A direction and its opposite stretch highlights alike.
+            out.set(
+                "anisotropy_rotation",
+                V::Float(rotation.to_degrees().rem_euclid(180.0)),
+            );
+        }
+        if let Some(tr) = l.transmission {
+            out.set("transmission", V::Bool(true));
+            out.set("transmission_amount", V::Float(tr.amount));
+            out.set("transmission_thickness", V::Float(tr.thickness));
+            if let Some(d) = tr.attenuation_distance {
+                out.set("attenuation_color", colour(tr.attenuation_color));
+                out.set("attenuation_distance", V::Float(d));
+            }
+        }
+        if let Some((strength, color)) = l.specular {
+            out.set("specular", V::Bool(true));
+            out.set("specular_strength", V::Float(strength));
+            out.set("specular_color", colour(color));
+        }
+        if l.ior != 1.5 {
+            out.set("ior", V::Float(l.ior));
+        }
+        if m.layers_map.is_some() {
+            out.set("layers_map", V::Texture(t(m.layers_map)));
+        }
         out
     }
 }
@@ -954,6 +1066,138 @@ fn sized_as(img: &ImageData, w: u32, h: u32) -> Option<std::borrow::Cow<'_, Imag
         bc: None,
         hdr: Vec::new(),
     }))
+}
+
+/// A layers map (R clearcoat, G clearcoat smoothness, B transmission, A thickness) from glTF's
+/// clearcoat (R), clearcoat roughness (G), transmission (R) and thickness (G) textures, any of
+/// which may be missing (white in its place). The first there gives the size; the others are
+/// scaled to it. The clearcoat roughness factor is baked in as the mask's is (`coat_rough`):
+/// the material's clearcoat smoothness is then 1.
+fn layers_from_gltf(maps: [Option<&ImageData>; 4], coat_rough: f32) -> Option<ImageData> {
+    let base = maps.iter().flatten().next()?;
+    let (w, h) = (base.width, base.height);
+    let n = (w * h) as usize;
+    let sized = maps.map(|m| m.and_then(|i| sized_as(i, w, h)));
+    let channel = |m: usize, c: usize, p: usize| sized[m].as_deref().map(|i| i.rgba[p * 4 + c]);
+    let mut rgba = vec![0u8; n * 4];
+    for p in 0..n {
+        rgba[p * 4] = channel(0, 0, p).unwrap_or(255);
+        rgba[p * 4 + 1] = channel(1, 1, p).map_or(255, |r| {
+            255 - (f32::from(r) * coat_rough.clamp(0.0, 1.0)).round() as u8
+        });
+        rgba[p * 4 + 2] = channel(2, 0, p).unwrap_or(255);
+        rgba[p * 4 + 3] = channel(3, 1, p).unwrap_or(255);
+    }
+    Some(ImageData {
+        width: w,
+        height: h,
+        rgba,
+        bc: None,
+        hdr: Vec::new(),
+    })
+}
+
+/// glTF's optional layers of a material, from its `KHR_materials_*` extensions (read from the
+/// file's JSON: the `gltf` crate has no reader for most of them). `image_of` gives a texture
+/// index's image; the four maps the layers map is made of are returned beside them
+/// (clearcoat, clearcoat roughness, transmission, thickness).
+fn gltf_layers(
+    mat: &gltf::Material<'_>,
+    image_of: impl Fn(u64) -> Option<usize>,
+) -> (ModelLayers, [Option<usize>; 4], f32) {
+    use gltf::json::Value;
+    let ext = |name: &str| mat.extension_value(name);
+    let num = |v: &Value, key: &str, default: f32| {
+        v.get(key)
+            .and_then(Value::as_f64)
+            .map_or(default, |f| f as f32)
+            .max(0.0)
+    };
+    let rgb = |v: &Value, key: &str| {
+        let mut c = [1.0f32; 3];
+        if let Some(a) = v.get(key).and_then(Value::as_array) {
+            for (o, x) in c.iter_mut().zip(a) {
+                *o = x.as_f64().map_or(1.0, |f| (f as f32).clamp(0.0, 1.0));
+            }
+        }
+        c
+    };
+    let map = |v: &Value, key: &str| {
+        v.get(key)
+            .and_then(|t| t.get("index"))
+            .and_then(Value::as_u64)
+            .and_then(&image_of)
+    };
+    let mut l = ModelLayers::default();
+    let mut maps = [None; 4];
+    let mut coat_rough = 0.0;
+    if let Some(c) = ext("KHR_materials_clearcoat")
+        && num(c, "clearcoatFactor", 0.0) > 0.0
+    {
+        coat_rough = num(c, "clearcoatRoughnessFactor", 0.0).min(1.0);
+        maps[0] = map(c, "clearcoatTexture");
+        maps[1] = map(c, "clearcoatRoughnessTexture");
+        let smoothness = if maps[1].is_some() {
+            1.0
+        } else {
+            1.0 - coat_rough
+        };
+        l.clearcoat = Some([num(c, "clearcoatFactor", 0.0).min(1.0), smoothness]);
+    }
+    if let Some(s) = ext("KHR_materials_sheen") {
+        let mut color = rgb(s, "sheenColorFactor");
+        if s.get("sheenColorFactor").is_none() {
+            color = [0.0; 3];
+        }
+        if color.iter().any(|&c| c > 0.0) {
+            l.sheen = Some((color, num(s, "sheenRoughnessFactor", 0.0).min(1.0)));
+        }
+    }
+    if let Some(a) = ext("KHR_materials_anisotropy")
+        && num(a, "anisotropyStrength", 0.0) > 0.0
+    {
+        let rotation = a
+            .get("anisotropyRotation")
+            .and_then(Value::as_f64)
+            .map_or(0.0, |r| r as f32);
+        l.anisotropy = Some([num(a, "anisotropyStrength", 0.0).min(1.0), rotation]);
+    }
+    if let Some(t) = ext("KHR_materials_transmission")
+        && num(t, "transmissionFactor", 0.0) > 0.0
+    {
+        maps[2] = map(t, "transmissionTexture");
+        let mut tr = ModelTransmission {
+            amount: num(t, "transmissionFactor", 0.0).min(1.0),
+            ..Default::default()
+        };
+        if let Some(v) = ext("KHR_materials_volume") {
+            tr.thickness = num(v, "thicknessFactor", 0.0);
+            if tr.thickness > 0.0 {
+                maps[3] = map(v, "thicknessTexture");
+            }
+            let d = num(v, "attenuationDistance", f32::INFINITY);
+            if d.is_finite() && d > 0.0 {
+                tr.attenuation_color = rgb(v, "attenuationColor");
+                tr.attenuation_distance = Some(d);
+            }
+        }
+        l.transmission = Some(tr);
+    }
+    if let Some(i) = ext("KHR_materials_ior") {
+        // 0 is glTF's "infinite": as strong as Standard goes.
+        let ior = num(i, "ior", 1.5);
+        l.ior = if ior == 0.0 { 3.0 } else { ior.clamp(1.0, 3.0) };
+    }
+    if let Some(s) = ext("KHR_materials_specular") {
+        l.specular = Some((
+            num(s, "specularFactor", 1.0).min(1.0),
+            rgb(s, "specularColorFactor"),
+        ));
+    } else if l.ior != 1.5 && l.transmission.is_none() {
+        // The index of refraction sets the reflectance through Specular.
+        l.specular = Some((1.0, [1.0; 3]));
+    }
+    (l, maps, coat_rough)
 }
 
 /// A mask map (R metallic, G occlusion, A smoothness) from glTF's metallic/roughness texture
@@ -1152,6 +1396,7 @@ fn load_gltf(path: &Path) -> Result<ModelData, String> {
     let images = &model.images.clone();
     // Mask maps made from (metallic/roughness, occlusion) pairs, once each.
     let mut masks: HashMap<(Option<usize>, Option<usize>, u32), usize> = HashMap::new();
+    let mut layer_maps: HashMap<([Option<usize>; 4], u32), usize> = HashMap::new();
     // glTF meshes → our meshes, one per primitive: where each glTF mesh's start.
     let mut first_of_mesh = Vec::new();
     for mesh in doc.meshes() {
@@ -1282,6 +1527,32 @@ fn load_gltf(path: &Path) -> Result<ModelData, String> {
             {
                 *k = TextureKind::NormalMap;
             }
+            let (layers, maps, coat_rough) = gltf_layers(&mat, |t| {
+                image_of(doc.textures().nth(usize::try_from(t).ok()?))
+            });
+            let layers_map = if maps.iter().all(Option::is_none) {
+                None
+            } else {
+                let key = (maps, maps[1].map_or(0, |_| coat_rough.to_bits()));
+                if let Some(&i) = layer_maps.get(&key) {
+                    Some(i)
+                } else {
+                    let made = layers_from_gltf(
+                        maps.map(|m| m.and_then(|i| images.get(i)).map(|a| a.as_ref())),
+                        coat_rough,
+                    );
+                    made.map(|img| {
+                        let first = maps.iter().flatten().next().copied().unwrap_or(0);
+                        model.images.push(Arc::new(img));
+                        model.image_kinds.push(TextureKind::Data);
+                        model
+                            .image_samplers
+                            .push(model.image_samplers.get(first).copied().unwrap_or_default());
+                        layer_maps.insert(key, model.images.len() - 1);
+                        model.images.len() - 1
+                    })
+                }
+            };
             let strength = mat.emissive_strength().unwrap_or(1.0);
             // One transform for every texture: the base colour's (rotation aside).
             let (tiling, offset) = pbr
@@ -1336,6 +1607,8 @@ fn load_gltf(path: &Path) -> Result<ModelData, String> {
                     unlit: mat.unlit(),
                     tiling,
                     offset,
+                    layers,
+                    layers_map,
                 },
             });
         }
@@ -2903,6 +3176,191 @@ mod tests {
         };
         let told = again.with_import(&remapped).warnings;
         assert!(!told.iter().any(|w| w.contains("Leaves")), "{told:?}");
+    }
+
+    /// A triangle whose one material has `extensions` (JSON, inside `"extensions": {…}`), and
+    /// two 2×2 pictures: one of `[10, 100, 200, 50]`, one of `[60, 160, 30, 90]`; the
+    /// material Standard would take from it, and the model.
+    fn layered_gltf(name: &str, extensions: &str) -> (ModelData, MaterialData) {
+        use crate::testing::base64;
+        let png = |px: [u8; 4]| {
+            let img = ImageData {
+                width: 2,
+                height: 2,
+                rgba: px.repeat(4),
+                bc: None,
+                hdr: Vec::new(),
+            };
+            let Ok(bytes) = crate::pak::encode_png(&img) else {
+                unreachable!("a PNG")
+            };
+            base64(&bytes)
+        };
+        let data = le(&[0., 0., 0., 1., 0., 0., 0., 1., 0.]);
+        let json = format!(
+            r#"{{"asset": {{"version": "2.0"}}, "scenes": [{{"nodes": [0]}}], "scene": 0,
+            "extensionsUsed": ["KHR_materials_clearcoat"],
+            "extensionsRequired": ["KHR_materials_clearcoat"],
+            "nodes": [{{"mesh": 0}}],
+            "meshes": [{{"name": "Pane", "primitives": [
+                {{"attributes": {{"POSITION": 0}}, "material": 0}}]}}],
+            "materials": [{{"name": "Layered", "extensions": {{{extensions}}}}}],
+            "textures": [{{"source": 0}}, {{"source": 1}}],
+            "images": [{{"uri": "data:image/png;base64,{}"}}, {{"uri": "data:image/png;base64,{}"}}],
+            "buffers": [{{"byteLength": 36, "uri": "data:application/octet-stream;base64,{}"}}],
+            "bufferViews": [{{"buffer": 0, "byteLength": 36}}],
+            "accessors": [{{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+                "min": [0, 0, 0], "max": [1, 1, 0]}}]}}"#,
+            png([10, 100, 200, 50]),
+            png([60, 160, 30, 90]),
+            base64(&data)
+        );
+        let model = read_gltf(name, &json);
+        let Ok(model) = model else {
+            unreachable!("{:?}", model.err());
+        };
+        let material = model.meshes[0].material("m");
+        (model, material)
+    }
+
+    /// The material's float property `name` (NaN if it isn't one it sets).
+    fn float_of(m: &MaterialData, name: &str) -> f32 {
+        match m.properties.get(name) {
+            Some(crate::shader::PropertyValue::Float(f)) => *f,
+            _ => f32::NAN,
+        }
+    }
+
+    fn on(m: &MaterialData, name: &str) -> bool {
+        m.properties.get(name) == Some(&crate::shader::PropertyValue::Bool(true))
+    }
+
+    /// KHR_materials_clearcoat: a clearcoat, its maps in the layers map (R the clearcoat
+    /// texture's R; G its roughness texture's G as smoothness, the factor baked in); a
+    /// required extension the importer reads opens.
+    #[test]
+    fn gltf_clearcoat_is_read() {
+        let (model, m) = layered_gltf(
+            "clearcoat",
+            r#""KHR_materials_clearcoat": {"clearcoatFactor": 0.8,
+                "clearcoatTexture": {"index": 0},
+                "clearcoatRoughnessFactor": 0.5,
+                "clearcoatRoughnessTexture": {"index": 1}}"#,
+        );
+        assert!(on(&m, "clearcoat"), "{:?}", m.properties);
+        assert_eq!(float_of(&m, "clearcoat_strength"), 0.8);
+        assert_eq!(float_of(&m, "clearcoat_smoothness"), 1.0, "in the map");
+        let Some(i) = model.meshes[0].material.layers_map else {
+            unreachable!("a layers map")
+        };
+        assert_eq!(model.image_kinds[i], TextureKind::Data);
+        // G: 255 - 160 × 0.5; B and A (no transmission or thickness maps) white.
+        assert_eq!(model.images[i].rgba[..4], [10, 175, 255, 255]);
+        assert_eq!(
+            m.properties.get("layers_map"),
+            Some(&crate::shader::PropertyValue::Texture(format!("m#t{i}")))
+        );
+        for off in ["sheen", "anisotropy", "transmission", "specular"] {
+            assert!(!m.properties.contains_key(off), "{off} isn't set");
+        }
+        // Without its roughness texture, the factor is the smoothness.
+        let (model, m) = layered_gltf(
+            "clearcoat-plain",
+            r#""KHR_materials_clearcoat": {"clearcoatFactor": 1, "clearcoatRoughnessFactor": 0.25}"#,
+        );
+        assert_eq!(float_of(&m, "clearcoat_smoothness"), 0.75);
+        assert!(model.meshes[0].material.layers_map.is_none() && model.images.len() == 2);
+        // A factor of 0 (glTF's default): no clearcoat.
+        let (_, m) = layered_gltf("clearcoat-none", r#""KHR_materials_clearcoat": {}"#);
+        assert!(!on(&m, "clearcoat"));
+    }
+
+    /// KHR_materials_sheen: its colour (as the material holds colours, sRGB) and roughness.
+    #[test]
+    fn gltf_sheen_is_read() {
+        let (_, m) = layered_gltf(
+            "sheen",
+            r#""KHR_materials_sheen": {"sheenColorFactor": [1, 0.214, 0], "sheenRoughnessFactor": 0.7}"#,
+        );
+        assert!(on(&m, "sheen"));
+        let Some(crate::shader::PropertyValue::Color(c)) = m.properties.get("sheen_color") else {
+            unreachable!("a sheen colour")
+        };
+        assert!((c[0] - 1.0).abs() < 1e-3 && (c[1] - 0.5).abs() < 0.01 && c[2] == 0.0);
+        assert_eq!(float_of(&m, "sheen_roughness"), 0.7);
+        let (_, m) = layered_gltf("sheen-black", r#""KHR_materials_sheen": {}"#);
+        assert!(!on(&m, "sheen"), "black sheen: none");
+    }
+
+    /// KHR_materials_anisotropy: strength, and rotation from radians to degrees (in 0..180).
+    #[test]
+    fn gltf_anisotropy_is_read() {
+        let (_, m) = layered_gltf(
+            "anisotropy",
+            r#""KHR_materials_anisotropy": {"anisotropyStrength": 0.6, "anisotropyRotation": -1.5707964}"#,
+        );
+        assert!(on(&m, "anisotropy"));
+        assert_eq!(float_of(&m, "anisotropy_strength"), 0.6);
+        assert!((float_of(&m, "anisotropy_rotation") - 90.0).abs() < 1e-3);
+    }
+
+    /// KHR_materials_transmission with KHR_materials_volume and KHR_materials_ior: the amount,
+    /// the thickness (scaled with the import), the attenuation, the index of refraction; the
+    /// transmission map in B, the thickness map's G in A.
+    #[test]
+    fn gltf_transmission_volume_and_ior_are_read() {
+        let (model, m) = layered_gltf(
+            "transmission",
+            r#""KHR_materials_transmission": {"transmissionFactor": 0.9, "transmissionTexture": {"index": 0}},
+               "KHR_materials_volume": {"thicknessFactor": 0.1, "thicknessTexture": {"index": 1},
+                   "attenuationDistance": 0.5, "attenuationColor": [1, 0.214, 0.214]},
+               "KHR_materials_ior": {"ior": 1.33}"#,
+        );
+        assert!(on(&m, "transmission"));
+        assert_eq!(float_of(&m, "transmission_amount"), 0.9);
+        assert_eq!(float_of(&m, "transmission_thickness"), 0.1);
+        assert_eq!(float_of(&m, "attenuation_distance"), 0.5);
+        assert_eq!(float_of(&m, "ior"), 1.33);
+        assert!(!on(&m, "specular"), "transmission takes the IOR itself");
+        let Some(i) = model.meshes[0].material.layers_map else {
+            unreachable!("a layers map")
+        };
+        assert_eq!(model.images[i].rgba[..4], [255, 255, 10, 160]);
+        let scaled = model.with_import(&ModelImport {
+            scale: 0.01,
+            ..Default::default()
+        });
+        let m = scaled.meshes[0].material("m");
+        assert!((float_of(&m, "transmission_thickness") - 0.001).abs() < 1e-6);
+        assert!((float_of(&m, "attenuation_distance") - 0.005).abs() < 1e-6);
+        // Volume with no attenuation distance (glTF's infinite): nothing tints.
+        let (_, m) = layered_gltf(
+            "transmission-clear",
+            r#""KHR_materials_transmission": {"transmissionFactor": 1},
+               "KHR_materials_volume": {"thicknessFactor": 0.2, "attenuationColor": [1, 0, 0]}"#,
+        );
+        assert!(!m.properties.contains_key("attenuation_color"));
+        assert_eq!(float_of(&m, "transmission_thickness"), 0.2);
+    }
+
+    /// KHR_materials_specular: its strength and colour; an index of refraction alone turns
+    /// Specular on so it changes the reflectance.
+    #[test]
+    fn gltf_specular_is_read() {
+        let (_, m) = layered_gltf(
+            "specular",
+            r#""KHR_materials_specular": {"specularFactor": 0.5, "specularColorFactor": [1, 0.214, 1]}"#,
+        );
+        assert!(on(&m, "specular"));
+        assert_eq!(float_of(&m, "specular_strength"), 0.5);
+        let Some(crate::shader::PropertyValue::Color(c)) = m.properties.get("specular_color")
+        else {
+            unreachable!("a specular colour")
+        };
+        assert!((c[1] - 0.5).abs() < 0.01);
+        let (_, m) = layered_gltf("ior", r#""KHR_materials_ior": {"ior": 2.4}"#);
+        assert!(on(&m, "specular") && float_of(&m, "ior") == 2.4);
+        assert_eq!(float_of(&m, "specular_strength"), 1.0);
     }
 
     /// A missing image leaves white and a warning, not a failed model; strips become

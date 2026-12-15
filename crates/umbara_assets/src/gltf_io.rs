@@ -10,7 +10,17 @@ use gltf::buffer::Data;
 use crate::material::{TextureFilter, TextureWrap};
 
 /// Extensions a file may require that this reader handles.
-const HANDLED: [&str; 2] = ["KHR_mesh_quantization", "EXT_meshopt_compression"];
+const HANDLED: [&str; 9] = [
+    "KHR_mesh_quantization",
+    "EXT_meshopt_compression",
+    "KHR_materials_clearcoat",
+    "KHR_materials_sheen",
+    "KHR_materials_anisotropy",
+    "KHR_materials_transmission",
+    "KHR_materials_volume",
+    "KHR_materials_ior",
+    "KHR_materials_specular",
+];
 
 /// The file's document and its binary chunk (a .glb's), checked as the `gltf` crate checks
 /// them but for the extensions this reader handles.
