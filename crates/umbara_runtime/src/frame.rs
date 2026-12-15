@@ -1894,6 +1894,7 @@ pub fn realtime_gi(scene: &Scene, update: bool) -> Option<umbara_render::Realtim
         keep: g.smoothing.clamp(0.0, 0.99),
         update,
         bounds: gi_volumes(scene),
+        per_pixel: g.mode == umbara_scene::settings::RealtimeGiMode::PerPixel,
     })
 }
 
@@ -4075,6 +4076,16 @@ fn draw_cameras(
 mod tests {
     use super::*;
     use umbara_scene::components::Transform;
+
+    /// Realtime GI's mode reaches the renderer: probes by default, per pixel when asked.
+    #[test]
+    fn realtime_gi_is_per_pixel_when_asked() {
+        let mut scene = Scene::new("t");
+        scene.settings.realtime_gi.enabled = true;
+        assert!(realtime_gi(&scene, true).is_some_and(|g| !g.per_pixel));
+        scene.settings.realtime_gi.mode = umbara_scene::settings::RealtimeGiMode::PerPixel;
+        assert!(realtime_gi(&scene, true).is_some_and(|g| g.per_pixel));
+    }
 
     /// Realtime GI fills its volumes' box (turned and scaled with them, several together),
     /// the scene's without one; a disabled or inactive volume doesn't count.

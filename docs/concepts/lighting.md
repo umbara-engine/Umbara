@@ -251,6 +251,32 @@ The editor, `umbara-cli` and built games ask the GPU for the biggest buffers it 
 hierarchy bigger still isn't traced at all, and the probes see only the sky. Lightmapped
 surfaces keep their lightmap.
 
+### Per pixel
+
+**Mode** chooses how it finds its light: **Probes** (the grid above, the default) or **Per
+Pixel**: rays from every pixel instead, at half the view's resolution (ReSTIR GI). Each frame
+every pixel of it picks one of the four it stands for and sends a ray over its surface's
+hemisphere (by blue noise); what the ray meets is lit by its glow, every light through a shadow
+ray, and the light the scene's cache has there; a ray that leaves brings the sky's. That sample
+starts the pixel's reservoir, which takes in the one its surface had the frame before (found
+along the pixels' motion, if it's the same surface) and four of its neighbours' (moved to its
+own point of view, and checked by a shadow ray), keeping one of them by how bright each is
+there: many samples' worth of choosing, for one ray a pixel. The frames add up and a blur that
+keeps to each surface (by depth and normal) smooths what's left.
+
+The cache is the scene's light for the bounces after the first: cells of surface a quarter of
+a meter wide near the eye and wider further away, each facing one of six ways, made where the
+pixels' rays end. Every cell asked for in the last two seconds sends a ray of its own each frame
+(a quarter of them, without ray-tracing hardware) and keeps the mean of what they brought,
+asking the cache in turn: light bounces on, a frame later each time. Cells nobody asked for in
+that while are freed.
+
+Per pixel, light follows the scene's own shapes: a corner, a cube on the floor, the gap under
+a door, as sharp as the screen (probes are as soft as they're apart). It costs more: a ray a
+pixel of a quarter of the view, two shadow rays, and a ray a cache cell, each frame. Spacing and Smoothing don't count. Only the
+camera's views trace it: reflection probes' captures take the sky's ambient light, and so do
+transparent surfaces (what's behind them is on their pixels).
+
 Screenshots (the editor's, `umbara-cli shot`, `--shot`) build the hierarchy in their first
 frame and draw a second and a half of frames before the one they keep, so the bounce is
 there and settled, as the game shows it after a while (the same with realtime light probes).

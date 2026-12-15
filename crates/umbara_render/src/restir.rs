@@ -1,0 +1,303 @@
+//! Per-pixel realtime global illumination (`shaders/restir.wgsl`): ReSTIR GI over a
+//! world-space radiance cache, traced through the scene's objects ([`crate::hwrt`] where the
+//! GPU has ray-tracing hardware, the compute shaders' hierarchy elsewhere), at half the
+//! view's resolution, after the prepass. Its light reaches the forward pass through the
+//! binding realtime global illumination's probes take ([`PerPixelGi::grid`] says which it
+//! is): what has no lightmap takes it as its ambient light.
+
+use crate::pathtrace::GpuBvh;
+use crate::types::View;
+use crate::util;
+
+/// The cache's cells (as the shader's `CELLS`).
+const CELLS: u64 = 262_144;
+/// Bytes a cell takes (`CacheCell`).
+const CELL_SIZE: u64 = 48;
+
+pub(crate) struct RestirPipelines {
+    cache: wgpu::ComputePipeline,
+    trace: wgpu::ComputePipeline,
+    temporal: wgpu::ComputePipeline,
+    spatial: wgpu::ComputePipeline,
+    accumulate: wgpu::ComputePipeline,
+    filter: wgpu::ComputePipeline,
+}
+
+/// A view's per-pixel GI: its images, reservoirs, cache, and what the forward pass reads.
+pub(crate) struct PerPixelGi {
+    /// The view's size (the GI's is half of it).
+    size: [u32; 2],
+    init: [wgpu::TextureView; 2],
+    /// Each GI pixel's surface: this frame's and last frame's, in turn.
+    surf: [wgpu::TextureView; 2],
+    /// The reservoirs kept for the next frame, in turn (two images each).
+    res: [[wgpu::TextureView; 2]; 2],
+    light: wgpu::TextureView,
+    hist: [wgpu::TextureView; 2],
+    blur: [wgpu::TextureView; 2],
+    cache_keys: wgpu::Buffer,
+    cache_cells: wgpu::Buffer,
+    /// Each GI pixel's light and depth, for the forward pass.
+    out: wgpu::Buffer,
+    /// What the forward pass is told in the probes' grid's place.
+    grid: wgpu::Buffer,
+    params: wgpu::Buffer,
+    steps: [wgpu::Buffer; 3],
+    frame: u32,
+    current: usize,
+    kept: bool,
+    /// The scene's hierarchy bound for the passes tracing rays (cache, trace, spatial: each
+    /// pipeline's own layout), made again when it changes.
+    bvh_groups: Option<(u64, [wgpu::BindGroup; 3])>,
+}
+
+impl PerPixelGi {
+    pub fn new(device: &wgpu::Device, size: [u32; 2]) -> PerPixelGi {
+        let half = half(size);
+        let usage = wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING;
+        let make =
+            |label, format| util::view(&util::texture(device, label, half, 1, 1, format, usage));
+        let uint = wgpu::TextureFormat::Rgba32Uint;
+        let hdr = util::HDR_FORMAT;
+        let storage = |label, bytes: u64| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: bytes.max(16),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        let step = || util::uniform(device, "per-pixel gi blur step", 16);
+        PerPixelGi {
+            size,
+            init: [make("gi samples", uint), make("gi samples", uint)],
+            surf: [make("gi surfaces", uint), make("gi surfaces", uint)],
+            res: [
+                [make("gi reservoirs", uint), make("gi reservoirs", uint)],
+                [make("gi reservoirs", uint), make("gi reservoirs", uint)],
+            ],
+            light: make("gi light", hdr),
+            hist: [make("gi frames", hdr), make("gi frames", hdr)],
+            blur: [make("gi blur", hdr), make("gi blur", hdr)],
+            cache_keys: storage("gi cache keys", CELLS * 8),
+            cache_cells: storage("gi cache cells", CELLS * CELL_SIZE),
+            out: storage("gi light out", u64::from(half[0] * half[1]) * 16),
+            grid: util::uniform(device, "per-pixel gi grid", 32),
+            params: util::uniform(device, "per-pixel gi params", 320),
+            steps: [step(), step(), step()],
+            frame: 0,
+            current: 0,
+            kept: false,
+            bvh_groups: None,
+        }
+    }
+
+    pub fn fits(&self, size: [u32; 2]) -> bool {
+        self.size == size
+    }
+
+    /// What the forward pass binds in the probes' grid's place: the GI's size, and its
+    /// strength made negative (which tells it this is per pixel).
+    pub fn grid(&self) -> &wgpu::Buffer {
+        &self.grid
+    }
+
+    /// What it binds in their data's: each GI pixel's light and depth.
+    pub fn data(&self) -> &wgpu::Buffer {
+        &self.out
+    }
+}
+
+/// Half `size`, rounded up.
+fn half(size: [u32; 2]) -> [u32; 2] {
+    [size[0].div_ceil(2).max(1), size[1].div_ceil(2).max(1)]
+}
+
+/// What the pass reads besides its own.
+pub(crate) struct GiInput<'a> {
+    pub bvh: &'a GpuBvh,
+    /// The lights (the clusters' buffer, in the world) and how many.
+    pub lights: (&'a wgpu::Buffer, u32),
+    /// The sky's reflections (a cube with its blurred mips) and a sampler for it.
+    pub sky: (&'a wgpu::TextureView, &'a wgpu::Sampler),
+    pub depth: &'a wgpu::TextureView,
+    pub normals: &'a wgpu::TextureView,
+    pub velocity: &'a wgpu::TextureView,
+    pub noise: &'a wgpu::TextureView,
+    /// How strong its light is.
+    pub intensity: f32,
+    /// Whether rays are traced by the GPU's ray-tracing hardware (cheaper: every cache cell
+    /// sends a ray each frame; otherwise a quarter of them).
+    pub hardware: bool,
+}
+
+impl RestirPipelines {
+    pub fn new(device: &wgpu::Device) -> RestirPipelines {
+        let module = crate::hwrt::module(
+            device,
+            "per-pixel gi",
+            &[
+                include_str!("shaders/structs.wgsl"),
+                include_str!("shaders/rt.wgsl"),
+                include_str!("shaders/restir.wgsl"),
+                crate::noise::WGSL,
+            ],
+        );
+        RestirPipelines {
+            cache: util::compute(device, &module, "cs_cache"),
+            trace: util::compute(device, &module, "cs_trace"),
+            temporal: util::compute(device, &module, "cs_temporal"),
+            spatial: util::compute(device, &module, "cs_spatial"),
+            accumulate: util::compute(device, &module, "cs_accumulate"),
+            filter: util::compute(device, &module, "cs_filter"),
+        }
+    }
+
+    pub fn run(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        t: &mut PerPixelGi,
+        view: &View,
+        input: &GiInput<'_>,
+    ) {
+        t.frame = t.frame.wrapping_add(1);
+        let [w, h] = half(t.size);
+        let keep = t.kept && !view.cut;
+        t.kept = true;
+        let eye = view.eye;
+        let mut d: Vec<f32> = Vec::with_capacity(80);
+        d.extend_from_slice(&view.proj.inverse().to_cols_array());
+        d.extend_from_slice(&view.view.inverse().to_cols_array());
+        d.extend_from_slice(&view.view.to_cols_array());
+        d.extend_from_slice(&[w as f32, h as f32, t.size[0] as f32, t.size[1] as f32]);
+        d.extend_from_slice(&[
+            input.lights.1 as f32,
+            input.bvh.nodes as f32,
+            view.environment.ambient_intensity.max(0.0),
+            // Frames as the shader counts them: as a float, exact to 2^24.
+            (t.frame % (1 << 24)) as f32,
+        ]);
+        d.extend_from_slice(&[eye.x, eye.y, eye.z, if keep { 1.0 } else { 0.0 }]);
+        d.extend_from_slice(&[20.0, 24.0, 0.04, if input.hardware { 1.0 } else { 4.0 }]);
+        d.extend_from_slice(&[if view.orthographic { 1.0 } else { 0.0 }, 12.0, 40.0, 0.0]);
+        queue.write_buffer(&t.params, 0, util::f32s(&d));
+        for (i, b) in t.steps.iter().enumerate() {
+            let s = [(1u32 << i) as f32, if i == 2 { 1.0 } else { 0.0 }, 0.0, 0.0];
+            queue.write_buffer(b, 0, util::f32s(&s));
+        }
+        // The forward pass: the GI's size, and its strength made negative.
+        let grid = [
+            w as f32,
+            h as f32,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            -input.intensity.max(1e-4),
+        ];
+        queue.write_buffer(&t.grid, 0, util::f32s(&grid));
+        if !keep {
+            // A cut: nothing of what the cache held (its cells all free).
+            encoder.clear_buffer(&t.cache_keys, 0, None);
+        }
+        if t.bvh_groups
+            .as_ref()
+            .is_none_or(|g| g.0 != input.bvh.signature)
+        {
+            let g = [&self.cache, &self.trace, &self.spatial]
+                .map(|p| input.bvh.group(device, &p.get_bind_group_layout(1)));
+            t.bvh_groups = Some((input.bvh.signature, g));
+        }
+        let Some((_, [bvh_cache, bvh_trace, bvh_spatial])) = &t.bvh_groups else {
+            return;
+        };
+        let res = util::tex;
+        let groups = [util::groups(w, 8), util::groups(h, 8), 1];
+        let (cur, prev) = (t.current, 1 - t.current);
+        t.current = prev;
+        let sky = [
+            (5, res(input.sky.0)),
+            (6, wgpu::BindingResource::Sampler(input.sky.1)),
+            (7, input.lights.0.as_entire_binding()),
+            (8, t.cache_keys.as_entire_binding()),
+            (9, t.cache_cells.as_entire_binding()),
+        ];
+        let bind = |p: &wgpu::ComputePipeline, more: &[(u32, wgpu::BindingResource<'_>)]| {
+            let mut all = vec![(0, t.params.as_entire_binding())];
+            all.extend_from_slice(more);
+            util::bind_at(device, &p.get_bind_group_layout(0), &all)
+        };
+        let group = bind(&self.cache, &sky);
+        let cells = CELLS.div_ceil(64) as u32;
+        util::dispatch(encoder, &self.cache, &[&group, bvh_cache], [cells, 1, 1]);
+        let mut trace = sky.to_vec();
+        trace.extend([
+            (1, res(input.depth)),
+            (2, res(input.normals)),
+            (4, res(input.noise)),
+            (10, res(&t.init[0])),
+            (11, res(&t.init[1])),
+            (12, res(&t.surf[cur])),
+        ]);
+        let group = bind(&self.trace, &trace);
+        util::dispatch(encoder, &self.trace, &[&group, bvh_trace], groups);
+        let group = bind(
+            &self.temporal,
+            &[
+                (3, res(input.velocity)),
+                (13, res(&t.init[0])),
+                (14, res(&t.init[1])),
+                (15, res(&t.surf[cur])),
+                (16, res(&t.res[prev][0])),
+                (17, res(&t.res[prev][1])),
+                (18, res(&t.surf[prev])),
+                (19, res(&t.res[cur][0])),
+                (20, res(&t.res[cur][1])),
+            ],
+        );
+        util::dispatch(encoder, &self.temporal, &[&group], groups);
+        let group = bind(
+            &self.spatial,
+            &[
+                (4, res(input.noise)),
+                (15, res(&t.surf[cur])),
+                (21, res(&t.res[cur][0])),
+                (22, res(&t.res[cur][1])),
+                (23, res(&t.light)),
+            ],
+        );
+        util::dispatch(encoder, &self.spatial, &[&group, bvh_spatial], groups);
+        let group = bind(
+            &self.accumulate,
+            &[
+                (3, res(input.velocity)),
+                (15, res(&t.surf[cur])),
+                (18, res(&t.surf[prev])),
+                (24, res(&t.light)),
+                (25, res(&t.hist[prev])),
+                (26, res(&t.hist[cur])),
+            ],
+        );
+        util::dispatch(encoder, &self.accumulate, &[&group], groups);
+        // The blur: from the frames added up, through its two images in turn, into what the
+        // forward pass reads.
+        let sources = [&t.hist[cur], &t.blur[0], &t.blur[1]];
+        for (i, source) in sources.into_iter().enumerate() {
+            // (The last writes only what the forward pass reads.)
+            let group = bind(
+                &self.filter,
+                &[
+                    (15, res(&t.surf[cur])),
+                    (27, res(source)),
+                    (28, res(&t.blur[i % 2])),
+                    (29, t.steps[i].as_entire_binding()),
+                    (30, t.out.as_entire_binding()),
+                ],
+            );
+            util::dispatch(encoder, &self.filter, &[&group], groups);
+        }
+    }
+}

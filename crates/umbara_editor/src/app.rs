@@ -7788,8 +7788,9 @@ impl App {
                     ui.label(
                         RichText::new(
                             "Light bouncing round the scene, every frame: a grid of probes over \
-                             it traced on the GPU lights every pixel of what isn't lightmapped. \
-                             It follows the sun, lights and what moves (opaque, not skinned).",
+                             it traced on the GPU (Probes), or rays from every pixel (Per Pixel), \
+                             lights every pixel of what isn't lightmapped. It follows the sun, \
+                             lights and what moves (opaque, not skinned).",
                         )
                         .size(11.5)
                         .color(t.text_faint),
@@ -7800,7 +7801,7 @@ impl App {
                         ui,
                         "Enabled",
                         false,
-                        Some("Its probes traced every frame, lighting every pixel"),
+                        Some("Traced every frame, lighting every pixel"),
                         |ui| {
                             let h = ui.spacing().interact_size.y;
                             widgets::checkbox(ui, &mut realtime_gi.enabled, h);

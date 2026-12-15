@@ -173,6 +173,8 @@ impl Default for LightProbeSettings {
 #[serde(default)]
 pub struct RealtimeGiSettings {
     pub enabled: bool,
+    /// Probes over the scene, or rays from every pixel.
+    pub mode: RealtimeGiMode,
     /// Meters between probes (wider in big scenes: 32 768 probes at most).
     pub spacing: f32,
     pub intensity: f32,
@@ -185,11 +187,26 @@ impl Default for RealtimeGiSettings {
     fn default() -> Self {
         RealtimeGiSettings {
             enabled: false,
+            mode: RealtimeGiMode::Probes,
             spacing: 2.0,
             intensity: 1.0,
             smoothing: 0.95,
         }
     }
+}
+
+/// How realtime global illumination finds its light.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Reflect, Serialize, Deserialize)]
+pub enum RealtimeGiMode {
+    /// A grid of probes over the scene, Spacing apart: cheap, and soft (light changes no
+    /// quicker than the probes are apart).
+    #[default]
+    Probes,
+    /// Rays from every pixel (at half the view's resolution), their samples reused over
+    /// frames and between neighbours (ReSTIR GI), the bounces after the first from a cache of
+    /// the scene's light: as sharp as the scene's own corners and contact, dearer. Spacing
+    /// and Smoothing don't count.
+    PerPixel,
 }
 
 /// How a scene's lightmaps are baked (Lighting > Bake Lightmaps), and the bake.

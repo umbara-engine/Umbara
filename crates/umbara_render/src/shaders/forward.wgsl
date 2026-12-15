@@ -772,6 +772,14 @@ fn object_ambient(o: Object, n: vec3<f32>, uv1: vec2<f32>, world: vec3<f32>) -> 
         let at = uv1 * vec2<f32>(o.sh[2].w, o.sh[3].w) + vec2<f32>(o.sh[4].w, o.sh[5].w);
         return textureSampleLevel(lightmap_map, linear_clamp, at, 0.0).rgb;
     }
+    // Realtime global illumination per pixel: its light where this surface is on screen
+    // (an opaque one: a blended surface's pixel has what's behind it).
+    if (ddgi_grid.counts.w < 0.0 && !has_flag(16u | 32u | 128u)) {
+        let g = per_pixel_gi(world);
+        if (g.w > 0.0) {
+            return g.rgb * -ddgi_grid.counts.w;
+        }
+    }
     // Realtime global illumination's probes round it.
     if (ddgi_grid.counts.w > 0.0) {
         let g = ddgi_irradiance(world, n);
@@ -795,6 +803,37 @@ fn object_ambient(o: Object, n: vec3<f32>, uv1: vec2<f32>, world: vec3<f32>) -> 
     c = c + o.sh[7].rgb * (1.092548 * x * z);
     c = c + o.sh[8].rgb * (0.546274 * (x * x - y * y));
     return max(c, vec3<f32>(0.0));
+}
+
+// Per-pixel global illumination's light at `world` (restir.wgsl): its four pixels round it
+// (it's half the view's resolution), each by how near and how alike in depth (w 0: none).
+fn per_pixel_gi(world: vec3<f32>) -> vec4<f32> {
+    let size = ddgi_grid.origin.xy;
+    let clip = frame.view_proj * vec4<f32>(world, 1.0);
+    let uv = clip.xy / clip.w * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5);
+    let depth = max(-(frame.view * vec4<f32>(world, 1.0)).z, 1e-4);
+    let f = uv * size - 0.5;
+    let base = floor(f);
+    let t = f - base;
+    var sum = vec3<f32>(0.0);
+    var weight = 0.0;
+    for (var k = 0u; k < 4u; k++) {
+        let o = vec2<f32>(f32(k & 1u), f32(k >> 1u));
+        let at = clamp(base + o, vec2<f32>(0.0), size - 1.0);
+        let i = (u32(at.y) * u32(size.x) + u32(at.x)) * 4u;
+        let d = ddgi_data[i + 3u];
+        if (d <= 0.0) {
+            continue;
+        }
+        let b = mix(1.0 - t, t, o);
+        let w = b.x * b.y * exp(-abs(d - depth) / (0.03 * depth + 0.02)) + 1e-5;
+        sum += vec3<f32>(ddgi_data[i], ddgi_data[i + 1u], ddgi_data[i + 2u]) * w;
+        weight += w;
+    }
+    if (weight < 1e-3) {
+        return vec4<f32>(0.0);
+    }
+    return vec4<f32>(sum / weight, 1.0);
 }
 
 fn ambient_diffuse(n: vec3<f32>) -> vec3<f32> {

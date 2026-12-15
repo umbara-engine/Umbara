@@ -21,7 +21,8 @@ pub const MAX_PROBES: u32 = 32_768;
 /// `intensity` strong, `keep` of each frame's light carried to the next (0 to 1: higher,
 /// smoother and slower to follow changes). `update`: this view traces them once more.
 /// `bounds`: the box the grid fills (a GI volume's: lowest and highest corners); none, the
-/// scene's.
+/// scene's. `per_pixel`: no probes, but each pixel's own light, traced ([`crate::restir`]):
+/// by every view of the scene but captures of it (which take the sky's light then).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct RealtimeGi {
     pub spacing: f32,
@@ -29,6 +30,7 @@ pub struct RealtimeGi {
     pub keep: f32,
     pub update: bool,
     pub bounds: Option<(Vec3, Vec3)>,
+    pub per_pixel: bool,
 }
 
 /// The probes of a grid over a box: the first probe's place, and how many along each axis

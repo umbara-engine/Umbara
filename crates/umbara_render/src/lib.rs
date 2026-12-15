@@ -48,6 +48,7 @@ mod pathtrace;
 mod planar;
 mod post;
 pub mod probes;
+mod restir;
 mod rtr;
 mod rtshadow;
 mod smaa;
@@ -338,6 +339,8 @@ struct ViewTextures {
     contact: Option<contact::ContactTextures>,
     /// The sun's ray-traced shadows' images, made the first time they're on.
     rtshadow: Option<rtshadow::RtShadowTextures>,
+    /// Per-pixel realtime global illumination's, made the first time it's on.
+    restir: Option<restir::PerPixelGi>,
     /// Volumetric fog, made the first time it's on.
     fog: Option<volumetric::VolumetricTextures>,
     /// The physical sky's clouds, made the first time there are some.
@@ -433,6 +436,7 @@ impl ViewTextures {
             ssr: None,
             rtr: None,
             rtshadow: None,
+            restir: None,
             ssgi: None,
             ditto: ditto.then(|| dittosr::DittoTextures::new(device, internal, output)),
             camera: [0.1, 1000.0, 0.0],
@@ -589,6 +593,8 @@ pub struct Renderer {
     rtr: Option<rtr::RtrPipelines>,
     /// The sun's ray-traced shadows' passes, made the first time they're on.
     rtshadow: Option<rtshadow::RtShadowPipelines>,
+    /// Per-pixel realtime global illumination's passes, made the first time it's on.
+    restir: Option<restir::RestirPipelines>,
     /// The pictures the view's lights shine through.
     cookies: cookies::Cookies,
     ssgi: ssgi::SsgiPipelines,
@@ -1299,6 +1305,7 @@ impl Renderer {
             planar_blur: None,
             rtr: None,
             rtshadow: None,
+            restir: None,
             cookies: cookies::Cookies::new(device, queue),
             atmosphere: atmosphere::Atmosphere::new(device, queue),
             ssgi: ssgi::SsgiPipelines::new(device, queue, &view_layout),
@@ -2536,6 +2543,7 @@ impl Renderer {
         // what the view reads (its last trace: a frame behind; none without it).
         if let Some(gi) = view.realtime_gi
             && gi.update
+            && !gi.per_pixel
         {
             self.ensure_bvh_soon(items);
             if let Some(b) = &self.scene_bvh {
@@ -2576,8 +2584,28 @@ impl Renderer {
         if rtr_on {
             self.ensure_bvh_soon(items);
         }
-        let (ddgi_grid, ddgi_data) = match (&self.ddgi, view.realtime_gi) {
-            (Some(d), Some(_)) => (d.grid_buffer().clone(), d.shown().clone()),
+        // Realtime global illumination per pixel: by this view, once the scene's hierarchy
+        // for rays is there (until then, the sky's light). Its light reaches the forward pass
+        // where the probes' would.
+        let per_pixel_gi = match view.realtime_gi {
+            Some(gi) if gi.per_pixel && !view.hdr_only => {
+                self.ensure_bvh_soon(items);
+                self.scene_bvh.as_ref().is_some_and(|b| b.fits)
+            }
+            _ => false,
+        };
+        if per_pixel_gi {
+            if vt.restir.as_ref().is_none_or(|t| !t.fits(internal)) {
+                vt.restir = Some(restir::PerPixelGi::new(&device, internal));
+            }
+        } else {
+            vt.restir = None;
+        }
+        let (ddgi_grid, ddgi_data) = match (&self.ddgi, view.realtime_gi, &vt.restir) {
+            (_, Some(_), Some(p)) => (p.grid().clone(), p.data().clone()),
+            (Some(d), Some(gi), None) if !gi.per_pixel => {
+                (d.grid_buffer().clone(), d.shown().clone())
+            }
             _ => (self.no_ddgi.0.clone(), self.no_ddgi.1.clone()),
         };
         // The pictures its lights shine through.
@@ -3394,6 +3422,35 @@ impl Renderer {
         };
         if sun_traced.is_some() {
             self.mark(&mut encoder, "Ray-Traced Shadows");
+        }
+        // Per-pixel global illumination, for the opaque pass to read.
+        if let (Some(t), Some(bvh), Some(gi)) = (
+            vt.restir.as_mut(),
+            self.scene_bvh.as_ref(),
+            view.realtime_gi,
+        ) {
+            let pipelines = self
+                .restir
+                .get_or_insert_with(|| restir::RestirPipelines::new(&device));
+            pipelines.run(
+                &device,
+                &queue,
+                &mut encoder,
+                t,
+                view,
+                &restir::GiInput {
+                    bvh,
+                    lights: (&self.clusters.lights, plan.count),
+                    sky: (&self.environment.specular_view, &self.linear_clamp),
+                    depth: &vt.depth,
+                    normals: &vt.normal,
+                    velocity: &vt.velocity,
+                    noise: &self.blue_noise,
+                    intensity: gi.intensity,
+                    hardware: hwrt::enabled(&device),
+                },
+            );
+            self.mark(&mut encoder, "Global Illumination");
         }
         if let (true, Some(c)) = (wants_contact, &vt.contact) {
             self.contact.run(
@@ -7792,6 +7849,95 @@ fn surface(in: SurfaceInput) -> Surface { return default_surface(); }
         drop(gpu);
     }
 
+    /// Per-pixel global illumination on ray-tracing hardware (its shaders trace with ray
+    /// queries there): the sun on a red wall lights the floor beside it red.
+    #[test]
+    fn per_pixel_gi_traces_on_ray_tracing_hardware() {
+        let gpu = gpu_lock();
+        let Some((device, queue)) = ray_query_device() else {
+            return;
+        };
+        let mut renderer = Renderer::new(&device, &queue);
+        let mut target = Target::new(&device, [48, 48]);
+        let eye = Vec3::new(0.0, 2.0, 4.0);
+        let look = glam::camera::rh::view::look_at_mat4(eye, Vec3::ZERO, Vec3::Y);
+        let proj = glam::camera::rh::proj::directx::perspective(1.0, 1.0, 0.1, 100.0);
+        let mut view = View::new(look, proj, false, 0.1, 100.0);
+        view.clear = Clear::Color(Vec3::ZERO);
+        view.environment.ambient = AmbientMode::Color;
+        view.environment.ambient_color = Vec3::splat(0.05);
+        view.environment.sky = SkyMode::Color;
+        view.environment.sky_color = Vec3::splat(0.05);
+        view.quality.anti_aliasing = AntiAliasing::None;
+        view.quality.ambient_occlusion = AmbientOcclusion::Off;
+        view.quality.ssr = false;
+        view.quality.bloom = false;
+        view.quality.shadow_resolution = 0;
+        view.post.tonemapper = Tonemapper::None;
+        view.lights.push(Light {
+            kind: LightKind::Directional,
+            position: Vec3::ZERO,
+            direction: Vec3::new(1.0, -1.0, 0.0).normalize(),
+            color: Vec3::splat(1.5),
+            range: 0.0,
+            inner_cos: 1.0,
+            outer_cos: 1.0,
+            shadow: None,
+            right: Vec3::X,
+            size: glam::Vec2::ZERO,
+            layers: u8::MAX,
+            cookie: None,
+        });
+        let (_, items) = red_cube_view();
+        let Some(plane) = umbara_assets::mesh::builtin("plane") else {
+            unreachable!()
+        };
+        let mut floor = items[0].clone();
+        floor.mesh_key = "builtin:plane".into();
+        floor.mesh = plane;
+        floor.model = Mat4::from_scale(Vec3::splat(0.6));
+        floor.prev_model = floor.model;
+        floor.id = 1;
+        floor.material = Arc::new(Material {
+            key: "grey".into(),
+            base_color: [0.4, 0.4, 0.4, 1.0],
+            ..Default::default()
+        });
+        let mut wall = items[0].clone();
+        wall.model = Mat4::from_translation(Vec3::new(2.0, 1.0, 0.0))
+            * Mat4::from_scale(Vec3::new(0.2, 2.0, 6.0));
+        wall.prev_model = wall.model;
+        wall.id = 2;
+        let all = [floor, wall];
+        let mut red = |view: &View| {
+            let mut last = 0i64;
+            for _ in 0..20 {
+                renderer.render(&mut target, view, &all);
+                let Some(img) = renderer.read_pixels(&target) else {
+                    unreachable!()
+                };
+                last = img.rgba[(36 * 48 + 30) * 4..]
+                    .chunks(4)
+                    .take(8)
+                    .map(|p| i64::from(p[0]) - i64::from(p[1]))
+                    .sum();
+            }
+            last
+        };
+        let off = red(&view);
+        view.realtime_gi = Some(RealtimeGi {
+            spacing: 1.0,
+            intensity: 1.0,
+            keep: 0.5,
+            update: true,
+            bounds: None,
+            per_pixel: true,
+        });
+        let on = red(&view);
+        assert!(on > off + 40, "{off} -> {on}");
+        drop(gpu);
+    }
+
     /// A point light's six shadow tiles are drawn once, kept while nothing moves, and drawn
     /// again when a caster does.
     #[test]
@@ -10014,6 +10160,7 @@ fn surface(in: SurfaceInput) -> Surface {{ return default_surface(); }}
             keep: 0.5,
             update: true,
             bounds: None,
+            per_pixel: false,
         });
         let on = floor_red(&view, 40);
         assert!(on > off + 40, "{off} -> {on}");
@@ -10039,6 +10186,33 @@ fn surface(in: SurfaceInput) -> Surface {{ return default_surface(); }}
         assert!(kept.is_some());
         renderer.render(&mut target, &view, &all);
         assert_eq!(renderer.ddgi_lights, kept);
+        // Per pixel: the floor as red, from rays of its own (no probes made). Without the
+        // cache's light for the bounces after the first, as red: the floor's first bounce
+        // is the wall's direct light.
+        let mut renderer = Renderer::new(&device, &queue);
+        let mut red = |view: &View, frames: usize| {
+            let mut last = 0i64;
+            for _ in 0..frames {
+                renderer.render(&mut target, view, &all);
+                let Some(img) = renderer.read_pixels(&target) else {
+                    unreachable!()
+                };
+                last = img.rgba[(36 * 48 + 30) * 4..]
+                    .chunks(4)
+                    .take(8)
+                    .map(|p| i64::from(p[0]) - i64::from(p[1]))
+                    .sum();
+            }
+            last
+        };
+        if let Some(g) = &mut view.realtime_gi {
+            g.per_pixel = true;
+            g.bounds = None;
+        }
+        let per_pixel = red(&view, 40);
+        eprintln!("per pixel: {off} -> {per_pixel} (probes: {on})");
+        assert!(per_pixel > off + 40, "{off} -> {per_pixel}");
+        assert!(renderer.ddgi.is_none(), "no probes");
     }
 
     /// Subsurface: light wraps past where a surface turns away, in its colour (a floor lit
@@ -10601,6 +10775,7 @@ fn surface(in: SurfaceInput) -> Surface {{ return default_surface(); }}
             keep: 0.0,
             update: true,
             bounds: None,
+            per_pixel: false,
         });
         // Its first frames trace nothing (the hierarchy is built on another thread).
         let mut gi: Vec<f64> = floor_light(&view, 160)[10..]
@@ -11164,6 +11339,7 @@ fn surface(in: SurfaceInput) -> Surface {{ return default_surface(); }}
             keep: 0.9,
             update: true,
             bounds: None,
+            per_pixel: false,
         });
         let mut more = items.clone();
         more[0].model = Mat4::from_translation(Vec3::new(0.0, -2.0, 0.0));

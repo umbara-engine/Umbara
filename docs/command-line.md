@@ -291,7 +291,7 @@ Each saves the scene when it's done, as the editor would have saved it.
 - `scene` changes the scene's own settings: `--lighting` names the lighting fields to change
   (sky, its HDRI, ambient light, reflections, fog), as the scene file writes them; the others
   keep their values: `--lighting '(sky: Hdri, hdri: "path:Skies/Day.hdr", fog: true)'`;
-  `--realtime-gi` the same for realtime global illumination's (`enabled`, `spacing`,
+  `--realtime-gi` the same for realtime global illumination's (`enabled`, `mode`, `spacing`,
   `intensity`, `smoothing`): `--realtime-gi '(enabled: false)'`.
 - `prefab` makes a prefab of an entity and everything under it, as *Create Prefab* does: the
   file under `Assets/` (named after the entity, or `--path`), the entity its instance.
