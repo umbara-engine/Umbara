@@ -16,6 +16,9 @@ pub(crate) struct PostPipelines {
     average: wgpu::ComputePipeline,
     composite: wgpu::RenderPipeline,
     composite_over: wgpu::RenderPipeline,
+    /// Over another view, drawn for HDR output: what it covers loses that view's gain (its
+    /// alpha), shown as SDR.
+    composite_over_hdr: wgpu::RenderPipeline,
     fxaa: wgpu::RenderPipeline,
     cas: wgpu::RenderPipeline,
     smaa_edges: wgpu::RenderPipeline,
@@ -124,6 +127,20 @@ impl PostPipelines {
                 "fs_composite",
                 LDR_SRGB,
                 Some(over),
+            ),
+            composite_over_hdr: util::fullscreen(
+                device,
+                &composite,
+                "fs_composite",
+                LDR_SRGB,
+                Some(wgpu::BlendState {
+                    color: over.color,
+                    alpha: wgpu::BlendComponent {
+                        src_factor: wgpu::BlendFactor::Zero,
+                        dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                        operation: wgpu::BlendOperation::Add,
+                    },
+                }),
             ),
             fxaa: util::fullscreen(device, &fxaa, "fs_fxaa", LDR_FORMAT, None),
             cas: util::fullscreen(device, &cas, "fs_cas", LDR_FORMAT, None),
@@ -402,6 +419,10 @@ pub(crate) struct PostInput<'a> {
     pub first: bool,
     /// The scene stretched to the output by its nearest pixel (square blocks), not smoothly.
     pub point: bool,
+    /// HDR output: the display's peak over paper white (1 or less: SDR). The output's alpha
+    /// then holds how much brighter than the SDR picture each pixel shows (see
+    /// `composite.wgsl`'s `hdr_gain`).
+    pub headroom: f32,
 }
 
 /// Points along each colour grading curve (the curves texture's width).
@@ -816,7 +837,11 @@ impl PostPipelines {
                 0.0
             },
             p.local_exposure_limit.clamp(0.5, 4.0),
-            0.0,
+            if input.headroom > 1.0 {
+                input.headroom
+            } else {
+                0.0
+            },
             0.0,
             lut_sides[0],
             contribution(&p.tonemap_lookup),
@@ -828,7 +853,9 @@ impl PostPipelines {
             Some((_, up)) if bloom_on => &up[0],
             _ => &self.black,
         };
-        let pipeline = if input.overlay {
+        let pipeline = if input.overlay && input.headroom > 1.0 {
+            &self.composite_over_hdr
+        } else if input.overlay {
             &self.composite_over
         } else {
             &self.composite

@@ -172,6 +172,12 @@ fn cr(t: texture_2d<f32>, uv: vec2<f32>) -> vec3<f32> {
     return clamp(r / ws, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
+// An image's alpha at uv, bilinear (for HDR output, how much brighter each pixel shows: see
+// composite.wgsl's `hdr_gain`; 1 otherwise).
+fn alpha_at(t: texture_2d<f32>, uv: vec2<f32>) -> f32 {
+    return textureSampleLevel(t, lin, uv, 0.0).a;
+}
+
 @compute @workgroup_size(8, 8)
 fn cs_warp(@builtin(global_invocation_id) id: vec3<u32>) {
     if (any(vec2<f32>(id.xy) >= u.size)) {
@@ -206,6 +212,7 @@ fn cs_warp(@builtin(global_invocation_id) id: vec3<u32>) {
         }
     }
     var col: vec3<f32>;
+    var alpha: f32;
     if (found) {
         let r = p - f.xy;
         var ok0 = inside(r);
@@ -214,6 +221,7 @@ fn cs_warp(@builtin(global_invocation_id) id: vec3<u32>) {
         }
         let n1 = cr(cur_tex, p);
         col = n1;
+        alpha = alpha_at(cur_tex, p);
         if (ok0) {
             // A sample next to something nearer takes some of it in (the filter's reach): the
             // frame where it's clear alone, when only one is.
@@ -226,6 +234,7 @@ fn cs_warp(@builtin(global_invocation_id) id: vec3<u32>) {
                 w1 = 1.0;
             }
             col = mix(cr(prev_tex, r), n1, w1);
+            alpha = mix(alpha_at(prev_tex, r), alpha, w1);
         }
     } else {
         // Uncovered between t and now: the farthest motion the splat put round it, on rings 1,
@@ -251,9 +260,11 @@ fn cs_warp(@builtin(global_invocation_id) id: vec3<u32>) {
         let r = q - u.t * vb;
         if (inside(r)) {
             col = cr(prev_tex, r);
+            alpha = alpha_at(prev_tex, r);
         } else {
             col = cr(cur_tex, q + s * vb);
+            alpha = alpha_at(cur_tex, q + s * vb);
         }
     }
-    textureStore(out_color, vec2<i32>(id.xy), vec4<f32>(col, 1.0));
+    textureStore(out_color, vec2<i32>(id.xy), vec4<f32>(col, alpha));
 }

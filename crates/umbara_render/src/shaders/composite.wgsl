@@ -28,7 +28,8 @@ struct CompositeParams {
     lift: vec4<f32>,
     gamma: vec4<f32>,
     gain: vec4<f32>,
-    // Local exposure: x strength (0: off), y the most it changes (stops).
+    // Local exposure: x strength (0: off), y the most it changes (stops). z: HDR output's
+    // headroom, the display's peak over paper white (1 or less: SDR output; see `hdr_gain`).
     local: vec4<f32>,
     // Lookup tables: x tonemapping's side (0: none), y how much of it shows; z colour
     // grading's side (0: none), w how much of it shows.
@@ -206,6 +207,22 @@ fn tonemap_aces(color: vec3<f32>) -> vec3<f32> {
     return clamp(output_ * v, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
+// HDR output: how many times brighter than its SDR colour `sdr` (tonemapped from the scene's
+// `scene`) a pixel shows, up to `headroom` (the display's peak over paper white). Below the
+// SDR picture's highlights it's as the SDR picture has it; through them the scene's own
+// brightness takes over, rolled off smoothly towards the peak. The SDR picture keeps its
+// colour; this gain, kept in its alpha (log2 over the headroom's), brightens it as it's shown
+// (see present.rs), so every pass after (anti-aliasing, sharpening, frame generation) works
+// on the SDR picture as before.
+fn hdr_gain(scene: vec3<f32>, sdr: vec3<f32>, headroom: f32) -> f32 {
+    let w = vec3<f32>(0.2126, 0.7152, 0.0722);
+    let s = max(dot(sdr, w), 1e-4);
+    let l = max(dot(scene, w), 0.0);
+    let rolled = headroom * l / (l + headroom);
+    let h = s + smoothstep(0.5, 1.0, s) * max(rolled - s, 0.0);
+    return clamp(h / s, 1.0, headroom);
+}
+
 @fragment
 fn fs_composite(v: FsOut) -> @location(0) vec4<f32> {
     let uv = v.uv * params.uv.xy;
@@ -247,6 +264,7 @@ fn fs_composite(v: FsOut) -> @location(0) vec4<f32> {
     if (grading) {
         c = max(vec3<f32>(dot(params.mix_r.rgb, c), dot(params.mix_g.rgb, c), dot(params.mix_b.rgb, c)), vec3<f32>(0.0));
     }
+    let scene_c = c;
     let mode = u32(params.a.z);
     if (mode == 1u) {
         c = tonemap_neutral(c);
@@ -264,6 +282,11 @@ fn fs_composite(v: FsOut) -> @location(0) vec4<f32> {
         }
     } else {
         c = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    let headroom = params.local.z;
+    var gain = 1.0;
+    if (headroom > 1.0) {
+        gain = hdr_gain(scene_c, c, headroom);
     }
     if (grading) {
         c = grade(c);
@@ -283,6 +306,8 @@ fn fs_composite(v: FsOut) -> @location(0) vec4<f32> {
     var alpha = 1.0;
     if (params.bloom.w > 0.5) {
         alpha = src.a;
+    } else if (headroom > 1.0) {
+        alpha = log2(gain) / log2(headroom);
     }
     return vec4<f32>(c, alpha);
 }

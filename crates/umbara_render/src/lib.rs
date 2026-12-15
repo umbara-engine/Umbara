@@ -12,6 +12,7 @@
 //! in its views and the player copies to its window ([`Renderer::present`]).
 
 pub mod gpu;
+pub mod hdr;
 mod present;
 
 mod ao;
@@ -128,9 +129,24 @@ pub struct Target {
     /// What its latest frame (between `Renderer::begin_timing` and `end_timing`) asked the
     /// GPU to draw.
     stats: DrawStats,
+    /// HDR output: the display's peak over paper white (see [`Target::set_hdr_headroom`]).
+    hdr: Option<f32>,
 }
 
 impl Target {
+    /// Draws it for an HDR display that shows up to `headroom` times paper white (`None`, or
+    /// 1 or less: SDR). Its image stays the SDR picture, sRGB-encoded; its alpha holds how much
+    /// brighter each pixel shows (`headroom` to the power of it), which presenting it to an
+    /// HDR surface applies ([`Renderer::present_hdr`]).
+    pub fn set_hdr_headroom(&mut self, headroom: Option<f32>) {
+        self.hdr = headroom.filter(|h| *h > 1.0 && h.is_finite());
+    }
+
+    /// The headroom it's drawn for (HDR output), if any.
+    pub fn hdr_headroom(&self) -> Option<f32> {
+        self.hdr
+    }
+
     /// Lets go of everything but its image (each view's depth, normals, effects' imagesâ€¦):
     /// for an image kept to be shown, not drawn into each frame (a thumbnail). Drawn into
     /// again, they're made again.
@@ -233,6 +249,7 @@ impl Target {
             fg: None,
             timer: None,
             stats: DrawStats::default(),
+            hdr: None,
         }
     }
 
@@ -612,6 +629,8 @@ pub struct Renderer {
     fresh_probes: std::collections::HashSet<String>,
     /// The view being drawn is its target's first (`slot` 0): it clears the output.
     first_view: bool,
+    /// The headroom of the target being drawn (HDR output; 0: SDR).
+    headroom: f32,
     linear_clamp: wgpu::Sampler,
     shadow_cmp: wgpu::Sampler,
     white: wgpu::TextureView,
@@ -621,6 +640,8 @@ pub struct Renderer {
     no_depth: wgpu::TextureView,
     frame: u64,
     blits: present::Blits,
+    /// Presenting to HDR surfaces ([`hdr`]).
+    hdr_present: hdr::HdrPresent,
     occlusion: occlusion::OcclusionPipeline,
     /// Occlusion culling on the GPU in two phases ([`gpu_cull`]), where draws are multi-draws,
     /// unless `UMBARA_GPU_CULLING=0`; otherwise tested on the GPU and read back.
@@ -1315,6 +1336,7 @@ impl Renderer {
             captured: std::collections::HashMap::new(),
             captured_seen: std::collections::HashMap::new(),
             first_view: true,
+            headroom: 0.0,
             capture_target: None,
             fresh_probes: std::collections::HashSet::new(),
             linear_clamp,
@@ -1326,6 +1348,7 @@ impl Renderer {
             object_layout,
             frame: 0,
             blits: Default::default(),
+            hdr_present: Default::default(),
         }
     }
 
@@ -2215,6 +2238,7 @@ impl Renderer {
         };
         self.stage = Some(umbara_assets::profile::scope("Render: View"));
         self.first_view = slot == 0;
+        self.headroom = target.hdr.unwrap_or(0.0);
         vt.camera = [view.near, view.far, f32::from(u8::from(view.orthographic))];
         self.draw_view(
             &mut vt,
@@ -4094,6 +4118,7 @@ impl Renderer {
             overlay,
             first: self.first_view,
             point: q.upscaler == Upscaler::Point,
+            headroom: self.headroom,
         };
         self.post.run(
             &device,
@@ -4513,9 +4538,11 @@ impl Renderer {
         (id != 0).then_some(id)
     }
 
-    /// Copies a target back to the CPU, as RGBA rows (for tests and screenshots).
+    /// Copies a target back to the CPU, as RGBA rows (for tests and screenshots): its SDR
+    /// picture, opaque (drawn for HDR output, its alpha held how much brighter to show it).
     pub fn read_pixels(&self, target: &Target) -> Option<ImageData> {
-        self.read_texture(&target.color, target.size)
+        let img = self.read_texture(&target.color, target.size)?;
+        Some(opaque_if_hdr(target, img))
     }
 
     /// Frame generation: keeps the frame just drawn into `target` and makes images between the
@@ -4578,7 +4605,8 @@ impl Renderer {
     /// `target`, as RGBA rows.
     pub fn read_generated(&self, target: &Target, i: usize) -> Option<ImageData> {
         let (texture, ..) = target.fg.as_ref()?.output(i)?;
-        self.read_texture(texture, target.size)
+        let img = self.read_texture(texture, target.size)?;
+        Some(opaque_if_hdr(target, img))
     }
 
     fn read_texture(&self, texture: &wgpu::Texture, size: [u32; 2]) -> Option<ImageData> {
@@ -5272,6 +5300,17 @@ fn fresh_bvh(
     items: &[DrawItem],
 ) {
     pathtrace::refresh(device, queue, have, items);
+}
+
+/// An image read from `target`, opaque where it was drawn for HDR output (its alpha held how
+/// much brighter to show each pixel).
+fn opaque_if_hdr(target: &Target, mut img: ImageData) -> ImageData {
+    if target.hdr.is_some() {
+        for p in img.rgba.chunks_mut(4) {
+            p[3] = 255;
+        }
+    }
+    img
 }
 
 #[cfg(test)]
