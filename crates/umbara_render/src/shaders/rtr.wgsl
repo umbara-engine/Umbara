@@ -117,6 +117,13 @@ fn cs_trace(@builtin(global_invocation_id) gid: vec3<u32>) {
             ambient = g.rgb * ddgi_grid.counts.w;
             lit_by_grid = true;
         }
+    } else if (ddgi_grid.counts.w < 0.0) {
+        // Per pixel: its cache's light where the reflection lands.
+        let g = gi_cache_light(hp, hn, ddgi_grid.counts.xyz);
+        if (g.w > 0.0) {
+            ambient = g.rgb * -ddgi_grid.counts.w;
+            lit_by_grid = true;
+        }
     }
     if (!lit_by_grid) {
         if (m.glow.w >= 0.0) {

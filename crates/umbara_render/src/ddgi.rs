@@ -13,6 +13,13 @@ use crate::pathtrace::GpuBvh;
 use crate::util;
 
 /// Texels a side of each probe's map of distances.
+/// What a shader samples realtime GI with: the probes (`ddgi_sample.wgsl`), and per-pixel
+/// GI's cache (`gi_cache.wgsl`, read from the same buffer when per pixel).
+pub(crate) const SAMPLE: &str = concat!(
+    include_str!("shaders/gi_cache.wgsl"),
+    include_str!("shaders/ddgi_sample.wgsl")
+);
+
 pub const DEPTH: u32 = 8;
 /// Probes at most.
 pub const MAX_PROBES: u32 = 32_768;
@@ -87,7 +94,7 @@ impl Ddgi {
             &[
                 include_str!("shaders/structs.wgsl"),
                 include_str!("shaders/rt.wgsl"),
-                include_str!("shaders/ddgi_sample.wgsl"),
+                SAMPLE,
                 include_str!("shaders/ddgi.wgsl"),
             ],
         );

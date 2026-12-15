@@ -13,12 +13,16 @@
 // depth and normal) smooths what noise is left. The view's forward pass reads it as the
 // ambient light of what has no lightmap.
 //
-// The cache: a hash table of cells, each a stretch of surface (its size growing with its
-// distance from the eye) facing one of six ways. The GI's rays ask it for the light where they
-// end, and add the cells they find missing; each frame every cell asked for in the last two
-// seconds sends a ray of its own and adds what it brings to its light (the next bounce asks
-// the cache in turn, so light keeps bouncing, a frame later each time). Cells nobody asked for
-// in that while are freed.
+// The cache (gi_cache.wgsl): a hash table of cells, each a stretch of surface (its size
+// growing with its distance from the eye) facing one of six ways. The GI's rays ask it for the
+// light where they end, and add the cells they find missing; each frame every cell asked for
+// in the last two seconds sends a ray of its own and adds what it brings to its light (the
+// next bounce asks the cache in turn, so light keeps bouncing, a frame later each time), and
+// passes its light on to the bigger cells round it (4 and 16 times as wide), which send no
+// rays: they're what's read where a place has no cell of its own yet, or never will (glass).
+// Cells nobody asked for in that while are freed. The renderer keeps one cache for every view
+// (its cells measured from one eye), and what has no per-pixel light reads it: glass, ray-
+// traced reflections, reflection probes' captures.
 
 struct GiParams {
     inv_proj: mat4x4<f32>,
@@ -31,16 +35,18 @@ struct GiParams {
     // xyz: the eye, w: whether the frames before are kept (1) or not (a cut, a new size).
     eye: vec4<f32>,
     // x: the most samples a reservoir counts from the frames before, y: the most frames the
-    // light adds up, z: how much bigger a cache cell is per meter from the eye, w: the cache's
-    // cells that send rays this frame: one in so many.
+    // light adds up, z: unused, w: the cache's cells that send rays this frame: one in so many.
     q: vec4<f32>,
     // x: orthographic (1), y: the neighbours' reach (GI pixels), z: the brightest a sample's
     // light (luminance) counts, w: unused.
     r: vec4<f32>,
+    // xyz: the eye the cache's cells are measured from (the biggest view's), w: unused.
+    cache: vec4<f32>,
 };
 
 struct CacheCell {
-    // xyz: where (the surface it was first asked for at), w: unused.
+    // xyz: where (the surface it was first asked for at), w: how much bigger it is than the
+    // cells the view's rays make (0, 2, 4 levels: 4 and 16 times as wide).
     at: vec4<f32>,
     // xyz: which way it faces, w: how many rays it has added up.
     n: vec4<f32>,
@@ -87,50 +93,25 @@ struct CacheCell {
 @group(0) @binding(28) var filter_out: texture_storage_2d<rgba16float, write>;
 // x: the blur's step (GI pixels), y: whether it's the last (writing gi_out).
 @group(0) @binding(29) var<uniform> blur: vec4<f32>;
-// What the forward pass reads: each GI pixel's light (rgb) and depth from the eye (0: none).
+// What the forward pass reads (the cache's buffer, after its cells): each GI pixel's light
+// (rgb) and depth from the eye (0: none).
 @group(0) @binding(30) var<storage, read_write> gi_out: array<vec4<f32>>;
 
-const CELLS: u32 = 262144u;
-// The smallest cell's side (meters), near the eye.
-const CELL: f32 = 0.25;
 // Frames a cell lives without being asked for.
 const CELL_LIFE: u32 = 120u;
 const LUMA: vec3<f32> = vec3<f32>(0.2126, 0.7152, 0.0722);
 
-fn hash(x: u32) -> u32 {
-    var v = x * 747796405u + 2891336453u;
-    v = ((v >> ((v >> 28u) + 4u)) ^ v) * 277803737u;
-    return (v >> 22u) ^ v;
-}
-
 // ---- The cache ----
 
-// Where `p` (facing `n`) falls: the cell's slot to start looking at, and its key (never 0).
-fn cell_key(p: vec3<f32>, n: vec3<f32>) -> vec2<u32> {
-    let far = distance(p, params.eye.xyz);
-    let level = clamp(ceil(log2(max(far * params.q.z / CELL, 1.0))), 0.0, 12.0);
-    let size = CELL * exp2(level);
-    let c = vec3<i32>(floor(p / size));
-    let a = abs(n);
-    var axis = 0u;
-    if (a.y >= a.x && a.y >= a.z) {
-        axis = 2u;
-    } else if (a.z >= a.x) {
-        axis = 4u;
-    }
-    let face = axis + select(0u, 1u, (axis == 0u && n.x < 0.0) || (axis == 2u && n.y < 0.0) || (axis == 4u && n.z < 0.0));
-    let h = hash(bitcast<u32>(c.x) ^ hash(bitcast<u32>(c.y) ^ hash(bitcast<u32>(c.z) ^ hash(face + u32(level) * 8u))));
-    return vec2<u32>(h % CELLS, hash(h ^ 0x9E3779B9u) | 1u);
-}
-
-// The cell of `p` (facing `n`): its slot, made if `make` and it's missing (-1: none, or no
-// room). Asked with `make` (by the view's rays, not the cache's own), it's marked asked for
-// this frame: cells only other cells ask for die out.
-fn cache_cell(p: vec3<f32>, n: vec3<f32>, make: bool) -> i32 {
-    let k = cell_key(p, n);
+// The cell of `p` (facing `n`), `coarser` levels bigger than the view's rays' (0, 2, 4): its
+// slot, made if `make` and it's missing (-1: none, or no room). Asked with `make` (by the
+// view's rays, and the bigger cells by the smaller ones passing their light on), it's marked
+// asked for this frame: cells only other cells' rays ask for die out.
+fn cache_cell(p: vec3<f32>, n: vec3<f32>, make: bool, coarser: u32) -> i32 {
+    let k = gi_cell_key(p, n, params.cache.xyz, coarser);
     let frame = u32(params.p.w);
     for (var i = 0u; i < 8u; i++) {
-        let slot = (k.x + i) % CELLS;
+        let slot = (k.x + i) % GI_CELLS;
         let key = atomicLoad(&cache_keys[slot * 2u]);
         if (key == k.y) {
             if (make) {
@@ -141,7 +122,7 @@ fn cache_cell(p: vec3<f32>, n: vec3<f32>, make: bool) -> i32 {
         if (key == 0u && make) {
             let r = atomicCompareExchangeWeak(&cache_keys[slot * 2u], 0u, k.y);
             if (r.exchanged) {
-                cache_cells[slot].at = vec4<f32>(p, 0.0);
+                cache_cells[slot].at = vec4<f32>(p, f32(coarser));
                 cache_cells[slot].n = vec4<f32>(n, 0.0);
                 cache_cells[slot].light = vec4<f32>(0.0);
                 atomicStore(&cache_keys[slot * 2u + 1u], frame);
@@ -162,8 +143,9 @@ fn sky(d: vec3<f32>) -> vec3<f32> {
 }
 
 // The light coming back along a ray from `start` towards `d`: what it meets lit (its glow,
-// the lights, and the cache's light there: the bounces after, or while the cache has none the
-// light probes' round it or the sky's), or the sky's. xyz of `hit`: where it ended (far along
+// the lights, and the cache's light there: the bounces after, its bigger cells' while its own
+// has none yet, or while the cache has none the light probes' round it or the sky's), or the
+// sky's. xyz of `hit`: where it ended (far along
 // `d` for the sky), w: 1 if it met something. Cells missing are made if `make`.
 struct Bounce {
     light: vec3<f32>,
@@ -188,12 +170,14 @@ fn bounce(start: vec3<f32>, d: vec3<f32>, make: bool) -> Bounce {
     let hp = start + d * hit.t;
     var ambient = vec3<f32>(0.0);
     var cached = false;
-    let slot = cache_cell(hp, hn, make);
-    if (slot >= 0) {
-        let c = cache_cells[slot];
-        if (c.n.w > 0.0) {
-            ambient = c.light.rgb;
-            cached = true;
+    for (var coarser = 0u; coarser <= 4u && !cached; coarser += 2u) {
+        let slot = cache_cell(hp, hn, make && coarser == 0u, coarser);
+        if (slot >= 0) {
+            let c = cache_cells[slot];
+            if (c.n.w > 0.0) {
+                ambient = c.light.rgb;
+                cached = true;
+            }
         }
     }
     if (!cached) {
@@ -223,7 +207,7 @@ fn tamed(c: vec3<f32>) -> vec3<f32> {
 @compute @workgroup_size(64, 1, 1)
 fn cs_cache(@builtin(global_invocation_id) gid: vec3<u32>) {
     let slot = gid.x;
-    if (slot >= CELLS) {
+    if (slot >= GI_CELLS) {
         return;
     }
     if (atomicLoad(&cache_keys[slot * 2u]) == 0u) {
@@ -235,20 +219,37 @@ fn cs_cache(@builtin(global_invocation_id) gid: vec3<u32>) {
         atomicStore(&cache_keys[slot * 2u], 0u);
         return;
     }
+    let c = cache_cells[slot];
+    // A bigger cell: its light is its smaller ones'.
+    if (c.at.w > 0.5) {
+        return;
+    }
     let every = max(u32(params.q.w), 1u);
     if ((slot + frame) % every != 0u) {
         return;
     }
-    let c = cache_cells[slot];
-    rt_seed = hash(slot ^ hash(frame)) | 1u;
+    rt_seed = gi_hash(slot ^ gi_hash(frame)) | 1u;
     let n = normalize(c.n.xyz);
     let d = rt_cosine(n);
-    let far = distance(c.at.xyz, params.eye.xyz);
+    let far = distance(c.at.xyz, params.cache.xyz);
     let start = c.at.xyz + n * (0.02 + 0.002 * far);
     let b = bounce(start, d, false);
     let count = min(c.n.w + 1.0, 32.0);
-    cache_cells[slot].light = vec4<f32>(mix(c.light.rgb, tamed(b.light), 1.0 / count), 0.0);
+    let light = mix(c.light.rgb, tamed(b.light), 1.0 / count);
+    cache_cells[slot].light = vec4<f32>(light, 0.0);
     cache_cells[slot].n.w = count;
+    // Passed on to the bigger cells round it (made if missing, and kept while it lives): the
+    // mean of their smaller ones' lately. (Two passing theirs on at once may lose one: it's a
+    // mean over many.)
+    for (var coarser = 2u; coarser <= 4u; coarser += 2u) {
+        let big = cache_cell(c.at.xyz, n, true, coarser);
+        if (big >= 0) {
+            let had = cache_cells[big];
+            let m = min(had.n.w + 1.0, 64.0);
+            cache_cells[big].light = vec4<f32>(mix(had.light.rgb, light, 1.0 / m), 0.0);
+            cache_cells[big].n.w = m;
+        }
+    }
 }
 
 // ---- The view's surfaces ----
@@ -360,7 +361,7 @@ fn cs_trace(@builtin(global_invocation_id) gid: vec3<u32>) {
     textureStore(surf_out, g, pack_surface(at, n));
     // A direction by blue noise, cosine-weighted round the normal.
     let random = blue_noise(blue_tex, gid.xy, u32(params.p.w), 1u);
-    rt_seed = hash(gid.x * 1973u + gid.y * 9277u + u32(params.p.w) * 26699u) | 1u;
+    rt_seed = gi_hash(gid.x * 1973u + gid.y * 9277u + u32(params.p.w) * 26699u) | 1u;
     let up = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(n.y) > 0.9);
     let t = normalize(cross(up, n));
     let b = cross(n, t);
@@ -439,7 +440,7 @@ fn cs_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
             var prev = load_reservoir(textureLoad(prev0_tex, q, 0), textureLoad(prev1_tex, q, 0));
             prev.m = min(prev.m, params.q.x);
             let t_prev = target_of(s, prev);
-            rt_seed = hash(gid.x * 7919u + gid.y * 104729u + u32(params.p.w) * 31u) | 1u;
+            rt_seed = gi_hash(gid.x * 7919u + gid.y * 104729u + u32(params.p.w) * 31u) | 1u;
             let u = rt_random();
             let kept_before = out.at;
             sum = take(&out, sum, prev, t_prev, 1.0, u);
@@ -472,7 +473,7 @@ fn cs_spatial(@builtin(global_invocation_id) gid: vec3<u32>) {
     var chosen = target_of(s, center);
     var sum = take(&out, 0.0, center, chosen, 1.0, 0.0);
     var moved = false;
-    rt_seed = hash(gid.x * 3571u + gid.y * 6151u + u32(params.p.w) * 7253u) | 1u;
+    rt_seed = gi_hash(gid.x * 3571u + gid.y * 6151u + u32(params.p.w) * 7253u) | 1u;
     let random = blue_noise(blue_tex, gid.xy, u32(params.p.w), 2u);
     for (var k = 0u; k < 4u; k++) {
         let angle = 2.0 * PI * fract(random.x + f32(k) * 0.25);

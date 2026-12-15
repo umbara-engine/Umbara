@@ -620,6 +620,8 @@ pub struct Renderer {
     rtshadow: Option<rtshadow::RtShadowPipelines>,
     /// Per-pixel realtime global illumination's passes, made the first time it's on.
     restir: Option<restir::RestirPipelines>,
+    /// Per-pixel GI's cache of the scene's light, every view's (made by the first).
+    gi_cache: Option<restir::GiCache>,
     /// The pictures the view's lights shine through.
     cookies: cookies::Cookies,
     ssgi: ssgi::SsgiPipelines,
@@ -1187,7 +1189,7 @@ impl Renderer {
                 util::STANDARD,
                 custom::DEFAULT_LIGHT,
                 custom::DEFAULT_AMBIENT,
-                include_str!("shaders/ddgi_sample.wgsl"),
+                crate::ddgi::SAMPLE,
                 include_str!("shaders/forward.wgsl"),
             ],
         );
@@ -1336,6 +1338,7 @@ impl Renderer {
             rtr: None,
             rtshadow: None,
             restir: None,
+            gi_cache: None,
             cookies: cookies::Cookies::new(device, queue),
             atmosphere: atmosphere::Atmosphere::new(device, queue),
             ssgi: ssgi::SsgiPipelines::new(device, queue, &view_layout),
@@ -2639,16 +2642,25 @@ impl Renderer {
             if vt.restir.as_ref().is_none_or(|t| !t.fits(internal)) {
                 vt.restir = Some(restir::PerPixelGi::new(&device, internal));
             }
+            self.gi_cache
+                .get_or_insert_with(|| restir::GiCache::new(&device))
+                .fit(&device, &queue, internal);
         } else {
             vt.restir = None;
         }
-        let (ddgi_grid, ddgi_data) = match (&self.ddgi, view.realtime_gi, &vt.restir) {
-            (_, Some(_), Some(p)) => (p.grid().clone(), p.data().clone()),
-            (Some(d), Some(gi), None) if !gi.per_pixel => {
-                (d.grid_buffer().clone(), d.shown().clone())
-            }
-            _ => (self.no_ddgi.0.clone(), self.no_ddgi.1.clone()),
-        };
+        let (ddgi_grid, ddgi_data) =
+            match (&self.ddgi, view.realtime_gi, &vt.restir, &self.gi_cache) {
+                (_, Some(_), Some(p), Some(c)) => (p.grid().clone(), c.buffer().clone()),
+                // Per pixel with no light of its own (a reflection probe's capture): the
+                // cache's light the views made.
+                (_, Some(gi), None, Some(c)) if gi.per_pixel => {
+                    (c.grid(&queue, gi.intensity).clone(), c.buffer().clone())
+                }
+                (Some(d), Some(gi), None, _) if !gi.per_pixel => {
+                    (d.grid_buffer().clone(), d.shown().clone())
+                }
+                _ => (self.no_ddgi.0.clone(), self.no_ddgi.1.clone()),
+            };
         // The pictures its lights shine through.
         let cloud_shadows = lighting::cloud_shadows(view);
         self.cookies
@@ -3465,8 +3477,9 @@ impl Renderer {
             self.mark(&mut encoder, "Ray-Traced Shadows");
         }
         // Per-pixel global illumination, for the opaque pass to read.
-        if let (Some(t), Some(bvh), Some(gi)) = (
+        if let (Some(t), Some(cache), Some(bvh), Some(gi)) = (
             vt.restir.as_mut(),
+            self.gi_cache.as_mut(),
             self.scene_bvh.as_ref(),
             view.realtime_gi,
         ) {
@@ -3478,6 +3491,7 @@ impl Renderer {
                 &queue,
                 &mut encoder,
                 t,
+                cache,
                 view,
                 &restir::GiInput {
                     bvh,
@@ -10277,6 +10291,172 @@ fn surface(in: SurfaceInput) -> Surface {{ return default_surface(); }}
         eprintln!("per pixel: {off} -> {per_pixel} (probes: {on})");
         assert!(per_pixel > off + 40, "{off} -> {per_pixel}");
         assert!(renderer.ddgi.is_none(), "no probes");
+    }
+
+    /// Per-pixel GI's cache lights what has no per-pixel light of its own: glass (what's
+    /// behind it is on screen), what a ray-traced reflection lands on, and a probe's capture.
+    /// A floor beside a red wall the sun lights: each of them brighter, or redder, than with
+    /// no realtime GI.
+    #[test]
+    fn per_pixel_gi_cache_lights_glass_reflections_and_captures() {
+        let Some((device, queue, _gpu)) = device() else {
+            return;
+        };
+        let size = 64usize;
+        let eye = Vec3::new(0.0, 2.0, 4.0);
+        let look = glam::camera::rh::view::look_at_mat4(eye, Vec3::ZERO, Vec3::Y);
+        let proj = glam::camera::rh::proj::directx::perspective(1.0, 1.0, 0.1, 100.0);
+        let mut view = View::new(look, proj, false, 0.1, 100.0);
+        view.clear = Clear::Color(Vec3::ZERO);
+        view.environment.ambient = AmbientMode::Color;
+        view.environment.ambient_color = Vec3::splat(0.05);
+        view.environment.sky = SkyMode::Color;
+        view.environment.sky_color = Vec3::splat(0.05);
+        view.quality.anti_aliasing = AntiAliasing::None;
+        view.quality.ambient_occlusion = AmbientOcclusion::Off;
+        view.quality.ssr = false;
+        view.quality.bloom = false;
+        view.quality.shadow_resolution = 0;
+        view.post.tonemapper = Tonemapper::None;
+        view.lights.push(Light {
+            kind: LightKind::Directional,
+            position: Vec3::ZERO,
+            direction: Vec3::new(1.0, -1.0, 0.0).normalize(),
+            color: Vec3::splat(1.5),
+            range: 0.0,
+            inner_cos: 1.0,
+            outer_cos: 1.0,
+            shadow: None,
+            right: Vec3::X,
+            size: glam::Vec2::ZERO,
+            layers: u8::MAX,
+            cookie: None,
+        });
+        let (_, items) = red_cube_view();
+        let Some(plane) = umbara_assets::mesh::builtin("plane") else {
+            unreachable!()
+        };
+        let mut floor = items[0].clone();
+        floor.mesh_key = "builtin:plane".into();
+        floor.mesh = plane;
+        floor.model = Mat4::from_scale(Vec3::splat(0.6));
+        floor.id = 1;
+        floor.material = Arc::new(Material {
+            key: "grey".into(),
+            base_color: [0.4, 0.4, 0.4, 1.0],
+            ..Default::default()
+        });
+        let mut wall = items[0].clone();
+        wall.model = Mat4::from_translation(Vec3::new(2.0, 1.0, 0.0))
+            * Mat4::from_scale(Vec3::new(0.2, 2.0, 6.0));
+        wall.id = 2;
+        // A small square facing the eye (+z), out of the sun's light (it shines along x).
+        let square = |at: Vec3, id: u32, material: Material| {
+            let mut q = floor.clone();
+            q.model = Mat4::from_translation(at)
+                * Mat4::from_rotation_x(std::f32::consts::FRAC_PI_2)
+                * Mat4::from_scale(Vec3::splat(0.05));
+            q.id = id;
+            q.material = Arc::new(material);
+            q
+        };
+        // Its middle's pixels' red, green and blue, added up (3 x 3).
+        let middle = |img: &ImageData, at: Vec3| -> [u32; 3] {
+            let c = view.view_proj() * at.extend(1.0);
+            let x = ((c.x / c.w * 0.5 + 0.5) * size as f32) as usize;
+            let y = ((0.5 - c.y / c.w * 0.5) * size as f32) as usize;
+            let mut sum = [0u32; 3];
+            for dy in 0..3 {
+                for dx in 0..3 {
+                    let i = ((y + dy - 1) * size + x + dx - 1) * 4;
+                    for (k, s) in sum.iter_mut().enumerate() {
+                        *s += u32::from(img.rgba[i + k]);
+                    }
+                }
+            }
+            sum
+        };
+        let per_pixel = Some(RealtimeGi {
+            spacing: 1.0,
+            intensity: 1.0,
+            keep: 0.5,
+            update: true,
+            bounds: None,
+            per_pixel: true,
+        });
+        let run = |view: &View, items: &[DrawItem]| -> (Renderer, ImageData) {
+            let mut renderer = Renderer::new(&device, &queue);
+            renderer.build_rays_at_once(true);
+            let mut target = Target::new(&device, [size as u32, size as u32]);
+            for _ in 0..40 {
+                renderer.render(&mut target, view, items);
+                let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            }
+            let Some(img) = renderer.read_pixels(&target) else {
+                unreachable!()
+            };
+            (renderer, img)
+        };
+        // Glass: a white square drawn see-through (whole), lit by the cache round it.
+        let at = Vec3::new(1.0, 0.6, 0.8);
+        let glass = square(
+            at,
+            3,
+            Material {
+                key: "glass".into(),
+                base_color: [1.0, 1.0, 1.0, 1.0],
+                surface: Surface::Transparent,
+                ..Default::default()
+            },
+        );
+        let scene = [floor.clone(), wall.clone(), glass];
+        let (_, img) = run(&view, &scene);
+        let dark = middle(&img, at).iter().sum::<u32>();
+        let mut lit = view.clone();
+        lit.realtime_gi = per_pixel;
+        let (_, img) = run(&lit, &scene);
+        let glass_lit = middle(&img, at).iter().sum::<u32>();
+        // A ray-traced mirror facing the eye, showing the floor by the wall.
+        let at = Vec3::new(1.2, 0.5, 0.5);
+        let mirror = square(
+            at,
+            4,
+            Material {
+                key: "mirror".into(),
+                base_color: [0.9, 0.9, 0.9, 1.0],
+                metallic: 1.0,
+                smoothness: 1.0,
+                ..Default::default()
+            },
+        );
+        let scene = [floor.clone(), wall.clone(), mirror];
+        let mut shiny = view.clone();
+        shiny.quality.ssr = true;
+        shiny.quality.ray_tracing = true;
+        shiny.post.ssr_intensity = 1.0;
+        shiny.post.ssr_distance = 20.0;
+        shiny.post.ssr_ray_traced = true;
+        let red = |c: [u32; 3]| i64::from(c[0]) - i64::from(c[1]);
+        let (_, img) = run(&shiny, &scene);
+        let plain = red(middle(&img, at));
+        shiny.realtime_gi = per_pixel;
+        let (mut renderer, img) = run(&shiny, &scene);
+        let reflected = red(middle(&img, at));
+        // A light probe baked by the wall sees the floor lit by the cache (its first
+        // coefficient's red over green).
+        let probe = Vec3::new(1.4, 0.4, 0.0);
+        let band = |sh: [f32; light_probes::SH]| sh[0] - sh[1];
+        let Some(captured) = renderer.bake_light_probe(&shiny, &scene, probe) else {
+            unreachable!()
+        };
+        let (mut renderer, _) = run(&view, &scene);
+        let Some(unlit) = renderer.bake_light_probe(&view, &scene, probe) else {
+            unreachable!()
+        };
+        let (unlit, captured) = (band(unlit), band(captured));
+        assert!(glass_lit > dark + 200, "glass: {dark} -> {glass_lit}");
+        assert!(reflected > plain + 80, "mirror: {plain} -> {reflected}");
+        assert!(captured > unlit + 0.06, "probe: {unlit} -> {captured}");
     }
 
     /// Subsurface: light wraps past where a surface turns away, in its colour (a floor lit

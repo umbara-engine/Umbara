@@ -647,13 +647,7 @@ pub fn sources(decl: &ShaderDecl) -> Sources {
     };
     let (forward, forward_line) = build(
         &[util::STRUCTS, util::VIEW, util::OBJECT],
-        &[
-            FORWARD_HELPERS,
-            frame,
-            light,
-            ambient,
-            include_str!("shaders/ddgi_sample.wgsl"),
-        ],
+        &[FORWARD_HELPERS, frame, light, ambient, crate::ddgi::SAMPLE],
         include_str!("shaders/forward.wgsl"),
     );
     let (shadow, shadow_line) = build(

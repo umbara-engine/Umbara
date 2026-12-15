@@ -268,17 +268,26 @@ The cache is the scene's light for the bounces after the first: cells of surface
 a meter wide near the eye and wider further away, each facing one of six ways, made where the
 pixels' rays end. Every cell asked for in the last two seconds sends a ray of its own each frame
 (a quarter of them, without ray-tracing hardware) and keeps the mean of what they brought,
-asking the cache in turn: light bounces on, a frame later each time. Cells nobody asked for in
-that while are freed.
+asking the cache in turn: light bounces on, a frame later each time, and passes its light on
+to the bigger cells round it (four and sixteen times as wide). Cells nobody asked for in that
+while are freed. The cache is one for every view, its cells measured from the biggest view's
+eye.
+
+What has no per-pixel light of its own reads the cache instead: transparent and transmissive
+surfaces (what's behind them is on their pixels), what ray-traced reflections land on, and
+reflection and light probes' captures. Where a place has no cell of its own (glass, which rays
+go through), it takes the bigger cells' round it facing its way, or failing those the biggest
+round it facing every way, each by how near its way is.
 
 Per pixel, light follows the scene's own shapes: a corner, a cube on the floor, the gap under
 a door, as sharp as the screen (probes are as soft as they're apart). It costs more: a ray a
 pixel of a quarter of the view, two shadow rays, and a ray a cache cell, each frame. Measured
 in the Nature Cabin sample at 2560 x 1440 on ray-tracing hardware: 2.4 ms a frame, against the
 probes' 0.8 ms; but drawing the scene took 2.9 ms less, without eight probes to read a pixel,
-so the frame was quicker per pixel (19.3 ms against 21.6). Spacing and Smoothing don't count. Only the
-camera's views trace it: reflection probes' captures take the sky's ambient light, and so do
-transparent surfaces (what's behind them is on their pixels).
+so the frame was quicker per pixel (19.3 ms against 21.6). In a room (the Showcase sample's
+Lighting scene), 0.8 ms, and the frame about as quick as with probes (4.1 ms against 4.0). Without ray-tracing hardware it's dearer: the same room's took 4.0 ms (7.3 ms a
+frame against the probes' 4.0), so on such GPUs, and on the web, Probes is the one to keep.
+Spacing and Smoothing don't count.
 
 Screenshots (the editor's, `umbara-cli shot`, `--shot`) build the hierarchy in their first
 frame and draw a second and a half of frames before the one they keep, so the bounce is

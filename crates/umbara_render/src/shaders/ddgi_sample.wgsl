@@ -108,3 +108,49 @@ fn ddgi_irradiance(p: vec3<f32>, n: vec3<f32>) -> vec4<f32> {
     }
     return vec4<f32>(sum / max(weights, 1e-5), 1.0);
 }
+
+// The light in per-pixel global illumination's cache (gi_cache.wgsl) at `p` facing `n`,
+// `coarser` levels bigger than its smallest cells, when `ddgi_data` is its buffer (w 0: no
+// cell there, or one with no light yet). `eye`: where its cells are measured from.
+fn gi_cache_cell(p: vec3<f32>, n: vec3<f32>, eye: vec3<f32>, coarser: u32) -> vec4<f32> {
+    let k = gi_cell_key(p, n, eye, coarser);
+    for (var i = 0u; i < 8u; i++) {
+        let slot = (k.x + i) % GI_CELLS;
+        if (bitcast<u32>(ddgi_data[slot * 2u]) == k.y) {
+            let at = GI_CELLS_AT + slot * 12u;
+            if (ddgi_data[at + 7u] > 0.0) {
+                return vec4<f32>(ddgi_data[at + 8u], ddgi_data[at + 9u], ddgi_data[at + 10u], 1.0);
+            }
+            break;
+        }
+    }
+    return vec4<f32>(0.0);
+}
+
+// The cache's light at `p` facing `n`, as ambient light: its cell's, or while that has none
+// (or there's none: glass, which rays go through) the bigger ones' round it facing its way,
+// or with none of those either the biggest round it facing any way, each by how near its way
+// is to `n` (w 0: none at all).
+fn gi_cache_light(p: vec3<f32>, n: vec3<f32>, eye: vec3<f32>) -> vec4<f32> {
+    for (var coarser = 0u; coarser <= 4u; coarser += 2u) {
+        let c = gi_cache_cell(p, n, eye, coarser);
+        if (c.w > 0.0) {
+            return c;
+        }
+    }
+    var sum = vec3<f32>(0.0);
+    var weight = 0.0;
+    for (var f = 0u; f < 6u; f++) {
+        let axis = vec3<f32>(f32(f / 2u == 0u), f32(f / 2u == 1u), f32(f / 2u == 2u)) * select(1.0, -1.0, f % 2u == 1u);
+        let c = gi_cache_cell(p, axis, eye, 4u);
+        if (c.w > 0.0) {
+            let w = max(dot(n, axis), 0.0) + 0.25;
+            sum += c.rgb * w;
+            weight += w;
+        }
+    }
+    if (weight > 0.0) {
+        return vec4<f32>(sum / weight, 1.0);
+    }
+    return vec4<f32>(0.0);
+}

@@ -913,11 +913,19 @@ fn object_ambient(o: Object, n: vec3<f32>, uv1: vec2<f32>, world: vec3<f32>) -> 
         return textureSampleLevel(lightmap_map, linear_clamp, at, 0.0).rgb;
     }
     // Realtime global illumination per pixel: its light where this surface is on screen
-    // (an opaque one: a blended or transmissive surface's pixel has what's behind it).
-    if (ddgi_grid.counts.w < 0.0 && !has_flag(16u | 32u | 128u | 16384u)) {
-        let g = per_pixel_gi(world);
-        if (g.w > 0.0) {
-            return g.rgb * -ddgi_grid.counts.w;
+    // (an opaque one: a blended or transmissive surface's pixel has what's behind it), or
+    // its cache's where it isn't (glass, a view with no per-pixel light of its own: the
+    // reflection probes' captures).
+    if (ddgi_grid.counts.w < 0.0) {
+        if (ddgi_grid.origin.x > 0.0 && !has_flag(16u | 32u | 128u | 16384u)) {
+            let g = per_pixel_gi(world);
+            if (g.w > 0.0) {
+                return g.rgb * -ddgi_grid.counts.w;
+            }
+        }
+        let c = gi_cache_light(world, n, ddgi_grid.counts.xyz);
+        if (c.w > 0.0) {
+            return c.rgb * -ddgi_grid.counts.w;
         }
     }
     // Realtime global illumination's probes round it.
@@ -960,7 +968,7 @@ fn per_pixel_gi(world: vec3<f32>) -> vec4<f32> {
     for (var k = 0u; k < 4u; k++) {
         let o = vec2<f32>(f32(k & 1u), f32(k >> 1u));
         let at = clamp(base + o, vec2<f32>(0.0), size - 1.0);
-        let i = (u32(at.y) * u32(size.x) + u32(at.x)) * 4u;
+        let i = GI_OUT_AT + (u32(at.y) * u32(size.x) + u32(at.x)) * 4u;
         let d = ddgi_data[i + 3u];
         if (d <= 0.0) {
             continue;

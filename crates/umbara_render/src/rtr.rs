@@ -100,7 +100,7 @@ impl RtrPipelines {
             &[
                 include_str!("shaders/structs.wgsl"),
                 include_str!("shaders/rt.wgsl"),
-                include_str!("shaders/ddgi_sample.wgsl"),
+                crate::ddgi::SAMPLE,
                 include_str!("shaders/rtr.wgsl"),
                 crate::noise::WGSL,
             ],

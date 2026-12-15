@@ -4,15 +4,108 @@
 //! view's resolution, after the prepass. Its light reaches the forward pass through the
 //! binding realtime global illumination's probes take ([`PerPixelGi::grid`] says which it
 //! is): what has no lightmap takes it as its ambient light.
+//!
+//! The radiance cache is the renderer's ([`GiCache`]), shared by every view: the forward
+//! pass reads it where a view has no per-pixel light (glass, which has what's behind it on
+//! screen; reflection probes' captures), and so do ray-traced reflections where they land.
+
+use glam::Vec3;
 
 use crate::pathtrace::GpuBvh;
 use crate::types::View;
 use crate::util;
 
-/// The cache's cells (as the shader's `CELLS`).
+/// The cache's cells (as the shader's `GI_CELLS`).
 const CELLS: u64 = 262_144;
 /// Bytes a cell takes (`CacheCell`).
 const CELL_SIZE: u64 = 48;
+/// Where the cells start in the cache's buffer, after their keys, and where the light the
+/// views' GI makes starts, after them (bytes; as gi_cache.wgsl's `GI_CELLS_AT`, `GI_OUT_AT`).
+const CELLS_AT: u64 = CELLS * 8;
+const OUT_AT: u64 = CELLS_AT + CELLS * CELL_SIZE;
+
+/// Per-pixel GI's cache of the scene's light, the renderer's: every view tracing per-pixel GI
+/// adds to it, in one buffer with the light the last of them made for its forward pass.
+pub(crate) struct GiCache {
+    buffer: wgpu::Buffer,
+    /// Bytes the views' light has room for.
+    room: u64,
+    /// Where cells' sizes are measured from: the eye of the biggest view tracing per-pixel GI
+    /// lately (each view measuring from its own would make every place's cells again).
+    eye: Vec3,
+    /// That view's pixels, and how many runs of other views since it last ran.
+    owner: u64,
+    since: u32,
+    /// What a view with no per-pixel GI of its own binds in the probes' grid's place.
+    grid: wgpu::Buffer,
+}
+
+impl GiCache {
+    pub fn new(device: &wgpu::Device) -> GiCache {
+        GiCache {
+            buffer: cache_buffer(device, 16),
+            room: 16,
+            eye: Vec3::ZERO,
+            owner: 0,
+            since: 0,
+            grid: util::uniform(device, "gi cache grid", 32),
+        }
+    }
+
+    /// Room for the light of a view of `size` (half its pixels), the cells kept.
+    pub fn fit(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, size: [u32; 2]) {
+        let [w, h] = half(size);
+        let bytes = u64::from(w) * u64::from(h) * 16;
+        if bytes <= self.room {
+            return;
+        }
+        let buffer = cache_buffer(device, bytes);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.copy_buffer_to_buffer(&self.buffer, 0, &buffer, 0, OUT_AT);
+        queue.submit([encoder.finish()]);
+        self.buffer = buffer;
+        self.room = bytes;
+    }
+
+    /// What the forward pass binds in the probes' data's place: the cache, then the light.
+    pub fn buffer(&self) -> &wgpu::Buffer {
+        &self.buffer
+    }
+
+    /// What a view with no per-pixel GI of its own (a reflection probe's capture) binds in the
+    /// probes' grid's place: no light of its own, the cache's eye, the strength made negative.
+    pub fn grid(&self, queue: &wgpu::Queue, intensity: f32) -> &wgpu::Buffer {
+        let e = self.eye;
+        let g = [0.0, 0.0, 0.0, 0.0, e.x, e.y, e.z, -intensity.max(1e-4)];
+        queue.write_buffer(&self.grid, 0, util::f32s(&g));
+        &self.grid
+    }
+
+    /// Whether a view of `pixels` with its eye at `eye` measures the cells (taking them over
+    /// when it's the biggest, or the one that did hasn't run in a while).
+    fn claim(&mut self, pixels: u64, eye: Vec3) -> bool {
+        if pixels >= self.owner || self.since > 4 {
+            self.owner = pixels;
+            self.since = 0;
+            self.eye = eye;
+            true
+        } else {
+            self.since += 1;
+            false
+        }
+    }
+}
+
+fn cache_buffer(device: &wgpu::Device, light: u64) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("gi cache"),
+        size: OUT_AT + light,
+        usage: wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_DST
+            | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    })
+}
 
 pub(crate) struct RestirPipelines {
     cache: wgpu::ComputePipeline,
@@ -23,7 +116,7 @@ pub(crate) struct RestirPipelines {
     filter: wgpu::ComputePipeline,
 }
 
-/// A view's per-pixel GI: its images, reservoirs, cache, and what the forward pass reads.
+/// A view's per-pixel GI: its images and reservoirs, and what the forward pass is told.
 pub(crate) struct PerPixelGi {
     /// The view's size (the GI's is half of it).
     size: [u32; 2],
@@ -35,10 +128,6 @@ pub(crate) struct PerPixelGi {
     light: wgpu::TextureView,
     hist: [wgpu::TextureView; 2],
     blur: [wgpu::TextureView; 2],
-    cache_keys: wgpu::Buffer,
-    cache_cells: wgpu::Buffer,
-    /// Each GI pixel's light and depth, for the forward pass.
-    out: wgpu::Buffer,
     /// What the forward pass is told in the probes' grid's place.
     grid: wgpu::Buffer,
     params: wgpu::Buffer,
@@ -59,14 +148,6 @@ impl PerPixelGi {
             |label, format| util::view(&util::texture(device, label, half, 1, 1, format, usage));
         let uint = wgpu::TextureFormat::Rgba32Uint;
         let hdr = util::HDR_FORMAT;
-        let storage = |label, bytes: u64| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size: bytes.max(16),
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            })
-        };
         let step = || util::uniform(device, "per-pixel gi blur step", 16);
         PerPixelGi {
             size,
@@ -79,9 +160,6 @@ impl PerPixelGi {
             light: make("gi light", hdr),
             hist: [make("gi frames", hdr), make("gi frames", hdr)],
             blur: [make("gi blur", hdr), make("gi blur", hdr)],
-            cache_keys: storage("gi cache keys", CELLS * 8),
-            cache_cells: storage("gi cache cells", CELLS * CELL_SIZE),
-            out: storage("gi light out", u64::from(half[0] * half[1]) * 16),
             grid: util::uniform(device, "per-pixel gi grid", 32),
             params: util::uniform(device, "per-pixel gi params", 320),
             steps: [step(), step(), step()],
@@ -96,15 +174,10 @@ impl PerPixelGi {
         self.size == size
     }
 
-    /// What the forward pass binds in the probes' grid's place: the GI's size, and its
-    /// strength made negative (which tells it this is per pixel).
+    /// What the forward pass binds in the probes' grid's place: the GI's size, the cache's
+    /// eye, and its strength made negative (which tells it this is per pixel).
     pub fn grid(&self) -> &wgpu::Buffer {
         &self.grid
-    }
-
-    /// What it binds in their data's: each GI pixel's light and depth.
-    pub fn data(&self) -> &wgpu::Buffer {
-        &self.out
     }
 }
 
@@ -139,6 +212,7 @@ impl RestirPipelines {
             &[
                 include_str!("shaders/structs.wgsl"),
                 include_str!("shaders/rt.wgsl"),
+                include_str!("shaders/gi_cache.wgsl"),
                 include_str!("shaders/restir.wgsl"),
                 crate::noise::WGSL,
             ],
@@ -153,12 +227,14 @@ impl RestirPipelines {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn run(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         t: &mut PerPixelGi,
+        cache: &mut GiCache,
         view: &View,
         input: &GiInput<'_>,
     ) {
@@ -167,6 +243,8 @@ impl RestirPipelines {
         let keep = t.kept && !view.cut;
         t.kept = true;
         let eye = view.eye;
+        let owner = cache.claim(u64::from(t.size[0]) * u64::from(t.size[1]), eye);
+        let at = cache.eye;
         let mut d: Vec<f32> = Vec::with_capacity(80);
         d.extend_from_slice(&view.proj.inverse().to_cols_array());
         d.extend_from_slice(&view.view.inverse().to_cols_array());
@@ -180,29 +258,37 @@ impl RestirPipelines {
             (t.frame % (1 << 24)) as f32,
         ]);
         d.extend_from_slice(&[eye.x, eye.y, eye.z, if keep { 1.0 } else { 0.0 }]);
-        d.extend_from_slice(&[20.0, 24.0, 0.04, if input.hardware { 1.0 } else { 4.0 }]);
+        d.extend_from_slice(&[20.0, 24.0, 0.0, if input.hardware { 1.0 } else { 4.0 }]);
         d.extend_from_slice(&[if view.orthographic { 1.0 } else { 0.0 }, 12.0, 40.0, 0.0]);
+        d.extend_from_slice(&[at.x, at.y, at.z, 0.0]);
         queue.write_buffer(&t.params, 0, util::f32s(&d));
         for (i, b) in t.steps.iter().enumerate() {
             let s = [(1u32 << i) as f32, if i == 2 { 1.0 } else { 0.0 }, 0.0, 0.0];
             queue.write_buffer(b, 0, util::f32s(&s));
         }
-        // The forward pass: the GI's size, and its strength made negative.
+        // The forward pass: the GI's size, the cache's eye, and its strength made negative.
         let grid = [
             w as f32,
             h as f32,
             0.0,
             0.0,
-            0.0,
-            0.0,
-            0.0,
+            at.x,
+            at.y,
+            at.z,
             -input.intensity.max(1e-4),
         ];
         queue.write_buffer(&t.grid, 0, util::f32s(&grid));
-        if !keep {
+        if view.cut && owner {
             // A cut: nothing of what the cache held (its cells all free).
-            encoder.clear_buffer(&t.cache_keys, 0, None);
+            encoder.clear_buffer(&cache.buffer, 0, Some(CELLS_AT));
         }
+        let part = |offset: u64, size: u64| {
+            wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer: &cache.buffer,
+                offset,
+                size: wgpu::BufferSize::new(size),
+            })
+        };
         if t.bvh_groups
             .as_ref()
             .is_none_or(|g| g.0 != input.bvh.signature)
@@ -222,8 +308,8 @@ impl RestirPipelines {
             (5, res(input.sky.0)),
             (6, wgpu::BindingResource::Sampler(input.sky.1)),
             (7, input.lights.0.as_entire_binding()),
-            (8, t.cache_keys.as_entire_binding()),
-            (9, t.cache_cells.as_entire_binding()),
+            (8, part(0, CELLS_AT)),
+            (9, part(CELLS_AT, CELLS * CELL_SIZE)),
         ];
         let bind = |p: &wgpu::ComputePipeline, more: &[(u32, wgpu::BindingResource<'_>)]| {
             let mut all = vec![(0, t.params.as_entire_binding())];
@@ -294,7 +380,7 @@ impl RestirPipelines {
                     (27, res(source)),
                     (28, res(&t.blur[i % 2])),
                     (29, t.steps[i].as_entire_binding()),
-                    (30, t.out.as_entire_binding()),
+                    (30, part(OUT_AT, u64::from(w) * u64::from(h) * 16)),
                 ],
             );
             util::dispatch(encoder, &self.filter, &[&group], groups);
