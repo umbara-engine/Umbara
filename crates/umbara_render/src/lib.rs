@@ -2282,6 +2282,9 @@ impl Renderer {
             if let Some(d) = vt.ditto.as_mut() {
                 d.restart();
             }
+            if let Some(f) = vt.fog.as_mut() {
+                f.restart();
+            }
         }
         let prev = vt.prev_view_proj.unwrap_or(clean);
         vt.prev_view_proj = Some(clean);
@@ -3947,10 +3950,13 @@ impl Renderer {
         }
         // Volumetric fog over all of it (transparent objects too), still in HDR.
         if volumetric::wanted(&view.post) && !overlay {
-            if vt.fog.as_ref().is_none_or(|f| !f.fits(internal)) {
-                vt.fog = Some(volumetric::VolumetricTextures::new(&device, internal));
+            let steps = view.post.fog_steps;
+            if vt.fog.as_ref().is_none_or(|f| !f.fits(internal, steps)) {
+                vt.fog = Some(volumetric::VolumetricTextures::new(
+                    &device, internal, steps,
+                ));
             }
-            if let Some(f) = &vt.fog {
+            if let Some(f) = vt.fog.as_mut() {
                 self.volumetric.run(
                     &device,
                     &queue,
@@ -3960,9 +3966,8 @@ impl Renderer {
                     &vt.depth,
                     &vt.color,
                     &self.linear_clamp,
-                    &view.post,
+                    view,
                     vt.frames,
-                    temporal,
                 );
                 self.mark(&mut encoder, "Volumetric Fog");
             }
@@ -12375,8 +12380,11 @@ fn ambient(in: AmbientInput) -> vec3<f32> {
             Vec3::new(0.0, 4.0, 0.0),
         );
         roof.id = 9;
+        // A few frames of each: the fog's grid carries last frame's light over.
         let mut low_air = |items: &[DrawItem]| -> u32 {
-            renderer.render(&mut target, &view, items);
+            for _ in 0..30 {
+                renderer.render(&mut target, &view, items);
+            }
             let Some(img) = renderer.read_pixels(&target) else {
                 unreachable!()
             };
@@ -12386,6 +12394,178 @@ fn ambient(in: AmbientInput) -> vec3<f32> {
         let open = low_air(&items);
         let roofed = low_air(&[items[0].clone(), roof]);
         assert!(open > roofed + 30, "sunlit air {open}, shaded {roofed}");
+    }
+
+    /// A view of fog in the dark (no sun, no sky light) round a point light in front of the
+    /// camera, `frames` frames of it: the image's pixels (rgb).
+    fn fog_round_a_lamp(
+        renderer: &mut Renderer,
+        target: &mut Target,
+        lamp: Vec3,
+        local_lights: f32,
+        frames: usize,
+        cut: bool,
+    ) -> Vec<u8> {
+        let (mut view, _) = red_cube_view();
+        view.quality.anti_aliasing = AntiAliasing::None;
+        view.lights = vec![Light {
+            kind: LightKind::Point,
+            position: lamp,
+            direction: Vec3::NEG_Z,
+            color: Vec3::splat(4.0),
+            range: 3.0,
+            inner_cos: 1.0,
+            outer_cos: 1.0,
+            right: Vec3::X,
+            size: glam::Vec2::ZERO,
+            shadow: None,
+            layers: u8::MAX,
+            cookie: None,
+        }];
+        view.post.fog_density = 0.3;
+        view.post.fog_distance = 20.0;
+        view.post.fog_falloff = 0.0;
+        view.post.fog_ambient = 0.0;
+        view.post.fog_local_lights = local_lights;
+        for i in 0..frames {
+            view.cut = cut && i == 0;
+            renderer.render(target, &view, &[]);
+        }
+        let Some(img) = renderer.read_pixels(target) else {
+            unreachable!()
+        };
+        img.rgba.chunks(4).flat_map(|p| p[..3].to_vec()).collect()
+    }
+
+    /// The brightness (r + g + b) of pixel `x, y` of a 64-wide image from `fog_round_a_lamp`.
+    fn lit(rgb: &[u8], x: usize, y: usize) -> u32 {
+        let i = (y * 64 + x) * 3;
+        rgb[i..i + 3].iter().map(|&v| u32::from(v)).sum()
+    }
+
+    /// A point light in fog lights the air round it: bright where the view passes near it,
+    /// dark far from it, and dark with the fog's Local Lights at 0.
+    #[test]
+    fn volumetric_fog_is_lit_by_point_lights() {
+        let Some((device, queue, _gpu)) = device() else {
+            return;
+        };
+        let mut renderer = Renderer::new(&device, &queue);
+        let mut target = Target::new(&device, [64, 64]);
+        let lamp = Vec3::ZERO;
+        let on = fog_round_a_lamp(&mut renderer, &mut target, lamp, 1.0, 8, true);
+        let off = fog_round_a_lamp(&mut renderer, &mut target, lamp, 0.0, 8, true);
+        let (middle, corner) = (lit(&on, 32, 32), lit(&on, 2, 2));
+        assert!(middle > 120, "lit round the lamp: {middle}");
+        assert!(middle > corner + 80, "middle {middle}, corner {corner}");
+        assert!(lit(&off, 32, 32) < 10, "unlit: {}", lit(&off, 32, 32));
+    }
+
+    /// Fog's light settles over frames: two views drawn as many frames alike come out alike,
+    /// and frames on the image as a whole barely changes. It follows a light that moves only
+    /// over frames (last frame's grid carried over), and a cut starts afresh (nothing of the
+    /// old light left).
+    #[test]
+    fn volumetric_fog_settles_and_a_cut_starts_afresh() {
+        let Some((device, queue, _gpu)) = device() else {
+            return;
+        };
+        let mut renderer = Renderer::new(&device, &queue);
+        let mut target = Target::new(&device, [64, 64]);
+        let left = Vec3::new(-1.2, 0.0, 0.0);
+        let right = Vec3::new(1.2, 0.0, 0.0);
+        let a = fog_round_a_lamp(&mut renderer, &mut target, left, 1.0, 30, false);
+        {
+            let mut again = Renderer::new(&device, &queue);
+            let mut target = Target::new(&device, [64, 64]);
+            let b = fog_round_a_lamp(&mut again, &mut target, left, 1.0, 30, false);
+            let most = a
+                .iter()
+                .zip(&b)
+                .map(|(x, y)| x.abs_diff(*y))
+                .max()
+                .unwrap_or(0);
+            assert!(most <= 1, "alike: {most}");
+        }
+        let total = |rgb: &[u8]| rgb.iter().map(|&v| f64::from(v)).sum::<f64>();
+        let later = fog_round_a_lamp(&mut renderer, &mut target, left, 1.0, 30, false);
+        let change = (total(&later) - total(&a)).abs() / total(&a);
+        assert!(change < 0.03, "settled: {change}");
+        // Where the light was (left of the middle) and where it went.
+        let was = lit(&a, 14, 32);
+        assert!(was > 120, "lit: {was}");
+        let moved = fog_round_a_lamp(&mut renderer, &mut target, right, 1.0, 1, false);
+        assert!(
+            lit(&moved, 14, 32) > was / 2,
+            "carried over: {}",
+            lit(&moved, 14, 32)
+        );
+        fog_round_a_lamp(&mut renderer, &mut target, left, 1.0, 40, false);
+        let cut = fog_round_a_lamp(&mut renderer, &mut target, right, 1.0, 1, true);
+        assert!(
+            lit(&cut, 14, 32) < was / 4,
+            "after a cut: {}",
+            lit(&cut, 14, 32)
+        );
+        assert!(lit(&cut, 50, 32) > 120, "lit anew: {}", lit(&cut, 50, 32));
+    }
+
+    /// Fog seen through an orthographic camera: its rays all alike, a wall facing it is as
+    /// fogged at its corners as in its middle (marched from a point, the corners were further
+    /// and lit at another angle).
+    #[test]
+    fn orthographic_volumetric_fog_is_even() {
+        let Some((device, queue, _gpu)) = device() else {
+            return;
+        };
+        let mut renderer = Renderer::new(&device, &queue);
+        let mut target = Target::new(&device, [64, 64]);
+        let Some(plane) = umbara_assets::mesh::builtin("plane") else {
+            unreachable!()
+        };
+        let (mut view, mut items) = red_cube_view();
+        let lights = std::mem::take(&mut view.lights);
+        let proj = glam::camera::rh::proj::directx::orthographic(-4.0, 4.0, -4.0, 4.0, 0.1, 100.0);
+        view = View::new(
+            Mat4::from_translation(-Vec3::new(0.0, 0.0, 3.0)),
+            proj,
+            true,
+            0.1,
+            100.0,
+        );
+        view.lights = lights;
+        view.lights[0].direction = Vec3::NEG_Y;
+        view.clear = Clear::Color(Vec3::ZERO);
+        view.environment.ambient = AmbientMode::Color;
+        view.environment.ambient_color = Vec3::ZERO;
+        view.quality.anti_aliasing = AntiAliasing::None;
+        view.post.fog_density = 0.3;
+        view.post.fog_distance = 30.0;
+        view.post.fog_falloff = 0.0;
+        view.post.fog_ambient = 0.0;
+        items[0].mesh = plane;
+        items[0].mesh_key = "builtin:plane".into();
+        items[0].model = Mat4::from_rotation_x(std::f32::consts::FRAC_PI_2)
+            * Mat4::from_scale(Vec3::splat(20.0));
+        for _ in 0..8 {
+            renderer.render(&mut target, &view, &items);
+        }
+        let Some(img) = renderer.read_pixels(&target) else {
+            unreachable!()
+        };
+        let at = |x: usize, y: usize| -> i32 {
+            let i = (y * 64 + x) * 4;
+            img.rgba[i..i + 3].iter().map(|&v| i32::from(v)).sum()
+        };
+        let middle = at(32, 32);
+        assert!(middle > 60, "fogged: {middle}");
+        for (x, y) in [(1, 1), (62, 1), (1, 62), (62, 62)] {
+            let corner = at(x, y);
+            assert!(
+                (middle - corner).abs() <= 8,
+                "middle {middle}, corner {corner}"
+            );
+        }
     }
 
     #[test]

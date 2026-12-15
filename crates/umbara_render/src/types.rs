@@ -734,8 +734,9 @@ pub struct Post {
     pub local_exposure: f32,
     pub local_exposure_limit: f32,
     /// Volumetric fog (0 density: none): per meter at `fog_height`, thinning by
-    /// `fog_falloff` per meter above it; how it scatters the sun (-1 back to 1 forward), its
-    /// tint, how much the sky lights it, how far it's marched and in how many steps.
+    /// `fog_falloff` per meter above it; how it scatters light (-1 back to 1 forward), its
+    /// tint, how much the sky lights it, how far it's drawn, its quality (16 Low, 32 Medium,
+    /// 64 High) and how much point and spot lights light it.
     pub fog_density: f32,
     pub fog_height: f32,
     pub fog_falloff: f32,
@@ -744,6 +745,7 @@ pub struct Post {
     pub fog_ambient: f32,
     pub fog_distance: f32,
     pub fog_steps: u32,
+    pub fog_local_lights: f32,
     /// God rays (0 intensity: none): the sun's light streaming across the screen around
     /// what's in front of it. How bright, the sky's brightness that lights them, the share of
     /// the way to the sun they reach, how fast they fade along it, in how many samples, and
@@ -874,6 +876,7 @@ impl Default for Post {
             fog_ambient: 0.5,
             fog_distance: 80.0,
             fog_steps: 32,
+            fog_local_lights: 1.0,
             godrays_intensity: 0.0,
             godrays_threshold: 1.0,
             godrays_length: 0.8,
