@@ -248,6 +248,9 @@ impl Caches {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                // Standard's layers map: its fifth texture (the view's eleven make sixteen,
+                // all WebGPU allows a stage).
+                texture_entry(6),
             ],
         });
         Caches {
@@ -604,7 +607,13 @@ impl Caches {
             }
             return;
         }
-        let maps = [&m.base_map, &m.mask_map, &m.normal_map, &m.emission_map];
+        let maps = [
+            &m.base_map,
+            &m.mask_map,
+            &m.normal_map,
+            &m.emission_map,
+            &m.layers_map,
+        ];
         let images: Vec<Option<&Arc<ImageData>>> =
             maps.iter().map(|t| t.as_ref().map(|t| &t.image)).collect();
         let frame = self.frame;
@@ -619,7 +628,7 @@ impl Caches {
             }
             return;
         }
-        let mut views = Vec::with_capacity(4);
+        let mut views = Vec::with_capacity(maps.len());
         for (i, t) in maps.iter().enumerate() {
             views.push(match t {
                 Some(t) => self.texture(device, queue, t, true),
@@ -672,6 +681,10 @@ impl Caches {
                 wgpu::BindGroupEntry {
                     binding: 5,
                     resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::TextureView(&views[4]),
                 },
             ],
         });
@@ -857,6 +870,14 @@ fn engine_params(m: &Material, maps_bits: u32) -> Vec<u8> {
     if sss.is_some() {
         flags |= 512;
     }
+    // Standard's layers (a project shader's material has none).
+    let standard = m.shading == Shading::Standard && m.custom.is_none();
+    let layers = if standard {
+        m.layers
+    } else {
+        crate::Layers::default()
+    };
+    flags |= layers.flags();
     let mut data: Vec<f32> = Vec::with_capacity(PARAMS_SIZE / 4);
     data.extend_from_slice(&m.base_color);
     data.extend_from_slice(&[m.emission[0], m.emission[1], m.emission[2], m.normal_scale]);
@@ -872,11 +893,13 @@ fn engine_params(m: &Material, maps_bits: u32) -> Vec<u8> {
     let [r, g, b] = s.color;
     let more = [r, g, b, s.spread, s.thickness, 0.0, 0.0, 0.0];
     bytes.extend_from_slice(util::f32s(&more));
+    bytes.extend_from_slice(util::f32s(&layers.params()));
+    debug_assert_eq!(bytes.len(), PARAMS_SIZE);
     bytes
 }
 
 /// The size of the engine's part of a material's uniform (`MaterialParams`), in bytes.
-pub(crate) const PARAMS_SIZE: usize = 112;
+pub(crate) const PARAMS_SIZE: usize = 112 + crate::layers::PARAMS_FLOATS * 4;
 
 /// A texture on the GPU, with its mips: block-compressed if it came so (and the GPU reads
 /// it), RGBA otherwise; sRGB for colours, linear for data.

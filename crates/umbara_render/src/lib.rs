@@ -34,6 +34,7 @@ mod gpu_cull;
 mod hwrt;
 pub mod impostor;
 mod indirect;
+mod layers;
 mod lens;
 pub mod light_probes;
 mod lighting;
@@ -69,6 +70,7 @@ pub use wgpu;
 
 pub use ddgi::RealtimeGi;
 pub use gi::GiProbes;
+pub use layers::{Anisotropy, Clearcoat, Layers, Sheen, Specular, Transmission};
 pub use particles::particle_lifetime;
 pub use types::{
     AmbientMode, AmbientOcclusion, AntiAliasing, Clear, DebugView, DrawItem, Environment, Fog,
@@ -337,8 +339,10 @@ struct ViewTextures {
     /// below too: a view holds what its effects use, not all of them).
     reflect: Option<[wgpu::TextureView; 2]>,
     /// The opaque scene's colour and depth, copied for shaders that read what's behind
-    /// transparent surfaces (`scene_color`, `scene_depth`).
+    /// transparent surfaces (`scene_color`, `scene_depth`); the colour's levels each (smaller
+    /// ones made for transmission).
     scene_color: wgpu::TextureView,
+    scene_levels: Vec<wgpu::TextureView>,
     scene_depth: wgpu::TextureView,
     /// TAA's frames, made the first time it's on.
     history: Option<[wgpu::TextureView; 2]>,
@@ -421,6 +425,7 @@ impl ViewTextures {
             ))
         };
         let scene_size = if ditto { output } else { internal };
+        let (scene_color, scene_levels) = layers::scene_copy(device, internal);
         ViewTextures {
             key: (internal, output, ditto, samples),
             msaa: (samples > 1)
@@ -431,7 +436,8 @@ impl ViewTextures {
             velocity: t("velocity", wgpu::TextureFormat::Rg16Float),
             color: t("scene", util::HDR_FORMAT),
             reflect: None,
-            scene_color: copy("scene behind", util::HDR_FORMAT),
+            scene_color,
+            scene_levels,
             scene_depth: copy("depth behind", util::DEPTH_FORMAT),
             history: None,
             history_index: 0,
@@ -606,6 +612,8 @@ pub struct Renderer {
     /// A planar reflection's blur.
     planar: planar::PlanarPipelines,
     planar_blur: Option<planar::PlanarTextures>,
+    /// The opaque scene's copy's smaller levels, for rough transmission.
+    scene_levels: layers::SceneLevels,
     /// Ray-traced reflections' passes, made the first time they're on.
     rtr: Option<rtr::RtrPipelines>,
     /// The sun's ray-traced shadows' passes, made the first time they're on.
@@ -1324,6 +1332,7 @@ impl Renderer {
             ssr: ssr::SsrPipelines::new(device),
             planar: planar::PlanarPipelines::new(device),
             planar_blur: None,
+            scene_levels: layers::SceneLevels::new(device),
             rtr: None,
             rtshadow: None,
             restir: None,
@@ -1701,15 +1710,16 @@ impl Renderer {
         for it in items {
             let m = &it.material;
             let shader = m.custom.is_some().then(|| m.clone());
-            let mut kinds = if m.blended() && q.oit && m.surface != Surface::Additive {
-                vec![PassKind::TransparentOit]
-            } else if m.blended() {
-                vec![PassKind::Transparent]
-            } else {
-                let mut k = vec![PassKind::Prepass];
-                k.extend_from_slice(mains);
-                k
-            };
+            let mut kinds =
+                if m.blended() && q.oit && m.surface != Surface::Additive && !m.transmits() {
+                    vec![PassKind::TransparentOit]
+                } else if m.blended() {
+                    vec![PassKind::Transparent]
+                } else {
+                    let mut k = vec![PassKind::Prepass];
+                    k.extend_from_slice(mains);
+                    k
+                };
             if it.cast_shadows && q.shadow_resolution > 0 {
                 kinds.push(if m.surface == Surface::Cutout {
                     PassKind::ShadowCutout
@@ -2465,10 +2475,14 @@ impl Renderer {
             }
             seen.len() as u32
         };
-        // With order-independent transparency, all but additive surfaces go into its images.
-        let (oit_list, sorted_list): (Vec<usize>, Vec<usize>) = transparent
-            .iter()
-            .partition(|&&i| q.oit && items[i].material.surface != Surface::Additive);
+        // With order-independent transparency, all but additive and transmissive surfaces go
+        // into its images.
+        let (oit_list, sorted_list): (Vec<usize>, Vec<usize>) =
+            transparent.iter().partition(|&&i| {
+                let m = &items[i].material;
+                q.oit && m.surface != Surface::Additive && !m.transmits()
+            });
+        let transmits = sorted_list.iter().any(|&i| items[i].material.transmits());
         let transparent_batches = batches(items, &sorted_list, &slot_of, None);
         let oit_batches = batches(items, &oit_list, &slot_of, None);
 
@@ -3851,7 +3865,7 @@ impl Renderer {
                 .as_ref()
                 .and_then(|m| m.custom.as_ref())
                 .is_some_and(|c| c.shader.reads_scene)
-        });
+        }) || transmits;
         if reads_scene {
             let size = wgpu::Extent3d {
                 width: internal[0],
@@ -3868,6 +3882,11 @@ impl Renderer {
                 vt.scene_depth.texture().as_image_copy(),
                 size,
             );
+            // Rough transmission reads it blurred: its smaller levels.
+            if transmits {
+                self.scene_levels
+                    .run(&device, &mut encoder, &vt.scene_levels, internal);
+            }
         }
         if debug_kind.is_none() && !oit_batches.is_empty() {
             if vt.oit.as_ref().is_none_or(|t| !t.fits(internal)) {

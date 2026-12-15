@@ -11,14 +11,28 @@ struct MaterialParams {
     surface: vec4<f32>,
     // xy tiling, zw offset.
     uv: vec4<f32>,
-    // x: maps (1 base, 2 mask, 4 normal, 8 emission); y: flags (1 specular highlights,
-    // 2 reflections, 4 unlit, 8 cutout, 16 transparent, 32 fade, 64 two-channel normals,
-    // 128 additive, 256 no vertex colours, 512 subsurface).
+    // x: maps (1 base, 2 mask, 4 normal, 8 emission, 16 layers); y: flags (1 specular
+    // highlights, 2 reflections, 4 unlit, 8 cutout, 16 transparent, 32 fade, 64 two-channel
+    // normals, 128 additive, 256 no vertex colours, 512 subsurface, 1024 vertex emission,
+    // 2048 clearcoat, 4096 sheen, 8192 anisotropy, 16384 transmission, 32768 specular).
     flags: vec4<u32>,
     // Standard's subsurface: rgb its colour (linear), w how far it spreads.
     subsurface: vec4<f32>,
     // x: its thickness (how much it stops coming through from behind).
     thickness: vec4<f32>,
+    // Standard's layers (see `MatLayers`). Clearcoat: x strength, y roughness.
+    clearcoat: vec4<f32>,
+    // Sheen: rgb colour (linear), w roughness.
+    sheen: vec4<f32>,
+    // Anisotropy: x strength, yz the cosine and sine of its turn from the tangent.
+    anisotropy: vec4<f32>,
+    // Transmission: x amount, y index of refraction, z thickness (meters), w the distance
+    // light goes in it before it's down to its attenuation colour (0: none).
+    transmission: vec4<f32>,
+    // rgb: the attenuation colour (linear).
+    attenuation: vec4<f32>,
+    // Specular: rgb its colour (linear), w its strength.
+    specular: vec4<f32>,
 };
 
 @group(1) @binding(0) var<storage, read> objects: array<Object>;
@@ -192,6 +206,28 @@ struct MatSurface {
     // none, an ordinary surface); and how much it stops coming through from behind (0 to 1).
     subsurface: vec4<f32>,
     thickness: f32,
+    // Standard's layers, those its flags turn on (all zero for project shaders).
+    layers: MatLayers,
+};
+
+// Standard's optional layers at a point, its layers map applied.
+struct MatLayers {
+    // Clearcoat: x strength (0 none), y roughness; and its normal (the mesh's, unbent by the
+    // normal map: a smooth coat over a bumpy base).
+    clearcoat: vec2<f32>,
+    coat_normal: vec3<f32>,
+    // Sheen: rgb colour (linear; 0 none), w roughness.
+    sheen: vec4<f32>,
+    // Anisotropy: xyz the direction highlights stretch along (world, along the surface), w
+    // how much (0 none).
+    anisotropy: vec4<f32>,
+    // Transmission: x how much light goes through (0 none), y index of refraction, z thickness
+    // (meters), w the attenuation distance (0: none).
+    transmission: vec4<f32>,
+    attenuation: vec3<f32>,
+    // With Specular or Transmission on, the reflectance of its non-metal part: rgb straight
+    // on (F0), w at grazing angles (F90).
+    specular: vec4<f32>,
 };
 
 // A tangent-space normal in world space, around the surface's normal `n`.

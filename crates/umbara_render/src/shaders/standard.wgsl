@@ -1,11 +1,13 @@
-// The built-in Standard and Unlit shaders: at most four textures (base, mask, normal and
-// emission maps) and the material's numbers.
+// The built-in Standard and Unlit shaders: at most five textures (base, mask, normal,
+// emission and layers maps) and the material's numbers.
 
 @group(2) @binding(1) var t_base: texture_2d<f32>;
 @group(2) @binding(2) var t_mask: texture_2d<f32>;
 @group(2) @binding(3) var t_normal: texture_2d<f32>;
 @group(2) @binding(4) var t_emission: texture_2d<f32>;
 @group(2) @binding(5) var s_material: sampler;
+// R clearcoat, G clearcoat smoothness, B transmission, A thickness: each times its setting.
+@group(2) @binding(6) var t_layers: texture_2d<f32>;
 
 fn has_map(bit: u32) -> bool {
     return (material.flags.x & bit) != 0u;
@@ -84,7 +86,56 @@ fn material_surface(si: SurfaceInput) -> MatSurface {
         m.subsurface = material.subsurface;
         m.thickness = material.thickness.x;
     }
+    if (has_flag(2048u | 4096u | 8192u | 16384u | 32768u)) {
+        m.layers = surface_layers(si, m.normal);
+    }
     return m;
+}
+
+// The layers its flags turn on, at a point whose shading normal is `n`.
+fn surface_layers(si: SurfaceInput, n: vec3<f32>) -> MatLayers {
+    var l: MatLayers;
+    var map = vec4<f32>(1.0);
+    if (has_map(16u)) {
+        map = textureSample(t_layers, s_material, si.uv);
+    }
+    if (has_flag(2048u)) {
+        let smooth_ = (1.0 - material.clearcoat.y) * map.g;
+        l.clearcoat = vec2<f32>(material.clearcoat.x * map.r, clamp(1.0 - smooth_, 0.03, 1.0));
+        l.coat_normal = si.normal;
+    }
+    if (has_flag(4096u)) {
+        l.sheen = material.sheen;
+    }
+    if (has_flag(8192u)) {
+        // The tangent along the surface, turned towards the bitangent.
+        var t = si.tangent.xyz - n * dot(n, si.tangent.xyz);
+        if (dot(t, t) < 1.0e-12) {
+            let other = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(n.x) > 0.9);
+            t = cross(n, other);
+        }
+        t = normalize(t);
+        let b = cross(n, t) * select(1.0, -1.0, si.tangent.w < 0.0);
+        let dir = t * material.anisotropy.y + b * material.anisotropy.z;
+        l.anisotropy = vec4<f32>(dir, material.anisotropy.x);
+    }
+    let ior = max(material.transmission.y, 1.0);
+    if (has_flag(16384u)) {
+        l.transmission = vec4<f32>(
+            material.transmission.x * map.b,
+            ior,
+            material.transmission.z * map.a,
+            material.transmission.w,
+        );
+        l.attenuation = material.attenuation.rgb;
+    }
+    if (has_flag(16384u | 32768u)) {
+        // KHR_materials_specular: the index of refraction's reflectance, tinted and scaled.
+        let r = (ior - 1.0) / (ior + 1.0);
+        let f0 = min(vec3<f32>(r * r) * material.specular.rgb, vec3<f32>(1.0));
+        l.specular = vec4<f32>(f0 * material.specular.w, material.specular.w);
+    }
+    return l;
 }
 
 // Standard doesn't move vertices.

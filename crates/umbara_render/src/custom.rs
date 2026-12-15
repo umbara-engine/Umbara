@@ -386,6 +386,7 @@ fn standard_light(in: LightInput) -> vec3<f32> {
     s.v = in.view_dir;
     s.albedo = in.albedo * (1.0 - in.metallic);
     s.f0 = mix(vec3<f32>(0.04), in.albedo, in.metallic);
+    s.f90 = 1.0;
     s.roughness = clamp(1.0 - in.smoothness, 0.03, 1.0);
     s.alpha = s.roughness * s.roughness;
     return direct(s, in.direction, in.color * in.shadow, has_flag(1u));

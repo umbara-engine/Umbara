@@ -71,6 +71,11 @@ pub struct Material {
     /// Standard: light goes in under the surface, comes out softened and tinted, and through
     /// where it's thin (skin, wax, leaves).
     pub subsurface: Option<Subsurface>,
+    /// Standard: its optional layers (clearcoat, sheen, anisotropy, transmission, specular).
+    pub layers: crate::Layers,
+    /// Standard: R clearcoat, G clearcoat smoothness, B transmission, A thickness, each
+    /// multiplying its layer's setting.
+    pub layers_map: Option<Texture>,
     /// Drawn with a project shader (the fields above that it doesn't use are ignored).
     pub custom: Option<crate::custom::CustomMaterial>,
 }
@@ -112,6 +117,8 @@ impl Default for Material {
             vertex_colors: true,
             vertex_emission: false,
             subsurface: None,
+            layers: crate::Layers::default(),
+            layers_map: None,
             custom: None,
         }
     }
@@ -131,7 +138,13 @@ impl Material {
         matches!(
             self.surface,
             Surface::Transparent | Surface::Fade | Surface::Additive
-        )
+        ) || self.transmits()
+    }
+
+    /// Light goes through it (Standard's Transmission): drawn after the opaque scene, which
+    /// it shows through, in back-to-front order.
+    pub fn transmits(&self) -> bool {
+        self.shading == Shading::Standard && self.custom.is_none() && self.layers.transmits()
     }
 }
 

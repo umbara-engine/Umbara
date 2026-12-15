@@ -382,6 +382,15 @@ struct Lit {
     // Subsurface (w 0: none) and thickness, as the material gave them.
     subsurface: vec4<f32>,
     thickness: f32,
+    // The reflectance at grazing angles (1, but for a material with Specular below full).
+    f90: f32,
+    // Standard's layers (zero: none). Clearcoat: x strength, y roughness; and its normal.
+    coat: vec2<f32>,
+    coat_n: vec3<f32>,
+    // Sheen: rgb colour, w roughness.
+    sheen: vec4<f32>,
+    // Anisotropy: xyz the direction highlights stretch along, w how much.
+    aniso: vec4<f32>,
 };
 
 fn d_ggx(noh: f32, a: f32) -> f32 {
@@ -405,14 +414,120 @@ fn f_schlick(f0: vec3<f32>, voh: f32) -> vec3<f32> {
     return f0 + (vec3<f32>(1.0) - f0) * f;
 }
 
+// Schlick's Fresnel towards `f90` at grazing angles (1 but for Specular below full).
+fn f_schlick90(f0: vec3<f32>, f90: f32, voh: f32) -> vec3<f32> {
+    let f = pow(saturate(1.0 - voh), 5.0);
+    return f0 + (vec3<f32>(f90) - f0) * f;
+}
+
 // Split-sum environment BRDF, fitted (no lookup texture: one less read on phones).
 fn env_brdf(f0: vec3<f32>, roughness: f32, nov: f32) -> vec3<f32> {
+    let ab = env_brdf_ab(roughness, nov);
+    return f0 * ab.x + ab.y;
+}
+
+// Its scale of F0 (x) and of F90 (y).
+fn env_brdf_ab(roughness: f32, nov: f32) -> vec2<f32> {
     let c0 = vec4<f32>(-1.0, -0.0275, -0.572, 0.022);
     let c1 = vec4<f32>(1.0, 0.0425, 1.04, -0.04);
     let r = roughness * c0 + c1;
     let a004 = min(r.x * r.x, exp2(-9.28 * nov)) * r.x + r.y;
-    let ab = vec2<f32>(-1.04, 1.04) * a004 + r.zw;
-    return f0 * ab.x + ab.y;
+    return vec2<f32>(-1.04, 1.04) * a004 + r.zw;
+}
+
+// ---- Standard's layers. ----
+
+// A clearcoat's Fresnel (a varnish's 4% straight on).
+fn coat_fresnel(voh: f32) -> f32 {
+    return 0.04 + 0.96 * pow(saturate(1.0 - voh), 5.0);
+}
+
+// A clearcoat's visibility (Kelemen's, cheap: a coat is smooth).
+fn v_kelemen(loh: f32) -> f32 {
+    return 0.25 / max(loh * loh, 1e-4);
+}
+
+// Sheen's distribution (Estevez and Kulla's "Charlie"): the light of fibres standing out of
+// cloth, brightest where the surface turns away.
+fn d_charlie(noh: f32, roughness: f32) -> f32 {
+    let inv = 1.0 / max(roughness * roughness, 1e-3);
+    let sin2 = max(1.0 - noh * noh, 0.0078125);
+    return (2.0 + inv) * pow(sin2, inv * 0.5) / (2.0 * PI);
+}
+
+// Sheen's visibility (Neubelt and Pettineo's).
+fn v_neubelt(nov: f32, nol: f32) -> f32 {
+    return saturate(1.0 / (4.0 * (nol + nov - nol * nov)));
+}
+
+// How much of the light coming from the view's way a white sheen of `roughness` gives back
+// (its directional albedo), fitted to the integral of the two above.
+fn sheen_albedo(nov: f32, roughness: f32) -> f32 {
+    let r = max(roughness, 0.05);
+    return saturate(exp(1.045 - 3.088 * r + 1.513 * r * r - (2.192 + 0.789 / r - 1.699 * r) * nov));
+}
+
+// What a sheen leaves of the light of the surface under it: what it reflects itself taken
+// out, so cloth isn't brighter than the light falling on it.
+fn sheen_keep(s: Lit, nov: f32) -> f32 {
+    let peak = max(max(s.sheen.r, s.sheen.g), s.sheen.b);
+    return 1.0 - peak * sheen_albedo(nov, s.sheen.w);
+}
+
+// Anisotropic GGX with its visibility (as KHR_materials_anisotropy has them): highlights
+// rougher along the direction (`aniso.xyz`), as smooth as the surface across it.
+fn aniso_specular(s: Lit, l_dir: vec3<f32>, h: vec3<f32>, nov: f32, nol: f32) -> f32 {
+    let t = s.aniso.xyz;
+    let b = cross(s.n, t);
+    let at = mix(s.alpha, 1.0, s.aniso.w * s.aniso.w);
+    let ab = s.alpha;
+    let a2 = at * ab;
+    let d = vec3<f32>(ab * dot(t, h), at * dot(b, h), a2 * dot(s.n, h));
+    let w2 = a2 / max(dot(d, d), 1e-20);
+    let dist = a2 * w2 * w2 / PI;
+    let lv = nol * length(vec3<f32>(at * dot(t, s.v), ab * dot(b, s.v), nov));
+    let ll = nov * length(vec3<f32>(at * dot(t, l_dir), ab * dot(b, l_dir), nol));
+    return dist * 0.5 / max(lv + ll, 1e-5);
+}
+
+// The direction an anisotropic surface reflects its surroundings from: its normal bent
+// across the direction it stretches highlights along, the more the smoother it is (the glTF
+// sample viewer's approximation).
+fn aniso_reflection(s: Lit) -> vec3<f32> {
+    let b = cross(s.n, s.aniso.xyz);
+    let across = cross(cross(b, s.v), b);
+    if (dot(across, across) < 1e-8) {
+        return reflect(-s.v, s.n);
+    }
+    let a = pow(1.0 - s.aniso.w * (1.0 - s.roughness), 4.0);
+    return reflect(-s.v, normalize(mix(normalize(across), s.n, a)));
+}
+
+// What's seen through a transmissive surface at `world`: the opaque scene behind it, bent
+// through the object's thickness (straight through where it has none: thin glass), blurred
+// as rough as the surface is (the copy's smaller levels), and dimmed on its way through by
+// the attenuation colour (Beer's law).
+fn transmitted(s: Lit, l: MatLayers, o: Object, world: vec3<f32>) -> vec3<f32> {
+    let ior = max(l.transmission.y, 1.0);
+    let scale = (length(o.model[0].xyz) + length(o.model[1].xyz) + length(o.model[2].xyz)) / 3.0;
+    let thickness = max(l.transmission.z, 0.0) * scale;
+    var exit = world;
+    let bent = refract(-s.v, s.n, 1.0 / ior);
+    if (thickness > 0.0 && dot(bent, bent) > 1e-8) {
+        exit = world + normalize(bent) * thickness;
+    }
+    let clip = frame.view_proj * vec4<f32>(exit, 1.0);
+    let uv = clip.xy / max(clip.w, 1e-6) * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5);
+    let width = f32(textureDimensions(scene_color_map).x);
+    let rough = saturate((s.roughness - 0.03) / 0.97);
+    let lod = log2(width) * rough * saturate(ior * 2.0 - 2.0);
+    let at = clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0));
+    var behind = textureSampleLevel(scene_color_map, linear_clamp, at, lod).rgb;
+    if (thickness > 0.0 && l.transmission.w > 0.0) {
+        let k = thickness / l.transmission.w;
+        behind = behind * pow(max(l.attenuation, vec3<f32>(1e-4)), vec3<f32>(k));
+    }
+    return behind;
 }
 
 fn direct(s: Lit, l_dir: vec3<f32>, radiance: vec3<f32>, highlights: bool) -> vec3<f32> {
@@ -424,13 +539,34 @@ fn direct(s: Lit, l_dir: vec3<f32>, radiance: vec3<f32>, highlights: bool) -> ve
     let nov = max(dot(s.n, s.v), 1e-4);
     let noh = max(dot(s.n, h), 0.0);
     let voh = max(dot(s.v, h), 0.0);
-    let f = f_schlick(s.f0, voh);
+    let f = f_schlick90(s.f0, s.f90, voh);
     var spec = vec3<f32>(0.0);
     if (highlights) {
-        spec = d_ggx(noh, s.alpha) * v_smith(nov, nol, s.alpha) * f;
+        if (s.aniso.w > 0.0) {
+            spec = aniso_specular(s, l_dir, h, nov, nol) * f;
+        } else {
+            spec = d_ggx(noh, s.alpha) * v_smith(nov, nol, s.alpha) * f;
+        }
     }
     let diffuse = s.albedo * (vec3<f32>(1.0) - f) / PI;
-    return (diffuse + spec) * radiance * nol;
+    var c = (diffuse + spec) * nol;
+    // Sheen over it (cloth): its own lobe, what it reflects taken from the base.
+    if (any(s.sheen.rgb > vec3<f32>(0.0))) {
+        let sheen = s.sheen.rgb * d_charlie(noh, s.sheen.w) * v_neubelt(nov, nol);
+        c = c * sheen_keep(s, nov) + sheen * nol;
+    }
+    // A clearcoat over all of it (car paint, varnish): a second highlight, on the mesh's own
+    // normal; under it, what its reflection leaves.
+    if (s.coat.x > 0.0) {
+        let fc = coat_fresnel(voh) * s.coat.x;
+        c = c * (1.0 - fc);
+        if (highlights) {
+            let cnol = saturate(dot(s.coat_n, l_dir));
+            let cnoh = saturate(dot(s.coat_n, h));
+            c = c + d_ggx(cnoh, s.coat.y * s.coat.y) * v_kelemen(voh) * fc * cnol;
+        }
+    }
+    return c * radiance;
 }
 
 // A light on a surface light goes in under (skin, wax, leaves): its diffuse light wraps past
@@ -593,6 +729,8 @@ fn area_light(s: Lit, si: SurfaceInput, l: GpuLight, world: vec3<f32>, highlight
         sp.color = vec3<f32>(0.0);
         sp.alpha = alpha;
         sp.roughness = sqrt(alpha);
+        // (its sheen is in the diffuse part's)
+        sp.sheen = vec4<f32>(0.0);
         let keep = (s.alpha / alpha) * (s.alpha / alpha);
         var eq = radiance * shape_area * max(dot(-ld, facing), 0.0) / (dq * dq);
         // Its cookie where the highlight comes from, as blurred as the highlight's spread.
@@ -669,6 +807,8 @@ fn tube_light(s: Lit, si: SurfaceInput, l: GpuLight, world: vec3<f32>, highlight
         sp.color = vec3<f32>(0.0);
         sp.alpha = alpha;
         sp.roughness = sqrt(alpha);
+        // (its sheen is in the diffuse part's)
+        sp.sheen = vec4<f32>(0.0);
         let keep = (s.alpha / alpha) * (s.alpha / alpha) * (s.alpha / along_lobe);
         let eq = l.color.rgb / (dq * dq);
         out.rest = out.rest + material_light(sp, si, lq, eq * keep * fade, shadow, 5u, true);
@@ -999,12 +1139,26 @@ fn shade(in: VsOut, front: bool) -> Shaded {
     s.color = base;
     s.metallic = metallic;
     s.smoothness = sp.z;
-    s.albedo = base * (1.0 - metallic);
-    s.f0 = mix(vec3<f32>(0.04), base, metallic);
+    // Transmission takes the place of the diffuse light (not a metal's).
+    let through = m.layers.transmission.x * (1.0 - metallic);
+    s.albedo = base * (1.0 - metallic) * (1.0 - through);
+    // Specular (and the index of refraction) set the non-metal part's reflectance.
+    var f0 = vec3<f32>(0.04);
+    var f90 = 1.0;
+    if (has_flag(16384u | 32768u)) {
+        f0 = m.layers.specular.rgb;
+        f90 = m.layers.specular.w;
+    }
+    s.f0 = mix(f0, base, metallic);
+    s.f90 = mix(f90, 1.0, metallic);
     s.roughness = clamp(1.0 - sp.z, 0.03, 1.0);
     s.alpha = s.roughness * s.roughness;
     s.subsurface = m.subsurface;
     s.thickness = m.thickness;
+    s.coat = m.layers.clearcoat;
+    s.coat_n = m.layers.coat_normal;
+    s.sheen = m.layers.sheen;
+    s.aniso = m.layers.anisotropy;
     let frag = in.clip.xy;
     let view_z = (frame.view * vec4<f32>(in.world, 1.0)).z;
     let receive = o.probes.w > 0.5;
@@ -1012,7 +1166,7 @@ fn shade(in: VsOut, front: bool) -> Shaded {
     var ao = 1.0;
     // The screen's ambient occlusion is the opaque world's: a blended surface (transparent,
     // fade, additive) writes no depth, so what it holds is the AO of what's behind it.
-    if (frame.grid.w > 0.5 && !has_flag(16u | 32u | 128u)) {
+    if (frame.grid.w > 0.5 && !has_flag(16u | 32u | 128u | 16384u)) {
         ao = textureSampleLevel(ao_map, linear_clamp, frag * frame.viewport.zw, 0.0).r;
     }
     let occlusion = sp.y * ao;
@@ -1104,25 +1258,61 @@ fn shade(in: VsOut, front: bool) -> Shaded {
     }
     // Ambient: the shader's own, or Standard's.
     let nov = max(dot(s.n, s.v), 1e-4);
-    let brdf = env_brdf(s.f0, s.roughness, nov);
+    let ab = env_brdf_ab(s.roughness, nov);
+    let brdf = s.f0 * ab.x + s.f90 * ab.y;
+    let ambient = object_ambient(o, n, in.uv1, in.world);
+    // What the layers over the base leave of its light: a sheen's own reflection taken out,
+    // and a clearcoat's.
+    var keep = 1.0;
+    var coat_f = 0.0;
+    if (any(s.sheen.rgb > vec3<f32>(0.0))) {
+        keep = sheen_keep(s, nov);
+    }
+    if (s.coat.x > 0.0) {
+        coat_f = coat_fresnel(max(dot(s.coat_n, s.v), 1e-4)) * s.coat.x;
+        keep = keep * (1.0 - coat_f);
+    }
     if (material_has_ambient()) {
         let env = ambient_specular(o, in.world, reflect(-s.v, n), s.roughness);
-        color = color + material_ambient(s, si, occlusion, object_ambient(o, n, in.uv1, in.world), env);
+        color = color + material_ambient(s, si, occlusion, ambient, env);
     } else if (split) {
-        scatter += object_ambient(o, n, in.uv1, in.world) * s.albedo * occlusion;
+        scatter += ambient * s.albedo * occlusion * keep;
     } else {
-        color = color + object_ambient(o, n, in.uv1, in.world) * s.albedo * occlusion;
+        color = color + ambient * s.albedo * occlusion * keep;
     }
+    out.roughness = s.roughness;
     if (!material_has_ambient() && has_flag(2u)) {
-        let r = reflect(-s.v, n);
+        var r = reflect(-s.v, n);
+        if (s.aniso.w > 0.0) {
+            r = aniso_reflection(s);
+        }
         // Specular occlusion from the ambient occlusion (cheap, after Lagarde).
         let spec_occ = saturate(pow(nov + occlusion, exp2(-16.0 * s.roughness - 1.0)) - 1.0 + occlusion);
         let env = ambient_specular(o, in.world, r, s.roughness);
-        out.spec_weight = brdf * spec_occ;
+        out.spec_weight = brdf * spec_occ * keep;
         out.env_spec = env;
         color = color + env * out.spec_weight;
+        if (s.coat.x > 0.0) {
+            // The coat's reflection is the one screen-space and traced reflections replace
+            // (sharp, on top); the base's stays the probes'.
+            let cnov = max(dot(s.coat_n, s.v), 1e-4);
+            let coat_occ = saturate(pow(cnov + occlusion, exp2(-16.0 * s.coat.y - 1.0)) - 1.0 + occlusion);
+            let coat_env = ambient_specular(o, in.world, reflect(-s.v, s.coat_n), s.coat.y);
+            out.spec_weight = vec3<f32>(env_brdf(vec3<f32>(0.04), s.coat.y, cnov).x * s.coat.x * coat_occ);
+            out.env_spec = coat_env;
+            out.roughness = s.coat.y;
+            color = color + coat_env * out.spec_weight;
+        }
     }
-    out.roughness = s.roughness;
+    // A sheen's light from the surroundings: as diffuse light, brighter at grazing angles.
+    if (any(s.sheen.rgb > vec3<f32>(0.0))) {
+        color = color + s.sheen.rgb * sheen_albedo(nov, s.sheen.w) * ambient * occlusion * (1.0 - coat_f);
+    }
+    // Transmission: the scene behind, through it, tinted by its colour, less what it reflects.
+    if (through > 0.0) {
+        let behind = transmitted(s, m.layers, o, in.world);
+        color = color + behind * base * through * (vec3<f32>(1.0) - brdf) * keep;
+    }
     color = color + em;
     out.color = apply_fog(color, in.world);
     if (split) {
@@ -1226,6 +1416,12 @@ fn transparent_color(in: VsOut, front: bool) -> vec4<f32> {
     // alpha 0 keeps all of what's behind).
     if (has_flag(128u)) {
         return vec4<f32>(s.color * s.alpha, 0.0);
+    }
+    // Transmissive: what's behind is in its colour already (opaque, unless its surface fades
+    // or is transparent).
+    if (has_flag(16384u)) {
+        let a = select(1.0, s.alpha, has_flag(16u | 32u));
+        return vec4<f32>(s.color * a, a);
     }
     if (has_flag(32u)) {
         return vec4<f32>(s.color * s.alpha, s.alpha);
