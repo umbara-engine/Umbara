@@ -2163,6 +2163,7 @@ const GRAPHICS_SECTIONS: &[inspector::Section] = &[
             "cascade_split",
             "shadow_filtering",
             "shadow_softness",
+            "ray_traced_shadows",
         ],
     ),
     (

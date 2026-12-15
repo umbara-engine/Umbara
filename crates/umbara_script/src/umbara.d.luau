@@ -1688,6 +1688,8 @@ declare Graphics: {
 	frame_generation: "Off" | "2x" | "3x" | "4x" | "Auto",
 	-- Reflections set to Ray Traced trace through the scene (off: screen-space).
 	ray_tracing: boolean,
+	-- With ray_tracing, on ray-tracing hardware: the sun's shadows traced through the scene.
+	ray_traced_shadows: boolean,
 }
 
 export type RaycastHit = { entity: Entity, point: vector, normal: vector, distance: number }

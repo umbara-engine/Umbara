@@ -25,7 +25,8 @@ struct Params {
     opts: vec4<f32>,
     // Width, height, 1/width, 1/height.
     size: vec4<f32>,
-    // Jitter on (temporal anti-aliasing smooths its noise), unused.
+    // Jitter on (temporal anti-aliasing smooths its noise), the channel of the sun whose
+    // shadows are traced plus one (0: none).
     extra: vec4<f32>,
 }
 
@@ -33,6 +34,8 @@ struct Params {
 @group(0) @binding(1) var depth_tex: texture_depth_2d;
 @group(0) @binding(2) var out_tex: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(3) var blue_tex: texture_2d<f32>;
+// The traced sun's visibility (rtshadow.wgsl), in red.
+@group(0) @binding(4) var sun_tex: texture_2d<f32>;
 
 fn view_pos(uv: vec2<f32>, d: f32) -> vec3<f32> {
     let ndc = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, d, 1.0);
@@ -157,6 +160,10 @@ fn cs_contact(@builtin(global_invocation_id) id: vec3<u32>) {
             march(2u, pos, n, jitter, size),
             march(3u, pos, n, jitter, size),
         );
+        let traced = i32(p.extra.y) - 1;
+        if (traced >= 0) {
+            lit[traced] *= mix(1.0, textureLoad(sun_tex, px, 0).r, p.strengths[traced]);
+        }
     }
     textureStore(out_tex, px, lit);
 }

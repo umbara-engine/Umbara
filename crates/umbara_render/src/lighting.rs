@@ -260,8 +260,15 @@ impl Reach {
 }
 
 /// The lights' plan: their data for the GPU, and their shadow maps' tiles with what casts on
-/// each. `casts`: per object, the light layers it casts shadows for (0: none).
-pub(crate) fn plan(view: &View, bounds: &[Bounds], casts: &[u8]) -> LightPlan {
+/// each. `casts`: per object, the light layers it casts shadows for (0: none). `traced`: with
+/// the sun's shadows traced, per object whether rays meet it: those don't cast into its
+/// cascades, and the sun takes a contact shadows' channel for what's traced.
+pub(crate) fn plan(
+    view: &View,
+    bounds: &[Bounds],
+    casts: &[u8],
+    traced: Option<&[bool]>,
+) -> LightPlan {
     let q = &view.quality;
     // Whether an object casting for `mask` casts a light's shadow.
     let layered = q.light_layers;
@@ -322,6 +329,7 @@ pub(crate) fn plan(view: &View, bounds: &[Bounds], casts: &[u8]) -> LightPlan {
                 .enumerate()
                 .filter(|(i, b)| {
                     casts_for(casts[*i], sun)
+                        && traced.is_none_or(|t| !t.get(*i).copied().unwrap_or(false))
                         && cascade.reaches(light_view.transform_point3(b.center), b.radius)
                 })
                 .map(|(i, _)| i)
@@ -461,8 +469,18 @@ pub(crate) fn plan(view: &View, bounds: &[Bounds], casts: &[u8]) -> LightPlan {
 
     // Contact shadows: the lights asking for them (with shadows on), directional first, then
     // the nearest to the eye; a channel each, up to four.
+    // The sun whose shadows are traced: the one with the cascades.
+    let traced_sun = traced.and_then(|_| {
+        lights
+            .iter()
+            .position(|l| l.kind == LightKind::Directional && l.shadow.is_some())
+            .filter(|_| shadows_on)
+    });
     let mut wanting: Vec<usize> = (0..lights.len())
-        .filter(|&i| shadows_on && lights[i].shadow.is_some_and(|s| s.contact > 0.0))
+        .filter(|&i| {
+            shadows_on
+                && (traced_sun == Some(i) || lights[i].shadow.is_some_and(|s| s.contact > 0.0))
+        })
         .collect();
     wanting.sort_by(|&a, &b| {
         let key = |i: usize| {
@@ -496,6 +514,12 @@ pub(crate) fn plan(view: &View, bounds: &[Bounds], casts: &[u8]) -> LightPlan {
             range: l.range,
             length: s.contact,
             strength: s.strength,
+            traced: traced_sun == Some(i),
+            size: match s.filter {
+                ShadowFilter::Hard => 0.0,
+                // At least the real sun's (half a degree).
+                _ => s.size.max(0.0093),
+            },
         });
     }
     let mut data = Vec::with_capacity(lights.len() * LIGHT_SIZE);
@@ -1107,7 +1131,7 @@ mod tests {
             layers: u8::MAX,
             cookie: None,
         }];
-        let plan = plan(&view, &[], &[]);
+        let plan = plan(&view, &[], &[], None);
         // Its third row's w is the inner edge, the fourth's x the outer.
         let (inner, outer) = (plan.data[11], plan.data[12]);
         assert_eq!(outer, 0.9);
@@ -1158,7 +1182,7 @@ mod tests {
             // Far beyond the view along the sun: past the cascades' far side.
             at(Vec3::new(0.0, -100.0, -600.0), 1.0),
         ];
-        let plan = plan(&view, &bounds, &[u8::MAX; 4]);
+        let plan = plan(&view, &bounds, &[u8::MAX; 4], None);
         let cascades: Vec<&TilePlan> = plan.tiles.iter().filter(|t| t.cascade.is_some()).collect();
         assert_eq!(cascades.len(), 2);
         for t in &cascades {
@@ -1174,7 +1198,7 @@ mod tests {
         // With light layers on, only what's on the light's layers casts its shadow.
         view.lights[0].layers = 0b10;
         let first = |view: &View| {
-            let plan = super::plan(view, &bounds, &[0b01, 0b11, 0, 0]);
+            let plan = super::plan(view, &bounds, &[0b01, 0b11, 0, 0], None);
             let first = plan.tiles.iter().find(|t| t.cascade == Some(0));
             first.map(|t| t.casters.clone()).unwrap_or_default()
         };

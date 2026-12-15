@@ -436,6 +436,7 @@ pub fn quality(g: &GraphicsSettings) -> Quality {
         shadow_softness: g.softness(),
         ssr: false,
         ray_tracing: g.ray_tracing,
+        ray_traced_shadows: g.ray_traced_shadows,
         reflection_probes: g.reflection_probes,
         bloom: false,
         occlusion_culling: g.occlusion_culling,
@@ -3645,8 +3646,8 @@ pub fn cameras(
         }
         // What the view can't show (out of its frustum, casting no shadow it shows) left out,
         // unless something draws or traces the scene from elsewhere with what it's given: a
-        // mirror, realtime GI or light probes, reflections traced through the scene, a probe's
-        // capture.
+        // mirror, realtime GI or light probes, reflections or the sun's shadows traced through
+        // the scene, a probe's capture.
         let everything = probe_due
             || view.planar.is_some()
             || view.realtime_gi.is_some()
@@ -3654,7 +3655,8 @@ pub fn cameras(
             || (view.quality.ssr
                 && view.quality.ray_tracing
                 && view.post.ssr_ray_traced
-                && view.post.ssr_intensity > 0.0);
+                && view.post.ssr_intensity > 0.0)
+            || (view.quality.ray_tracing && view.quality.ray_traced_shadows);
         let reach = (!everything).then(|| umbara_render::Reach::of(&view));
         let shown = |it: &DrawItem, shadow_only: bool| {
             reach.as_ref().is_none_or(|r| r.keeps(it, shadow_only))
@@ -4591,6 +4593,12 @@ mod tests {
         assert!(!quality(&g).ray_tracing, "ray tracing off by default");
         g.ray_tracing = true;
         assert!(quality(&g).ray_tracing);
+        assert!(
+            !quality(&g).ray_traced_shadows,
+            "traced shadows off by default"
+        );
+        g.ray_traced_shadows = true;
+        assert!(quality(&g).ray_traced_shadows);
     }
 
     /// The project's shadow settings as the renderer takes them: each light's filter (its own,

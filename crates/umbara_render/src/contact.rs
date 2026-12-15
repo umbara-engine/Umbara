@@ -48,9 +48,13 @@ pub(crate) struct ContactLight {
     pub direction: Vec3,
     pub position: Vec3,
     pub range: f32,
-    /// How far the rays go (meters).
+    /// How far the rays go (meters; 0: none, the channel only for its traced shadows).
     pub length: f32,
     pub strength: f32,
+    /// The sun whose shadows are traced ([`crate::rtshadow`]): they're in its channel too.
+    pub traced: bool,
+    /// Its disc's angular diameter (radians; 0: hard shadows), for its traced shadows.
+    pub size: f32,
 }
 
 /// What a contact shadows pass needs from the view.
@@ -64,6 +68,9 @@ pub(crate) struct ContactInput<'a> {
     pub depth: &'a wgpu::TextureView,
     /// Blue noise, for where each pixel's steps start.
     pub noise: &'a wgpu::TextureView,
+    /// The traced sun's visibility (red), multiplied into its light's channel (white when
+    /// none is traced).
+    pub sun: &'a wgpu::TextureView,
 }
 
 impl ContactPipeline {
@@ -108,7 +115,13 @@ impl ContactPipeline {
                 input.view.transform_point3(l.position)
             };
             params.extend([v.x, v.y, v.z, length]);
-            kinds[k] = if l.directional { 1.0 } else { 2.0 };
+            kinds[k] = if l.length <= 0.0 {
+                0.0
+            } else if l.directional {
+                1.0
+            } else {
+                2.0
+            };
             ranges[k] = l.range.max(0.0);
             strengths[k] = l.strength.clamp(0.0, 1.0);
         }
@@ -117,7 +130,14 @@ impl ContactPipeline {
         params.extend(strengths);
         params.extend([STEPS, 0.0, 0.0, (input.frame % 4096) as f32]);
         params.extend([w as f32, h as f32, 1.0 / w as f32, 1.0 / h as f32]);
-        params.extend([if input.jitter { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0]);
+        // The traced sun's channel, plus one (0: none).
+        let traced = input
+            .lights
+            .iter()
+            .take(4)
+            .position(|l| l.traced)
+            .map_or(0.0, |c| c as f32 + 1.0);
+        params.extend([if input.jitter { 1.0 } else { 0.0 }, traced, 0.0, 0.0]);
         queue.write_buffer(&t.params, 0, util::f32s(&params));
         let group = util::bind(
             device,
@@ -127,6 +147,7 @@ impl ContactPipeline {
                 util::tex(input.depth),
                 util::tex(&t.out),
                 util::tex(input.noise),
+                util::tex(input.sun),
             ],
         );
         util::dispatch(

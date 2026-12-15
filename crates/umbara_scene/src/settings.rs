@@ -512,6 +512,11 @@ pub struct GraphicsSettings {
     /// Traced) do so. Off, they fall back to their screen-space methods. The scene's
     /// hierarchy for rays is built on another thread and kept as things move.
     pub ray_tracing: bool,
+    /// Ray-traced sun shadows: with Ray Tracing on, on a GPU with ray-tracing hardware, the
+    /// sun's shadows are traced through the scene: as soft as its Light Size, and as far as
+    /// the view sees. Its cascades keep only what rays don't meet (skinned and transparent
+    /// objects). Elsewhere, its cascades alone.
+    pub ray_traced_shadows: bool,
 }
 
 /// A post-processing effect's setting a script set on a volume (`volume.bloom.intensity =
@@ -576,6 +581,7 @@ impl Default for GraphicsSettings {
             light_layers: false,
             light_layer_names: default_light_layer_names(),
             ray_tracing: false,
+            ray_traced_shadows: false,
         }
     }
 }

@@ -163,7 +163,11 @@ mod tests {
 
     /// A channel's values, 0 to 1, from the data.
     fn channel(c: usize) -> Vec<f32> {
-        DATA.as_chunks::<4>().0.iter().map(|p| p[c] as f32 / 255.0).collect()
+        DATA.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| p[c] as f32 / 255.0)
+            .collect()
     }
 
     /// The mean of each `b` × `b` block's average's square distance from one half: how much

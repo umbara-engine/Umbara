@@ -927,6 +927,7 @@ fn graphics_table(lua: &Lua, g: &GraphicsSettings) -> mlua::Result<Table> {
         name_of(&FRAME_GENERATION, g.frame_generation),
     )?;
     t.set("ray_tracing", g.ray_tracing)?;
+    t.set("ray_traced_shadows", g.ray_traced_shadows)?;
     Ok(t)
 }
 
@@ -971,6 +972,7 @@ fn graphics_from_table(t: &Table, d: &GraphicsSettings) -> GraphicsSettings {
         light_layers: d.light_layers,
         light_layer_names: d.light_layer_names.clone(),
         ray_tracing: flag("ray_tracing", d.ray_tracing),
+        ray_traced_shadows: flag("ray_traced_shadows", d.ray_traced_shadows),
     }
 }
 

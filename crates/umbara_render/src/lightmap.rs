@@ -241,7 +241,7 @@ impl Renderer {
             compilation_options: Default::default(),
             cache: None,
         });
-        let plan = crate::lighting::plan(template, &[], &[]);
+        let plan = crate::lighting::plan(template, &[], &[], None);
         let mut light_data = plan.data.clone();
         if light_data.is_empty() {
             light_data = vec![0.0; crate::lighting::LIGHT_SIZE];

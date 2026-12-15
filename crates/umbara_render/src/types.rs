@@ -526,6 +526,10 @@ pub struct Quality {
     /// Ray tracing: what asks to be traced through the scene (reflections) is; off, it falls
     /// back to the screen.
     pub ray_tracing: bool,
+    /// With ray tracing on a GPU with ray-tracing hardware: the sun's shadows are traced
+    /// through the scene ([`crate::rtshadow`]), soft as wide as its disc and reaching as
+    /// far as the view; its cascades keep only what rays don't meet (skinned, transparent).
+    pub ray_traced_shadows: bool,
     pub reflection_probes: bool,
     pub bloom: bool,
     /// Objects hidden behind others aren't drawn (found against a depth pyramid, Hi-Z).
@@ -568,6 +572,7 @@ impl Default for Quality {
             shadow_softness: 1.0,
             ssr: true,
             ray_tracing: false,
+            ray_traced_shadows: false,
             reflection_probes: true,
             bloom: true,
             msaa: 1,

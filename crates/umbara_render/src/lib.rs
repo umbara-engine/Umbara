@@ -49,6 +49,7 @@ mod planar;
 mod post;
 pub mod probes;
 mod rtr;
+mod rtshadow;
 mod smaa;
 mod ssgi;
 mod ssr;
@@ -335,6 +336,8 @@ struct ViewTextures {
     ao: Option<ao::AoTextures>,
     /// Contact shadows, made the first time they're on.
     contact: Option<contact::ContactTextures>,
+    /// The sun's ray-traced shadows' images, made the first time they're on.
+    rtshadow: Option<rtshadow::RtShadowTextures>,
     /// Volumetric fog, made the first time it's on.
     fog: Option<volumetric::VolumetricTextures>,
     /// The physical sky's clouds, made the first time there are some.
@@ -429,6 +432,7 @@ impl ViewTextures {
             particles: Default::default(),
             ssr: None,
             rtr: None,
+            rtshadow: None,
             ssgi: None,
             ditto: ditto.then(|| dittosr::DittoTextures::new(device, internal, output)),
             camera: [0.1, 1000.0, 0.0],
@@ -583,6 +587,8 @@ pub struct Renderer {
     planar_blur: Option<planar::PlanarTextures>,
     /// Ray-traced reflections' passes, made the first time they're on.
     rtr: Option<rtr::RtrPipelines>,
+    /// The sun's ray-traced shadows' passes, made the first time they're on.
+    rtshadow: Option<rtshadow::RtShadowPipelines>,
     /// The pictures the view's lights shine through.
     cookies: cookies::Cookies,
     ssgi: ssgi::SsgiPipelines,
@@ -1292,6 +1298,7 @@ impl Renderer {
             planar: planar::PlanarPipelines::new(device),
             planar_blur: None,
             rtr: None,
+            rtshadow: None,
             cookies: cookies::Cookies::new(device, queue),
             atmosphere: atmosphere::Atmosphere::new(device, queue),
             ssgi: ssgi::SsgiPipelines::new(device, queue, &view_layout),
@@ -2442,7 +2449,22 @@ impl Renderer {
                 }
             })
             .collect();
-        let plan = lighting::plan(view, &bounds, &casts);
+        // The sun's shadows traced through the scene: on hardware that traces rays (its
+        // structure follows what moves each frame), once the structure is there.
+        let traced_sun = q.ray_tracing
+            && q.ray_traced_shadows
+            && q.shadow_resolution > 0
+            && hwrt::enabled(&device)
+            && {
+                self.ensure_bvh_soon(items);
+                self.scene_bvh.as_ref().is_some_and(|b| b.fits)
+            };
+        let traced: Vec<bool> = if traced_sun {
+            items.iter().map(bvh::traced).collect()
+        } else {
+            Vec::new()
+        };
+        let plan = lighting::plan(view, &bounds, &casts, traced_sun.then_some(&traced[..]));
         drop(planning);
 
         // Off in the graphics settings, or at nothing in the camera's post-processing: skipped.
@@ -2517,7 +2539,7 @@ impl Renderer {
         {
             self.ensure_bvh_soon(items);
             if let Some(b) = &self.scene_bvh {
-                let plan = lighting::plan(view, &[], &[]);
+                let plan = lighting::plan(view, &[], &[], None);
                 let mut data = plan.data.clone();
                 if data.is_empty() {
                     data = vec![0.0; lighting::LIGHT_SIZE];
@@ -3330,6 +3352,49 @@ impl Renderer {
             );
             self.mark(&mut encoder, "Ambient Occlusion");
         }
+        // The sun's shadows traced, for the contact shadows' pass to put in its channel.
+        let sun_traced = match (
+            traced_sun,
+            self.scene_bvh.as_ref(),
+            plan.contact.iter().find(|c| c.traced),
+        ) {
+            (true, Some(bvh), Some(sun)) => {
+                let pipelines = self
+                    .rtshadow
+                    .get_or_insert_with(|| rtshadow::RtShadowPipelines::new(&device));
+                if vt.rtshadow.as_ref().is_none_or(|t| !t.fits(internal)) {
+                    vt.rtshadow = Some(rtshadow::RtShadowTextures::new(&device, internal));
+                }
+                vt.rtshadow.as_mut().map(|t| {
+                    pipelines.run(
+                        &device,
+                        &queue,
+                        &mut encoder,
+                        t,
+                        view,
+                        &rtshadow::RtShadowInput {
+                            sun: rtshadow::TracedSun {
+                                direction: sun.direction,
+                                size: sun.size,
+                            },
+                            bvh,
+                            depth: &vt.depth,
+                            normals: &vt.normal,
+                            velocity: &vt.velocity,
+                            noise: &self.blue_noise,
+                        },
+                    );
+                    t.output().clone()
+                })
+            }
+            _ => {
+                vt.rtshadow = None;
+                None
+            }
+        };
+        if sun_traced.is_some() {
+            self.mark(&mut encoder, "Ray-Traced Shadows");
+        }
         if let (true, Some(c)) = (wants_contact, &vt.contact) {
             self.contact.run(
                 &device,
@@ -3344,6 +3409,7 @@ impl Renderer {
                     jitter: temporal,
                     depth: &vt.depth,
                     noise: &self.blue_noise,
+                    sun: sun_traced.as_ref().unwrap_or(&self.white),
                 },
             );
             self.mark(&mut encoder, "Contact Shadows");
@@ -4261,6 +4327,7 @@ impl Renderer {
             },
             &[],
             &[],
+            None,
         );
         let vp = view.view_proj();
         let f = frame_uniform(
@@ -7573,6 +7640,156 @@ fn surface(in: SurfaceInput) -> Surface { return default_surface(); }
             unreachable!()
         };
         assert!((-21..=-13).contains(&best), "moved with the wind: {best}");
+    }
+
+    /// A device with ray queries (`None`: the GPU has none, or no GPU).
+    fn ray_query_device() -> Option<(wgpu::Device, wgpu::Queue)> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
+        if !adapter
+            .features()
+            .contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
+        {
+            eprintln!("no ray queries on this GPU");
+            return None;
+        }
+        let mut d = wgpu::DeviceDescriptor {
+            required_limits: gpu::limits(&adapter.limits()),
+            ..Default::default()
+        };
+        gpu::add_ray_query(&adapter, &mut d);
+        pollster::block_on(adapter.request_device(&d)).ok()
+    }
+
+    /// The sun's shadows traced: seen from straight above (10 m up), a floor with a box held
+    /// over it, east, and a shadow-only box (which rays don't meet), west; the sun from the
+    /// south, its shadows `distance` far. Returns how dark the floor is (0 to 255) north of
+    /// each box, where their shadows fall, and between them, in the light.
+    fn traced_sun_shade(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        traced: bool,
+        distance: f32,
+    ) -> [f32; 3] {
+        let mut renderer = Renderer::new(device, queue);
+        let proj = glam::camera::rh::proj::directx::orthographic(-4.0, 4.0, -4.0, 4.0, 0.1, 100.0);
+        let look = glam::camera::rh::view::look_at_mat4(Vec3::Y * 10.0, Vec3::ZERO, Vec3::NEG_Z);
+        let mut view = View::new(look, proj, true, 0.1, 100.0);
+        view.clear = Clear::Color(Vec3::ZERO);
+        view.environment.ambient = AmbientMode::Color;
+        view.environment.ambient_color = Vec3::splat(0.05);
+        view.quality.bloom = false;
+        view.quality.ssr = false;
+        view.quality.anti_aliasing = AntiAliasing::None;
+        view.quality.ambient_occlusion = AmbientOcclusion::Off;
+        view.quality.shadow_distance = distance;
+        view.quality.ray_tracing = true;
+        view.quality.ray_traced_shadows = traced;
+        view.lights.push(Light {
+            kind: LightKind::Directional,
+            position: Vec3::ZERO,
+            // From the south (+z), 45 degrees up: shadows fall a box's height north of it.
+            direction: Vec3::new(0.0, -1.0, -1.0).normalize(),
+            color: Vec3::splat(2.0),
+            range: 0.0,
+            inner_cos: 1.0,
+            outer_cos: 1.0,
+            right: Vec3::X,
+            size: glam::Vec2::ZERO,
+            shadow: Some(LightShadow {
+                contact: 0.0,
+                filter: ShadowFilter::Hard,
+                strength: 1.0,
+                bias: 0.05,
+                normal_bias: 0.4,
+                size: 0.0,
+            }),
+            layers: u8::MAX,
+            cookie: None,
+        });
+        let white = Arc::new(Material {
+            key: "white".into(),
+            base_color: [1.0; 4],
+            smoothness: 0.0,
+            ..Default::default()
+        });
+        let item = |mesh: &str, model: Mat4, shadow_only: bool| DrawItem {
+            mesh_key: format!("builtin:{mesh}").into(),
+            mesh: umbara_assets::mesh::builtin(mesh).unwrap_or_default(),
+            material: white.clone(),
+            model,
+            prev_model: model,
+            tint: [1.0; 4],
+            cast_shadows: true,
+            receive_shadows: true,
+            receive_decals: true,
+            id: 1,
+            skin: None,
+            light: None,
+            lightmap: None,
+            shadow_only,
+            layer: 0,
+            light_layers: u8::MAX,
+            probe_anchor: None,
+        };
+        // Boxes a metre wide, their middles 1.5 m up: shadows 1 to 2 m north of them.
+        let boxed = |x: f32| Mat4::from_translation(Vec3::new(x, 1.5, 0.0));
+        let items = vec![
+            item("plane", Mat4::from_scale(Vec3::splat(8.0)), false),
+            item("cube", boxed(2.0), false),
+            item("cube", boxed(-2.0), true),
+        ];
+        let size = 128usize;
+        let mut target = Target::new(device, [size as u32; 2]);
+        for _ in 0..4 {
+            renderer.render(&mut target, &view, &items);
+        }
+        let Some(img) = renderer.read_pixels(&target) else {
+            unreachable!("readback works");
+        };
+        // A pixel is 1/16 m; north (-z) is up in the image.
+        let at = |x: f32, z: f32| {
+            let (px, py) = (((x + 4.0) * 16.0) as usize, ((z + 4.0) * 16.0) as usize);
+            let mut sum = 0.0;
+            for y in py - 2..py + 2 {
+                for x in px - 2..px + 2 {
+                    sum += f32::from(img.rgba[(y * size + x) * 4 + 1]);
+                }
+            }
+            sum / 16.0
+        };
+        [at(2.0, -1.5), at(-2.0, -1.5), at(0.0, -1.5)]
+    }
+
+    /// The sun's traced shadows fall where its cascades don't reach (past their distance),
+    /// and what rays don't meet (here a shadow-only caster; skinned and transparent ones too)
+    /// still casts into its cascades.
+    #[test]
+    fn traced_sun_shadows_reach_past_the_cascades() {
+        let gpu = gpu_lock();
+        let Some((device, queue)) = ray_query_device() else {
+            return;
+        };
+        // The camera 10 m over the floor; the cascades 5 m from it: none on the floor.
+        let [traced, other, lit] = traced_sun_shade(&device, &queue, true, 5.0);
+        assert!(
+            traced < lit * 0.5,
+            "shadowed past the cascades: {traced} vs {lit}"
+        );
+        assert!(
+            other > lit * 0.9,
+            "the shadow-only box needs the cascades: {other}"
+        );
+        let [cascades, _, lit] = traced_sun_shade(&device, &queue, false, 5.0);
+        assert!(
+            cascades > lit * 0.9,
+            "untraced: none past the cascades ({cascades})"
+        );
+        // Cascades reaching the floor: the traced box shadows it once, the other through them.
+        let [traced, other, lit] = traced_sun_shade(&device, &queue, true, 50.0);
+        assert!(traced < lit * 0.5, "traced: {traced} vs {lit}");
+        assert!(other < lit * 0.5, "in the cascades: {other} vs {lit}");
+        drop(gpu);
     }
 
     /// A point light's six shadow tiles are drawn once, kept while nothing moves, and drawn
