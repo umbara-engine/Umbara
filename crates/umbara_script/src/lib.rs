@@ -1910,6 +1910,15 @@ impl Runtime {
         self.audio.borrow().volume
     }
 
+    /// Whether a solid collider on the layers in `mask` stands between `from` and `to`, but
+    /// for those of the entities `skip` says: the physics world's answer to the audio engine's
+    /// occlusion rays (`umbara_audio::Audio::occlude`).
+    pub fn blocked(&self, from: Vec3, to: Vec3, mask: u32, skip: &dyn Fn(Entity) -> bool) -> bool {
+        self.physics
+            .try_borrow()
+            .is_ok_and(|p| p.blocked(from, to, mask, skip))
+    }
+
     /// What scripts want of the pointer (`Screen.cursor_locked`, `Screen.cursor_visible`).
     pub fn cursor(&self) -> Cursor {
         let get = self.api.get::<mlua::Function>("cursor").ok();

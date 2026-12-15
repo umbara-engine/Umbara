@@ -3853,6 +3853,7 @@ fn range_for(name: &str) -> Option<std::ops::RangeInclusive<f32>> {
         | "viewport_height"
         | "sun_size"
         | "occlusion"
+        | "occlusion_strength"
         | "metallic"
         | "smoothness"
         | "cutoff"
@@ -4112,7 +4113,7 @@ fn field_ui(
     } else if let Some(v) = field.try_downcast_mut::<u32>() {
         if matches!(
             name,
-            "culling_mask" | "volume_mask" | "mesh_layers" | "collision_layers"
+            "culling_mask" | "volume_mask" | "mesh_layers" | "collision_layers" | "occlusion_mask"
         ) {
             layer_mask_ui(ui, v, id, ctx);
         } else {

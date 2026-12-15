@@ -5334,6 +5334,7 @@ dependencies = [
  "mint",
  "ron",
  "serde",
+ "umbara_physics",
  "umbara_scene",
  "web-time",
 ]

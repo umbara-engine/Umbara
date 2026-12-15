@@ -2975,6 +2975,26 @@ impl Physics {
         })
     }
 
+    /// Whether a solid collider (not a trigger) on the layers in `mask` stands between `from`
+    /// and `to`, leaving out the colliders of the entities `skip` says (those of what's at
+    /// either end): what muffles a sound behind a wall.
+    pub fn blocked(&self, from: Vec3, to: Vec3, mask: u32, skip: &dyn Fn(Entity) -> bool) -> bool {
+        let way = to - from;
+        let length = way.length();
+        if !length.is_finite() || length < 1e-4 {
+            return false;
+        }
+        match self.raycast(from, way, length, mask, false) {
+            None => false,
+            Some(hit) if !skip(hit.entity) => true,
+            // The nearest is left out: anything else on the way?
+            Some(_) => self
+                .raycast_all(from, way, length, mask, false)
+                .iter()
+                .any(|h| !skip(h.entity)),
+        }
+    }
+
     /// Everything a ray meets, nearest first.
     pub fn raycast_all(
         &self,

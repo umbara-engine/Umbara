@@ -979,3 +979,219 @@ fn listeners_hear_binaurally_where_sources_are() {
     run(&mut a, 8);
     assert!(a.is_playing(e));
 }
+
+/// A scene with a camera and nothing else (no ground, no cube round the listener).
+fn empty_scene() -> Scene {
+    let mut scene = Scene::new("t");
+    scene.spawn("Main Camera", None);
+    scene
+}
+
+/// A source at `at` that asks to be muffled behind colliders.
+fn occluded_source(scene: &mut Scene, at: Vec3) -> Entity {
+    let e = scene.spawn("Speaker", None);
+    scene.set_transform(e, Transform::from_position(at));
+    scene.insert(
+        e,
+        AudioSource {
+            clip: AudioClipRef::new("beep"),
+            looping: true,
+            spatial: true,
+            occlusion: true,
+            ..Default::default()
+        },
+    );
+    e
+}
+
+/// A static box collider of `size` at `at`.
+fn wall(scene: &mut Scene, at: Vec3, size: Vec3) -> Entity {
+    use umbara_scene::components::Collider;
+    let e = scene.spawn("Wall", None);
+    scene.set_transform(e, Transform::from_position(at));
+    scene.insert(
+        e,
+        Collider {
+            fit_to_mesh: false,
+            size,
+            ..Default::default()
+        },
+    );
+    e
+}
+
+/// `frames` frames of a sixtieth of a second: audio, then occlusion through `physics`.
+fn occlude(
+    a: &mut Audio<MockBackend>,
+    scene: &Scene,
+    physics: &umbara_physics::Physics,
+    frames: usize,
+) {
+    let mut clips = |g: &str| (g == "beep").then(|| beep(1.0));
+    for _ in 0..frames {
+        a.update(scene, Vec::new(), &mut clips);
+        a.occlude(scene, 1.0 / 60.0, &mut |from, to, mask, skip| {
+            physics.blocked(from, to, mask, skip)
+        });
+    }
+}
+
+/// A source behind a wall is muffled (a lower cutoff) and quieter; one in the open, one behind
+/// a trigger, one behind a wall on a layer the listener leaves out and one inside its own
+/// collider are clear. Half the strength, half as muffled.
+#[test]
+fn sources_behind_walls_are_muffled() {
+    use umbara_scene::components::Collider;
+    let mut scene = empty_scene();
+    listen(
+        &mut scene,
+        Vec3::ZERO,
+        Quat::IDENTITY,
+        Spatialization::Panning,
+    );
+    let behind = occluded_source(&mut scene, Vec3::new(0.0, 0.0, -10.0));
+    wall(
+        &mut scene,
+        Vec3::new(0.0, 0.0, -5.0),
+        Vec3::new(20.0, 20.0, 0.5),
+    );
+    let open = occluded_source(&mut scene, Vec3::new(0.0, 0.0, 10.0));
+    let near_trigger = occluded_source(&mut scene, Vec3::new(-10.0, 0.0, 0.0));
+    let trigger = wall(
+        &mut scene,
+        Vec3::new(-5.0, 0.0, 0.0),
+        Vec3::new(0.5, 20.0, 4.0),
+    );
+    scene.insert(
+        trigger,
+        Collider {
+            fit_to_mesh: false,
+            size: Vec3::new(0.5, 20.0, 4.0),
+            is_trigger: true,
+            ..Default::default()
+        },
+    );
+    let past_layer = occluded_source(&mut scene, Vec3::new(10.0, 0.0, 0.0));
+    let glass = wall(
+        &mut scene,
+        Vec3::new(5.0, 0.0, 0.0),
+        Vec3::new(0.5, 20.0, 4.0),
+    );
+    scene.set_layer(glass, 3);
+    let Some(camera) = scene.find("Main Camera") else {
+        unreachable!();
+    };
+    if let Some(mut l) = scene.get::<AudioListener>(camera) {
+        l.occlusion_mask = !(1 << 3);
+        scene.insert(camera, l);
+    }
+    let boxed = occluded_source(&mut scene, Vec3::new(0.0, 10.0, 0.0));
+    scene.insert(
+        boxed,
+        Collider {
+            fit_to_mesh: false,
+            size: Vec3::splat(2.0),
+            ..Default::default()
+        },
+    );
+    let mut physics = umbara_physics::Physics::default();
+    physics.sync(&scene);
+    let mut a = audio();
+    for e in [behind, open, near_trigger, past_layer, boxed] {
+        a.update(&scene, vec![AudioCommand::Play(scene.id(e))], &mut |g| {
+            (g == "beep").then(|| beep(1.0))
+        });
+    }
+    occlude(&mut a, &scene, &physics, 60);
+    assert!(
+        a.occlusion(behind) > 0.95,
+        "behind the wall: {}",
+        a.occlusion(behind)
+    );
+    for (name, e) in [
+        ("in the open", open),
+        ("behind a trigger", near_trigger),
+        ("behind a wall on another layer", past_layer),
+        ("inside its own collider", boxed),
+    ] {
+        assert!(a.occlusion(e) < 0.01, "{name}: {}", a.occlusion(e));
+    }
+    let heard = |e| {
+        let o = a.occlusion(e);
+        (
+            spatial::occlusion_cutoff(o, 48_000.0),
+            spatial::occlusion_gain(o),
+        )
+    };
+    let (muffled, clear) = (heard(behind), heard(open));
+    assert!(
+        muffled.0 < 600.0 && clear.0 > 20_000.0,
+        "cutoffs: {muffled:?}, {clear:?}"
+    );
+    assert!(muffled.1 < clear.1 * 0.3, "volumes: {muffled:?}, {clear:?}");
+    // Half the strength: half as muffled.
+    let Some(mut s) = scene.get::<AudioSource>(behind) else {
+        unreachable!();
+    };
+    s.occlusion_strength = 0.5;
+    scene.insert(behind, s);
+    occlude(&mut a, &scene, &physics, 1);
+    assert!(
+        (a.occlusion(behind) - 0.5).abs() < 0.03,
+        "{}",
+        a.occlusion(behind)
+    );
+    // Out from behind the wall: it clears, gliding there.
+    scene.set_transform(behind, Transform::from_position(Vec3::new(3.0, 0.0, 10.0)));
+    occlude(&mut a, &scene, &physics, 2);
+    let gliding = a.occlusion(behind);
+    assert!(gliding > 0.05 && gliding < 0.45, "on its way: {gliding}");
+    occlude(&mut a, &scene, &physics, 60);
+    assert!(a.occlusion(behind) < 0.01);
+}
+
+/// Many occluded sources take turns: 16 cast their rays each frame, so all of them have
+/// after three frames.
+#[test]
+fn occlusion_rays_are_spread_over_frames() {
+    let mut scene = empty_scene();
+    listen(
+        &mut scene,
+        Vec3::ZERO,
+        Quat::IDENTITY,
+        Spatialization::Panning,
+    );
+    wall(
+        &mut scene,
+        Vec3::new(0.0, 0.0, -5.0),
+        Vec3::new(200.0, 20.0, 0.5),
+    );
+    let sources: Vec<Entity> = (0..40)
+        .map(|i| occluded_source(&mut scene, Vec3::new(i as f32 - 20.0, 0.0, -10.0)))
+        .collect();
+    let mut physics = umbara_physics::Physics::default();
+    physics.sync(&scene);
+    let mut a = audio();
+    let commands = sources
+        .iter()
+        .map(|&e| AudioCommand::Play(scene.id(e)))
+        .collect();
+    a.update(&scene, commands, &mut |g| (g == "beep").then(|| beep(1.0)));
+    let mut rays = 0;
+    let hidden = |a: &Audio<MockBackend>| {
+        sources
+            .iter()
+            .filter(|e| a.sources.get(e).is_some_and(|s| s.hidden > 0.5))
+            .count()
+    };
+    a.occlude(&scene, 1.0 / 60.0, &mut |from, to, mask, skip| {
+        rays += 1;
+        physics.blocked(from, to, mask, skip)
+    });
+    assert_eq!(rays, 64, "the budget");
+    assert_eq!(hidden(&a), 16);
+    occlude(&mut a, &scene, &physics, 1);
+    assert_eq!(hidden(&a), 32);
+    occlude(&mut a, &scene, &physics, 1);
+    assert_eq!(hidden(&a), 40);
+}

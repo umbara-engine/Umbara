@@ -3215,6 +3215,11 @@ impl App {
             let (db, cache) = (&self.db, &mut self.cache);
             p.audio
                 .update(&self.scene, commands, &mut |g| cache.audio(db, g));
+            // Sounds behind walls, muffled: the occlusion rays through the game's physics.
+            p.audio
+                .occlude(&self.scene, dt, &mut |from, to, mask, skip| {
+                    rt.blocked(from, to, mask, skip)
+                });
             p.audio.set_volume(rt.audio_volume() * self.game_volume);
             p.audio.set_time_scale(rt.time_scale());
             rt.set_audio_playing(p.audio.playing_in(&self.scene));

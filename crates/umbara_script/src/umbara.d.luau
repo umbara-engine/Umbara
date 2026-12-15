@@ -417,6 +417,11 @@ declare extern type AudioSource with
 	min_distance: number
 	-- The distance at which a spatial sound has faded to silence, in meters.
 	max_distance: number
+	-- Whether a spatial sound is muffled and quieter when colliders stand between it and the
+	-- listener (on the listener's occlusion layers).
+	occlusion: boolean
+	-- How muffled it gets fully hidden, 0 to 1.
+	occlusion_strength: number
 	-- Whether its Audio Source is on.
 	enabled: boolean
 	-- Whether it plays now (false once a clip ends without looping, or when paused).

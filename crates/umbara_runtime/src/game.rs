@@ -450,6 +450,12 @@ impl Game {
         let (pak, cache) = (&*self.pak, &mut self.cache);
         self.audio
             .update(&self.scene, commands, &mut |g| cache.audio(pak, g));
+        // Sounds behind walls, muffled: the occlusion rays through the game's physics.
+        let runtime = &self.runtime;
+        self.audio
+            .occlude(&self.scene, dt, &mut |from, to, mask, skip| {
+                runtime.blocked(from, to, mask, skip)
+            });
         self.audio.set_volume(self.runtime.audio_volume());
         // Effects and voices stand still with time (a pause menu).
         self.audio.set_time_scale(self.runtime.time_scale());

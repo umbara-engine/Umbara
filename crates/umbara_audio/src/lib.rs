@@ -76,6 +76,27 @@ fn towards((from, turn): (Vec3, Quat), at: Vec3) -> Vec3 {
     turn.inverse() * (at - from)
 }
 
+/// The points an occlusion ray from `from` goes to: `at`, and three round it `spread` away
+/// (across the way to it).
+fn around(from: Vec3, at: Vec3, spread: f32) -> [Vec3; OCCLUSION_RAYS] {
+    let way = (at - from).normalize_or_zero();
+    if way == Vec3::ZERO {
+        return [at; OCCLUSION_RAYS];
+    }
+    let u = way.any_orthonormal_vector() * spread;
+    let v = way.cross(u);
+    let (c, s) = (-0.5, 0.75f32.sqrt());
+    [at, at + u, at + u * c + v * s, at + u * c - v * s]
+}
+
+/// The body an entity is on (its own or an ancestor's Rigid Body or Character Controller).
+fn body_of(scene: &Scene, e: Entity) -> Option<Entity> {
+    use umbara_scene::components::{CharacterController, RigidBody};
+    scene
+        .ancestors_and_self(e)
+        .find(|&a| scene.has::<RigidBody>(a) || scene.has::<CharacterController>(a))
+}
+
 const NOW: Tween = Tween {
     start_time: kira::StartTime::Immediate,
     duration: std::time::Duration::ZERO,
@@ -284,6 +305,8 @@ struct Applied {
     distances: (f32, f32),
     streaming: bool,
     bus: AudioBus,
+    /// Muffled behind colliders: how much at most (0 to 1), when it is.
+    occlusion: Option<f32>,
 }
 
 impl Applied {
@@ -300,6 +323,8 @@ impl Applied {
             distances: distances(s),
             streaming: s.streaming,
             bus: s.bus,
+            occlusion: (s.spatial && s.occlusion)
+                .then(|| finite(s.occlusion_strength, 1.0).clamp(0.0, 1.0)),
         }
     }
 }
@@ -337,6 +362,10 @@ struct Source {
     synth: Option<Arc<Vec<u8>>>,
     /// Its synth's file broke while it played: it plays again once it's mended.
     waiting: bool,
+    /// How hidden it is from the listener (0 to 1): the share of its rays last blocked…
+    hidden: f32,
+    /// …and how muffled it is, gliding there.
+    muffled: f32,
 }
 
 /// A part of the mix (music, effects…), with its effects: off until scripts turn them on.
@@ -353,6 +382,20 @@ const SPATIAL_TRACKS: usize = 1024;
 /// A sound playing once, over the rest, with its own track when placed (and where).
 type OneShot = (Option<(Placed, Vec3)>, Playing);
 
+/// Asks the physics world whether a solid collider on the layers in a mask stands between two
+/// points, leaving out those of the entities the last argument says (those of what's at either
+/// end of the ray): see [`Audio::occlude`].
+pub type Blocked<'a> = dyn FnMut(Vec3, Vec3, u32, &dyn Fn(Entity) -> bool) -> bool + 'a;
+
+/// Rays cast from the listener to each occluded source: to it, and to three points round it
+/// (this far from it, in meters), the share blocked being how hidden it is.
+const OCCLUSION_RAYS: usize = 4;
+const OCCLUSION_SPREAD: f32 = 0.4;
+/// The most rays cast a frame: sources take turns past it (16 sources a frame).
+const OCCLUSION_BUDGET: usize = 64;
+/// How long a source takes to get most of the way to muffled or clear, in seconds.
+const OCCLUSION_SECONDS: f32 = 0.15;
+
 /// A scene's sound.
 pub struct Audio<B: Backend = DefaultBackend> {
     manager: Option<AudioManager<B>>,
@@ -367,6 +410,11 @@ pub struct Audio<B: Backend = DefaultBackend> {
     pose: (Vec3, Quat),
     /// Spatial sounds are rendered binaurally (the listener's HRTF) rather than panned.
     hrtf: bool,
+    /// The listener's entity, and the layers whose colliders muffle sounds.
+    listener_entity: Option<Entity>,
+    occlusion_mask: u32,
+    /// Where the next frame's occlusion rays start among the sources that want them.
+    occlusion_turn: usize,
     sources: HashMap<Entity, Source>,
     /// The sources of entities that live on into the next scene (`Scene.dont_destroy`), by
     /// their ids: the next update finds them there and they go on.
@@ -413,6 +461,9 @@ where
             listener: None,
             pose: (Vec3::ZERO, Quat::IDENTITY),
             hrtf: false,
+            listener_entity: None,
+            occlusion_mask: u32::MAX,
+            occlusion_turn: 0,
             sources: HashMap::new(),
             moving: Vec::new(),
             one_shots: Vec::new(),
@@ -597,6 +648,8 @@ where
                 self.pose.1 = r.normalize();
             }
         }
+        self.listener_entity = listener.map(|(e, _)| e);
+        self.occlusion_mask = listener.map_or(u32::MAX, |(_, l)| l.occlusion_mask);
         let hrtf = listener.is_some_and(|(_, l)| l.spatialization == Spatialization::Hrtf);
         if hrtf != self.hrtf {
             self.hrtf = hrtf;
@@ -682,6 +735,9 @@ where
                             .unwrap_or_default(),
                         synth: None,
                         waiting: false,
+                        // As muffled as it was (another bus, other distances).
+                        hidden: self.sources.get(&e).map_or(0.0, |s| s.hidden),
+                        muffled: self.sources.get(&e).map_or(0.0, |s| s.muffled),
                     },
                 );
                 // Play on start: when the source first appears (not when its clip changes).
@@ -1102,6 +1158,7 @@ where
                         distances: (1.0, 50.0),
                         streaming: false,
                         bus: AudioBus::Effects,
+                        occlusion: None,
                     },
                     |(_, s)| Applied::of(s),
                 );
@@ -1131,6 +1188,14 @@ where
                     let t = self.spatial_track(p, applied.distances, applied.bus)?;
                     Some((t, p))
                 });
+                // From a muffled source: as muffled (it stays so while it plays).
+                let muffled = source
+                    .as_ref()
+                    .and_then(|(e, _)| self.sources.get(e))
+                    .and_then(|s| Some(s.muffled * s.applied.occlusion?));
+                if let (Some((t, _)), Some(m)) = (&track, muffled) {
+                    t.control.set_occlusion(m);
+                }
                 let handle = match data {
                     Clip::Recorded(data) => {
                         let sound = Self::sound(*data, &applied);
@@ -1154,6 +1219,83 @@ where
                 }
             }
         }
+    }
+
+    /// Occlusion, once a frame after [`update`](Audio::update): rays from the listener to the
+    /// spatial sources that ask for it (*Occlusion* on, playing, within their reach) through
+    /// the physics world (`blocked`; colliders on the listener's occlusion layers, but for
+    /// those of the source, of the listener and of the bodies they're on). Each source's
+    /// share of blocked rays is how hidden it is; it glides there over `dt` seconds and is
+    /// heard so (muffled and quieter). Past 64 rays a frame (16 sources) sources take turns,
+    /// so many cost no more.
+    pub fn occlude(&mut self, scene: &Scene, dt: f32, blocked: &mut Blocked) {
+        let listener = self.listener_entity.filter(|&e| scene.contains(e));
+        let ear = self.pose.0;
+        let mut wanting: Vec<Entity> = match listener {
+            Some(_) => self
+                .sources
+                .iter()
+                .filter(|(_, s)| s.applied.occlusion.is_some() && s.track.is_some())
+                .filter(|&(&e, s)| {
+                    let at = scene.global_matrix(e).transform_point3(Vec3::ZERO);
+                    self.is_playing(e) && at.distance(ear) < s.applied.distances.1
+                })
+                .map(|(&e, _)| e)
+                .collect(),
+            None => Vec::new(),
+        };
+        wanting.sort_by_key(|e| e.to_bits());
+        let turns = (OCCLUSION_BUDGET / OCCLUSION_RAYS).max(1);
+        let start = self.occlusion_turn % wanting.len().max(1);
+        let mut cast = Vec::with_capacity(turns.min(wanting.len()));
+        for i in 0..turns.min(wanting.len()) {
+            if let Some(&e) = wanting.get((start + i) % wanting.len()) {
+                cast.push(e);
+            }
+        }
+        self.occlusion_turn = start + cast.len();
+        if let Some(listener) = listener {
+            let bodies = |e: Entity| body_of(scene, e);
+            let listener_body = bodies(listener);
+            for e in cast {
+                let at = scene.global_matrix(e).transform_point3(Vec3::ZERO);
+                let source_body = bodies(e);
+                // A collider of the source's or the listener's own (theirs, under them, or of
+                // the body they're on) doesn't hide one from the other.
+                let skip = |hit: Entity| {
+                    scene.is_ancestor(e, hit)
+                        || scene.is_ancestor(listener, hit)
+                        || bodies(hit)
+                            .is_some_and(|b| Some(b) == source_body || Some(b) == listener_body)
+                };
+                let hits = around(ear, at, OCCLUSION_SPREAD)
+                    .into_iter()
+                    .filter(|&p| blocked(ear, p, self.occlusion_mask, &skip))
+                    .count();
+                if let Some(s) = self.sources.get_mut(&e) {
+                    s.hidden = hits as f32 / OCCLUSION_RAYS as f32;
+                }
+            }
+        }
+        let share = 1.0 - (-finite(dt, 0.0).max(0.0) / OCCLUSION_SECONDS).exp();
+        for s in self.sources.values_mut() {
+            if s.applied.occlusion.is_none() || listener.is_none() {
+                s.hidden = 0.0;
+            }
+            s.muffled += (s.hidden - s.muffled) * share;
+            if let Some(t) = &s.track {
+                t.control
+                    .set_occlusion(s.muffled * s.applied.occlusion.unwrap_or(0.0));
+            }
+        }
+    }
+
+    /// How muffled `e`'s source is now: 0 (clear) to its occlusion strength (hidden).
+    pub fn occlusion(&self, e: Entity) -> f32 {
+        self.sources
+            .get(&e)
+            .and_then(|s| s.track.as_ref())
+            .map_or(0.0, |t| t.control.occlusion())
     }
 
     /// Whether `e`'s source plays now (paused or stopped: no).

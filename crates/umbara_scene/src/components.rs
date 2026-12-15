@@ -496,6 +496,11 @@ pub struct AudioSource {
     /// The mix it goes through: its volume is the bus's too (an options menu's music and
     /// effects sliders).
     pub bus: AudioBus,
+    /// Spatial sounds: muffled and quieter when colliders stand between them and the listener
+    /// (on the listener's occlusion layers).
+    pub occlusion: bool,
+    /// How muffled it gets fully hidden (0 to 1; 1: a low rumble about a quarter as loud).
+    pub occlusion_strength: f32,
 }
 
 /// A part of the game's mix, with a volume of its own. Effects and voices pause while time
@@ -559,6 +564,8 @@ impl Default for AudioSource {
             min_distance: 1.0,
             max_distance: 50.0,
             bus: AudioBus::Effects,
+            occlusion: false,
+            occlusion_strength: 1.0,
         }
     }
 }
@@ -1562,6 +1569,8 @@ pub struct AudioListener {
     /// How spatial sounds are placed around it: panned between the left and right speakers,
     /// or rendered binaurally for headphones (HRTF: heard ahead, behind, above).
     pub spatialization: Spatialization,
+    /// The layers whose colliders muffle the sounds behind them (sources with Occlusion).
+    pub occlusion_mask: u32,
 }
 
 impl Default for AudioListener {
@@ -1569,6 +1578,7 @@ impl Default for AudioListener {
         AudioListener {
             enabled: true,
             spatialization: Spatialization::Panning,
+            occlusion_mask: u32::MAX,
         }
     }
 }
@@ -3836,7 +3846,8 @@ pub fn field_applies(value: &dyn bevy_reflect::PartialReflect, field: &str) -> b
     }
     if let Some(a) = value.try_downcast_ref::<AudioSource>() {
         return match field {
-            "min_distance" | "max_distance" => a.spatial,
+            "min_distance" | "max_distance" | "occlusion" => a.spatial,
+            "occlusion_strength" => a.spatial && a.occlusion,
             _ => true,
         };
     }
