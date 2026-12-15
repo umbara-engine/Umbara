@@ -2186,6 +2186,11 @@ const GRAPHICS_SECTIONS: &[inspector::Section] = &[
             "order_independent_transparency",
         ],
     ),
+    (
+        "Display",
+        "monitor",
+        &["hdr_output", "paper_white", "peak_brightness"],
+    ),
     ("Post-processing", "image", &["post_profile"]),
 ];
 

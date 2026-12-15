@@ -55,7 +55,8 @@ always draws the game as it looks.
 The game's quality is a **graphics settings asset** (`Assets/Settings/Graphics.ugraphics` in a
 new project), edited in **Edit > Project Settings > Graphics**, which also chooses which one
 the project uses, or in the Inspector when selected, in sections: **Resolution**, **Shadows**,
-**Lighting** (Ray Tracing among them), **Rendering** and **Post-processing**. Built games
+**Lighting** (Ray Tracing among them), **Rendering**, **Display** (HDR output) and
+**Post-processing**. Built games
 carry these settings, and scripts can change them while the game runs (an options menu, see
 [`Graphics`](../scripting/graphics.md)).
 
@@ -75,6 +76,9 @@ carry these settings, and scripts can change them while the game runs (an option
 | Reflection Probes | Shiny surfaces reflect baked probes. |
 | VSync | Frames wait for the screen's refresh: no tearing, but never more frames a second than it refreshes. Off (the default), the game draws as fast as it can. In the editor's Play mode, off lets the Game view run as fast as it can; on, the editor keeps to its **Frame Rate Limit** (Preferences > Scene), as it does while editing. |
 | Frame Generation | **Off**, **2x**, **3x**, **4x** or **Auto**: images made between each two frames drawn, shown before the later one: two to four times the frames on screen, each a frame later (see [frame generation](#frame-generation)). Off by default. |
+| HDR Output | **Off**, **On** or **Auto**: built games show highlights brighter than white on displays that can (see [HDR output](#hdr-output)). **On** wherever the window can show HDR, **Auto** only when the display says it's in HDR. Where it can't be had, SDR as before. Off by default; the editor stays SDR. |
+| Paper White | HDR output: how bright white is, in nits (10 to 10,000; 200 by default): the interface, and the scene below its highlights. About 200 for a room, more in daylight. |
+| Peak Brightness | HDR output: how bright the brightest highlights get, in nits; never past what the display says it can. 0 (the default): the display's own (1000 where it doesn't say). |
 | Occlusion Culling | Objects hidden behind others aren't drawn: after the depth prepass, the depth is brought down into a pyramid of ever smaller images (each texel the farthest depth under it, Hi-Z) and every object's box is tested against it at once on the GPU, however many there are; those hidden are left out of the next frames until a part of their box shows. Results come a frame or two late, so something appearing from behind a wall can show a frame late; turn it off if that's noticeable. Spot and point lights' shadows are also kept from frame to frame while nothing in them moves. |
 | Order Independent Transparency | Transparent surfaces blend whatever order they're drawn in: each one's colour weighted by its opacity and nearness, added up, laid over the scene in one pass. Right where they cross or pile up (foliage cards, smoke, glass behind glass), and nothing pops as the sorting changes; a little less exact than sorting where surfaces are apart. Additive ones are drawn as before. Off (the default), they're sorted far to near, object by object. |
 | Post Profile | The [post-processing profile](cameras-and-post-processing.md#post-processing) under every volume: what cameras show where no volume reaches. |
@@ -151,6 +155,30 @@ apart. It shows what frame generation looks like; how smooth it is is told best 
 the editor's own work goes on between the frames it shows (the Game view's stats show how many
 are drawn a second). Auto there aims for the editor's frame rate limit (**Edit > Preferences**,
 60 when off), from the GPU's time for a frame.
+
+## HDR output
+
+With **HDR Output** on (Project Settings > Graphics > Display), the player draws for an HDR
+display where the window can show one: highlights (the sun on metal, lamps, fire, the sky by
+the sun) go past white, up to **Peak Brightness**, while the rest of the picture and the
+interface stay at **Paper White**, as they'd look in SDR.
+
+The picture is made as always (tonemapped, graded, anti-aliased, upscaled, frames generated
+between, all in SDR), and each pixel also keeps how much brighter than that it should show:
+nothing below the picture's highlights, and through them the scene's own brightness, rolled
+off smoothly towards the peak. As the frame is shown, that's multiplied in, the interface
+(drawn apart, at paper white) laid over it, and the result encoded as the window wants it:
+
+| Where | What the window gets |
+|---|---|
+| Windows (DirectX 12, Vulkan) | scRGB: half floats, linear, 1 = 80 nits. Paper white and the peak in nits, the peak no higher than the display reports. Needs Windows' *Use HDR* on. |
+| macOS, iOS (Metal) | Extended linear sRGB (EDR): 1 = the system's white, as bright as its headroom allows at the moment. |
+| Linux (Vulkan), where the compositor offers it | scRGB, else HDR10 (PQ, BT.2020, 10 bits a channel). |
+| The browser (WebGPU) | Extended sRGB on a canvas, where the browser and display support it (Chrome on an HDR display). |
+
+Anywhere else (OpenGL, a display not in HDR, a window that offers no HDR format) the game
+shows in SDR, without a word; scripts can tell with `Graphics.hdr_supported`. Screenshots and
+render textures stay SDR, and the editor's Game view too.
 
 ## Anti-aliasing
 

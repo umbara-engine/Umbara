@@ -117,8 +117,11 @@ pub(crate) fn generated_settings(table: &str) -> Vec<String> {
         .collect()
 }
 
+/// What scripts read but can't set (`Graphics.hdr_supported`, the host's).
+const READ_ONLY: [&str; 1] = ["hdr_supported"];
+
 /// Every setting `Lighting` and `Graphics` declare takes a new value and reads it back
-/// changed: one a later version adds is checked as well.
+/// changed (one a later version adds is checked as well); those only read refuse one.
 #[test]
 fn every_declared_lighting_and_graphics_setting_changes() {
     for table in ["Lighting", "Graphics"] {
@@ -135,6 +138,12 @@ fn every_declared_lighting_and_graphics_setting_changes() {
                 // Assets (an HDRI): not a value to make up.
                 _ => continue,
             };
+            if READ_ONLY.contains(&name.as_str()) {
+                lines.push(format!(
+                    "    do\n        local before = {table}.{name}\n        print(\"{name}\", not pcall(function() ({table} :: any).{name} = {new} end))\n    end"
+                ));
+                continue;
+            }
             lines.push(format!(
                 "    do\n        local before = {table}.{name}\n        {table}.{name} = {new}\n        print(\"{name}\", {table}.{name} ~= before)\n    end"
             ));

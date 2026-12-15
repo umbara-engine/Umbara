@@ -353,6 +353,31 @@ impl FrameGeneration {
     }
 }
 
+/// HDR output: the game shown brighter than white on displays that can (the player only; the
+/// editor stays SDR).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Reflect, Serialize, Deserialize)]
+pub enum HdrOutput {
+    /// SDR everywhere.
+    #[default]
+    Off,
+    /// HDR wherever the window can show it.
+    On,
+    /// HDR only when the display is in HDR (Windows' "Use HDR", an HDR monitor on a Mac).
+    Auto,
+}
+
+impl HdrOutput {
+    /// Whether HDR is asked for, and if so whether only on a display that says it's in HDR
+    /// (Auto).
+    pub fn asked(self) -> Option<bool> {
+        match self {
+            HdrOutput::Off => None,
+            HdrOutput::On => Some(false),
+            HdrOutput::Auto => Some(true),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Reflect, Serialize, Deserialize)]
 pub enum AntiAliasing {
     None,
@@ -513,6 +538,15 @@ pub struct GraphicsSettings {
     /// screen, a frame later, paced by the screen's refresh (as VSync is). Auto makes as many
     /// as bring the game up to the screen's refresh rate, none when it gets there itself.
     pub frame_generation: FrameGeneration,
+    /// HDR output: highlights shown brighter than white, up to Peak Brightness, where the
+    /// display and system allow it (otherwise SDR). The player only.
+    pub hdr_output: HdrOutput,
+    /// HDR output: how bright white is (the interface's, and the scene's up to its
+    /// highlights), in nits. About 200 for a room; more in daylight.
+    pub paper_white: f32,
+    /// HDR output: how bright the brightest highlights are, in nits; 0: as bright as the
+    /// display says it goes (1000 where it doesn't say). Never past what it says.
+    pub peak_brightness: f32,
     /// The post-processing profile under every volume: what cameras show where no volume
     /// reaches (anti-aliasing and ambient occlusion included).
     pub post_profile: PostProfileRef,
@@ -593,6 +627,9 @@ impl Default for GraphicsSettings {
             order_independent_transparency: false,
             vsync: false,
             frame_generation: FrameGeneration::Off,
+            hdr_output: HdrOutput::Off,
+            paper_white: 200.0,
+            peak_brightness: 0.0,
             post_profile: PostProfileRef::default(),
             subsurface_scattering: true,
             light_layers: false,

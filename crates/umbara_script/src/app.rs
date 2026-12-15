@@ -49,6 +49,9 @@ pub struct WindowInfo {
     pub refresh_rate: f32,
     /// What its display can show, largest first.
     pub resolutions: Vec<Resolution>,
+    /// The window can show HDR (`Graphics.hdr_supported`): its display is in HDR, or it could
+    /// be drawn in HDR there (never in the editor).
+    pub hdr: bool,
 }
 
 impl Default for WindowInfo {
@@ -59,6 +62,7 @@ impl Default for WindowInfo {
             scale: 1.0,
             refresh_rate: 60.0,
             resolutions: Vec::new(),
+            hdr: false,
         }
     }
 }
@@ -192,6 +196,7 @@ pub(crate) fn register(lua: &Lua, engine: &Table, app: Shared) -> mlua::Result<(
                 }
                 "dpi_scale" => Value::Number(f64::from(w.scale)),
                 "refresh_rate" => Value::Number(f64::from(w.refresh_rate)),
+                "hdr" => Value::Boolean(w.hdr),
                 _ => Value::Nil,
             })
         })?,

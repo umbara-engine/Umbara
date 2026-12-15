@@ -75,7 +75,8 @@ use mlua::{Function, Lua, Table, Value, VmState};
 use umbara_scene::components::{Color, EntityId, ScriptValue, Scripts, Transform};
 use umbara_scene::prefab::Prefab;
 use umbara_scene::settings::{
-    FrameGeneration, GraphicsSettings, ShadowFiltering, ShadowQuality, TextureQuality, Upscaler,
+    FrameGeneration, GraphicsSettings, HdrOutput, ShadowFiltering, ShadowQuality, TextureQuality,
+    Upscaler,
 };
 use umbara_scene::{Entity, Scene, SceneData};
 
@@ -879,6 +880,11 @@ const FRAME_GENERATION: [(FrameGeneration, &str); 5] = [
     (FrameGeneration::X4, "4x"),
     (FrameGeneration::Auto, "Auto"),
 ];
+const HDR_OUTPUT: [(HdrOutput, &str); 3] = [
+    (HdrOutput::Off, "Off"),
+    (HdrOutput::On, "On"),
+    (HdrOutput::Auto, "Auto"),
+];
 const SHADOW_FILTERING: [(ShadowFiltering, &str); 4] = [
     (ShadowFiltering::PerLight, "PerLight"),
     (ShadowFiltering::Hard, "Hard"),
@@ -926,6 +932,9 @@ fn graphics_table(lua: &Lua, g: &GraphicsSettings) -> mlua::Result<Table> {
         "frame_generation",
         name_of(&FRAME_GENERATION, g.frame_generation),
     )?;
+    t.set("hdr_output", name_of(&HDR_OUTPUT, g.hdr_output))?;
+    t.set("paper_white", g.paper_white)?;
+    t.set("peak_brightness", g.peak_brightness)?;
     t.set("ray_tracing", g.ray_tracing)?;
     t.set("ray_traced_shadows", g.ray_traced_shadows)?;
     Ok(t)
@@ -967,6 +976,9 @@ fn graphics_from_table(t: &Table, d: &GraphicsSettings) -> GraphicsSettings {
             &text("frame_generation"),
             d.frame_generation,
         ),
+        hdr_output: value_of(&HDR_OUTPUT, &text("hdr_output"), d.hdr_output),
+        paper_white: num("paper_white", d.paper_white),
+        peak_brightness: num("peak_brightness", d.peak_brightness),
         post_profile: d.post_profile.clone(),
         subsurface_scattering: d.subsurface_scattering,
         light_layers: d.light_layers,
@@ -3707,6 +3719,14 @@ function Options:start()
         (Graphics :: any).frame_generation = true
     end)
     Log.info(Graphics.frame_generation, on)
+    Log.info(Graphics.hdr_output, Graphics.paper_white, Graphics.hdr_supported)
+    Graphics.hdr_output = "Auto"
+    Graphics.paper_white = 5
+    Graphics.peak_brightness = 1400
+    local told = pcall(function()
+        (Graphics :: any).hdr_supported = true
+    end)
+    Log.info(told)
 end
 return Options
 "#,
@@ -3741,7 +3761,9 @@ return Options
                 "Low  false",
                 "false",
                 "Off",
-                "3x  false"
+                "3x  false",
+                "Off  200  false",
+                "false"
             ]
         );
         let Some(g) = rt.take_graphics() else {
@@ -3750,6 +3772,9 @@ return Options
         assert_eq!(g.render_scale, 0.25, "kept within its range");
         assert_eq!(g.upscaler, Upscaler::Point, "every upscaler, Point too");
         assert_eq!(g.frame_generation, FrameGeneration::X3);
+        assert_eq!(g.hdr_output, HdrOutput::Auto);
+        assert_eq!(g.paper_white, 10.0, "kept within its range");
+        assert_eq!(g.peak_brightness, 1400.0);
         assert_eq!(g.texture_quality, TextureQuality::Low);
         assert_eq!(
             g.shadow_filtering,
@@ -6895,6 +6920,7 @@ return P
             scale: 1.5,
             refresh_rate: 60.0,
             resolutions: vec![mode(1920, 1080), mode(1280, 720)],
+            hdr: false,
         });
         rt.update(&mut scene, 0.016, &Input::default());
         assert_eq!(

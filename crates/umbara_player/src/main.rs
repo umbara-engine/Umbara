@@ -198,6 +198,17 @@ struct Gfx {
     renderer: Renderer,
     target: Option<Target>,
     ui: umbara_runtime::ui::UiPainter,
+    adapter: wgpu::Adapter,
+    /// The surface's format for SDR.
+    sdr_format: wgpu::TextureFormat,
+    /// HDR output, while the surface is configured for it; the interface is then drawn apart
+    /// (`overlay`) and laid over the picture as it's presented.
+    hdr: Option<umbara_render::hdr::HdrSurface>,
+    overlay: Option<umbara_render::hdr::Overlay>,
+    /// The HDR settings the surface was last configured for (Auto or not, paper white, peak),
+    /// and whether the window could show HDR then (`Graphics.hdr_supported`).
+    hdr_asked: Option<(Option<bool>, f32, f32)>,
+    hdr_supported: bool,
     /// Why the GPU was lost, once it is (said by wgpu, from any thread).
     lost: Arc<std::sync::Mutex<Option<String>>>,
 }
@@ -235,6 +246,8 @@ struct Player {
     /// Minimized (or the window is out of sight): the game goes on, not drawn, at
     /// [`HIDDEN_FPS`].
     hidden: bool,
+    /// The window moved or changed size: what its display shows (HDR) is read again.
+    display_changed: bool,
     /// Where the pointer is is known (it moved in the window since it came in): its first
     /// move only tells where it is, not a move of the mouse.
     pointer_known: bool,
@@ -303,6 +316,7 @@ impl Player {
             cursor: Cursor::default(),
             focused: true,
             hidden: false,
+            display_changed: false,
             pointer_known: false,
             shown: false,
             pending: Rc::default(),
@@ -433,6 +447,65 @@ impl Player {
             g.config.height = height;
             g.surface.configure(&g.device, &g.config);
         }
+        self.display_changed = true;
+    }
+
+    /// HDR output as the graphics settings ask (scripts may change them) and the window's
+    /// display allows: the surface configured again when that changes; SDR where it can't be
+    /// had.
+    fn apply_hdr(&mut self) {
+        use umbara_render::hdr;
+        let Some(g) = &mut self.gfx else {
+            return;
+        };
+        let s = &self.game.graphics;
+        let asked = (s.hdr_output.asked(), s.paper_white, s.peak_brightness);
+        if g.hdr_asked == Some(asked) && !std::mem::take(&mut self.display_changed) {
+            return;
+        }
+        g.hdr_asked = Some(asked);
+        let caps = g.surface.get_capabilities(&g.adapter);
+        let display = g.surface.display_hdr_info(&g.adapter);
+        let request = |auto| hdr::HdrRequest {
+            auto,
+            paper_white: s.paper_white,
+            peak: s.peak_brightness,
+        };
+        let formats = &caps.format_capabilities;
+        g.hdr_supported = hdr::choose(formats, &display, request(false)).is_some();
+        let chosen = asked
+            .0
+            .and_then(|auto| hdr::choose(formats, &display, request(auto)));
+        let (format, color_space) = match chosen {
+            Some(h) => (h.format, h.color_space),
+            None => (g.sdr_format, wgpu::SurfaceColorSpace::Auto),
+        };
+        if (format, color_space) != (g.config.format, g.config.color_space) {
+            log(
+                Level::Info,
+                &match chosen {
+                    Some(h) => format!(
+                        "HDR output: {:?} {:?}, peak {:.1}x paper white",
+                        h.format, h.color_space, h.headroom
+                    ),
+                    None => "SDR output".to_owned(),
+                },
+            );
+            g.config.format = format;
+            g.config.color_space = color_space;
+            g.surface.configure(&g.device, &g.config);
+            // The interface drawn into the surface (SDR), or apart for HDR.
+            let ui_format = if chosen.is_some() {
+                hdr::OVERLAY_FORMAT
+            } else {
+                format
+            };
+            g.ui = umbara_runtime::ui::UiPainter::new(&g.device, ui_format);
+        }
+        g.hdr = chosen;
+        if chosen.is_none() {
+            g.overlay = None;
+        }
     }
 
     /// The window as scripts see it (`Screen`).
@@ -451,6 +524,7 @@ impl Player {
             scale: w.scale_factor() as f32,
             refresh_rate: *refresh_rate,
             resolutions: resolutions.clone(),
+            hdr: self.gfx.as_ref().is_some_and(|g| g.hdr_supported),
         })
     }
 
@@ -601,6 +675,7 @@ impl Player {
         if self.hidden && cfg!(not(target_arch = "wasm32")) {
             return;
         }
+        self.apply_hdr();
         let Some(g) = &mut self.gfx else {
             return;
         };
@@ -626,6 +701,7 @@ impl Player {
         let Some(target) = &mut g.target else {
             return;
         };
+        target.set_hdr_headroom(g.hdr.map(|h| h.headroom));
         {
             let _s = umbara_assets::profile::scope("Game: Draw");
             self.game.draw(&mut g.renderer, target, dt);
@@ -667,12 +743,42 @@ impl Player {
         );
         let _s = umbara_assets::profile::scope("Present & Interface");
         let items = self.game.ui_items([w, h]);
+        if g.hdr.is_some() {
+            fit_overlay(&mut g.overlay, &g.device, [w, h]);
+        }
         // The images made between, the earliest first, then the frame drawn.
         for image in (0..generated).map(Some).chain([None]) {
             match g.surface.get_current_texture() {
                 wgpu::CurrentSurfaceTexture::Success(frame)
                 | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
                     let out = frame.texture.create_view(&Default::default());
+                    // HDR: the interface drawn apart, then laid over the picture as it's
+                    // brightened and encoded for the surface.
+                    if let (Some(surface), Some(ov)) = (g.hdr, &g.overlay) {
+                        g.renderer.clear_overlay(ov);
+                        if !items.is_empty() {
+                            let (pak, cache) = self.game.assets();
+                            g.ui.paint(
+                                &g.device,
+                                &g.queue,
+                                ov.view(),
+                                [w, h],
+                                &items,
+                                pak,
+                                cache,
+                                Some(target.texture()),
+                            );
+                        }
+                        g.renderer.present_hdr(
+                            Some((target, image)),
+                            ov,
+                            &out,
+                            g.config.format,
+                            surface.encoding,
+                        );
+                        g.queue.present(frame);
+                        continue;
+                    }
                     match image {
                         Some(i) => {
                             g.renderer
@@ -711,6 +817,7 @@ impl Player {
     fn splash_frame(&mut self) -> bool {
         // The scene loads a little each frame, from the first (before the GPU is ready too).
         self.game.load_step(std::time::Duration::from_millis(8));
+        self.apply_hdr();
         let Some(g) = &mut self.gfx else {
             return true;
         };
@@ -739,14 +846,27 @@ impl Player {
             return false;
         }
         let splash = *splash;
+        let size = [g.config.width, g.config.height];
+        if g.hdr.is_some() {
+            fit_overlay(&mut g.overlay, &g.device, size);
+        }
         match g.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame)
             | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
                 let out = frame.texture.create_view(&Default::default());
-                let size = [g.config.width, g.config.height];
-                g.ui.paint_with(&g.device, &g.queue, &out, size, |p, screen| {
-                    splash.paint(p, screen)
-                });
+                // HDR: drawn apart, then over black at paper white.
+                if let (Some(h), Some(ov)) = (g.hdr, &g.overlay) {
+                    g.renderer.clear_overlay(ov);
+                    g.ui.paint_with(&g.device, &g.queue, ov.view(), size, |p, screen| {
+                        splash.paint(p, screen)
+                    });
+                    g.renderer
+                        .present_hdr(None, ov, &out, g.config.format, h.encoding);
+                } else {
+                    g.ui.paint_with(&g.device, &g.queue, &out, size, |p, screen| {
+                        splash.paint(p, screen)
+                    });
+                }
                 g.queue.present(frame);
             }
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
@@ -819,6 +939,17 @@ impl Player {
         } else if self.input.down.remove(name) {
             self.input.released.insert(name.to_owned());
         }
+    }
+}
+
+/// The interface's own texture for HDR output, `size` (made again when the window's changed).
+fn fit_overlay(
+    overlay: &mut Option<umbara_render::hdr::Overlay>,
+    device: &wgpu::Device,
+    size: [u32; 2],
+) {
+    if overlay.as_ref().is_none_or(|o| o.size() != size) {
+        *overlay = Some(umbara_render::hdr::Overlay::new(device, size));
     }
 }
 
@@ -905,10 +1036,16 @@ async fn make_gfx(
         surface,
         device,
         queue,
+        sdr_format: config.format,
         config,
         renderer,
         target: None,
         ui,
+        adapter,
+        hdr: None,
+        overlay: None,
+        hdr_asked: None,
+        hdr_supported: false,
         lost,
     })
 }
@@ -1021,6 +1158,9 @@ impl Player {
                 }
                 self.game
                     .app_event(umbara_script::app::AppEvent::Pause(hidden));
+            }
+            WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                self.display_changed = true;
             }
             WindowEvent::RedrawRequested => self.frame(),
             WindowEvent::KeyboardInput { event, .. } => {

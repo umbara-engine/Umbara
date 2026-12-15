@@ -3843,6 +3843,8 @@ fn range_for(name: &str) -> Option<std::ops::RangeInclusive<f32>> {
         "field_of_view" | "spot_angle" => Some(1.0..=179.0),
         "inner_spot_angle" => Some(0.0..=179.0),
         "render_scale" => Some(0.25..=1.0),
+        "paper_white" => Some(10.0..=10000.0),
+        "peak_brightness" => Some(0.0..=10000.0),
         "dittosr_sharpness"
         | "shadow_strength"
         | "bloom_scatter"

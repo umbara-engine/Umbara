@@ -1571,6 +1571,9 @@ local graphics = {
 	order_independent_transparency = false,
 	vsync = false,
 	frame_generation = "Off",
+	hdr_output = "Off",
+	paper_white = 200,
+	peak_brightness = 0,
 	ray_tracing = false,
 }
 local graphics_changed = false
@@ -1579,6 +1582,7 @@ local graphics_choices = {
 	shadows = { "Off", "Low", "Medium", "High" },
 	shadow_filtering = { "PerLight", "Hard", "Soft", "PCSS" },
 	frame_generation = { "Off", "2x", "3x", "4x", "Auto" },
+	hdr_output = { "Off", "On", "Auto" },
 	texture_quality = { "VeryLow", "Low", "Medium", "High" },
 }
 api.set_graphics = function(t)
@@ -1619,10 +1623,16 @@ api.Graphics = setmetatable({}, {
 		if loading then
 			return nil
 		end
+		if k == "hdr_supported" then
+			return engine.window_get("hdr")
+		end
 		return graphics[k]
 	end,
 	__newindex = function(_, k, v)
 		local old = graphics[k]
+		if k == "hdr_supported" then
+			error("Graphics.hdr_supported can't be changed", 2)
+		end
 		if old == nil then
 			error(`Graphics has no setting "{tostring(k)}"`, 2)
 		end
@@ -1642,6 +1652,10 @@ api.Graphics = setmetatable({}, {
 			v = math.clamp(v, 0, 1)
 		elseif k == "shadow_distance" then
 			v = math.max(v, 1)
+		elseif k == "paper_white" then
+			v = math.clamp(v, 10, 10000)
+		elseif k == "peak_brightness" then
+			v = math.clamp(v, 0, 10000)
 		end
 		graphics[k] = v
 		graphics_changed = true

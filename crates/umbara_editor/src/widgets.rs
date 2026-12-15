@@ -447,6 +447,7 @@ pub fn field_label(name: &str) -> String {
             "cortao" => "CORTAO".to_owned(),
             "dittosr" => "DittoSR".to_owned(),
             "hdri" => "HDRI".to_owned(),
+            "hdr" => "HDR".to_owned(),
             "pcss" => "PCSS".to_owned(),
             "hrtf" => "HRTF".to_owned(),
             "agx" => "AgX".to_owned(),
@@ -806,6 +807,7 @@ mod tests {
         assert_eq!(field_label("position"), "Position");
         assert_eq!(field_label("cast_shadows"), "Cast Shadows");
         assert_eq!(field_label("DittoSr"), "DittoSR");
+        assert_eq!(field_label("hdr_output"), "HDR Output");
         assert_eq!(variant_label("DittoSr"), "DittoSR (0.7.1)");
         assert_eq!(variant_label("Bilinear"), "Bilinear");
         assert_eq!(variant_label("X3"), "3x");

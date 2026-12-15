@@ -1695,6 +1695,16 @@ declare Graphics: {
 	-- Images made between each two frames drawn: two to four times the frames shown, a frame
 	-- later. Auto: as many as bring the game up to the screen's refresh rate.
 	frame_generation: "Off" | "2x" | "3x" | "4x" | "Auto",
+	-- HDR output: highlights brighter than white where the display can show them (otherwise
+	-- SDR). Auto: only when the display is in HDR. The player only (the editor stays SDR).
+	hdr_output: "Off" | "On" | "Auto",
+	-- HDR output: how bright white is, in nits (10 to 10,000; about 200 for a room).
+	paper_white: number,
+	-- HDR output: the brightest highlights, in nits (never past what the display says); 0 the
+	-- display's own (1000 where it doesn't say).
+	peak_brightness: number,
+	-- Whether the window can show HDR (its display is in HDR or could be). Read only.
+	hdr_supported: boolean,
 	-- Reflections set to Ray Traced trace through the scene (off: screen-space).
 	ray_tracing: boolean,
 	-- With ray_tracing, on ray-tracing hardware: the sun's shadows traced through the scene.

@@ -21,6 +21,10 @@ menu, or settings picked by device. Changes apply from the next frame.
 | `Graphics.order_independent_transparency` | `boolean` |
 | `Graphics.vsync` | `boolean` |
 | `Graphics.frame_generation` | `"Off"`, `"2x"`, `"3x"`, `"4x"`, `"Auto"`: images made between each two frames drawn, two to four times the frames shown; Auto as many as reach the screen's refresh rate. |
+| `Graphics.hdr_output` | `"Off"`, `"On"`, `"Auto"`: [HDR output](../concepts/rendering.md#hdr-output) in the player, where the display can show it; Auto only when it says it's in HDR. |
+| `Graphics.paper_white` | `number`, nits, 10 to 10,000 (kept within): how bright white is with HDR output. |
+| `Graphics.peak_brightness` | `number`, nits, 0 to 10,000 (kept within): the brightest highlights with HDR output, never past the display's; 0 the display's own. |
+| `Graphics.hdr_supported` | `boolean`, read only: the window can show HDR (its display is in HDR, or could be). Always false in the editor. |
 | `Graphics.ray_tracing` | `boolean`: reflections set to Ray Traced trace through the scene. |
 | `Graphics.ray_traced_shadows` | `boolean`: with `ray_tracing`, on ray-tracing hardware, the sun's shadows are traced through the scene. |
 
