@@ -1,5 +1,6 @@
 use super::*;
 use kira::backend::mock::MockBackendSettings;
+use umbara_scene::components::Spatialization;
 use umbara_scene::components::{AudioClipRef, Transform};
 
 const RATE: u32 = 8000;
@@ -866,4 +867,115 @@ fn clips_of_scenes_before_last_are_let_go() {
     a.reset(&next);
     a.update(&next, Vec::new(), &mut clips);
     assert!(!a.clips.contains_key("beep") && a.clips.contains_key("boop"));
+}
+
+/// Puts the scene's listener (the main camera's) at `at`, turned by `turn`, hearing as
+/// `spatialization` says.
+fn listen(scene: &mut Scene, at: Vec3, turn: Quat, spatialization: Spatialization) -> Entity {
+    let Some(e) = scene.find("Main Camera") else {
+        unreachable!("a 3D scene has a camera");
+    };
+    scene.set_transform(
+        e,
+        Transform {
+            position: at,
+            rotation: turn,
+            ..Default::default()
+        },
+    );
+    scene.insert(
+        e,
+        AudioListener {
+            spatialization,
+            ..Default::default()
+        },
+    );
+    e
+}
+
+/// The controls of `e`'s spatial source's effect.
+fn control_of(a: &Audio<MockBackend>, e: Entity) -> Option<Arc<SpatialControl>> {
+    Some(a.sources.get(&e)?.track.as_ref()?.control.clone())
+}
+
+/// A listener set to HRTF renders spatial sources binaurally, each told where it is from the
+/// listener as the listener turns; placed one-shots too. Back to panning, kira pans them.
+#[test]
+fn listeners_hear_binaurally_where_sources_are() {
+    let (mut scene, e) = scene_with_source(true, true);
+    let listener = listen(&mut scene, Vec3::ZERO, Quat::IDENTITY, Spatialization::Hrtf);
+    let mut a = audio();
+    let mut clips = |g: &str| (g == "beep").then(|| beep(1.0));
+    a.update(&scene, Vec::new(), &mut clips);
+    let Some(c) = control_of(&a, e) else {
+        unreachable!("a spatial source has its effect");
+    };
+    assert!(c.hrtf(), "binaural");
+    assert!(
+        c.direction().abs_diff_eq(Vec3::X, 1e-5),
+        "on the right: {}",
+        c.direction()
+    );
+    // Turned to face it (its -Z towards +X): ahead.
+    listen(
+        &mut scene,
+        Vec3::ZERO,
+        Quat::from_rotation_y(-std::f32::consts::FRAC_PI_2),
+        Spatialization::Hrtf,
+    );
+    let shot = AudioCommand::OneShot {
+        clip: "beep".into(),
+        from: None,
+        at: Some(Vec3::new(0.0, 0.0, -4.0)),
+        volume: 1.0,
+        pitch: 1.0,
+        params: Vec::new(),
+    };
+    a.update(&scene, vec![shot], &mut clips);
+    assert!(
+        c.direction().abs_diff_eq(Vec3::NEG_Z, 1e-5),
+        "ahead: {}",
+        c.direction()
+    );
+    let one_shot = |a: &Audio<MockBackend>| {
+        a.one_shots
+            .first()
+            .and_then(|(p, _)| p.as_ref())
+            .map(|(p, _)| p.control.clone())
+    };
+    let Some(shot) = one_shot(&a) else {
+        unreachable!("a placed one-shot has its effect");
+    };
+    assert!(shot.hrtf());
+    assert!(
+        shot.direction().abs_diff_eq(Vec3::NEG_X, 1e-5),
+        "on the left: {}",
+        shot.direction()
+    );
+    // The listener walks past it: it moves round to the back.
+    scene.set_transform(
+        listener,
+        Transform {
+            position: Vec3::new(0.0, 0.0, -8.0),
+            rotation: Quat::from_rotation_y(-std::f32::consts::FRAC_PI_2),
+            ..Default::default()
+        },
+    );
+    a.update(&scene, Vec::new(), &mut clips);
+    assert!(
+        shot.direction().abs_diff_eq(Vec3::X, 1e-5),
+        "now on the right: {}",
+        shot.direction()
+    );
+    // Panning again.
+    listen(
+        &mut scene,
+        Vec3::ZERO,
+        Quat::IDENTITY,
+        Spatialization::Panning,
+    );
+    a.update(&scene, Vec::new(), &mut clips);
+    assert!(!c.hrtf() && !shot.hrtf(), "panned");
+    run(&mut a, 8);
+    assert!(a.is_playing(e));
 }

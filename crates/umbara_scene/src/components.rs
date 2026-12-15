@@ -1559,12 +1559,29 @@ impl Default for UiDropdown {
 #[serde(default)]
 pub struct AudioListener {
     pub enabled: bool,
+    /// How spatial sounds are placed around it: panned between the left and right speakers,
+    /// or rendered binaurally for headphones (HRTF: heard ahead, behind, above).
+    pub spatialization: Spatialization,
 }
 
 impl Default for AudioListener {
     fn default() -> Self {
-        AudioListener { enabled: true }
+        AudioListener {
+            enabled: true,
+            spatialization: Spatialization::Panning,
+        }
     }
+}
+
+/// How spatial sounds are placed around the listener.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Reflect, Serialize, Deserialize)]
+pub enum Spatialization {
+    /// Louder in the ear (speaker) the sound is on: for speakers.
+    #[default]
+    Panning,
+    /// A model of the head (each ear's delay and shadow, the outer ear's and shoulder's
+    /// echoes): sounds come from around, above and behind. For headphones.
+    Hrtf,
 }
 
 /// Ties an entity of a prefab instance to the entity it comes from in the prefab, and says

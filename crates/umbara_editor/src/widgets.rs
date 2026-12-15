@@ -448,6 +448,7 @@ pub fn field_label(name: &str) -> String {
             "dittosr" => "DittoSR".to_owned(),
             "hdri" => "HDRI".to_owned(),
             "pcss" => "PCSS".to_owned(),
+            "hrtf" => "HRTF".to_owned(),
             "agx" => "AgX".to_owned(),
             "ik" => "IK".to_owned(),
             "aces" => "ACES".to_owned(),

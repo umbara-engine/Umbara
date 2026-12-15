@@ -30,12 +30,14 @@ use kira::sound::streaming::{StreamingSoundData, StreamingSoundHandle};
 use kira::track::{SpatialTrackBuilder, SpatialTrackHandle, TrackBuilder, TrackHandle};
 use kira::{AudioManager, AudioManagerSettings, Decibels, Easing, Mix, Tween};
 use umbara_scene::audio::{AudioCommand, BusFilter};
-use umbara_scene::components::{AudioBus, AudioListener, AudioSource, EntityId};
+use umbara_scene::components::{AudioBus, AudioListener, AudioSource, EntityId, Spatialization};
 use umbara_scene::{Entity, Scene};
 use web_time::Instant;
 
+use spatial::{SpatialControl, SpatialEffectBuilder};
 use synth::{Program, SynthData, SynthHandle};
 
+pub mod spatial;
 pub mod synth;
 
 pub use kira::backend::DefaultBackend;
@@ -66,6 +68,12 @@ fn mint_q(q: Quat) -> mint::Quaternion<f32> {
         v: mint(Vec3::new(q.x, q.y, q.z)),
         s: q.w,
     }
+}
+
+/// Where `at` is from a listener at `pose` (where it is, which way it turns), in the
+/// listener's own space: +X its right, +Y its up, -Z ahead.
+fn towards((from, turn): (Vec3, Quat), at: Vec3) -> Vec3 {
+    turn.inverse() * (at - from)
 }
 
 const NOW: Tween = Tween {
@@ -301,11 +309,20 @@ fn distances(s: &AudioSource) -> (f32, f32) {
     (min, finite(s.max_distance, 50.0).max(min + 0.01))
 }
 
+/// What kira's panning does to spatial sounds (0 to 1; none while they're binaural).
+const PANNING: f32 = 0.75;
+
+/// A spatial sound's own track, placed where it plays, and its effect's controls.
+struct Placed {
+    track: SpatialTrackHandle,
+    control: Arc<SpatialControl>,
+}
+
 /// An Audio Source the engine follows.
 struct Source {
     clip: String,
     /// Spatial sources play on a track of their own, placed where the entity is.
-    track: Option<SpatialTrackHandle>,
+    track: Option<Placed>,
     sound: Option<Playing>,
     applied: Applied,
     /// A fade's share of its volume (1 without one).
@@ -333,8 +350,8 @@ struct Bus {
 /// How many spatial sources (and placed one-shots) each bus has room for.
 const SPATIAL_TRACKS: usize = 1024;
 
-/// A sound playing once, over the rest, with its own track when placed.
-type OneShot = (Option<SpatialTrackHandle>, Playing);
+/// A sound playing once, over the rest, with its own track when placed (and where).
+type OneShot = (Option<(Placed, Vec3)>, Playing);
 
 /// A scene's sound.
 pub struct Audio<B: Backend = DefaultBackend> {
@@ -346,6 +363,10 @@ pub struct Audio<B: Backend = DefaultBackend> {
     /// Time stands still: the buses that follow time are paused.
     frozen: bool,
     listener: Option<ListenerHandle>,
+    /// Where the listener is and which way it faces, as last found.
+    pose: (Vec3, Quat),
+    /// Spatial sounds are rendered binaurally (the listener's HRTF) rather than panned.
+    hrtf: bool,
     sources: HashMap<Entity, Source>,
     /// The sources of entities that live on into the next scene (`Scene.dont_destroy`), by
     /// their ids: the next update finds them there and they go on.
@@ -390,6 +411,8 @@ where
             buses: HashMap::new(),
             frozen: false,
             listener: None,
+            pose: (Vec3::ZERO, Quat::IDENTITY),
+            hrtf: false,
             sources: HashMap::new(),
             moving: Vec::new(),
             one_shots: Vec::new(),
@@ -556,15 +579,40 @@ where
         let listener = scene
             .active_with::<AudioListener>()
             .into_iter()
-            .find(|&e| scene.get::<AudioListener>(e).is_some_and(|l| l.enabled));
-        if let (Some(e), Some(l)) = (listener, self.listener.as_mut()) {
+            .find_map(|e| {
+                scene
+                    .get::<AudioListener>(e)
+                    .filter(|l| l.enabled)
+                    .map(|l| (e, l))
+            });
+        if let (Some((e, _)), Some(l)) = (listener, self.listener.as_mut()) {
             let (_, r, p) = scene.global_matrix(e).to_scale_rotation_translation();
             // (Not where it isn't a number: scaled to nothing, it has no turn.)
             if p.is_finite() {
                 l.set_position(mint(p), NOW);
+                self.pose.0 = p;
             }
             if r.is_finite() {
                 l.set_orientation(mint_q(r), NOW);
+                self.pose.1 = r.normalize();
+            }
+        }
+        let hrtf = listener.is_some_and(|(_, l)| l.spatialization == Spatialization::Hrtf);
+        if hrtf != self.hrtf {
+            self.hrtf = hrtf;
+            let placed = self
+                .sources
+                .values_mut()
+                .filter_map(|s| s.track.as_mut())
+                .chain(
+                    self.one_shots
+                        .iter_mut()
+                        .filter_map(|(p, _)| p.as_mut().map(|p| &mut p.0)),
+                );
+            for p in placed {
+                p.control.set_hrtf(hrtf);
+                p.track
+                    .set_spatialization_strength(if hrtf { 0.0 } else { PANNING }, QUICK);
             }
         }
         // Sources: new ones, changed ones, and those gone.
@@ -656,7 +704,8 @@ where
             if let Some(t) = src.track.as_mut()
                 && at.is_finite()
             {
-                t.set_position(mint(at), NOW);
+                t.track.set_position(mint(at), NOW);
+                t.control.set_direction(towards(self.pose, at));
             }
             if src.applied != applied {
                 let looping_changed = src.applied.looping != applied.looping;
@@ -696,6 +745,12 @@ where
         }
         self.one_shots
             .retain(|(_, h)| h.state() != PlaybackState::Stopped);
+        // Placed one-shots stay where they are, the listener moves round them.
+        for (p, _) in &self.one_shots {
+            if let Some((p, at)) = p {
+                p.control.set_direction(towards(self.pose, *at));
+            }
+        }
     }
 
     /// Synths whose file changed: read again, and those playing started again from it.
@@ -731,27 +786,30 @@ where
         }
     }
 
-    fn spatial_track(
-        &mut self,
-        at: Vec3,
-        (min, max): (f32, f32),
-        bus: AudioBus,
-    ) -> Option<SpatialTrackHandle> {
+    /// A track for a sound placed at `at`, heard from the listener as it hears (binaurally or
+    /// panned).
+    fn spatial_track(&mut self, at: Vec3, (min, max): (f32, f32), bus: AudioBus) -> Option<Placed> {
         let listener = self.listener.as_ref()?.id();
         let at = if at.is_finite() { at } else { Vec3::ZERO };
+        let control = SpatialControl::new();
+        control.set_hrtf(self.hrtf);
+        control.set_direction(towards(self.pose, at));
         let group = match self.buses.get_mut(&bus) {
             Some(b) => &mut b.track,
             None => self.group.as_mut()?,
         };
-        group
+        let track = group
             .add_spatial_sub_track(
                 listener,
                 mint(at),
                 SpatialTrackBuilder::new()
                     .distances((min, max))
+                    .spatialization_strength(if self.hrtf { 0.0 } else { PANNING })
+                    .with_effect(SpatialEffectBuilder(control.clone()))
                     .persist_until_sounds_finish(true),
             )
-            .ok()
+            .ok()?;
+        Some(Placed { track, control })
     }
 
     /// The track a bus's sounds play on.
@@ -814,7 +872,7 @@ where
             // It starts at its fade's share, no fade going on.
             src.fade_ends = None;
             src.sound = match src.track.as_mut() {
-                Some(t) => t.play(data).ok(),
+                Some(t) => t.track.play(data).ok(),
                 None => self.bus_track(applied.bus).and_then(|g| g.play(data).ok()),
             }
             .map(Playing::Stream);
@@ -854,7 +912,7 @@ where
                 let sound =
                     Self::sound(*data, &a).fade_in_tween((fade_in > 0.0).then(|| over(fade_in)));
                 match src.track.as_mut() {
-                    Some(t) => t.play(sound).ok(),
+                    Some(t) => t.track.play(sound).ok(),
                     None => self.bus_track(applied.bus).and_then(|g| g.play(sound).ok()),
                 }
                 .map(Playing::Static)
@@ -863,7 +921,7 @@ where
                 src.synth = Some(bytes);
                 let data = synth_data(program, &a, &src.params).fade_in(fade_in);
                 match src.track.as_mut() {
-                    Some(t) => t.play(data).ok(),
+                    Some(t) => t.track.play(data).ok(),
                     None => self.bus_track(applied.bus).and_then(|g| g.play(data).ok()),
                 }
                 .map(Playing::Synth)
@@ -1069,13 +1127,15 @@ where
                     ));
                     return;
                 }
-                let mut track =
-                    place.and_then(|p| self.spatial_track(p, applied.distances, applied.bus));
+                let mut track = place.and_then(|p| {
+                    let t = self.spatial_track(p, applied.distances, applied.bus)?;
+                    Some((t, p))
+                });
                 let handle = match data {
                     Clip::Recorded(data) => {
                         let sound = Self::sound(*data, &applied);
                         match track.as_mut() {
-                            Some(t) => t.play(sound).ok(),
+                            Some((t, _)) => t.track.play(sound).ok(),
                             None => self.bus_track(applied.bus).and_then(|g| g.play(sound).ok()),
                         }
                         .map(Playing::Static)
@@ -1083,7 +1143,7 @@ where
                     Clip::Synth(program, _) => {
                         let sound = synth_data(program, &applied, &params);
                         match track.as_mut() {
-                            Some(t) => t.play(sound).ok(),
+                            Some((t, _)) => t.track.play(sound).ok(),
                             None => self.bus_track(applied.bus).and_then(|g| g.play(sound).ok()),
                         }
                         .map(Playing::Synth)
