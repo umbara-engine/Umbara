@@ -833,8 +833,8 @@ declare extern type PostVolume with
 		enabled: boolean,
 		sharpness: number,
 	}
-	-- Volumetric fog as this volume has it: fog lit by the sun and sky, thicker low down
-	-- (`density` per meter).
+	-- Volumetric fog as this volume has it: fog lit by the sun, the sky and point and spot
+	-- lights, thicker low down (`density` per meter).
 	volumetric_fog: {
 		enabled: boolean,
 		density: number,
@@ -843,6 +843,7 @@ declare extern type PostVolume with
 		anisotropy: number,
 		tint: vector,
 		sky_light: number,
+		local_lights: number,
 		max_distance: number,
 		quality: "Low" | "Medium" | "High",
 	}

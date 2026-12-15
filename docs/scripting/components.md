@@ -194,7 +194,7 @@ return Options
 | `depth_of_field` | `enabled`, `mode` (Manual, Physical), `focus_distance`, `focus_distance_mode` (Volume, Camera), `quality` (Low, Medium, High), `focus_range`, `near_transition`, `far_transition`, `near_blur`, `far_blur`, `focal_length`, `aperture`, `max_blur` |
 | `motion_blur` | `enabled`, `intensity` |
 | `sharpening` | `enabled`, `sharpness` |
-| `volumetric_fog` | `enabled`, `density`, `base_height`, `height_falloff`, `anisotropy`, `tint` (colour), `sky_light`, `max_distance`, `quality` (Low, Medium, High) |
+| `volumetric_fog` | `enabled`, `density`, `base_height`, `height_falloff`, `anisotropy`, `tint` (colour), `sky_light`, `local_lights`, `max_distance`, `quality` (Low, Medium, High) |
 | `god_rays` | `enabled`, `intensity`, `threshold`, `ray_length`, `decay`, `quality` (Low, Medium, High), `tint` (colour) |
 
 Curves (Color Grading's) and the project's own effects aren't among them: switch the

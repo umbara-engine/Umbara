@@ -312,7 +312,9 @@ and noise doesn't grow. *Sharpness* goes from 0 to 1. It's the last pass, after 
 
 Fog that light passes through. The sun lights it where it reaches it, through its shadows:
 where it shines between things (trees, windows, the gaps in a fence) the fog shows shafts of
-light, brightest looking towards the sun. The sky lights it everywhere. Unlike the scene's
+light, brightest looking towards the sun; a sun with clouds casts their shadow in it too.
+Point and spot lights light the air round them (a spot light its cone), through their
+shadows when they cast them, and the sky lights it everywhere. Unlike the scene's
 [fog](lighting.md#fog), which only blends distant surfaces into a colour, it's lit, it's
 thicker low down, and it veils the sky and transparent objects too.
 
@@ -320,17 +322,24 @@ thicker low down, and it veils the sky and transparent objects too.
 |---|---|
 | Density | How thick, per meter, at the *Base Height*. 0.01 is a light haze, 0.1 thick fog. |
 | Base Height, Height Falloff | Where it's thickest (world height), and how fast it thins above (per meter; 0: the same everywhere). |
-| Anisotropy | How it scatters the sun: 0 evenly in every direction, towards 1 mostly forward (glowing around the sun, shafts brightest towards it), negative backwards. |
+| Anisotropy | How it scatters light: 0 evenly in every direction, towards 1 mostly forward (glowing around the sun and lamps, shafts brightest towards them), negative backwards. |
 | Tint | Its colour. |
-| Sky Light | How much the sky lights it (0: only the sun). |
+| Sky Light | How much the sky lights it (0: only the sun and lamps). |
+| Local Lights | How much point and spot lights light it (0: none). |
 | Max Distance | How far from the camera it's drawn (meters). |
-| Quality | Steps along each ray: Low 16, Medium 32, High 64. |
+| Quality | How finely it's worked out: Low in tiles of 16 × 16 pixels by 32 slices of depth, Medium 16 × 16 by 64, High 8 × 8 by 64. |
 
-It's worked out at half resolution and laid over the image after transparent objects; with
-TAA the steps' starting points change every frame, which smooths banding. Shafts need the sun
-to cast shadows (the directional light with *Shadows* on). The Profiler shows its cost as
-*Volumetric Fog*. Volumes blend it like the other effects: a cave or a forest can have
-thicker fog than outside.
+It's worked out on a grid of cells lined up with the camera (froxels): tiles of the screen
+by slices of depth, thin near the camera and thicker further away, up to *Max Distance*.
+Each frame lights every cell at another point inside it and blends that with the last
+frame's grid where the cell was then, so the grid's coarse steps smooth out over a few
+frames; a camera cut starts it afresh. Then it's added up along the view and laid over the
+image by each pixel's depth, after transparent objects. Orthographic cameras see it along
+their parallel rays. Shafts need the sun to cast shadows (the directional light with
+*Shadows* on). A light that moves or changes quickly takes a few frames to settle in the fog,
+and the fog round a thin object in front of a bright one can spill a little past its edges
+(a tile's width). The Profiler shows its cost as *Volumetric Fog*. Volumes blend it like the
+other effects: a cave or a forest can have thicker fog than outside.
 
 ### God rays
 

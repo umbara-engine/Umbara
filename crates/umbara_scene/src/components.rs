@@ -2135,8 +2135,8 @@ impl Default for CustomEffect {
 }
 
 /// Fog that light passes through: the sun lights it where it reaches (shafts of light where
-/// it shines between things, through its shadows) and the sky everywhere. Thick at
-/// `base_height`, thinning above it.
+/// it shines between things, through its shadows), the sky everywhere, and point and spot
+/// lights round them. Thick at `base_height`, thinning above it.
 #[derive(Clone, Copy, Debug, PartialEq, Reflect, Serialize, Deserialize)]
 #[serde(default)]
 pub struct VolumetricFogEffect {
@@ -2146,15 +2146,18 @@ pub struct VolumetricFogEffect {
     pub base_height: f32,
     /// How fast it thins above the base height (per meter).
     pub height_falloff: f32,
-    /// How it scatters the sun: 0 evenly, towards 1 mostly forward (bright looking towards
-    /// the sun), negative backwards.
+    /// How it scatters light: 0 evenly, towards 1 mostly forward (bright looking towards
+    /// the sun or a lamp), negative backwards.
     pub anisotropy: f32,
     pub tint: Color,
     /// How much the sky lights it.
     pub sky_light: f32,
+    /// How much point and spot lights light it (0: only the sun and sky).
+    pub local_lights: f32,
     /// How far from the camera it's drawn (meters).
     pub max_distance: f32,
-    /// Steps along each ray: Low 16, Medium 32, High 64.
+    /// How finely it's worked out (its grid of froxels): Low 16-pixel tiles by 32 slices,
+    /// Medium 16 by 64, High 8 by 64.
     pub quality: crate::settings::QualityLevel,
 }
 
@@ -2201,6 +2204,7 @@ impl Default for VolumetricFogEffect {
             anisotropy: 0.6,
             tint: Color::WHITE,
             sky_light: 0.5,
+            local_lights: 1.0,
             max_distance: 80.0,
             quality: crate::settings::QualityLevel::Medium,
         }

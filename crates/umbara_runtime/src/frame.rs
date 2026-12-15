@@ -1282,6 +1282,7 @@ pub fn post(p: &PostProfile) -> Post {
         out.fog_anisotropy = fog.anisotropy.clamp(-0.95, 0.95);
         out.fog_tint = linear(fog.tint);
         out.fog_ambient = fog.sky_light.max(0.0);
+        out.fog_local_lights = fog.local_lights.max(0.0);
         out.fog_distance = fog.max_distance.max(1.0);
         out.fog_steps = match fog.quality {
             QualityLevel::Low => 16,
