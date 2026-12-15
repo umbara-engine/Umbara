@@ -168,7 +168,7 @@ fn params(t: &VolumetricTextures, view: &View, frame: u64) -> Vec<f32> {
         tint.z,
         post.fog_ambient.max(0.0),
         post.fog_local_lights.max(0.0),
-        (frame % 1024) as f32,
+        (frame % 4096) as f32,
         HISTORY,
         0.0,
     ]);
@@ -186,6 +186,7 @@ impl VolumetricPipelines {
                 util::VIEW,
                 froxels,
                 include_str!("shaders/volumetric.wgsl"),
+                crate::noise::WGSL,
             ],
         );
         let compute = wgpu::ShaderStages::COMPUTE;
@@ -219,6 +220,16 @@ impl VolumetricPipelines {
                         access: wgpu::StorageTextureAccess::WriteOnly,
                         format: FORMAT,
                         view_dimension: wgpu::TextureViewDimension::D3,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: compute,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
                     },
                     count: None,
                 },
@@ -305,6 +316,7 @@ impl VolumetricPipelines {
         sampler: &wgpu::Sampler,
         view: &View,
         frame: u64,
+        noise: &wgpu::TextureView,
     ) {
         queue.write_buffer(&t.params, 0, util::f32s(&params(t, view, frame)));
         let [gx, gy, gz] = t.grid;
@@ -316,6 +328,7 @@ impl VolumetricPipelines {
                 t.params.as_entire_binding(),
                 util::tex(&t.scatter[before]),
                 util::tex(&t.scatter[now]),
+                util::tex(noise),
             ],
         );
         util::dispatch(

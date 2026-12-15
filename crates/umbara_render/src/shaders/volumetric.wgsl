@@ -12,6 +12,7 @@
 // Per froxel: rgb the light it scatters towards the eye per meter, a how much it dims per
 // meter.
 @group(1) @binding(2) var scatter_out: texture_storage_3d<rgba16float, write>;
+@group(1) @binding(3) var blue_tex: texture_2d<f32>;
 
 // Henyey-Greenstein: how much light turns by the angle whose cosine is `c`.
 fn phase(c: f32, g: f32) -> f32 {
@@ -22,19 +23,6 @@ fn phase(c: f32, g: f32) -> f32 {
 // Fog density at a height.
 fn density(y: f32) -> f32 {
     return fp.fog.x * exp(-fp.fog.z * max(y - fp.fog.y, 0.0));
-}
-
-// Three numbers 0 to 1 that look random, from a froxel's place (pcg3d).
-fn froxel_hash(p: vec3<u32>) -> vec3<f32> {
-    var v = p * 1664525u + 1013904223u;
-    v.x += v.y * v.z;
-    v.y += v.z * v.x;
-    v.z += v.x * v.y;
-    v = v ^ (v >> vec3<u32>(16u));
-    v.x += v.y * v.z;
-    v.y += v.z * v.x;
-    v.z += v.x * v.y;
-    return vec3<f32>(v >> vec3<u32>(8u)) * (1.0 / 16777216.0);
 }
 
 // How much of the sun reaches a point, from its cascades (one comparison: fog blurs it).
@@ -218,9 +206,10 @@ fn cs_inject(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
     let n = vec3<f32>(dims);
-    // This frame's point in the froxel: a different one each frame (each froxel starting
-    // elsewhere, stepping by the R3 sequence), which the blend with last frame's averages.
-    let j = fract(froxel_hash(id) + fp.opts.y * vec3<f32>(0.8191725, 0.6710436, 0.5497005));
+    // This frame's point in the froxel: a different one each frame, by blue noise (each
+    // slice its own), so neighbouring froxels' points spread evenly and the blend with last
+    // frame's averages them faster.
+    let j = blue_noise(blue_tex, id.xy, u32(fp.opts.y), id.z + 3u).xyz;
     let uv = (vec2<f32>(id.xy) + j.xy) / n.xy;
     let w = (f32(id.z) + j.z) / n.z;
     let near = fp.slices.x;

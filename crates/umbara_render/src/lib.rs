@@ -3992,6 +3992,7 @@ impl Renderer {
                     &self.linear_clamp,
                     view,
                     vt.frames,
+                    &self.blue_noise,
                 );
                 self.mark(&mut encoder, "Volumetric Fog");
             }
