@@ -7,6 +7,11 @@
 //! [`Audio::playing_in`] tells scripts what still plays. Without a sound device everything is
 //! silent and [`Audio::error`] says why.
 //!
+//! Spatial sources are heard from the first enabled Audio Listener: panned, or rendered
+//! binaurally for headphones (its HRTF, see [`spatial`]), with the reverb of the Reverb
+//! Zones it's in ([`reverb_at`]). After the update, [`Audio::occlude`] muffles those behind
+//! colliders, by rays the host casts through its physics world.
+//!
 //! A clip is a recording (WAV, Ogg, MP3, FLAC…) or a [`synth`] (`.usynth`): a sound made as
 //! it plays, whose parameters scripts move ([`AudioCommand::SetParam`]) and whose events they
 //! fire ([`AudioCommand::Trigger`]). A synth whose file changes while it plays starts again
@@ -27,10 +32,15 @@ use kira::sound::PlaybackState;
 use kira::sound::static_sound::{StaticSoundData, StaticSoundHandle};
 #[cfg(not(target_arch = "wasm32"))]
 use kira::sound::streaming::{StreamingSoundData, StreamingSoundHandle};
-use kira::track::{SpatialTrackBuilder, SpatialTrackHandle, TrackBuilder, TrackHandle};
+use kira::track::{
+    SendTrackBuilder, SendTrackHandle, SpatialTrackBuilder, SpatialTrackHandle, TrackBuilder,
+    TrackHandle,
+};
 use kira::{AudioManager, AudioManagerSettings, Decibels, Easing, Mix, Tween};
 use umbara_scene::audio::{AudioCommand, BusFilter};
-use umbara_scene::components::{AudioBus, AudioListener, AudioSource, EntityId, Spatialization};
+use umbara_scene::components::{
+    AudioBus, AudioListener, AudioSource, EntityId, ReverbZone, Spatialization,
+};
 use umbara_scene::{Entity, Scene};
 use web_time::Instant;
 
@@ -307,6 +317,8 @@ struct Applied {
     bus: AudioBus,
     /// Muffled behind colliders: how much at most (0 to 1), when it is.
     occlusion: Option<f32>,
+    /// How much of it goes to the reverb zones' reverb (0 to 1).
+    reverb_send: f32,
 }
 
 impl Applied {
@@ -325,6 +337,7 @@ impl Applied {
             bus: s.bus,
             occlusion: (s.spatial && s.occlusion)
                 .then(|| finite(s.occlusion_strength, 1.0).clamp(0.0, 1.0)),
+            reverb_send: finite(s.reverb_send, 0.0).clamp(0.0, 1.0),
         }
     }
 }
@@ -379,6 +392,86 @@ struct Bus {
 /// How many spatial sources (and placed one-shots) each bus has room for.
 const SPATIAL_TRACKS: usize = 1024;
 
+/// The reverb of the reverb zones: a send track every spatial sound goes to, with a reverb.
+struct Reverb {
+    send: SendTrackHandle,
+    effect: ReverbHandle,
+    /// What it was last set to.
+    mix: ReverbMix,
+}
+
+/// A reverb heard where the listener is: [`reverb_at`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ReverbMix {
+    /// How big the place sounds (0 to 1: how long its echoes last).
+    pub room: f32,
+    /// How dull the echoes are, 0 to 1.
+    pub damping: f32,
+    /// How much of it is heard, 0 to 1 (none: no reverb).
+    pub wet: f32,
+}
+
+impl ReverbMix {
+    /// `t` of the way to `to`.
+    fn lerp(self, to: ReverbMix, t: f32) -> ReverbMix {
+        ReverbMix {
+            room: self.room + (to.room - self.room) * t,
+            damping: self.damping + (to.damping - self.damping) * t,
+            wet: self.wet + (to.wet - self.wet) * t,
+        }
+    }
+
+    fn close_to(&self, o: &ReverbMix) -> bool {
+        (self.room - o.room).abs() < 1e-3
+            && (self.damping - o.damping).abs() < 1e-3
+            && (self.wet - o.wet).abs() < 1e-3
+    }
+}
+
+/// How long the reverb takes to follow the listener from one zone's to another's.
+const REVERB_GLIDE: Tween = Tween {
+    start_time: kira::StartTime::Immediate,
+    duration: std::time::Duration::from_millis(250),
+    easing: Easing::Linear,
+};
+
+/// The reverb heard at `at` (the listener's place): the enabled Reverb Zones it's in or near,
+/// blended in priority order (the lowest first), each over those before it by how much it
+/// counts there ([`ReverbZone::weight`]). The first sets the room; its wet level fades in.
+/// Nowhere near one: no reverb.
+pub fn reverb_at(scene: &Scene, at: Vec3) -> ReverbMix {
+    let mut zones: Vec<(f32, ReverbZone, glam::Mat4)> = scene
+        .active_with::<ReverbZone>()
+        .into_iter()
+        .filter_map(|e| {
+            let z = scene.get::<ReverbZone>(e).filter(|z| z.enabled)?;
+            Some((z.priority, z, scene.global_matrix(e)))
+        })
+        .collect();
+    zones.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut mix: Option<ReverbMix> = None;
+    for (_, z, world) in zones {
+        let w = z.weight(world, at);
+        if w <= 0.0 {
+            continue;
+        }
+        let (room, damping) = z.room_and_damping();
+        let to = ReverbMix {
+            room: finite(room, 0.5).clamp(0.0, 1.0),
+            damping: finite(damping, 0.5).clamp(0.0, 1.0),
+            wet: finite(z.wet, 0.0).clamp(0.0, 1.0),
+        };
+        mix = Some(match mix {
+            None => ReverbMix {
+                wet: to.wet * w,
+                ..to
+            },
+            Some(m) => m.lerp(to, w),
+        });
+    }
+    mix.unwrap_or_default()
+}
+
 /// A sound playing once, over the rest, with its own track when placed (and where).
 type OneShot = (Option<(Placed, Vec3)>, Playing);
 
@@ -415,6 +508,10 @@ pub struct Audio<B: Backend = DefaultBackend> {
     occlusion_mask: u32,
     /// Where the next frame's occlusion rays start among the sources that want them.
     occlusion_turn: usize,
+    /// The reverb spatial sounds send to, as the reverb zones round the listener make it.
+    reverb: Option<Reverb>,
+    /// The game's volume (the reverb's return goes by it too).
+    volume: f32,
     sources: HashMap<Entity, Source>,
     /// The sources of entities that live on into the next scene (`Scene.dont_destroy`), by
     /// their ids: the next update finds them there and they go on.
@@ -464,6 +561,8 @@ where
             listener_entity: None,
             occlusion_mask: u32::MAX,
             occlusion_turn: 0,
+            reverb: None,
+            volume: 1.0,
             sources: HashMap::new(),
             moving: Vec::new(),
             one_shots: Vec::new(),
@@ -520,6 +619,15 @@ where
                 audio.listener = m
                     .add_listener(mint(Vec3::ZERO), mint_q(Quat::IDENTITY))
                     .ok();
+                // The reverb zones' reverb: all of it wet, silent until the listener nears
+                // a zone.
+                let mut b = SendTrackBuilder::new().volume(Decibels::SILENCE);
+                let effect = b.add_effect(ReverbBuilder::new().mix(Mix::WET));
+                audio.reverb = m.add_send_track(b).ok().map(|send| Reverb {
+                    send,
+                    effect,
+                    mix: ReverbMix::default(),
+                });
                 audio.manager = Some(m);
             }
             Err(e) => audio.error = Some(format!("No sound: {e:?}")),
@@ -651,6 +759,12 @@ where
         self.listener_entity = listener.map(|(e, _)| e);
         self.occlusion_mask = listener.map_or(u32::MAX, |(_, l)| l.occlusion_mask);
         let hrtf = listener.is_some_and(|(_, l)| l.spatialization == Spatialization::Hrtf);
+        // The reverb where the listener is (none without one).
+        let reverb = match listener {
+            Some(_) => reverb_at(scene, self.pose.0),
+            None => ReverbMix::default(),
+        };
+        self.apply_reverb(reverb);
         if hrtf != self.hrtf {
             self.hrtf = hrtf;
             let placed = self
@@ -709,7 +823,7 @@ where
             }
             if fresh || remake {
                 let track = if applied.spatial {
-                    self.spatial_track(at, applied.distances, applied.bus)
+                    self.spatial_track(at, &applied)
                 } else {
                     None
                 };
@@ -765,6 +879,13 @@ where
             }
             if src.applied != applied {
                 let looping_changed = src.applied.looping != applied.looping;
+                if src.applied.reverb_send != applied.reverb_send
+                    && let (Some(t), Some(r)) = (src.track.as_mut(), self.reverb.as_ref())
+                {
+                    let _ = t
+                        .track
+                        .set_send(r.send.id(), decibels(applied.reverb_send), QUICK);
+                }
                 // A new volume: at once, or by when the fade going on ends (which goes on
                 // to its share of the new volume). Nothing else touches the volume.
                 let volume = (src.applied.volume != applied.volume).then(|| {
@@ -844,8 +965,10 @@ where
 
     /// A track for a sound placed at `at`, heard from the listener as it hears (binaurally or
     /// panned).
-    fn spatial_track(&mut self, at: Vec3, (min, max): (f32, f32), bus: AudioBus) -> Option<Placed> {
+    fn spatial_track(&mut self, at: Vec3, applied: &Applied) -> Option<Placed> {
+        let ((min, max), bus) = (applied.distances, applied.bus);
         let listener = self.listener.as_ref()?.id();
+        let send = self.reverb.as_ref().map(|r| r.send.id());
         let at = if at.is_finite() { at } else { Vec3::ZERO };
         let control = SpatialControl::new();
         control.set_hrtf(self.hrtf);
@@ -854,16 +977,17 @@ where
             Some(b) => &mut b.track,
             None => self.group.as_mut()?,
         };
+        let mut builder = SpatialTrackBuilder::new()
+            .distances((min, max))
+            .spatialization_strength(if self.hrtf { 0.0 } else { PANNING })
+            .with_effect(SpatialEffectBuilder(control.clone()))
+            .persist_until_sounds_finish(true);
+        // Heard through the reverb zones' reverb too.
+        if let Some(send) = send {
+            builder = builder.with_send(send, decibels(applied.reverb_send));
+        }
         let track = group
-            .add_spatial_sub_track(
-                listener,
-                mint(at),
-                SpatialTrackBuilder::new()
-                    .distances((min, max))
-                    .spatialization_strength(if self.hrtf { 0.0 } else { PANNING })
-                    .with_effect(SpatialEffectBuilder(control.clone()))
-                    .persist_until_sounds_finish(true),
-            )
+            .add_spatial_sub_track(listener, mint(at), builder)
             .ok()?;
         Some(Placed { track, control })
     }
@@ -1159,6 +1283,7 @@ where
                         streaming: false,
                         bus: AudioBus::Effects,
                         occlusion: None,
+                        reverb_send: 1.0,
                     },
                     |(_, s)| Applied::of(s),
                 );
@@ -1185,7 +1310,7 @@ where
                     return;
                 }
                 let mut track = place.and_then(|p| {
-                    let t = self.spatial_track(p, applied.distances, applied.bus)?;
+                    let t = self.spatial_track(p, &applied)?;
                     Some((t, p))
                 });
                 // From a muffled source: as muffled (it stays so while it plays).
@@ -1387,9 +1512,49 @@ where
 
     /// The game's overall volume, 0 to 1.
     pub fn set_volume(&mut self, v: f32) {
+        let v = finite(v, 0.0).clamp(0.0, 1.0);
         if let Some(g) = self.group.as_mut() {
-            g.set_volume(decibels(finite(v, 0.0).clamp(0.0, 1.0)), QUICK);
+            g.set_volume(decibels(v), QUICK);
         }
+        // The reverb's return doesn't go through the group: it follows on its own.
+        if v != self.volume {
+            self.volume = v;
+            if let Some(r) = self.reverb.as_mut() {
+                r.send.set_volume(decibels(r.mix.wet * v), QUICK);
+            }
+        }
+    }
+
+    /// The reverb spatial sounds are heard with, as the reverb zones round the listener
+    /// last made it.
+    pub fn reverb(&self) -> ReverbMix {
+        self.reverb
+            .as_ref()
+            .map_or_else(ReverbMix::default, |r| r.mix)
+    }
+
+    /// The reverb at the listener's place, reached over a moment.
+    fn apply_reverb(&mut self, mix: ReverbMix) {
+        let volume = self.volume;
+        let Some(r) = self.reverb.as_mut() else {
+            return;
+        };
+        // Out of every zone: the echoes fade as they were (not cut short by a smaller room).
+        let mix = if mix.wet <= 0.0 {
+            ReverbMix { wet: 0.0, ..r.mix }
+        } else {
+            mix
+        };
+        if r.mix.close_to(&mix) {
+            return;
+        }
+        r.mix = mix;
+        r.effect
+            .set_feedback(f64::from(mix.room.clamp(0.0, 0.98)), REVERB_GLIDE);
+        r.effect
+            .set_damping(f64::from(mix.damping.clamp(0.0, 1.0)), REVERB_GLIDE);
+        r.send
+            .set_volume(decibels(mix.wet.clamp(0.0, 1.0) * volume), REVERB_GLIDE);
     }
 
     /// Leaving `scene` for another (call it before the change): stops its sounds and

@@ -422,6 +422,9 @@ declare extern type AudioSource with
 	occlusion: boolean
 	-- How muffled it gets fully hidden, 0 to 1.
 	occlusion_strength: number
+	-- How much of a spatial sound reaches the reverb of the Reverb Zones the listener is in,
+	-- 0 to 1.
+	reverb_send: number
 	-- Whether its Audio Source is on.
 	enabled: boolean
 	-- Whether it plays now (false once a clip ends without looping, or when paused).

@@ -1,7 +1,7 @@
 use super::*;
 use kira::backend::mock::MockBackendSettings;
-use umbara_scene::components::Spatialization;
 use umbara_scene::components::{AudioClipRef, Transform};
+use umbara_scene::components::{ReverbZone, Spatialization};
 
 const RATE: u32 = 8000;
 
@@ -1194,4 +1194,208 @@ fn occlusion_rays_are_spread_over_frames() {
     assert_eq!(hidden(&a), 32);
     occlude(&mut a, &scene, &physics, 1);
     assert_eq!(hidden(&a), 40);
+}
+
+/// A reverb zone at `at`.
+fn zone(scene: &mut Scene, at: Vec3, z: ReverbZone) -> Entity {
+    let e = scene.spawn("Reverb", None);
+    scene.set_transform(e, Transform::from_position(at));
+    scene.insert(e, z);
+    e
+}
+
+fn close(a: ReverbMix, b: ReverbMix) -> bool {
+    (a.room - b.room).abs() < 1e-4
+        && (a.damping - b.damping).abs() < 1e-4
+        && (a.wet - b.wet).abs() < 1e-4
+}
+
+/// Inside a zone, its reverb; outside, fading over its blend distance; where zones overlap,
+/// the higher priority blends over the lower by how much it counts there.
+#[test]
+fn reverb_zones_blend_where_the_listener_is() {
+    use umbara_scene::components::{ReverbPreset, VolumeShape};
+    let mut scene = empty_scene();
+    let hall = ReverbZone {
+        preset: ReverbPreset::Hall,
+        wet: 0.5,
+        size: Vec3::splat(10.0),
+        blend_distance: 4.0,
+        ..Default::default()
+    };
+    zone(&mut scene, Vec3::ZERO, hall);
+    let inside = ReverbMix {
+        room: 0.85,
+        damping: 0.35,
+        wet: 0.5,
+    };
+    assert!(close(reverb_at(&scene, Vec3::new(1.0, 2.0, 3.0)), inside));
+    // 2 m outside its box (4 m of blending): three quarters of it.
+    let near = reverb_at(&scene, Vec3::new(0.0, 0.0, -7.0));
+    assert!(
+        close(
+            near,
+            ReverbMix {
+                wet: 0.375,
+                ..inside
+            }
+        ),
+        "{near:?}"
+    );
+    assert_eq!(
+        reverb_at(&scene, Vec3::new(0.0, 0.0, -9.5)),
+        ReverbMix::default()
+    );
+    // A cave of higher priority, overlapping it.
+    let cave = ReverbZone {
+        preset: ReverbPreset::Cave,
+        wet: 0.8,
+        priority: 1.0,
+        shape: VolumeShape::Sphere,
+        radius: 2.0,
+        blend_distance: 2.0,
+        ..Default::default()
+    };
+    let c = zone(&mut scene, Vec3::new(3.0, 0.0, 0.0), cave);
+    let in_cave = ReverbMix {
+        room: 0.92,
+        damping: 0.2,
+        wet: 0.8,
+    };
+    assert!(close(reverb_at(&scene, Vec3::new(3.0, 0.0, 0.0)), in_cave));
+    // 1 m from the cave (3/4 of it) and from the hall (15/16 of it).
+    let between = reverb_at(&scene, Vec3::new(6.0, 0.0, 0.0));
+    let hall_there = ReverbMix {
+        wet: 0.5 * 15.0 / 16.0,
+        ..inside
+    };
+    let expected = ReverbMix {
+        room: hall_there.room + (0.92 - hall_there.room) * 0.75,
+        damping: hall_there.damping + (0.2 - hall_there.damping) * 0.75,
+        wet: hall_there.wet + (0.8 - hall_there.wet) * 0.75,
+    };
+    assert!(close(between, expected), "{between:?} / {expected:?}");
+    // Custom: its own room and damping. Disabled: none.
+    let mut custom = cave;
+    custom.preset = ReverbPreset::Custom;
+    custom.room_size = 0.3;
+    custom.damping = 0.9;
+    scene.insert(c, custom);
+    let own = reverb_at(&scene, Vec3::new(3.0, 0.0, 0.0));
+    assert!((own.room - 0.3).abs() < 1e-4 && (own.damping - 0.9).abs() < 1e-4);
+    custom.enabled = false;
+    scene.insert(c, custom);
+    assert!(close(reverb_at(&scene, Vec3::new(3.0, 0.0, 0.0)), inside));
+}
+
+/// The audio engine follows the listener: walking into a zone gives the shared reverb its
+/// parameters, walking out takes it away; sources keep playing through it.
+#[test]
+fn the_listener_takes_the_reverb_of_its_zone() {
+    use umbara_scene::components::ReverbPreset;
+    let mut scene = empty_scene();
+    let listener = listen(
+        &mut scene,
+        Vec3::new(0.0, 0.0, 30.0),
+        Quat::IDENTITY,
+        Spatialization::Panning,
+    );
+    let speaker = occluded_source(&mut scene, Vec3::new(2.0, 0.0, 0.0));
+    zone(
+        &mut scene,
+        Vec3::ZERO,
+        ReverbZone {
+            preset: ReverbPreset::Cave,
+            wet: 0.6,
+            ..Default::default()
+        },
+    );
+    let mut a = audio();
+    let mut clips = |g: &str| (g == "beep").then(|| beep(1.0));
+    a.update(
+        &scene,
+        vec![AudioCommand::Play(scene.id(speaker))],
+        &mut clips,
+    );
+    assert_eq!(a.reverb(), ReverbMix::default(), "far from it: none");
+    scene.set_transform(listener, Transform::from_position(Vec3::new(1.0, 0.0, 1.0)));
+    a.update(&scene, Vec::new(), &mut clips);
+    assert!(close(
+        a.reverb(),
+        ReverbMix {
+            room: 0.92,
+            damping: 0.2,
+            wet: 0.6
+        }
+    ));
+    run(&mut a, 20);
+    assert!(a.is_playing(speaker));
+    // A quieter send from the source, and the game's volume down: it plays on.
+    let Some(mut s) = scene.get::<AudioSource>(speaker) else {
+        unreachable!();
+    };
+    s.reverb_send = 0.2;
+    scene.insert(speaker, s);
+    a.update(&scene, Vec::new(), &mut clips);
+    a.set_volume(0.5);
+    run(&mut a, 4);
+    assert!(a.is_playing(speaker));
+    scene.set_transform(
+        listener,
+        Transform::from_position(Vec3::new(0.0, 0.0, 30.0)),
+    );
+    a.update(&scene, Vec::new(), &mut clips);
+    assert_eq!(a.reverb().wet, 0.0, "out again");
+}
+
+/// Scenes saved before occlusion, binaural listening and reverb zones load as they were:
+/// their sources unmuffled and sending to the reverb, their listeners panning.
+#[test]
+fn old_scenes_load_unchanged() {
+    let mut scene = Scene::new("old");
+    let e = scene.spawn("Speaker", None);
+    scene.insert(
+        e,
+        AudioSource {
+            clip: AudioClipRef::new("beep"),
+            spatial: true,
+            ..Default::default()
+        },
+    );
+    scene.insert(e, AudioListener::default());
+    let Ok(text) = scene.to_ron() else {
+        unreachable!("it saves");
+    };
+    // As it was written before: without the new fields.
+    let mut old = text.clone();
+    for field in [
+        "occlusion",
+        "occlusion_strength",
+        "reverb_send",
+        "spatialization",
+        "occlusion_mask",
+    ] {
+        old = old
+            .lines()
+            .filter(|l| !l.trim_start().starts_with(&format!("{field}:")))
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+    assert_ne!(old, text, "the new fields were saved");
+    let Ok(loaded) = Scene::from_ron("old", &old) else {
+        unreachable!("an old scene loads: {old}");
+    };
+    let Some(e) = loaded.find("Speaker") else {
+        unreachable!();
+    };
+    assert_eq!(loaded.get::<AudioSource>(e), scene.get::<AudioSource>(e));
+    let Some(s) = loaded.get::<AudioSource>(e) else {
+        unreachable!();
+    };
+    assert!(!s.occlusion && s.occlusion_strength == 1.0 && s.reverb_send == 1.0);
+    let Some(l) = loaded.get::<AudioListener>(e) else {
+        unreachable!();
+    };
+    assert_eq!(l.spatialization, Spatialization::Panning);
+    assert_eq!(l.occlusion_mask, u32::MAX);
 }

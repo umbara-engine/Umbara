@@ -5759,7 +5759,11 @@ impl App {
                                 &mut g.reflection_probes,
                                 "Reflection Probe Boxes",
                             );
-                            widgets::dropdown_check(ui, &mut g.volumes, "Volume Shapes");
+                            widgets::dropdown_check(
+                                ui,
+                                &mut g.volumes,
+                                "Volume and Reverb Zone Shapes",
+                            );
                             widgets::dropdown_check(
                                 ui,
                                 &mut g.all_colliders,

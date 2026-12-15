@@ -2059,6 +2059,28 @@ impl SceneView {
                 let color = if selected { SELECTION } else { VOLUME };
                 paint_volume(ui, &view, m, &v, Stroke::new(1.2, color));
             }
+            // Reverb zones: their shape, and selected, where they start fading in.
+            if g.volumes
+                && let Some(z) = scene
+                    .get::<umbara_scene::components::ReverbZone>(e)
+                    .filter(|z| z.enabled)
+            {
+                let color = if selected { SELECTION } else { REVERB };
+                paint_shape(
+                    ui,
+                    &view,
+                    m,
+                    z.shape,
+                    z.size,
+                    z.radius,
+                    0.0,
+                    Stroke::new(1.2, color),
+                );
+                if selected && z.blend_distance > 0.0 {
+                    let s = Stroke::new(1.0, REVERB.gamma_multiply(0.5));
+                    paint_shape(ui, &view, m, z.shape, z.size, z.radius, z.blend_distance, s);
+                }
+            }
             // A selected spatial sound's reach: full volume inside, silent outside.
             if g.light_ranges
                 && selected
@@ -2856,15 +2878,38 @@ fn mesh_edges(
 /// The colour of post-processing volumes (as their profiles' in the Project panel).
 const VOLUME: Color32 = Color32::from_rgb(220, 160, 210);
 
+/// The colour of reverb zones (as sounds' in the Hierarchy).
+const REVERB: Color32 = Color32::from_rgb(110, 200, 190);
+
 /// A local volume's shape: its box, or its sphere's three rings.
 fn paint_volume(ui: &Ui, view: &Proj, m: Mat4, v: &umbara_scene::components::Volume, s: Stroke) {
-    match v.shape {
+    paint_shape(ui, view, m, v.shape, v.size, v.radius, 0.0, s);
+}
+
+/// A box of `size` or a sphere of `radius` on an entity at `m` (a volume's, a reverb zone's),
+/// grown by `grow` meters all round: the box's edges, or the sphere's three rings.
+#[allow(clippy::too_many_arguments)]
+fn paint_shape(
+    ui: &Ui,
+    view: &Proj,
+    m: Mat4,
+    shape: umbara_scene::components::VolumeShape,
+    size: Vec3,
+    radius: f32,
+    grow: f32,
+    s: Stroke,
+) {
+    match shape {
         umbara_scene::components::VolumeShape::Box => {
-            paint_box(ui, view, m, Vec3::ZERO, v.size.abs() * 0.5, s);
+            let (scale, rot, center) = m.to_scale_rotation_translation();
+            // Grown in meters, whatever the entity's scale.
+            let half = size.abs() * 0.5 * scale.abs() + Vec3::splat(grow.max(0.0));
+            let placed = Mat4::from_rotation_translation(rot, center);
+            paint_box(ui, view, placed, Vec3::ZERO, half, s);
         }
         umbara_scene::components::VolumeShape::Sphere => {
             let (scale, _, center) = m.to_scale_rotation_translation();
-            let r = v.radius.abs() * scale.abs().max_element();
+            let r = radius.abs() * scale.abs().max_element() + grow.max(0.0);
             for (a, b) in [(Vec3::X, Vec3::Y), (Vec3::Y, Vec3::Z), (Vec3::Z, Vec3::X)] {
                 polyline(ui, view, Mat4::IDENTITY, &ring(center, a, b, r, 48), s);
             }

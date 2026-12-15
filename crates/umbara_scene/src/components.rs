@@ -501,6 +501,9 @@ pub struct AudioSource {
     pub occlusion: bool,
     /// How muffled it gets fully hidden (0 to 1; 1: a low rumble about a quarter as loud).
     pub occlusion_strength: f32,
+    /// Spatial sounds: how much of it reaches the reverb of the Reverb Zones the listener is
+    /// in (0 to 1).
+    pub reverb_send: f32,
 }
 
 /// A part of the game's mix, with a volume of its own. Effects and voices pause while time
@@ -566,6 +569,7 @@ impl Default for AudioSource {
             bus: AudioBus::Effects,
             occlusion: false,
             occlusion_strength: 1.0,
+            reverb_send: 1.0,
         }
     }
 }
@@ -1579,6 +1583,105 @@ impl Default for AudioListener {
             enabled: true,
             spatialization: Spatialization::Panning,
             occlusion_mask: u32::MAX,
+        }
+    }
+}
+
+/// Reverberation where the listener is: a box or a sphere (on its entity: moved, turned and
+/// scaled with it) inside which spatial sounds are heard with its reverb, fading in over its
+/// blend distance outside. Where zones overlap, those of higher priority blend over those of
+/// lower (see [`ReverbZone::weight`]).
+#[derive(Clone, Copy, Debug, PartialEq, Reflect, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReverbZone {
+    pub enabled: bool,
+    /// The kind of place, which gives its room size and damping (Custom: as set below).
+    pub preset: ReverbPreset,
+    /// Custom: how big the place sounds (0 to 1: how long its echoes last)…
+    pub room_size: f32,
+    /// …and how dull its echoes are (0 to 1).
+    pub damping: f32,
+    /// How much of the reverb is heard (0 to 1).
+    pub wet: f32,
+    /// Zones with a higher priority blend over those with a lower one.
+    pub priority: f32,
+    /// Its shape, its size (box) or radius (sphere)…
+    pub shape: VolumeShape,
+    pub size: Vec3,
+    pub radius: f32,
+    /// …and how far outside it it fades in (meters; 0: only inside).
+    pub blend_distance: f32,
+}
+
+impl Default for ReverbZone {
+    fn default() -> Self {
+        ReverbZone {
+            enabled: true,
+            preset: ReverbPreset::Room,
+            room_size: 0.6,
+            damping: 0.5,
+            wet: 0.35,
+            priority: 0.0,
+            shape: VolumeShape::Box,
+            size: Vec3::splat(10.0),
+            radius: 5.0,
+            blend_distance: 2.0,
+        }
+    }
+}
+
+impl ReverbZone {
+    /// Its room size and damping, by its preset (or its own, Custom).
+    pub fn room_and_damping(&self) -> (f32, f32) {
+        self.preset
+            .room_and_damping()
+            .unwrap_or((self.room_size, self.damping))
+    }
+
+    /// How much it counts for a listener at `at` (it on an entity at `world`): 1 inside,
+    /// fading to 0 at its blend distance outside (as the inverse square of the way in, like
+    /// a local post-processing volume).
+    pub fn weight(&self, world: Mat4, at: Vec3) -> f32 {
+        let d = crate::volume::shape_distance(self.shape, self.size, self.radius, world, at);
+        if d <= 0.0 {
+            return 1.0;
+        }
+        let blend = self.blend_distance.max(0.0);
+        if !d.is_finite() || d >= blend {
+            return 0.0;
+        }
+        1.0 - (d * d) / (blend * blend)
+    }
+}
+
+/// The kinds of place a Reverb Zone sounds like.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Reflect, Serialize, Deserialize)]
+pub enum ReverbPreset {
+    /// Its own room size and damping.
+    Custom,
+    /// A furnished room: short, soft echoes.
+    #[default]
+    Room,
+    /// Tiles: short, bright echoes.
+    Bathroom,
+    /// A concert hall, a church: long echoes.
+    Hall,
+    /// Rock: long, bright echoes.
+    Cave,
+    /// A street, a courtyard: a short, dull slap back.
+    Outdoors,
+}
+
+impl ReverbPreset {
+    /// Its room size and damping (none: Custom).
+    pub fn room_and_damping(self) -> Option<(f32, f32)> {
+        match self {
+            ReverbPreset::Custom => None,
+            ReverbPreset::Room => Some((0.6, 0.5)),
+            ReverbPreset::Bathroom => Some((0.7, 0.1)),
+            ReverbPreset::Hall => Some((0.85, 0.35)),
+            ReverbPreset::Cave => Some((0.92, 0.2)),
+            ReverbPreset::Outdoors => Some((0.3, 0.8)),
         }
     }
 }
@@ -3846,7 +3949,7 @@ pub fn field_applies(value: &dyn bevy_reflect::PartialReflect, field: &str) -> b
     }
     if let Some(a) = value.try_downcast_ref::<AudioSource>() {
         return match field {
-            "min_distance" | "max_distance" | "occlusion" => a.spatial,
+            "min_distance" | "max_distance" | "occlusion" | "reverb_send" => a.spatial,
             "occlusion_strength" => a.spatial && a.occlusion,
             _ => true,
         };
@@ -3858,6 +3961,14 @@ pub fn field_applies(value: &dyn bevy_reflect::PartialReflect, field: &str) -> b
             "quality" | "thickness" | "blur" => {
                 r.tracing == crate::settings::ReflectionTracing::ScreenSpace
             }
+            _ => true,
+        };
+    }
+    if let Some(z) = value.try_downcast_ref::<ReverbZone>() {
+        return match field {
+            "room_size" | "damping" => z.preset == ReverbPreset::Custom,
+            "size" => z.shape == VolumeShape::Box,
+            "radius" => z.shape == VolumeShape::Sphere,
             _ => true,
         };
     }

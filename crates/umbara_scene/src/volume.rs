@@ -154,20 +154,26 @@ pub fn weight(v: &Volume, world: Mat4, at: Vec3) -> f32 {
 
 /// How far `at` is from a local volume's shape (0 inside), in world units.
 fn distance(v: &Volume, world: Mat4, at: Vec3) -> f32 {
-    match v.shape {
+    shape_distance(v.shape, v.size, v.radius, world, at)
+}
+
+/// How far `at` is from a box of `size` or a sphere of `radius` on an entity at `world` (0
+/// inside), in world units: local volumes' and reverb zones' shapes.
+pub fn shape_distance(shape: VolumeShape, size: Vec3, radius: f32, world: Mat4, at: Vec3) -> f32 {
+    match shape {
         VolumeShape::Box => {
             let inv = world.inverse();
             if !inv.is_finite() {
                 return f32::INFINITY;
             }
-            let half = v.size.abs() * 0.5;
+            let half = size.abs() * 0.5;
             let local = inv.transform_point3(at);
             let nearest = local.clamp(-half, half);
             world.transform_point3(nearest).distance(at)
         }
         VolumeShape::Sphere => {
             let (scale, _, center) = world.to_scale_rotation_translation();
-            let r = v.radius.abs() * scale.abs().max_element();
+            let r = radius.abs() * scale.abs().max_element();
             (center.distance(at) - r).max(0.0)
         }
     }

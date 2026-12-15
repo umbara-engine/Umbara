@@ -51,6 +51,7 @@ pub enum Create {
     BoxVolume,
     SphereVolume,
     AudioSource,
+    ReverbZone,
     Canvas,
     Text,
     Image,
@@ -101,6 +102,7 @@ impl Create {
             Create::BoxVolume => "Box Volume",
             Create::SphereVolume => "Sphere Volume",
             Create::AudioSource => "Audio Source",
+            Create::ReverbZone => "Reverb Zone",
             Create::Canvas => "Canvas",
             Create::Text => "Text",
             Create::Image => "Image",
@@ -304,6 +306,15 @@ impl Create {
             }
             Create::WindZone => {
                 scene.insert(e, umbara_scene::components::WindZone::default());
+            }
+            Create::ReverbZone => {
+                let zone = umbara_scene::components::ReverbZone::default();
+                // Standing on the ground, like a room.
+                scene.set_transform(
+                    e,
+                    Transform::from_position(origin + Vec3::new(0.0, zone.size.y * 0.5, 0.0)),
+                );
+                scene.insert(e, zone);
             }
             Create::PhysicsCube | Create::PhysicsSphere => {
                 let mesh = if self == Create::PhysicsCube {
@@ -586,8 +597,10 @@ pub fn create_menu(ui: &mut Ui, picked: &mut Option<Create>) {
         }
     });
     ui.menu_button("Audio", |ui| {
-        if ui.button(Create::AudioSource.label()).clicked() {
-            *picked = Some(Create::AudioSource);
+        for c in [Create::AudioSource, Create::ReverbZone] {
+            if ui.button(c.label()).clicked() {
+                *picked = Some(c);
+            }
         }
     });
     ui.menu_button("Volume", |ui| {
@@ -762,7 +775,8 @@ pub fn entity_icon(scene: &Scene, e: Entity, t: &Tokens) -> (&'static str, Color
 /// occlusion area, a spline, a canvas), shown whatever else it has.
 fn key_icon(scene: &Scene, e: Entity, t: &Tokens) -> Option<(&'static str, Color32)> {
     use umbara_scene::components::{
-        Canvas, LightProbeGroup, OcclusionArea, RealtimeGiVolume, ReflectionProbe, Volume, WindZone,
+        Canvas, LightProbeGroup, OcclusionArea, RealtimeGiVolume, ReflectionProbe, ReverbZone,
+        Volume, WindZone,
     };
     Some(if scene.has::<Camera>(e) {
         ("video", t.icon)
@@ -783,6 +797,8 @@ fn key_icon(scene: &Scene, e: Entity, t: &Tokens) -> Option<(&'static str, Color
         ("sliders-horizontal", Color32::from_rgb(220, 160, 210))
     } else if scene.has::<WindZone>(e) {
         ("activity", Color32::from_rgb(150, 200, 230))
+    } else if scene.has::<ReverbZone>(e) {
+        ("waves", Color32::from_rgb(110, 200, 190))
     } else if scene.has::<OcclusionArea>(e) {
         ("eye-off", Color32::from_rgb(150, 200, 120))
     } else if scene.has::<umbara_scene::spline::Spline>(e) {

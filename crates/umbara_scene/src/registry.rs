@@ -11,9 +11,9 @@ use crate::components::{
     Animation, Animator, AudioListener, AudioSource, BlendShapes, Camera, CameraTarget, Canvas,
     CharacterController, Collider, ComponentOrder, Joint, Light, LightProbeGroup, LodGroup,
     MeshRenderer, OcclusionArea, PlanarReflection, PrefabLink, RealtimeGiVolume, ReflectionProbe,
-    RigidBody, Scripts, Skin, Terrain, Text3D, Transform, UiButton, UiDropdown, UiEffects, UiGroup,
-    UiImage, UiInputField, UiLayout, UiLine, UiMask, UiRect, UiScroll, UiSlider, UiText, UiToggle,
-    Volume, WindZone,
+    ReverbZone, RigidBody, Scripts, Skin, Terrain, Text3D, Transform, UiButton, UiDropdown,
+    UiEffects, UiGroup, UiImage, UiInputField, UiLayout, UiLine, UiMask, UiRect, UiScroll,
+    UiSlider, UiText, UiToggle, Volume, WindZone,
 };
 use crate::decal::Decal;
 use crate::deform::{Cloth, SurfaceAttachment, VertexCache};
@@ -48,6 +48,7 @@ pub enum ComponentData {
     ComponentOrder(ComponentOrder),
     AudioSource(AudioSource),
     AudioListener(AudioListener),
+    ReverbZone(ReverbZone),
     Canvas(Canvas),
     UiRect(UiRect),
     UiText(UiText),
@@ -116,6 +117,7 @@ impl ComponentData {
             ComponentData::ComponentOrder(c) => world.insert_one(e, c),
             ComponentData::AudioSource(c) => world.insert_one(e, c),
             ComponentData::AudioListener(c) => world.insert_one(e, c),
+            ComponentData::ReverbZone(c) => world.insert_one(e, c),
             ComponentData::Canvas(c) => world.insert_one(e, c),
             ComponentData::UiRect(c) => world.insert_one(e, c),
             ComponentData::UiText(c) => world.insert_one(e, c),
@@ -182,6 +184,7 @@ impl ComponentData {
             ComponentData::ComponentOrder(_) => "Component Order",
             ComponentData::AudioSource(_) => "Audio Source",
             ComponentData::AudioListener(_) => "Audio Listener",
+            ComponentData::ReverbZone(_) => "Reverb Zone",
             ComponentData::Canvas(_) => "Canvas",
             ComponentData::UiRect(_) => "UI Rect",
             ComponentData::UiText(_) => "UI Text",
@@ -379,6 +382,9 @@ pub fn components() -> &'static [ComponentInfo] {
             }),
             ComponentInfo::of::<AudioListener>("Audio Listener", true, |w, e| {
                 get(w, e).map(ComponentData::AudioListener)
+            }),
+            ComponentInfo::of::<ReverbZone>("Reverb Zone", true, |w, e| {
+                get(w, e).map(ComponentData::ReverbZone)
             }),
             ComponentInfo::of::<Canvas>("Canvas", true, |w, e| {
                 get(w, e).map(ComponentData::Canvas)

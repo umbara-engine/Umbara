@@ -421,6 +421,7 @@ fn component_icon(name: &str) -> &'static str {
         "Spline" | "Spline Mesh" => "move",
         "Camera Target" => "monitor",
         "Audio Source" | "Audio Listener" => "music",
+        "Reverb Zone" => "waves",
         "Animation" => "clapperboard",
         "Animator" => "list-tree",
         "Two Bone IK" => "hand",
@@ -2545,7 +2546,7 @@ fn component_category(name: &str) -> &'static str {
         | "Anti-Roll Bar"
         | "Cloth" => "Physics",
         "Nav Agent" | "Nav Area" | "Nav Link" | "Nav Obstacle" => "Navigation",
-        "Audio Source" | "Audio Listener" => "Audio",
+        "Audio Source" | "Audio Listener" | "Reverb Zone" => "Audio",
         "Canvas" | "UI Rect" | "UI Image" | "UI Text" | "UI Button" | "UI Toggle" | "UI Slider"
         | "UI Input Field" | "UI Layout" | "UI Scroll" | "UI Mask" | "UI Group" | "UI Dropdown"
         | "UI Effects" | "UI Line" => "UI",
@@ -3854,6 +3855,9 @@ fn range_for(name: &str) -> Option<std::ops::RangeInclusive<f32>> {
         | "sun_size"
         | "occlusion"
         | "occlusion_strength"
+        | "reverb_send"
+        | "room_size"
+        | "wet"
         | "metallic"
         | "smoothness"
         | "cutoff"
