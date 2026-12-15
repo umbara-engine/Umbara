@@ -605,7 +605,9 @@ declare extern type MeshRenderer with
 	receive_shadows: boolean
 	-- Whether its entity has a Mesh Renderer (false once it's removed or the entity destroyed).
 	exists: boolean
-	-- Sets a number property of its material, for this renderer alone.
+	-- Sets a number property of its material, for this renderer alone. Properties go by the
+	-- names its shader declares: Standard's `smoothness`, `emission_intensity`, its layers'
+	-- (`clearcoat`, `sheen`, `anisotropy`, `transmission`, `specular` and their settings)...
 	function set_float(self, name: string, value: number): ()
 	-- Sets a whole-number property (or a choice, by its number from 0), for this renderer alone.
 	function set_int(self, name: string, value: number): ()

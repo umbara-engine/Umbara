@@ -28,6 +28,7 @@ what the surface *is*, and it looks right under any light.
 | Normal Map, Normal Scale | Small bumps and grooves, without more geometry. |
 | Emission, Emission Intensity, Emission Map | Light the surface gives off: screens, lamps, lava. Above 1 it glows with bloom. |
 | Subsurface, Subsurface Color, Subsurface Spread, Thickness | Light that goes in under the surface (skin, wax, marble, leaves); see below. Off by default. |
+| Clearcoat, Sheen, Anisotropy, Transmission, Specular | Optional layers: varnish, the glow of cloth, stretched highlights, glass, and the strength of reflections; see below. Each off by default. |
 | Tiling, Offset | How many times the textures repeat across the surface, and where they start. |
 | Specular Highlights | The lights' shiny spots. Off for matte surfaces, a little cheaper. |
 | Reflections | The sky's and probes' reflections. |
@@ -76,6 +77,81 @@ costs a little more to light than an ordinary one; materials without it, nothing
 
 Project shaders get the same with their surface's `subsurface` and `thickness`
 ([shaders](shaders.md)).
+
+### Layers: clearcoat, sheen, anisotropy, transmission, specular
+
+Some surfaces need more than a colour, a metallic and a smoothness to describe. Standard has
+five optional layers for them, each with a toggle; turned on, its settings appear under it in a
+section of their own (click its title to fold it).
+
+**Clearcoat** is a clear varnish over the surface: car paint, lacquered wood, carbon fibre, a
+bowling ball. It has its own sharp highlight and reflection on top of the surface's own, which
+can stay rough under it (a metallic flake paint under a mirror-like coat). **Clearcoat
+Strength** is how much varnish there is, **Clearcoat Smoothness** how smooth it is. The coat
+follows the mesh's shape, not its normal map, as real varnish fills the bumps under it. The
+light it reflects doesn't reach the surface below, so the surface darkens a little where the
+coat shines (at the edges most). With screen-space or ray-traced reflections on, the coat's
+reflection is the one they draw.
+
+**Sheen** is the soft glow of fibres standing out of a surface: velvet, satin, felt, dust,
+peach skin. It brightens where the surface turns away from you, in **Sheen Color**. **Sheen
+Roughness** low keeps it to a thin glow at the very edges (satin); high spreads it wider
+(velvet). The surface under it gives up as much light as the sheen takes, so it doesn't get
+brighter overall.
+
+**Anisotropy** stretches highlights along a direction: brushed metal, a vinyl record, hair,
+satin. **Anisotropy Strength** is how stretched they are; the direction is the mesh's tangent
+(the way its texture's U runs) turned by **Anisotropy Rotation** degrees towards V. Reflections
+of the sky and probes stretch the same way (approximately). The mesh needs texture coordinates
+for its tangents to mean something.
+
+**Transmission** lets light through: glass, water, clear plastic, ice. The surface shows the
+opaque scene behind it, bent through the object and blurred as rough as the surface is (frosted
+glass), with its highlights and reflections on top. **Transmission Amount** is how much light
+goes through instead of the surface's colour; **Transmission Thickness**, in meters, how thick
+the object is under the surface (scaled with the object): 0 for a thin sheet like a window,
+which shows what's behind straight through; more for a solid (a glass ball, a bottle of water)
+which bends what's behind it. **Attenuation Color** and **Attenuation Distance** tint the light
+the deeper it goes: white light comes out in Attenuation Color after Attenuation Distance
+meters (deep water turning blue-green, thick green glass). The colour behind is tinted by the
+Base Color too, as coloured glass does. **IOR** (index of refraction) sets how strongly it
+bends light and how much it reflects: 1.33 water, 1.5 glass, 2.4 diamond.
+
+A transmissive material is drawn after opaque surfaces, back to front like transparent ones,
+and casts no shadow. It shows only opaque surfaces behind it: transparent and transmissive
+ones behind it aren't seen through it, and lights shining through it don't light what's behind
+it differently. Its Surface mode still works: Transparent or Fade let its alpha fade it out too.
+
+**Specular** sets how strongly the non-metal part of the surface reflects: **Specular
+Strength** scales its reflections and highlights (0, none: a matte, dull look), **Specular
+Color** tints them where the surface faces you (not at its edges), and **IOR** sets how much a
+dielectric reflects to begin with (1.5, the default, is what every Standard material reflects
+without it; skin about 1.4, gemstones 2 and more). Metals keep their own reflections.
+
+Clearcoat and Transmission can read one more texture, the **Layers Map** (a *Data* texture,
+like the mask map; shown while either is on). Its channels multiply their settings:
+
+| Channel | Holds |
+|---|---|
+| R | Clearcoat strength |
+| G | Clearcoat smoothness |
+| B | Transmission amount |
+| A | Thickness |
+
+Each layer costs a little more to light while it's on, nothing while it's off. Transmission
+costs most: while a transmissive material is in view, the screen behind it is copied and
+shrunk into smaller copies for rough glass to read (the copy is shared with project shaders
+that read the scene behind). Ray-traced lighting (the path tracer, ray-traced global
+illumination and reflections) sees a material by its colour alone, without its layers.
+
+glTF models' clearcoat, sheen, anisotropy, transmission, volume, IOR and specular extensions
+(`KHR_materials_clearcoat`, `_sheen`, `_anisotropy`, `_transmission`, `_volume`, `_ior`,
+`_specular`) turn the matching layers on when a model is imported, with their values; their
+clearcoat, clearcoat roughness, transmission and thickness textures are combined into a layers
+map. Their sheen, anisotropy, specular and clearcoat normal textures aren't read: the layers
+use their values over the whole surface.
+
+Project shaders don't have these layers.
 
 ### Unlit
 

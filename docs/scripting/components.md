@@ -54,6 +54,18 @@ component, with its material's properties for this renderer alone: the material 
 using it don't change (a hit flash, an enemy dissolving, a damaged tint). Properties go by
 the names the material's shader declares: the Standard shader's `base_color`, `base_map`,
 `metallic`, `smoothness`, `emission`, `emission_intensity`…, or a custom shader's own.
+Standard's optional [layers](../concepts/materials-and-textures.md#layers-clearcoat-sheen-anisotropy-transmission-specular)
+are set the same way: their toggles `clearcoat`, `sheen`, `anisotropy`, `transmission` and
+`specular` (`set_bool`), and their settings `clearcoat_strength`, `clearcoat_smoothness`,
+`sheen_color`, `sheen_roughness`, `anisotropy_strength`, `anisotropy_rotation` (degrees),
+`transmission_amount`, `transmission_thickness`, `attenuation_color`, `attenuation_distance`,
+`specular_strength`, `specular_color`, `ior` and `layers_map`.
+
+```lua
+-- The car's paint gets a clear varnish.
+self.renderer:set_bool("clearcoat", true)
+self.renderer:set_float("clearcoat_smoothness", 0.95)
+```
 
 | Method | |
 |---|---|
