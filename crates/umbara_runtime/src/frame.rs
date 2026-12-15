@@ -742,6 +742,11 @@ fn material(
                 thickness: float("thickness", 0.8).clamp(0.0, 1.0),
             });
         }
+        m.layers = standard_layers(value);
+        let l = &m.layers;
+        if l.clearcoat.is_some() || l.transmission.is_some() {
+            m.layers_map = map("layers_map");
+        }
         m.emission = [
             srgb_to_linear(e[0]) * intensity,
             srgb_to_linear(e[1]) * intensity,
@@ -761,6 +766,46 @@ fn material(
     }
     state.materials.insert(key, m.clone());
     m
+}
+
+/// Standard's layers from its properties (`value` gives one by name, its default if the
+/// material doesn't set it): each on with its toggle, colours in linear light.
+fn standard_layers<'a>(value: impl Fn(&str) -> Option<&'a PropertyValue>) -> umbara_render::Layers {
+    use umbara_render as r;
+    let on = |name: &str| matches!(value(name), Some(PropertyValue::Bool(true)));
+    let float = |name: &str, d: f32| match value(name) {
+        Some(PropertyValue::Float(f)) if f.is_finite() => *f,
+        _ => d,
+    };
+    let rgb = |name: &str| match value(name) {
+        Some(PropertyValue::Color(c)) => [c[0], c[1], c[2]].map(srgb_to_linear),
+        _ => [1.0; 3],
+    };
+    r::Layers {
+        clearcoat: on("clearcoat").then(|| r::Clearcoat {
+            strength: float("clearcoat_strength", 1.0).clamp(0.0, 1.0),
+            smoothness: float("clearcoat_smoothness", 0.9).clamp(0.0, 1.0),
+        }),
+        sheen: on("sheen").then(|| r::Sheen {
+            color: rgb("sheen_color"),
+            roughness: float("sheen_roughness", 0.5).clamp(0.0, 1.0),
+        }),
+        anisotropy: on("anisotropy").then(|| r::Anisotropy {
+            strength: float("anisotropy_strength", 0.5).clamp(0.0, 1.0),
+            rotation: float("anisotropy_rotation", 0.0).to_radians(),
+        }),
+        transmission: on("transmission").then(|| r::Transmission {
+            amount: float("transmission_amount", 1.0).clamp(0.0, 1.0),
+            thickness: float("transmission_thickness", 0.0).max(0.0),
+            attenuation_color: rgb("attenuation_color"),
+            attenuation_distance: float("attenuation_distance", 1.0).max(0.0),
+        }),
+        specular: on("specular").then(|| r::Specular {
+            strength: float("specular_strength", 1.0).clamp(0.0, 1.0),
+            color: rgb("specular_color"),
+        }),
+        ior: float("ior", 1.5).max(1.0),
+    }
 }
 
 /// What a material whose shader is missing or broken draws: plain magenta, unlit.
@@ -6450,6 +6495,53 @@ fn surface(in: SurfaceInput) -> Surface {
         assert_eq!(s.color[0], 1.0);
         assert!((s.color[1] - 0.214).abs() < 0.01, "linear: {}", s.color[1]);
         assert_eq!((s.spread, s.thickness), (0.5, 0.25));
+        // The layers: off unless their toggles are on; values clamped, colours linear,
+        // rotation in radians. A project shader's material has none.
+        assert_eq!(
+            material(&Glow, &mut cache, &mut state, &standard).layers,
+            umbara_render::Layers::default()
+        );
+        for (name, value) in [
+            ("clearcoat", PropertyValue::Bool(true)),
+            ("clearcoat_smoothness", PropertyValue::Float(1.5)),
+            ("sheen", PropertyValue::Bool(true)),
+            ("sheen_color", PropertyValue::Color([1.0, 0.5, 0.0, 1.0])),
+            ("anisotropy", PropertyValue::Bool(true)),
+            ("anisotropy_rotation", PropertyValue::Float(90.0)),
+            ("transmission", PropertyValue::Bool(true)),
+            ("transmission_thickness", PropertyValue::Float(0.2)),
+            ("specular", PropertyValue::Bool(true)),
+            ("specular_strength", PropertyValue::Float(0.5)),
+            ("ior", PropertyValue::Float(1.33)),
+        ] {
+            standard.set(name, value);
+        }
+        let m = material(&Glow, &mut cache, &mut state, &standard);
+        let l = m.layers;
+        let (Some(c), Some(s), Some(a), Some(t), Some(sp)) = (
+            l.clearcoat,
+            l.sheen,
+            l.anisotropy,
+            l.transmission,
+            l.specular,
+        ) else {
+            unreachable!("all on: {l:?}")
+        };
+        assert_eq!((c.strength, c.smoothness), (1.0, 1.0));
+        assert!((s.color[1] - 0.214).abs() < 0.01 && s.roughness == 0.5);
+        assert!((a.rotation - std::f32::consts::FRAC_PI_2).abs() < 1e-5);
+        assert_eq!(
+            (t.amount, t.thickness, t.attenuation_color),
+            (1.0, 0.2, [1.0; 3])
+        );
+        assert_eq!((sp.strength, l.ior), (0.5, 1.33));
+        assert!(
+            m.transmits() && m.blended(),
+            "glass is drawn after the opaque scene"
+        );
+        data.set("clearcoat", PropertyValue::Bool(true));
+        let custom = material(&Glow, &mut cache, &mut state, &data);
+        assert!(custom.layers.clearcoat.is_none() && !custom.transmits());
     }
 
     /// A mesh renderer's material is resolved once: a steady frame reads no asset, and a

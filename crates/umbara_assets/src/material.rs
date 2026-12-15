@@ -3,7 +3,10 @@
 //! The **Standard** material is a metallic/smoothness PBR surface. To stay light on phones it
 //! reads at most four textures, with metallic, occlusion and smoothness packed in one *mask
 //! map* (R metallic, G occlusion, A smoothness), and has no height (parallax) or detail maps:
-//! they cost several texture reads per pixel for a small difference on screen.
+//! they cost several texture reads per pixel for a small difference on screen. Its optional
+//! layers (clearcoat, sheen, anisotropy, transmission, specular) add one more, the *layers
+//! map* (R clearcoat, G clearcoat smoothness, B transmission, A thickness), read only when
+//! one of them is on.
 
 use std::collections::BTreeMap;
 
@@ -353,5 +356,73 @@ mod tests {
         let empty = MaterialData::from_ron("(shader: \"\", properties: {})");
         assert!(empty.is_ok_and(|o| o.shader == shader::STANDARD));
         assert!(TextureImport::default().srgb());
+    }
+
+    /// Standard's layers are properties like the others: kept in the file as set, and a file
+    /// written before they were (none set) reads as it was, every layer off.
+    #[test]
+    fn standard_layers_read_back_and_old_files_load_unchanged() {
+        let Some(standard) = shader::ShaderDecl::builtin(shader::STANDARD) else {
+            unreachable!("Standard")
+        };
+        let mut m = MaterialData::default();
+        m.set("clearcoat", PropertyValue::Bool(true));
+        m.set("clearcoat_smoothness", PropertyValue::Float(0.95));
+        m.set("sheen_color", PropertyValue::Color([0.2, 0.3, 0.4, 1.0]));
+        m.set("transmission", PropertyValue::Bool(true));
+        m.set(
+            "attenuation_color",
+            PropertyValue::Color([0.9, 0.5, 0.1, 1.0]),
+        );
+        m.set("ior", PropertyValue::Float(1.33));
+        m.set("layers_map", PropertyValue::Texture("abc".into()));
+        let text = m.to_ron().unwrap_or_default();
+        assert_eq!(MaterialData::from_ron(&text), Ok(m.clone()));
+        assert_eq!(m.textures().collect::<Vec<_>>(), vec!["abc"]);
+        for p in ["clearcoat", "ior", "layers_map"] {
+            let Some(decl) = standard.property(p) else {
+                unreachable!("Standard has {p}")
+            };
+            assert!(decl.accepts(&m.properties[p]), "{p} fits its declaration");
+        }
+        // As a material saved before the layers.
+        let old = r#"(
+    shader: "builtin:standard",
+    surface: Opaque,
+    cutoff: 0.5,
+    double_sided: false,
+    back_faces: Flipped,
+    tiling: (1.0, 1.0),
+    offset: (0.0, 0.0),
+    properties: {
+        "base_color": Color((0.8, 0.1, 0.1, 1.0)),
+        "metallic": Float(1.0),
+        "smoothness": Float(0.7),
+        "subsurface": Bool(false),
+    },
+)"#;
+        let Ok(read) = MaterialData::from_ron(old) else {
+            unreachable!("an old material reads")
+        };
+        assert_eq!(read.properties.len(), 4, "nothing added");
+        assert_eq!(read.float("smoothness", 0.5), 0.7);
+        for toggle in [
+            "clearcoat",
+            "sheen",
+            "anisotropy",
+            "transmission",
+            "specular",
+        ] {
+            let Some(p) = standard.property(toggle) else {
+                unreachable!("Standard has {toggle}")
+            };
+            assert_eq!(
+                standard.value(p, &read.properties),
+                &PropertyValue::Bool(false),
+                "{toggle} is off"
+            );
+        }
+        let again = read.to_ron().unwrap_or_default();
+        assert_eq!(MaterialData::from_ron(&again), Ok(read));
     }
 }

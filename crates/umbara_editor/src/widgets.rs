@@ -454,6 +454,7 @@ pub fn field_label(name: &str) -> String {
             "ik" => "IK".to_owned(),
             "aces" => "ACES".to_owned(),
             "ev" => "EV".to_owned(),
+            "ior" => "IOR".to_owned(),
             "lod1" => "LOD 1".to_owned(),
             "lod2" => "LOD 2".to_owned(),
             "lod3" => "LOD 3".to_owned(),

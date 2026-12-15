@@ -677,7 +677,7 @@ fn prop(name: &str, kind: PropertyKind, default: PropertyValue, tooltip: &str) -
     }
 }
 
-/// Standard: physically based, metallic/smoothness; at most four textures.
+/// Standard: physically based, metallic/smoothness; at most five textures.
 fn standard() -> ShaderDecl {
     use PropertyKind as K;
     use PropertyValue as V;
@@ -763,6 +763,133 @@ fn standard() -> ShaderDecl {
                 V::Float(0.8),
                 "How much light it stops from coming through from behind: 0, thin as a leaf \
                  or an ear's edge; 1, none through.",
+            ),
+            prop(
+                "clearcoat",
+                K::Toggle,
+                V::Bool(false),
+                "A clear varnish over the surface, with its own sharp highlight and \
+                 reflection: car paint, lacquered wood, carbon fibre.",
+            ),
+            prop(
+                "clearcoat_strength",
+                K::Range(0.0, 1.0),
+                V::Float(1.0),
+                "How much varnish there is.",
+            ),
+            prop(
+                "clearcoat_smoothness",
+                K::Range(0.0, 1.0),
+                V::Float(0.9),
+                "How smooth the varnish is (the surface under it keeps its own smoothness).",
+            ),
+            prop(
+                "sheen",
+                K::Toggle,
+                V::Bool(false),
+                "A soft glow where the surface turns away from the view, from fibres standing \
+                 out of it: velvet, cloth, felt, dust.",
+            ),
+            prop(
+                "sheen_color",
+                K::Color { hdr: false },
+                V::Color([0.8, 0.8, 0.8, 1.0]),
+                "The glow's colour.",
+            ),
+            prop(
+                "sheen_roughness",
+                K::Range(0.0, 1.0),
+                V::Float(0.5),
+                "Low: a thin glow at the very edges (satin); high: spread wider (velvet).",
+            ),
+            prop(
+                "anisotropy",
+                K::Toggle,
+                V::Bool(false),
+                "Highlights stretched along a direction, the mesh's tangent turned by \
+                 Anisotropy Rotation: brushed metal, hair, satin.",
+            ),
+            prop(
+                "anisotropy_strength",
+                K::Range(0.0, 1.0),
+                V::Float(0.5),
+                "How stretched highlights are.",
+            ),
+            prop(
+                "anisotropy_rotation",
+                K::Range(0.0, 180.0),
+                V::Float(0.0),
+                "Degrees the direction turns from the mesh's tangent (its texture's U) \
+                 towards its bitangent (V).",
+            ),
+            prop(
+                "transmission",
+                K::Toggle,
+                V::Bool(false),
+                "Light goes through the surface: glass, water, clear plastic. It shows the \
+                 opaque scene behind it, bent through its thickness and blurred as rough as \
+                 it is. Drawn after opaque surfaces, back to front.",
+            ),
+            prop(
+                "transmission_amount",
+                K::Range(0.0, 1.0),
+                V::Float(1.0),
+                "How much light goes through instead of being scattered by the surface.",
+            ),
+            prop(
+                "transmission_thickness",
+                K::Float,
+                V::Float(0.0),
+                "How thick the object is under the surface, in meters (scaled with it): 0 a \
+                 thin sheet (a window: straight through); more, a solid that bends what's \
+                 behind it.",
+            ),
+            prop(
+                "attenuation_color",
+                K::Color { hdr: false },
+                V::Color([1.0; 4]),
+                "The colour white light takes after going Attenuation Distance through it \
+                 (thick tinted glass, water); white: none.",
+            ),
+            prop(
+                "attenuation_distance",
+                K::Float,
+                V::Float(1.0),
+                "In meters.",
+            ),
+            prop(
+                "specular",
+                K::Toggle,
+                V::Bool(false),
+                "The non-metal part's reflections and highlights: dimmed, tinted or set by \
+                 an index of refraction.",
+            ),
+            prop(
+                "specular_strength",
+                K::Range(0.0, 1.0),
+                V::Float(1.0),
+                "Scales them: 0, none.",
+            ),
+            prop(
+                "specular_color",
+                K::Color { hdr: false },
+                V::Color([1.0; 4]),
+                "Tints them where the surface faces the view.",
+            ),
+            prop(
+                "ior",
+                K::Range(1.0, 3.0),
+                V::Float(1.5),
+                "Index of refraction: how strongly the non-metal part reflects (1.33 water, \
+                 1.5 glass and most plastics, 2.4 diamond) and how much transmission bends \
+                 light.",
+            ),
+            prop(
+                "layers_map",
+                K::Texture(TextureDefault::White),
+                V::Texture(String::new()),
+                "R clearcoat, G clearcoat smoothness, B transmission, A thickness: each \
+                 times its setting. A Data texture.",
             ),
             prop("vertex_colors", K::Toggle, V::Bool(true), VERTEX_COLORS),
             prop(SWITCHES[0].0, K::Toggle, V::Bool(true), SWITCHES[0].1),
@@ -1324,7 +1451,7 @@ properties { specular_highlights: Toggle = false, }
             err("shader \"A\" {}\nfn other() {}").is_some_and(|(_, m)| m.contains("fn surface"))
         );
         assert!(
-            ShaderDecl::builtin(STANDARD).is_some_and(|s| s.builtin && s.textures().count() == 4)
+            ShaderDecl::builtin(STANDARD).is_some_and(|s| s.builtin && s.textures().count() == 5)
         );
     }
 

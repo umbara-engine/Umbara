@@ -830,23 +830,19 @@ fn material_ui(ui: &mut Ui, path: &Path, guid: &str, ctx: &mut Context) -> Optio
                 );
                 ui.add_space(4.0);
             }
-            for p in &decl.properties {
-                // Standard's strengths only once their map is set.
-                let subsurface = matches!(
-                    decl.property("subsurface")
-                        .map(|s| decl.value(s, &m.properties)),
-                    Some(umbara_assets::PropertyValue::Bool(true))
-                );
-                if decl.builtin
-                    && ((p.name == "occlusion" && m.texture("mask_map").is_empty())
-                        || (p.name == "normal_scale" && m.texture("normal_map").is_empty())
-                        || (matches!(
-                            p.name.as_str(),
-                            "subsurface_color" | "subsurface_spread" | "thickness"
-                        ) && !subsurface))
-                {
-                    continue;
-                }
+            // Standard's optional parts that are on (their settings shown under them).
+            let on: Vec<&str> = STANDARD_SECTIONS
+                .iter()
+                .map(|(toggle, _, _)| *toggle)
+                .filter(|t| {
+                    decl.builtin
+                        && matches!(
+                            decl.property(t).map(|p| decl.value(p, &m.properties)),
+                            Some(umbara_assets::PropertyValue::Bool(true))
+                        )
+                })
+                .collect();
+            let mut show = |ui: &mut Ui, p: &PropertyDecl, m: &mut MaterialData| {
                 let mut v = decl.value(p, &m.properties).clone();
                 let (c, a) = property_ui(ui, id.with(&p.name), p, &mut v, ctx);
                 if c {
@@ -855,6 +851,27 @@ fn material_ui(ui: &mut Ui, path: &Path, guid: &str, ctx: &mut Context) -> Optio
                 }
                 if let Some(a) = a {
                     action = Some(AssetAction::Inspector(a));
+                }
+            };
+            for p in &decl.properties {
+                if decl.builtin && !standard_row(&p.name, &m, &on) {
+                    continue;
+                }
+                show(ui, p, &mut m);
+                let section = STANDARD_SECTIONS.iter().find(|(t, _, _)| *t == p.name);
+                if let Some((toggle, title, _)) = section
+                    && on.contains(toggle)
+                {
+                    egui::CollapsingHeader::new(*title)
+                        .id_salt(id.with(("section", *toggle)))
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            for name in section_settings(toggle, &on) {
+                                if let Some(sp) = decl.property(name) {
+                                    show(ui, sp, &mut m);
+                                }
+                            }
+                        });
                 }
             }
         }
@@ -881,6 +898,73 @@ fn material_ui(ui: &mut Ui, path: &Path, guid: &str, ctx: &mut Context) -> Optio
         }
     }
     action
+}
+
+/// Standard's optional parts: a toggle, the title of the section (folding) it opens while
+/// it's on, and the settings in it.
+const STANDARD_SECTIONS: [(&str, &str, &[&str]); 6] = [
+    (
+        "subsurface",
+        "Subsurface",
+        &["subsurface_color", "subsurface_spread", "thickness"],
+    ),
+    (
+        "clearcoat",
+        "Clearcoat",
+        &["clearcoat_strength", "clearcoat_smoothness"],
+    ),
+    ("sheen", "Sheen", &["sheen_color", "sheen_roughness"]),
+    (
+        "anisotropy",
+        "Anisotropy",
+        &["anisotropy_strength", "anisotropy_rotation"],
+    ),
+    (
+        "transmission",
+        "Transmission",
+        &[
+            "transmission_amount",
+            "transmission_thickness",
+            "attenuation_color",
+            "attenuation_distance",
+            "ior",
+        ],
+    ),
+    (
+        "specular",
+        "Specular",
+        &["specular_strength", "specular_color", "ior"],
+    ),
+];
+
+/// Whether Standard's property `name` has a row of its own in material `m`, with the parts
+/// `on`: strengths only once their map is set, a part's settings only in its section, the
+/// layers map only while a part that reads it (Clearcoat, Transmission) is on.
+fn standard_row(name: &str, m: &MaterialData, on: &[&str]) -> bool {
+    match name {
+        "occlusion" => !m.texture("mask_map").is_empty(),
+        "normal_scale" => !m.texture("normal_map").is_empty(),
+        "layers_map" => on.contains(&"clearcoat") || on.contains(&"transmission"),
+        _ => !STANDARD_SECTIONS
+            .iter()
+            .any(|(_, _, settings)| settings.contains(&name)),
+    }
+}
+
+/// The settings in the section of the part `toggle`: IOR in Specular's, or in Transmission's
+/// while Specular is off (once, when both are on).
+fn section_settings(toggle: &str, on: &[&str]) -> Vec<&'static str> {
+    STANDARD_SECTIONS
+        .iter()
+        .find(|(t, _, _)| *t == toggle)
+        .map(|(_, _, settings)| {
+            settings
+                .iter()
+                .copied()
+                .filter(|&s| !(s == "ior" && toggle == "transmission" && on.contains(&"specular")))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// A property's row, as its kind asks: a number, a slider, a checkbox, a choice, a colour,
@@ -2499,6 +2583,56 @@ fn custom_effects_ui(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Standard's optional parts: their settings in their section, shown only while they're
+    /// on; every setting of the shader in exactly one place.
+    #[test]
+    fn standard_parts_show_their_settings_in_sections() {
+        let Some(standard) = shader::ShaderDecl::builtin(shader::STANDARD) else {
+            unreachable!("Standard")
+        };
+        let m = MaterialData::default();
+        let rows = |on: &[&str]| -> Vec<String> {
+            standard
+                .properties
+                .iter()
+                .filter(|p| standard_row(&p.name, &m, on))
+                .map(|p| p.name.clone())
+                .collect()
+        };
+        let off = rows(&[]);
+        for toggle in [
+            "clearcoat",
+            "sheen",
+            "anisotropy",
+            "transmission",
+            "specular",
+        ] {
+            assert!(
+                off.iter().any(|r| r == toggle),
+                "{toggle}'s toggle has a row"
+            );
+        }
+        for hidden in ["clearcoat_strength", "ior", "sheen_color", "layers_map"] {
+            assert!(!off.iter().any(|r| r == hidden), "{hidden} is in a section");
+        }
+        assert!(rows(&["clearcoat"]).iter().any(|r| r == "layers_map"));
+        // IOR once: in Specular's section when both are on.
+        assert!(section_settings("transmission", &["transmission"]).contains(&"ior"));
+        let both = ["transmission", "specular"];
+        assert!(!section_settings("transmission", &both).contains(&"ior"));
+        assert!(section_settings("specular", &both).contains(&"ior"));
+        // Each of Standard's settings is somewhere: a row, or a section.
+        for p in &standard.properties {
+            let in_section = STANDARD_SECTIONS
+                .iter()
+                .any(|(_, _, s)| s.contains(&p.name.as_str()));
+            let all_on: Vec<&str> = STANDARD_SECTIONS.iter().map(|(t, _, _)| *t).collect();
+            let row = standard_row(&p.name, &m, &all_on)
+                || matches!(p.name.as_str(), "occlusion" | "normal_scale");
+            assert!(row != in_section, "{} in one place", p.name);
+        }
+    }
 
     /// A slider dragged sets its value once, when let go (shown as it moves meanwhile).
     #[test]
