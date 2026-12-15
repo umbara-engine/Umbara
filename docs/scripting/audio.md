@@ -22,7 +22,7 @@ frame that asks for them.
 | `is_playing` | Whether it plays now (`false` once a clip without *Looping* ends, or when paused). |
 | `time` | Where it is in its clip, in seconds; setting it jumps there (a song's chorus, a track resumed where it was). |
 | `length` | How long its clip is, in seconds (0 until it plays). |
-| `clip`, `volume`, `pitch`, `looping`, `play_on_start`, `mute`, `streaming`, `spatial`, `min_distance`, `max_distance`, `enabled` | The component's fields, read and set. |
+| `clip`, `volume`, `pitch`, `looping`, `play_on_start`, `mute`, `streaming`, `spatial`, `min_distance`, `max_distance`, `occlusion`, `occlusion_strength`, `reverb_send`, `enabled` | The component's fields, read and set (see [Audio Source](../concepts/audio.md#audio-source)). |
 
 A clip is given by its GUID (a string) or by a field that points at one: `AudioClip()` makes
 a field the Inspector shows as an audio clip picker.
@@ -128,6 +128,56 @@ function Diver:update()
 end
 
 return Diver
+```
+
+## Listening: headphones, walls and rooms
+
+How spatial sounds reach the player is set on the scene's components, which scripts read and
+set like any other's (see [Components](components.md)):
+
+- The **Audio Listener**'s `spatialization`: `"Panning"` for speakers, `"Hrtf"` for headphones
+  (sounds around, above and behind), and its `occlusion_mask`, the layers that muffle sounds
+  behind them. See [Headphones (HRTF)](../concepts/audio.md#headphones-hrtf).
+- A source's `occlusion` and `occlusion_strength`: muffled behind walls. See
+  [Occlusion](../concepts/audio.md#occlusion).
+- A **Reverb Zone**'s `preset`, `wet` and the rest: the reverb heard where the listener is,
+  and each source's `reverb_send`. See [Reverb Zones](../concepts/audio.md#reverb-zones).
+
+An options menu's headphones toggle:
+
+```lua
+--!strict
+local Options = GameScript()
+Options.listener = Entity("Main Camera")
+
+function Options:set_headphones(on: boolean)
+    local listener = (self.listener :: Entity):get_component("AudioListener")
+    if listener then
+        listener.spatialization = if on then "Hrtf" else "Panning"
+    end
+end
+
+return Options
+```
+
+A hall whose echoes fade as its doors close, and a radio heard muffled through them:
+
+```lua
+--!strict
+local Hall = GameScript()
+Hall.radio = Entity("Radio")
+
+function Hall:set_doors_open(open: boolean)
+    local zone = self.entity:get_component("ReverbZone")
+    if zone then
+        zone.wet = if open then 0.2 else 0.5
+    end
+    local radio = (self.radio :: Entity).audio
+    radio.occlusion = true
+    radio.occlusion_strength = if open then 0.3 else 1
+end
+
+return Hall
 ```
 
 ## Synths

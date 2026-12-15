@@ -316,7 +316,7 @@ pub(crate) const NOT_RUN: &[(&str, &str)] = &[
         "docs/concepts/splines.md:55",
         "its track: an entity with a spline",
     ),
-    ("docs/scripting/audio.md:140", "a Car script beside it"),
+    ("docs/scripting/audio.md:190", "a Car script beside it"),
     ("docs/scripting/data.md:7", "the data file it reads"),
     (
         "docs/scripting/game-script.md:267",

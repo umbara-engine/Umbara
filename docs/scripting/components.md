@@ -252,6 +252,18 @@ does nothing until it's baked again; obstacles are read every frame.
 `pulse_magnitude`, `pulse_frequency`, `enabled`. See
 [Wind](../concepts/shaders.md#wind).
 
+### Audio Listener
+
+`spatialization` (`"Panning"`, `"Hrtf"`), `occlusion_mask` (a layer mask), `enabled`. See
+[Audio Listener](../concepts/audio.md#audio-listener).
+
+### Reverb Zone
+
+`preset` (`"Custom"`, `"Room"`, `"Bathroom"`, `"Hall"`, `"Cave"`, `"Outdoors"`), `room_size`
+and `damping` (Custom), `wet`, `priority`, `shape` (`"Box"`, `"Sphere"`), `size` (box),
+`radius` (sphere), `blend_distance`, `enabled`. See
+[Reverb Zones](../concepts/audio.md#reverb-zones).
+
 ### Camera Target
 
 `texture`: the render texture the camera draws into.
