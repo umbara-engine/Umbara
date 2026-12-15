@@ -913,8 +913,8 @@ fn object_ambient(o: Object, n: vec3<f32>, uv1: vec2<f32>, world: vec3<f32>) -> 
         return textureSampleLevel(lightmap_map, linear_clamp, at, 0.0).rgb;
     }
     // Realtime global illumination per pixel: its light where this surface is on screen
-    // (an opaque one: a blended surface's pixel has what's behind it).
-    if (ddgi_grid.counts.w < 0.0 && !has_flag(16u | 32u | 128u)) {
+    // (an opaque one: a blended or transmissive surface's pixel has what's behind it).
+    if (ddgi_grid.counts.w < 0.0 && !has_flag(16u | 32u | 128u | 16384u)) {
         let g = per_pixel_gi(world);
         if (g.w > 0.0) {
             return g.rgb * -ddgi_grid.counts.w;
