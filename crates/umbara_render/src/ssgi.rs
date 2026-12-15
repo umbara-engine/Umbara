@@ -100,7 +100,12 @@ impl SsgiPipelines {
         let module = util::module(
             device,
             "gi",
-            &[util::STRUCTS, util::VIEW, include_str!("shaders/ssgi.wgsl")],
+            &[
+                util::STRUCTS,
+                util::VIEW,
+                include_str!("shaders/ssgi.wgsl"),
+                crate::noise::WGSL,
+            ],
         );
         let tex = |binding, sample_type| wgpu::BindGroupLayoutEntry {
             binding,
@@ -130,6 +135,7 @@ impl SsgiPipelines {
                 tex(2, float),
                 tex(3, float),
                 tex(4, float),
+                tex(5, float),
             ],
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -228,6 +234,7 @@ impl SsgiPipelines {
         depth: &wgpu::TextureView,
         normals: &wgpu::TextureView,
         color: &wgpu::TextureView,
+        noise: &wgpu::TextureView,
     ) {
         // The history: kept while the settings, the projection and the camera stay (a cut,
         // 1.5 m or 35° in a frame, starts it again).
@@ -255,8 +262,9 @@ impl SsgiPipelines {
         if g.temporal.is_some() {
             t.sequence = t.sequence.wrapping_add(1);
         }
+        // The blue noise's frame: the same pattern every frame without frames to add up.
         let phase = if g.temporal.is_some() {
-            (t.sequence % 8) as f32 * 0.618_034
+            (t.sequence % 4096) as f32
         } else {
             0.0
         };
@@ -302,6 +310,7 @@ impl SsgiPipelines {
                     util::tex(normals),
                     util::tex(src),
                     util::tex(other),
+                    util::tex(noise),
                 ],
             )
         };

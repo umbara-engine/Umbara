@@ -32,6 +32,7 @@ struct Params {
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(1) var depth_tex: texture_depth_2d;
 @group(0) @binding(2) var out_tex: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(3) var blue_tex: texture_2d<f32>;
 
 fn view_pos(uv: vec2<f32>, d: f32) -> vec3<f32> {
     let ndc = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, d, 1.0);
@@ -144,12 +145,11 @@ fn cs_contact(@builtin(global_invocation_id) id: vec3<u32>) {
         let uv = (vec2<f32>(id.xy) + 0.5) * p.size.zw;
         let pos = view_pos(uv, d);
         let n = normal_at(px, pos, size);
-        // Interleaved gradient noise: the steps' start differs pixel to pixel (and frame to
-        // frame with TAA), so steps don't show as bands.
+        // Blue noise: the steps' start differs pixel to pixel (and frame to frame with TAA),
+        // so steps don't show as bands.
         var jitter = 0.5;
         if (p.extra.x > 0.5) {
-            let q = vec2<f32>(id.xy) + p.opts.w * 5.588238;
-            jitter = fract(52.9829189 * fract(dot(q, vec2<f32>(0.06711056, 0.00583715))));
+            jitter = blue_noise(blue_tex, id.xy, u32(p.opts.w), 0u).x;
         }
         lit = vec4<f32>(
             march(0u, pos, n, jitter, size),

@@ -14,7 +14,7 @@ struct GiParams {
     trace: vec4<f32>,
     // x: radiance clamp, y: max receiving distance, z: refine hits, w: hit rejection.
     limits: vec4<f32>,
-    // x: rays, y: steps, z: pattern phase, w: spatial tap spacing.
+    // x: rays, y: steps, z: the blue noise's frame, w: spatial tap spacing.
     budget: vec4<f32>,
     // x: temporal weight, y: ambient removal, z: ambient reflectance, w: shadows kept.
     misc: vec4<f32>,
@@ -30,6 +30,7 @@ struct GiParams {
 @group(1) @binding(3) var src_tex: texture_2d<f32>;
 // Temporal: last frame's GI. Ambient composition: the lit scene.
 @group(1) @binding(4) var other_tex: texture_2d<f32>;
+@group(1) @binding(5) var blue_tex: texture_2d<f32>;
 
 const TWO_PI: f32 = 6.28318530718;
 
@@ -166,8 +167,8 @@ fn fs_trace(in: FsOut) -> @location(0) vec4<f32> {
     }
     let tangent = normalize(cross(axis, n));
     let bitangent = cross(n, tangent);
-    let cell = floor(uv * gp.low.xy);
-    let noise = fract(52.9829189 * fract(dot(cell, vec2<f32>(0.06711056, 0.00583715))) + gp.budget.z);
+    let random = blue_noise(blue_tex, vec2<u32>(uv * gp.low.xy), u32(gp.budget.z), 0u);
+    let noise = random.x;
     let rays = i32(gp.budget.x);
     let steps = i32(gp.budget.y);
     let near = frame.planes.x;
@@ -178,7 +179,7 @@ fn fs_trace(in: FsOut) -> @location(0) vec4<f32> {
         let dir = tangent * (sqrt(u) * cos(angle)) + bitangent * (sqrt(u) * sin(angle)) + n * sqrt(1.0 - u);
         var previous = 0.0;
         for (var i = 0; i < steps; i = i + 1) {
-            var t = (f32(i) + 0.75 + noise * 0.25) / f32(steps);
+            var t = (f32(i) + 0.75 + random.y * 0.25) / f32(steps);
             var along = radius * t * t;
             let p = origin + dir * along;
             let ray_depth = eye_depth_of(p);

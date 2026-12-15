@@ -18,7 +18,7 @@ struct SsrParams {
     size: vec4<f32>,
     // x: max distance, y: thickness, z: intensity, w: steps.
     p: vec4<f32>,
-    // x: frame seed, y: orthographic, z: temporal anti-aliasing (it blends a jitter away).
+    // x: the blue noise's frame, y: orthographic, z: temporal anti-aliasing (it blends a jitter away).
     q: vec4<f32>,
     // x: the roughest surface reflecting, y: blur taps, z: the widest blur (pixels).
     r: vec4<f32>,
@@ -31,6 +31,7 @@ struct SsrParams {
 @group(0) @binding(4) var weight_tex: texture_2d<f32>;
 @group(0) @binding(5) var env_tex: texture_2d<f32>;
 @group(0) @binding(6) var out_tex: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(7) var blue_tex: texture_2d<f32>;
 
 fn view_pos(uv: vec2<f32>, d: f32) -> vec3<f32> {
     let ndc = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, d, 1.0);
@@ -105,8 +106,9 @@ fn cs_ssr(@builtin(global_invocation_id) id: vec3<u32>) {
     let max_dist = params.p.x;
     // Steps jittered per pixel only where frames are blended: alone, the jitter is a dither.
     var noise = 0.5;
+    let random = blue_noise(blue_tex, vec2<u32>(p), u32(params.q.x), 0u);
     if (params.q.z > 0.5) {
-        noise = fract(52.9829189 * fract(dot(vec2<f32>(p) + params.q.x, vec2<f32>(0.06711056, 0.00583715))));
+        noise = random.x;
     }
     // The ray's far end: as far as it reflects, short of the near plane (a ray coming back
     // towards the camera), then cut where it leaves the screen.
@@ -189,7 +191,7 @@ fn cs_ssr(@builtin(global_invocation_id) id: vec3<u32>) {
     let radius = params.r.z * clamp(roughness / max_rough, 0.0, 1.0) * spread;
     if (radius > 1.0) {
         let taps = i32(params.r.y);
-        let turn = noise * 6.2831853;
+        let turn = select(noise, random.y, params.q.z > 0.5) * 6.2831853;
         let hit_z = view_pos(hit_uv, depth_at(hit_uv)).z;
         var sum = reflected;
         var count = 1.0;

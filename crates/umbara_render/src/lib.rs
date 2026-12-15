@@ -38,6 +38,7 @@ pub mod light_probes;
 mod lighting;
 pub mod lightmap;
 mod meshlets;
+mod noise;
 mod objects;
 mod occlusion;
 pub mod occlusion_bake;
@@ -602,6 +603,8 @@ pub struct Renderer {
     linear_clamp: wgpu::Sampler,
     shadow_cmp: wgpu::Sampler,
     white: wgpu::TextureView,
+    /// Blue noise for the passes taking random samples ([`noise`]).
+    blue_noise: wgpu::TextureView,
     /// A depth texture of one pixel, where a view has no scene behind to read.
     no_depth: wgpu::TextureView,
     frame: u64,
@@ -1157,6 +1160,7 @@ impl Renderer {
                 include_str!("shaders/shadow.wgsl"),
             ],
         );
+        let blue_noise = noise::texture(device, queue);
         let linear_clamp = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("linear clamp"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -1302,6 +1306,7 @@ impl Renderer {
             linear_clamp,
             shadow_cmp,
             white,
+            blue_noise,
             no_depth,
             view_layout,
             object_layout,
@@ -3320,6 +3325,7 @@ impl Renderer {
                 view,
                 &vt.depth,
                 &vt.normal,
+                &self.blue_noise,
                 temporal,
             );
             self.mark(&mut encoder, "Ambient Occlusion");
@@ -3337,6 +3343,7 @@ impl Renderer {
                     frame: vt.frames,
                     jitter: temporal,
                     depth: &vt.depth,
+                    noise: &self.blue_noise,
                 },
             );
             self.mark(&mut encoder, "Contact Shadows");
@@ -3579,6 +3586,7 @@ impl Renderer {
                         &vt.depth,
                         &vt.normal,
                         &vt.color,
+                        &self.blue_noise,
                     );
                     self.mark(&mut encoder, "Global Illumination");
                 }
@@ -3609,6 +3617,7 @@ impl Renderer {
                         lights: (&self.clusters.lights, plan.count),
                         ddgi: (&ddgi_grid, &ddgi_data),
                         sky: (&self.environment.specular_view, &self.linear_clamp),
+                        noise: &self.blue_noise,
                     },
                     &rtr::RtrTargets {
                         depth: &vt.depth,
@@ -3635,6 +3644,7 @@ impl Renderer {
                 &vt.color,
                 weight,
                 env,
+                &self.blue_noise,
             );
             self.mark(&mut encoder, "Reflections");
         }
@@ -6762,6 +6772,121 @@ fn surface(in: SurfaceInput) -> Surface { return default_surface(); }
             }
             assert!(after < before * 0.6, "quality {q}: {before} -> {after}");
         }
+    }
+
+    /// The floor beside a long wall seen from straight above, with ambient occlusion `mode`
+    /// (low quality, `denoise` or not): it's as occluded all along the wall, so along a row
+    /// whatever differs is noise. Returns the variance along the rows of the floor beside
+    /// the wall (in bands of 4) and what share of it their 4 × 4 blocks keep.
+    fn ao_wall_noise(mode: AmbientOcclusion, denoise: bool) -> Option<(f32, f32)> {
+        let (device, queue, _gpu) = device()?;
+        let mut renderer = Renderer::new(&device, &queue);
+        let proj = glam::camera::rh::proj::directx::orthographic(-2.0, 2.0, -2.0, 2.0, 0.1, 100.0);
+        let look = glam::camera::rh::view::look_at_mat4(Vec3::Y * 10.0, Vec3::ZERO, Vec3::NEG_Z);
+        let mut view = View::new(look, proj, true, 0.1, 100.0);
+        view.clear = Clear::Color(Vec3::ZERO);
+        view.environment.ambient = AmbientMode::Color;
+        view.environment.ambient_color = Vec3::splat(0.8);
+        view.quality.bloom = false;
+        view.quality.ssr = false;
+        view.quality.anti_aliasing = AntiAliasing::None;
+        view.quality.ambient_occlusion = mode;
+        view.quality.ambient_occlusion_quality = 0;
+        view.post.ao_intensity = 4.0;
+        view.post.ao_radius = 1.5;
+        view.post.ao_denoise = denoise;
+        let white = Arc::new(Material {
+            key: "white".into(),
+            base_color: [1.0; 4],
+            smoothness: 0.0,
+            ..Default::default()
+        });
+        let item = |mesh: &str, model: Mat4| DrawItem {
+            mesh_key: format!("builtin:{mesh}").into(),
+            mesh: umbara_assets::mesh::builtin(mesh).unwrap_or_default(),
+            material: white.clone(),
+            model,
+            prev_model: model,
+            tint: [1.0; 4],
+            cast_shadows: false,
+            receive_shadows: false,
+            receive_decals: true,
+            id: 1,
+            skin: None,
+            light: None,
+            lightmap: None,
+            shadow_only: false,
+            layer: 0,
+            light_layers: u8::MAX,
+            probe_anchor: None,
+        };
+        // A wall along x through the middle, a metre high, longer than the view.
+        let wall = Mat4::from_scale_rotation_translation(
+            Vec3::new(20.0, 1.0, 0.4),
+            glam::Quat::IDENTITY,
+            Vec3::new(0.0, 0.5, 0.0),
+        );
+        let items = vec![
+            item("plane", Mat4::from_scale(Vec3::splat(4.0))),
+            item("cube", wall),
+        ];
+        let size = 256usize;
+        let mut target = Target::new(&device, [size as u32; 2]);
+        for _ in 0..2 {
+            renderer.render(&mut target, &view, &items);
+        }
+        let img = renderer.read_pixels(&target)?;
+        if let Ok(dir) = std::env::var("UMBARA_AO_SHOT")
+            && let Ok(png) = umbara_assets::pak::encode_png(&img)
+        {
+            let _ = std::fs::write(format!("{dir}/ao-wall-{mode:?}-{denoise}.png"), png);
+        }
+        let lum = |x: usize, y: usize| f32::from(img.rgba[(y * size + x) * 4 + 1]);
+        // The wall covers rows 115 to 141; the floor's rows below it.
+        let (mut pixels, mut blocks) = (0.0, 0.0);
+        let xs = 16..size - 16;
+        for band in (144..176).step_by(4) {
+            let all: Vec<f32> = (band..band + 4)
+                .flat_map(|y| xs.clone().map(move |x| (x, y)))
+                .map(|(x, y)| lum(x, y))
+                .collect();
+            let mean = all.iter().sum::<f32>() / all.len() as f32;
+            pixels += all.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / all.len() as f32;
+            let means: Vec<f32> =
+                all.chunks(xs.len())
+                    .fold(vec![0.0; xs.len() / 4], |mut m, row| {
+                        for (i, block) in row.chunks(4).enumerate() {
+                            m[i] += block.iter().sum::<f32>() / 16.0;
+                        }
+                        m
+                    });
+            let m = means.iter().sum::<f32>() / means.len() as f32;
+            blocks += means.iter().map(|v| (v - m) * (v - m)).sum::<f32>() / means.len() as f32;
+        }
+        Some((pixels / 8.0, blocks / pixels.max(1e-6)))
+    }
+
+    /// Ambient occlusion's grain is blue noise: its blurs leave less of it than of white
+    /// noise (`UMBARA_AO_SHOT=<folder>` saves the images). Measured with white noise in its
+    /// place: CORTAO's denoise left 8.2% of its raw noise (blue: 6.0%); GTAO, whose blur is
+    /// always on, kept a variance of 14.4 (blue: 8.7).
+    #[test]
+    fn ambient_occlusion_noise_is_blue() {
+        let (Some((raw, _)), Some((smooth, _))) = (
+            ao_wall_noise(AmbientOcclusion::Cortao, false),
+            ao_wall_noise(AmbientOcclusion::Cortao, true),
+        ) else {
+            return;
+        };
+        let left = smooth / raw.max(1e-6);
+        eprintln!("CORTAO: raw {raw:.1}, denoised {smooth:.1}: {left:.3} left");
+        assert!(raw > 100.0, "there is noise to measure ({raw})");
+        assert!(left < 0.07, "CORTAO's denoise left {left} of its noise");
+        let Some((gtao, _)) = ao_wall_noise(AmbientOcclusion::Gtao, true) else {
+            return;
+        };
+        eprintln!("GTAO: {gtao:.1}");
+        assert!(gtao < 11.0, "GTAO's noise: {gtao}");
     }
 
     /// At half resolution, ambient occlusion shades the floor around the cube as it does at

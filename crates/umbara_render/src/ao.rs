@@ -95,7 +95,7 @@ impl AoPipelines {
         let module = util::module(
             device,
             "ambient occlusion",
-            &[include_str!("shaders/ao.wgsl")],
+            &[include_str!("shaders/ao.wgsl"), crate::noise::WGSL],
         );
         let lut = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("cortao lut"),
@@ -151,6 +151,7 @@ impl AoPipelines {
         view: &View,
         depth: &wgpu::TextureView,
         normals: &wgpu::TextureView,
+        noise: &wgpu::TextureView,
         temporal: bool,
     ) {
         t.frame = t.frame.wrapping_add(1);
@@ -210,7 +211,13 @@ impl AoPipelines {
             ]);
             data.extend_from_slice(&[0.5, 0.0, depth_scale, depth_offset]);
             data.extend_from_slice(&[512.0, 128.0, samples, steps]);
-            data.extend_from_slice(&[if ortho { 1.0 } else { 0.0 }, scale, 0.0, 0.0]);
+            // The blue noise's frame: still without temporal blending (no frames to add up).
+            let frame = if temporal {
+                (t.frame % 4096) as f32
+            } else {
+                0.0
+            };
+            data.extend_from_slice(&[if ortho { 1.0 } else { 0.0 }, scale, frame, 0.0]);
         };
         // A uniform per pass, so each mip pass can carry its level.
         for (i, buf) in t.params.iter().enumerate() {
@@ -234,6 +241,7 @@ impl AoPipelines {
                         (1, res(depth)),
                         (2, res(normals)),
                         (7, res(&t.raw)),
+                        (11, res(noise)),
                     ],
                 );
                 util::dispatch(encoder, &self.gtao, &[&g], groups);
@@ -292,6 +300,7 @@ impl AoPipelines {
                         (5, res(&all)),
                         (6, res(&self.lut)),
                         (7, res(&t.raw)),
+                        (11, res(noise)),
                     ],
                 );
                 util::dispatch(encoder, &self.main, &[&g], groups);

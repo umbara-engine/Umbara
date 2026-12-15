@@ -79,6 +79,8 @@ pub(crate) struct RtrScene<'a> {
     pub ddgi: (&'a wgpu::Buffer, &'a wgpu::Buffer),
     /// The sky's reflections (a cube with its blurred mips) and a sampler for it.
     pub sky: (&'a wgpu::TextureView, &'a wgpu::Sampler),
+    /// Blue noise, for each pixel's ray.
+    pub noise: &'a wgpu::TextureView,
 }
 
 /// The view's targets the pass reads and writes.
@@ -100,6 +102,7 @@ impl RtrPipelines {
                 include_str!("shaders/rt.wgsl"),
                 include_str!("shaders/ddgi_sample.wgsl"),
                 include_str!("shaders/rtr.wgsl"),
+                crate::noise::WGSL,
             ],
         );
         RtrPipelines {
@@ -190,6 +193,7 @@ impl RtrPipelines {
                 (8, scene.ddgi.1.as_entire_binding()),
                 (9, res(scene.sky.0)),
                 (10, wgpu::BindingResource::Sampler(scene.sky.1)),
+                (16, res(scene.noise)),
             ],
         );
         util::dispatch(encoder, &self.trace, &[&trace, bvh_group], groups);

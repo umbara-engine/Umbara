@@ -62,11 +62,17 @@ pub(crate) struct ContactInput<'a> {
     pub frame: u64,
     pub jitter: bool,
     pub depth: &'a wgpu::TextureView,
+    /// Blue noise, for where each pixel's steps start.
+    pub noise: &'a wgpu::TextureView,
 }
 
 impl ContactPipeline {
     pub fn new(device: &wgpu::Device) -> ContactPipeline {
-        let module = util::module(device, "contact", &[include_str!("shaders/contact.wgsl")]);
+        let module = util::module(
+            device,
+            "contact",
+            &[include_str!("shaders/contact.wgsl"), crate::noise::WGSL],
+        );
         ContactPipeline {
             pipeline: util::compute(device, &module, "cs_contact"),
         }
@@ -109,7 +115,7 @@ impl ContactPipeline {
         params.extend(kinds);
         params.extend(ranges);
         params.extend(strengths);
-        params.extend([STEPS, 0.0, 0.0, (input.frame % 64) as f32]);
+        params.extend([STEPS, 0.0, 0.0, (input.frame % 4096) as f32]);
         params.extend([w as f32, h as f32, 1.0 / w as f32, 1.0 / h as f32]);
         params.extend([if input.jitter { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0]);
         queue.write_buffer(&t.params, 0, util::f32s(&params));
@@ -120,6 +126,7 @@ impl ContactPipeline {
                 t.params.as_entire_binding(),
                 util::tex(input.depth),
                 util::tex(&t.out),
+                util::tex(input.noise),
             ],
         );
         util::dispatch(

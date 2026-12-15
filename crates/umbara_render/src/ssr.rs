@@ -40,7 +40,11 @@ impl SsrTextures {
 
 impl SsrPipelines {
     pub fn new(device: &wgpu::Device) -> SsrPipelines {
-        let module = util::module(device, "ssr", &[include_str!("shaders/ssr.wgsl")]);
+        let module = util::module(
+            device,
+            "ssr",
+            &[include_str!("shaders/ssr.wgsl"), crate::noise::WGSL],
+        );
         SsrPipelines {
             pipeline: util::compute(device, &module, "cs_ssr"),
         }
@@ -60,6 +64,7 @@ impl SsrPipelines {
         color: &wgpu::TextureView,
         weight: &wgpu::TextureView,
         env: &wgpu::TextureView,
+        noise: &wgpu::TextureView,
     ) {
         t.frame = t.frame.wrapping_add(1);
         let [w, h] = t.size;
@@ -75,7 +80,7 @@ impl SsrPipelines {
             post.ssr_steps.clamp(4, 256) as f32,
         ]);
         d.extend_from_slice(&[
-            (t.frame % 64) as f32 * 7.0,
+            (t.frame % 4096) as f32,
             if view.orthographic { 1.0 } else { 0.0 },
             if view.quality.anti_aliasing == crate::types::AntiAliasing::Taa {
                 1.0
@@ -102,6 +107,7 @@ impl SsrPipelines {
                 (4, res(weight)),
                 (5, res(env)),
                 (6, res(&t.out_view)),
+                (7, res(noise)),
             ],
         );
         util::dispatch(

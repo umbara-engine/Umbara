@@ -40,6 +40,7 @@ struct RtrParams {
 @group(0) @binding(13) var history_out: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(14) var color_tex: texture_2d<f32>;
 @group(0) @binding(15) var out_tex: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(16) var blue_tex: texture_2d<f32>;
 
 fn view_pos(uv: vec2<f32>, d: f32) -> vec3<f32> {
     let ndc = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, d, 1.0);
@@ -79,8 +80,11 @@ fn cs_trace(@builtin(global_invocation_id) gid: vec3<u32>) {
     rt_seed = (u32(p.x) * 1973u + u32(p.y) * 9277u + u32(params.p.w) * 26699u) | 1u;
     // Its highlight's spread: a microfacet normal round `n` (GGX), the view reflected off it.
     let alpha = max(roughness * roughness, 1e-4);
-    let u1 = rt_random();
-    let u2 = rt_random();
+    // Blue noise picks it: neighbouring pixels' rays spread as evenly as they can, which
+    // the frames and the neighbours averaged smooth faster than independent ones.
+    let random = blue_noise(blue_tex, vec2<u32>(p), u32(params.p.w), 0u);
+    let u1 = random.x;
+    let u2 = random.y;
     let cos_t = sqrt((1.0 - u1) / (1.0 + (alpha * alpha - 1.0) * u1));
     let sin_t = sqrt(max(0.0, 1.0 - cos_t * cos_t));
     let phi = 6.2831853 * u2;

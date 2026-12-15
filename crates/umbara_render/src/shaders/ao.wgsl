@@ -27,7 +27,7 @@ struct AoParams {
     // slices (GTAO), w: steps (GTAO).
     e: vec4<f32>,
     // x: orthographic (1), y: how many full-resolution pixels each way one of its pixels is
-    // (1, or 2 at half resolution).
+    // (1, or 2 at half resolution), z: the blue noise's frame.
     f: vec4<f32>,
 };
 
@@ -41,6 +41,7 @@ struct AoParams {
 @group(0) @binding(7) var raw_out: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(8) var raw: texture_2d<f32>;
 @group(0) @binding(10) var ao_out: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(11) var blue_tex: texture_2d<f32>;
 
 // At half resolution a pixel stands for the top-left one of the 2×2 it covers: its depth and
 // normal are that one's, and so is its position on screen.
@@ -73,10 +74,6 @@ fn seed_of(c: vec2<u32>) -> u32 {
 
 fn hash1(n: u32) -> u32 {
     return n * (n ^ (n >> 15u));
-}
-
-fn hash2(n: vec2<u32>) -> vec2<u32> {
-    return n * (n ^ (n >> vec2<u32>(15u)));
 }
 
 fn unpack16(x: u32) -> vec2<u32> {
@@ -193,11 +190,12 @@ fn cs_cortao_main(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let normal = normal_at(vec2<i32>(id.xy));
     var view_pos = unproject_offset(uv, linear, vec3<f32>(0.0));
-    let seed = u32(params.a.z);
-    let random = hash2(vec2<u32>(seed_of(id.xy)) + unpack16(seed));
-    let sample_rot = f32(random.x) * (PI2 / 4294967295.0);
-    let dither = f32(random.y) * (1.0 / 4294967295.0);
-    let tangent_rot = f32(random.x ^ random.y ^ seed) * (PI2 / 4294967295.0);
+    // Blue noise: the samples' turn and start differ from pixel to pixel as evenly as they can,
+    // so what the blur and the frames leave is fine grain rather than blotches.
+    let random = blue_noise(blue_tex, id.xy, u32(params.f.z), 0u);
+    let sample_rot = random.x * PI2;
+    let dither = random.y;
+    let tangent_rot = random.z * PI2;
     let rot = vec2<f32>(sin(sample_rot), cos(sample_rot));
     var radius: f32;
     var view_dir: vec3<f32>;
@@ -225,7 +223,7 @@ fn cs_cortao_main(@builtin(global_invocation_id) id: vec3<u32>) {
         let b = basis(view_dir);
         var right = b[0];
         let up = b[1];
-        if ((random.x & 1u) == 0u) {
+        if (random.w < 0.5) {
             right = -right;
         }
         let cm = mat3x3<f32>(right, up, view_pos);
@@ -477,9 +475,9 @@ fn cs_gtao(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let slices = u32(params.e.z);
     let steps = u32(params.e.w);
-    let noise_seed = hash1(seed_of(id.xy) + u32(params.a.z));
-    let noise_slice = f32(noise_seed & 0xFFFFu) / 65535.0;
-    let noise_step = f32(noise_seed >> 16u) / 65535.0;
+    let random = blue_noise(blue_tex, id.xy, u32(params.f.z), 0u);
+    let noise_slice = random.x;
+    let noise_step = random.y;
     let falloff_range = 0.615 * radius;
     let falloff_from = radius * (1.0 - 0.615);
     let falloff_mul = -1.0 / falloff_range;
