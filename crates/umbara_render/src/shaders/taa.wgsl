@@ -92,7 +92,8 @@ fn fs_taa(v: FsOut) -> @location(0) vec4<f32> {
     let sigma = sqrt(max(m2 / 9.0 - mean * mean, vec3<f32>(0.0)));
     let motion = textureLoad(velocity, nearest_p, 0).xy;
     let prev_uv = v.uv - motion;
-    if (any(prev_uv < vec2<f32>(0.0)) || any(prev_uv > vec2<f32>(1.0))) {
+    // Written so a motion that isn't a number (none should be) counts as off the screen.
+    if (!(all(prev_uv >= vec2<f32>(0.0)) && all(prev_uv <= vec2<f32>(1.0)))) {
         return cur;
     }
     var hist = to_ycocg(compress(history_sample(prev_uv)));
@@ -104,8 +105,9 @@ fn fs_taa(v: FsOut) -> @location(0) vec4<f32> {
     let dv = hist - center;
     let units = abs(dv / extent);
     let ma = max(units.x, max(units.y, units.z));
-    if (ma > 1.0) {
-        hist = center + dv / ma;
+    // History that isn't a number (none should be) is clipped to the box's centre, not kept.
+    if (!(ma <= 1.0)) {
+        hist = select(center, center + dv / ma, ma > 1.0);
     }
     let c = to_ycocg(compress(cur.rgb));
     // Faster motion trusts the current frame more.

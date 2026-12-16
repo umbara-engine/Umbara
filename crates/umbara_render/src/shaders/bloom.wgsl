@@ -48,6 +48,9 @@ fn fs_down(v: FsOut) -> @location(0) vec4<f32> {
     let m = tap(uv + t * vec2<f32>(1.0, 1.0));
     var o = e * 0.125 + (a + c + g + i) * 0.03125 + (b + d + f + h) * 0.0625 + (j + k + l + m) * 0.125;
     if (params.p.w > 0.5) {
+        // From the scene: a pixel that isn't a finite number (none should be) adds nothing,
+        // rather than spreading over the whole glow.
+        o = select(vec3<f32>(0.0), min(o, vec3<f32>(65504.0)), o > vec3<f32>(0.0));
         o = prefilter(o);
     }
     return vec4<f32>(max(o, vec3<f32>(0.0)), 1.0);

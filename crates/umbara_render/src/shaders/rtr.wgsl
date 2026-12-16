@@ -191,8 +191,10 @@ fn cs_resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (params.r.z > 0.5) {
         let world = params.inv_view * vec4<f32>(surface_v, 1.0);
         let prev = params.prev_view_proj * world;
-        let prev_uv = vec2<f32>(prev.x / prev.w * 0.5 + 0.5, 0.5 - prev.y / prev.w * 0.5);
-        if (all(prev_uv >= vec2<f32>(0.0)) && all(prev_uv <= vec2<f32>(1.0))) {
+        // Behind the eye last frame: nothing of it on last frame's screen.
+        let pw = max(prev.w, 1e-5);
+        let prev_uv = vec2<f32>(prev.x / pw * 0.5 + 0.5, 0.5 - prev.y / pw * 0.5);
+        if (prev.w > 1e-5 && all(prev_uv >= vec2<f32>(0.0)) && all(prev_uv <= vec2<f32>(1.0))) {
             let pp = clamp(vec2<i32>(prev_uv * params.size.xy), vec2<i32>(0), size - 1);
             let before = clamp(textureLoad(history_tex, pp, 0), lo, hi);
             let keep = mix(params.r.x, params.r.y, rough);

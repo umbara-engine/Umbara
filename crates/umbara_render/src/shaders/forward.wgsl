@@ -127,9 +127,14 @@ fn fs_prepass(in: VsOut, @builtin(front_facing) front: bool) -> PrepassOut {
     // Its alpha: roughness, or below 0 where decals don't land.
     let decals = (objects[in.instance].extra.w & 1u) != 0u;
     out.normal = vec4<f32>(vn, select(-1.0, 1.0 - m.smoothness, decals));
-    let cu = in.curr.xy / in.curr.w;
-    let pu = in.prev.xy / in.prev.w;
-    out.velocity = (cu - pu) * vec2<f32>(0.5, -0.5);
+    // Where it was behind the eye last frame it has no place on last frame's screen (dividing
+    // by w would flip it to the other side, or give infinities): no motion, then.
+    out.velocity = vec2<f32>(0.0);
+    if (in.prev.w > 1e-5) {
+        let cu = in.curr.xy / in.curr.w;
+        let pu = in.prev.xy / in.prev.w;
+        out.velocity = (cu - pu) * vec2<f32>(0.5, -0.5);
+    }
     return out;
 }
 
@@ -530,12 +535,20 @@ fn transmitted(s: Lit, l: MatLayers, o: Object, world: vec3<f32>) -> vec3<f32> {
     return behind;
 }
 
+// The half vector between the light's direction and the eye's: the normal where the two are
+// opposite (looking at a light straight through a leaf), which has none.
+fn half_vector(l_dir: vec3<f32>, v: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+    let h = l_dir + v;
+    let len2 = dot(h, h);
+    return select(n, h * inverseSqrt(max(len2, 1e-20)), len2 > 1e-10);
+}
+
 fn direct(s: Lit, l_dir: vec3<f32>, radiance: vec3<f32>, highlights: bool) -> vec3<f32> {
     let nol = max(dot(s.n, l_dir), 0.0);
     if (nol <= 0.0) {
         return vec3<f32>(0.0);
     }
-    let h = normalize(l_dir + s.v);
+    let h = half_vector(l_dir, s.v, s.n);
     let nov = max(dot(s.n, s.v), 1e-4);
     let noh = max(dot(s.n, h), 0.0);
     let voh = max(dot(s.v, h), 0.0);
@@ -597,7 +610,7 @@ fn subsurface_parts(s: Lit, l_dir: vec3<f32>, radiance: vec3<f32>, shadow: f32, 
     // edge (where it's partly lit): a shadow's faint leaks, raised by a power, would light
     // its whole dark side.
     let soft = min(vec3<f32>(shadow) + shadow * (1.0 - shadow) * 2.0 * w, vec3<f32>(1.0));
-    let h = normalize(l_dir + s.v);
+    let h = half_vector(l_dir, s.v, s.n);
     let nov = max(dot(s.n, s.v), 1e-4);
     let noh = max(dot(s.n, h), 0.0);
     let voh = max(dot(s.v, h), 0.0);
@@ -1008,11 +1021,15 @@ fn parallax(p: GpuProbe, world: vec3<f32>, r: vec3<f32>) -> vec3<f32> {
     }
     let lo = p.center.xyz - p.half_size.xyz;
     let hi = p.center.xyz + p.half_size.xyz;
-    let a = (hi - world) / r;
-    let b = (lo - world) / r;
+    // A direction along a face (0 across it) meets that face's planes nowhere: a tiny step
+    // instead of 0, so a surface lying on the box's side gives no 0 / 0.
+    let rs = select(vec3<f32>(1e-6), r, abs(r) > vec3<f32>(1e-6));
+    let a = (hi - world) / rs;
+    let b = (lo - world) / rs;
     let far_ = max(a, b);
-    let t = min(min(far_.x, far_.y), far_.z);
-    return normalize(world + r * t - p.center.xyz);
+    let t = max(min(min(far_.x, far_.y), far_.z), 0.0);
+    let d = world + r * t - p.center.xyz;
+    return select(r, normalize(d), dot(d, d) > 1e-12);
 }
 
 // A light's contact shadows (its channel of the contact image), or 1 without them.
