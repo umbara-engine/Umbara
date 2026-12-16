@@ -68,8 +68,10 @@ GUID, not by path, so you can rename and move files freely: keep the `.meta` wit
 Create new assets from the Project panel: right-click a folder, **Create**.
 
 Right-click an asset (or a folder) and **Find References** to see what uses it: other assets
-naming it (scenes, prefabs, materials, profiles, settings, animators, clips; scripts naming a
-data file by its path) and entities of the open scene, saved or not. Click one to show it.
+naming it (scenes, prefabs, materials, profiles, settings, animators, clips, synths, text
+styles, fonts, terrains' layers, models whose import puts a material in place; scripts naming
+a data file by its path or another script by its name), entities of the open scene, saved or
+not, and its lighting (its sky). Click one to show it.
 Deleting something that's in use asks first, listing what would lose it; deleted assets go to
 the system's trash, with their `.meta`.
 

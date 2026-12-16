@@ -27,6 +27,9 @@ Field values in Luau:
 | Layer mask | `number` (see [`Layers.mask`](layers-and-log.md#layers)) |
 | Entity | its `id`; set it with an entity or `nil` |
 
+A NaN or infinite number (or a vector holding one) is refused, with a warning once, and the
+field keeps its value.
+
 `entity:get_component_in_children(name)` looks on the entity and below it (in hierarchy
 order), `entity:get_components_in_children(name)` gives them all, and
 `entity:get_component_in_parent(name)` looks on it and above it: built-in components and
@@ -76,7 +79,8 @@ self.renderer:set_float("clearcoat_smoothness", 0.95)
 | `get_property(name)` | What a script set: a number; a vector and its fourth value; a texture's GUID. `nil` when it's the material's own. |
 | `clear_property(name?)` | Back to the material's value (all of them without a name). |
 
-A value of a kind the property isn't (a texture for a number) is left out. They last while
+A value of a kind the property isn't (a texture for a number) is left out, and so is a NaN or
+infinite number (with a warning, once). They last while
 the game runs. While it plays, the Inspector shows a selected renderer's in a **Set by
 Scripts** section above its material (the material's own block shows the material as it is,
 for every renderer that uses it); changed there, they change that renderer alone.
@@ -159,7 +163,8 @@ return Hurt
 `post_volume.<effect>.<setting>`. Reading one gives what a script set on this volume, or its
 profile's value. Setting one changes it **for this volume alone**: the profile asset, and
 other volumes using it, stay as they are (as a renderer's material properties do). The
-volume then blends what it has over what's under it, by its weight, as always.
+volume then blends what it has over what's under it, by its weight, as always. A NaN or
+infinite number is refused (with a warning, once).
 
 ```lua
 --!strict
