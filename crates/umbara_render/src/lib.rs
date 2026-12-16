@@ -12647,9 +12647,9 @@ fn ambient(in: AmbientInput) -> vec3<f32> {
         );
         roof.id = 9;
         // A few frames of each: the fog's grid carries last frame's light over.
-        let mut low_air = |items: &[DrawItem]| -> u32 {
+        let mut low_air = |view: &View, items: &[DrawItem]| -> u32 {
             for _ in 0..30 {
-                renderer.render(&mut target, &view, items);
+                renderer.render(&mut target, view, items);
             }
             let Some(img) = renderer.read_pixels(&target) else {
                 unreachable!()
@@ -12657,9 +12657,28 @@ fn ambient(in: AmbientInput) -> vec3<f32> {
             let i = (60 * 64 + 4) * 4;
             img.rgba[i..i + 3].iter().map(|&v| u32::from(v)).sum()
         };
-        let open = low_air(&items);
-        let roofed = low_air(&[items[0].clone(), roof]);
+        let roofed_items = [items[0].clone(), roof];
+        let open = low_air(&view, &items);
+        let roofed = low_air(&view, &roofed_items);
         assert!(open > roofed + 30, "sunlit air {open}, shaded {roofed}");
+        // A faint fill light with no shadows listed before the sun: the sun's cascades are
+        // still the ones its shadow is read from.
+        let sun = view.lights[0].clone();
+        let mut fill = sun.clone();
+        fill.shadow = None;
+        fill.color = Vec3::splat(0.01);
+        view.lights = vec![fill, sun];
+        let filled = low_air(&view, &roofed_items);
+        assert!(
+            open > filled + 30,
+            "sunlit air {open}, shaded with a fill {filled}"
+        );
+        // A shadow of no strength veils nothing.
+        if let Some(s) = view.lights[1].shadow.as_mut() {
+            s.strength = 0.0;
+        }
+        let weak = low_air(&view, &roofed_items);
+        assert!(weak > filled + 30, "no shadow {weak}, shaded {filled}");
     }
 
     /// A view of fog in the dark (no sun, no sky light) round a point light in front of the

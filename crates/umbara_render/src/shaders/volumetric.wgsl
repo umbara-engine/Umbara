@@ -165,7 +165,7 @@ fn in_scattered(p: vec3<f32>, dir: vec3<f32>, frag: vec2<f32>, view_z: f32, near
     var sun = 0u;
     var shadowed = false;
     for (var i = 0u; i < dirs; i++) {
-        if (lights[i].params.y == 0.0) {
+        if (lights[i].params.y >= 0.0) {
             sun = i;
             shadowed = true;
             break;
@@ -177,7 +177,9 @@ fn in_scattered(p: vec3<f32>, dir: vec3<f32>, frag: vec2<f32>, view_z: f32, near
         let to_sun = -normalize(l.direction.xyz);
         var vis = 1.0;
         if (shadowed) {
-            vis = sun_visibility(sun, p);
+            // Its cascades' tiles start at its own first (not at its place among the lights),
+            // and its shadow is as strong as it's set to be, as on surfaces.
+            vis = mix(1.0, sun_visibility(u32(l.params.y), p), l.params.z);
         }
         light = l.color.rgb * sun_cookie(l, p) * phase(dot(to_sun, dir), fp.fog.w) * vis;
     }
