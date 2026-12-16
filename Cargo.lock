@@ -5299,7 +5299,7 @@ dependencies = [
 
 [[package]]
 name = "umbara_assets"
-version = "0.2.0-rc3"
+version = "0.2.0"
 dependencies = [
  "bevy_mikktspace",
  "crc32fast",
@@ -5327,7 +5327,7 @@ dependencies = [
 
 [[package]]
 name = "umbara_audio"
-version = "0.2.0-rc3"
+version = "0.2.0"
 dependencies = [
  "glam 0.33.12",
  "kira",
@@ -5341,7 +5341,7 @@ dependencies = [
 
 [[package]]
 name = "umbara_cli"
-version = "0.2.0-rc3"
+version = "0.2.0"
 dependencies = [
  "bevy_reflect",
  "egui",
@@ -5361,7 +5361,7 @@ dependencies = [
 
 [[package]]
 name = "umbara_editor"
-version = "0.2.0-rc3"
+version = "0.2.0"
 dependencies = [
  "bevy_reflect",
  "dirs",
@@ -5396,7 +5396,7 @@ dependencies = [
 
 [[package]]
 name = "umbara_nav"
-version = "0.2.0-rc3"
+version = "0.2.0"
 dependencies = [
  "glam 0.33.12",
  "rayon",
@@ -5404,7 +5404,7 @@ dependencies = [
 
 [[package]]
 name = "umbara_physics"
-version = "0.2.0-rc3"
+version = "0.2.0"
 dependencies = [
  "glam 0.33.12",
  "rapier3d",
@@ -5415,7 +5415,7 @@ dependencies = [
 
 [[package]]
 name = "umbara_player"
-version = "0.2.0-rc3"
+version = "0.2.0"
 dependencies = [
  "console_error_panic_hook",
  "egui",
@@ -5435,7 +5435,7 @@ dependencies = [
 
 [[package]]
 name = "umbara_render"
-version = "0.2.0-rc3"
+version = "0.2.0"
 dependencies = [
  "bytemuck",
  "glam 0.33.12",
@@ -5449,7 +5449,7 @@ dependencies = [
 
 [[package]]
 name = "umbara_runtime"
-version = "0.2.0-rc3"
+version = "0.2.0"
 dependencies = [
  "editpe",
  "egui",
@@ -5479,7 +5479,7 @@ dependencies = [
 
 [[package]]
 name = "umbara_scene"
-version = "0.2.0-rc3"
+version = "0.2.0"
 dependencies = [
  "bevy_reflect",
  "glam 0.33.12",
@@ -5494,7 +5494,7 @@ dependencies = [
 
 [[package]]
 name = "umbara_script"
-version = "0.2.0-rc3"
+version = "0.2.0"
 dependencies = [
  "bevy_reflect",
  "glam 0.33.12",
