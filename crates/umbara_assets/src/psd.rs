@@ -72,6 +72,9 @@ const INDEXED: u16 = 2;
 const RGB: u16 = 3;
 const CMYK: u16 = 4;
 
+/// The widest or tallest a large document (PSB) may be.
+const MAX_SIDE: usize = 300_000;
+
 /// The merged image of a Photoshop file.
 pub fn decode(bytes: &[u8]) -> Result<DynamicImage, String> {
     let mut r = Reader { bytes, at: 0 };
@@ -92,6 +95,12 @@ pub fn decode(bytes: &[u8]) -> Result<DynamicImage, String> {
     if width == 0 || height == 0 || channels == 0 {
         return Err("the image is empty".into());
     }
+    // The largest either format allows (a large document's): bigger is a damaged header.
+    if width > MAX_SIDE || height > MAX_SIDE {
+        return Err(format!(
+            "{width} x {height} is larger than Photoshop allows"
+        ));
+    }
     if !matches!(depth, 1 | 8 | 16 | 32) {
         return Err(format!("{depth} bits a channel isn't supported"));
     }
@@ -109,14 +118,27 @@ pub fn decode(bytes: &[u8]) -> Result<DynamicImage, String> {
 
     // The merged image: each channel in turn, a row at a time.
     let compression = r.u16()?;
-    let row_bytes = (width * usize::from(depth)).div_ceil(8);
+    // Sizes worked out with their overflow caught (a 32-bit build's usize is small).
+    let too_large = || "the image is too large to read".to_owned();
+    let row_bytes = width
+        .checked_mul(usize::from(depth))
+        .ok_or_else(too_large)?
+        .div_ceil(8);
+    let plane_bytes = row_bytes.checked_mul(height).ok_or_else(too_large)?;
+    let rows = channels.checked_mul(height).ok_or_else(too_large)?;
+    width
+        .checked_mul(height)
+        .and_then(|n| n.checked_mul(16))
+        .ok_or_else(too_large)?;
+    // Room set aside no larger than the file could fill: a header can claim anything.
+    let room = |n: usize| n.min(bytes.len().saturating_mul(4));
     let planes: Vec<Vec<u8>> = match compression {
         0 => (0..channels)
-            .map(|_| r.take(row_bytes * height).map(<[u8]>::to_vec))
+            .map(|_| r.take(plane_bytes).map(<[u8]>::to_vec))
             .collect::<Result<_, _>>()?,
         1 => {
-            let mut counts = Vec::with_capacity(channels * height);
-            for _ in 0..channels * height {
+            let mut counts = Vec::with_capacity(room(rows));
+            for _ in 0..rows {
                 counts.push(if large {
                     r.u32()? as usize
                 } else {
@@ -125,7 +147,7 @@ pub fn decode(bytes: &[u8]) -> Result<DynamicImage, String> {
             }
             let mut planes = Vec::with_capacity(channels);
             for c in 0..channels {
-                let mut plane = Vec::with_capacity(row_bytes * height);
+                let mut plane = Vec::with_capacity(room(plane_bytes));
                 for y in 0..height {
                     unpack_bits(r.take(counts[c * height + y])?, row_bytes, &mut plane)?;
                 }
@@ -447,6 +469,35 @@ pub(crate) mod tests {
 
     fn rgba8(img: &DynamicImage) -> Vec<u8> {
         img.to_rgba8().into_raw()
+    }
+
+    /// A damaged header claiming a huge image: an error, not a crash (sizes that overflow,
+    /// or room set aside for data the file can't hold).
+    #[test]
+    fn huge_claimed_sizes_are_errors() {
+        for (size, rle) in [
+            ([u32::MAX, u32::MAX], false),
+            ([300_000, 300_000], false),
+            ([300_000, 300_000], true),
+        ] {
+            let mut f = psd(
+                size,
+                32,
+                RGB,
+                &[vec![0; 8], vec![0; 8], vec![0; 8]],
+                false,
+                0,
+                true,
+            );
+            if rle {
+                // Run-length encoded, every row's count said, the rows themselves missing.
+                let at = f.len() - 24 - 2;
+                f.truncate(at);
+                f.extend(1u16.to_be_bytes());
+                f.extend(std::iter::repeat_n([0u8, 2], 3 * size[1] as usize).flatten());
+            }
+            assert!(decode(&f).is_err(), "{size:?}");
+        }
     }
 
     #[test]
