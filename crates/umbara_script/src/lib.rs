@@ -7044,7 +7044,7 @@ return P
         };
         assert_eq!(o.get("smoothness"), None);
         assert_eq!(o.get("base_color"), None);
-        assert!(o.get("glow").is_some(), "a finite one still set");
+        assert!(o.contains_key("glow"), "a finite one still set");
         let Some(v) = scene.get::<Volume>(e) else {
             unreachable!("added");
         };

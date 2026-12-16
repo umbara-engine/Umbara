@@ -1522,23 +1522,26 @@ pub(crate) fn register(lua: &Lua, engine: &Table, slot: &FrameSlot) -> mlua::Res
                 let (mut found, mut field_found, mut ok) = (false, false, false);
                 info.edit(s.world(), e, &mut |c| {
                     found = true;
-                    let path = if c.reflect_path(key.as_str()).is_ok() {
-                        Some(key.clone())
-                    } else {
-                        alpha_path(&key)
-                    };
+                    // The key as it is (nothing made for it: this runs for every field a
+                    // script sets), else as the colour's alpha it may name.
+                    let path: Option<std::borrow::Cow<'_, str>> =
+                        if c.reflect_path(key.as_str()).is_ok() {
+                            Some(key.as_str().into())
+                        } else {
+                            alpha_path(&key).map(Into::into)
+                        };
                     if let Some(path) = path
-                        && let Ok(field) = c.reflect_path_mut(path.as_str())
+                        && let Ok(field) = c.reflect_path_mut(path.as_ref())
                     {
                         field_found = true;
                         ok = field_from_lua(field, &v);
                     }
                 });
-                let entity = s.name(e);
                 match (found, field_found, ok) {
                     (_, _, true) => Ok(()),
                     (false, _, _) => Err(mlua::Error::runtime(format!(
-                        "{entity} has no {name} to set {key} on (add_component(\"{name}\") first)"
+                        "{} has no {name} to set {key} on (add_component(\"{name}\") first)",
+                        s.name(e)
                     ))),
                     (true, false, _) => {
                         Err(mlua::Error::runtime(format!("{name} has no field {key}")))
