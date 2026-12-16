@@ -33,6 +33,8 @@ const EDITOR_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// The largest request read (a batch of edits is a few kilobytes).
 const MAX_BODY: usize = 8 << 20;
+/// The longest line of a request's head (its first line, a header, a chunk's size).
+const MAX_LINE: u64 = 64 << 10;
 
 /// The MCP versions it speaks, the newest first.
 const VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -604,13 +606,26 @@ impl Request {
     }
 }
 
+/// A line of a request's head, read no further than [`MAX_LINE`]: a longer one is an error,
+/// not kept growing in memory.
+fn read_line(reader: &mut impl BufRead, line: &mut String) -> std::io::Result<usize> {
+    let n = std::io::Read::take(reader.by_ref(), MAX_LINE).read_line(line)?;
+    if n as u64 >= MAX_LINE && !line.ends_with('\n') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "a line too long",
+        ));
+    }
+    Ok(n)
+}
+
 /// The next request on a connection; `None` when it's closed.
 fn read_request(reader: &mut impl BufRead) -> Result<Option<Request>, String> {
     let mut line = String::new();
     // Blank lines between requests are allowed.
     loop {
         line.clear();
-        match reader.read_line(&mut line) {
+        match read_line(reader, &mut line) {
             Ok(0) | Err(_) => return Ok(None),
             Ok(_) if line.trim().is_empty() => {}
             Ok(_) => break,
@@ -624,7 +639,7 @@ fn read_request(reader: &mut impl BufRead) -> Result<Option<Request>, String> {
     let mut headers = Vec::new();
     loop {
         line.clear();
-        if reader.read_line(&mut line).map_err(|e| e.to_string())? == 0 {
+        if read_line(reader, &mut line).map_err(|e| e.to_string())? == 0 {
             return Ok(None);
         }
         let l = line.trim_end();
@@ -667,17 +682,18 @@ fn read_chunked(reader: &mut impl BufRead) -> Result<Vec<u8>, String> {
     let mut line = String::new();
     loop {
         line.clear();
-        reader.read_line(&mut line).map_err(|e| e.to_string())?;
+        read_line(reader, &mut line).map_err(|e| e.to_string())?;
         let size = line.trim().split(';').next().unwrap_or("");
         let n = usize::from_str_radix(size, 16).map_err(|_| "a bad chunk".to_owned())?;
-        if body.len() + n > MAX_BODY {
+        // As a subtraction: a chunk size near the largest number would overflow a sum.
+        if n > MAX_BODY.saturating_sub(body.len()) {
             return Err("the request is too large".to_owned());
         }
         if n == 0 {
             // The trailers, to the blank line.
             loop {
                 line.clear();
-                if reader.read_line(&mut line).map_err(|e| e.to_string())? == 0
+                if read_line(reader, &mut line).map_err(|e| e.to_string())? == 0
                     || line.trim().is_empty()
                 {
                     return Ok(body);
@@ -690,7 +706,7 @@ fn read_chunked(reader: &mut impl BufRead) -> Result<Vec<u8>, String> {
             .read_exact(&mut body[start..])
             .map_err(|e| e.to_string())?;
         line.clear();
-        reader.read_line(&mut line).map_err(|e| e.to_string())?;
+        read_line(reader, &mut line).map_err(|e| e.to_string())?;
     }
 }
 
@@ -797,6 +813,17 @@ mod tests {
             unreachable!("{:?}", req.err())
         };
         assert_eq!(req.body, b"{\"a\":1}");
+    }
+
+    /// A chunk claiming nearly the largest size there is, or a line with no end: errors,
+    /// not an overflow or a line kept growing.
+    #[test]
+    fn oversized_chunks_and_lines_are_refused() {
+        let raw = b"POST /mcp HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\nffffffffffffffff\r\n";
+        assert!(read_request(&mut &raw[..]).is_err());
+        let mut long = b"POST /mcp HTTP/1.1\r\nX-Long: ".to_vec();
+        long.extend(std::iter::repeat_n(b'a', 1 << 20));
+        assert!(read_request(&mut &long[..]).is_err());
     }
 
     /// A call the editor's thread didn't take in time is answered as such, and never run
