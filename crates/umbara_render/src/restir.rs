@@ -153,7 +153,17 @@ impl PerPixelGi {
             |label, format| util::view(&util::texture(device, label, half, 1, 1, format, usage));
         let uint = wgpu::TextureFormat::Rgba32Uint;
         let hdr = util::HDR_FORMAT;
-        let step = || util::uniform(device, "per-pixel gi blur step", 16);
+        // The blur's three passes: each its step (1, 2, 4 GI pixels), the last one marked;
+        // the same every frame, so written once.
+        let step = |i: usize| {
+            use wgpu::util::DeviceExt;
+            let s = [(1u32 << i) as f32, if i == 2 { 1.0 } else { 0.0 }, 0.0, 0.0];
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("per-pixel gi blur step"),
+                contents: util::f32s(&s),
+                usage: wgpu::BufferUsages::UNIFORM,
+            })
+        };
         PerPixelGi {
             size,
             init: [make("gi samples", uint), make("gi samples", uint)],
@@ -167,7 +177,7 @@ impl PerPixelGi {
             blur: [make("gi blur", hdr), make("gi blur", hdr)],
             grid: util::uniform(device, "per-pixel gi grid", 32),
             params: util::uniform(device, "per-pixel gi params", 320),
-            steps: [step(), step(), step()],
+            steps: [step(0), step(1), step(2)],
             frame: 0,
             current: 0,
             kept: false,
@@ -277,10 +287,6 @@ impl RestirPipelines {
         d.extend_from_slice(&[if view.orthographic { 1.0 } else { 0.0 }, 12.0, 40.0, 0.0]);
         d.extend_from_slice(&[at.x, at.y, at.z, 0.0]);
         queue.write_buffer(&t.params, 0, util::f32s(&d));
-        for (i, b) in t.steps.iter().enumerate() {
-            let s = [(1u32 << i) as f32, if i == 2 { 1.0 } else { 0.0 }, 0.0, 0.0];
-            queue.write_buffer(b, 0, util::f32s(&s));
-        }
         // The forward pass: the GI's size, the cache's eye, and its strength made negative.
         let grid = [
             w as f32,
