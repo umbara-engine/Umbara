@@ -15,7 +15,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::components::{EntityId, PrefabLink, PrefabRef, Scripts};
+use crate::components::{EntityId, PrefabLink, PrefabRef};
 use crate::registry::{self, ComponentData, apply_paths, changed_paths};
 use crate::{Entity, Scene, SceneData};
 
@@ -152,6 +152,13 @@ pub fn ids_by_path(mut data: SceneData) -> SceneData {
     for e in &mut data.entities {
         e.id = remap.get(&e.id).copied().unwrap_or(e.id);
         e.parent = e.parent.map(|p| remap.get(&p).copied().unwrap_or(p));
+        for c in &mut e.components {
+            c.entity_refs_mut(&mut |id| {
+                if let Some(new) = remap.get(id) {
+                    *id = *new;
+                }
+            });
+        }
     }
     data
 }
@@ -241,19 +248,16 @@ pub fn variant(base: &Prefab) -> SceneData {
     }
 }
 
-/// Drops prefab links and points script references inside the prefab at its own ids.
+/// Drops prefab links and points references to entities inside the prefab (scripts' fields,
+/// joints, events' calls, rigs' targets…) at its own ids.
 fn strip(components: &mut Vec<ComponentData>, ids: &HashMap<EntityId, EntityId>) {
     components.retain(|c| !matches!(c, ComponentData::PrefabLink(_)));
     for c in components.iter_mut() {
-        if let ComponentData::Scripts(Scripts { slots }) = c {
-            for field in slots.iter_mut().flat_map(|s| s.fields.iter_mut()) {
-                field.value.entities_mut(&mut |id| {
-                    if let Some(new) = ids.get(id) {
-                        *id = *new;
-                    }
-                });
+        c.entity_refs_mut(&mut |id| {
+            if let Some(new) = ids.get(id) {
+                *id = *new;
             }
-        }
+        });
     }
 }
 
@@ -731,6 +735,83 @@ mod tests {
         assert_eq!(left, ["Mesh Renderer.cast_shadows"]);
         assert_eq!(data.entities.len(), p.data.entities.len());
         assert!(apply_path(&mut s, top, &p, "Nothing.here").is_none());
+    }
+
+    /// A prefab made of a car (a joint and an anti-roll bar between its wheels, a button
+    /// calling a script on it): its components point at the prefab's own ids, and still at
+    /// the same entities once ids are made from paths; an instance's point at the instance's.
+    #[test]
+    fn prefabs_keep_every_reference_inside_them() {
+        use crate::components::{EventCall, Joint, UiButton};
+        use crate::wheel::AntiRollBar;
+        let mut s = Scene::new("t");
+        let car = s.spawn("Car", None);
+        let left = s.spawn("Wheel L", Some(car));
+        let right = s.spawn("Wheel R", Some(car));
+        let (l, r, c) = (s.id(left), s.id(right), s.id(car));
+        s.insert(
+            car,
+            AntiRollBar {
+                left: l,
+                right: r,
+                ..Default::default()
+            },
+        );
+        s.insert(
+            car,
+            Joint {
+                connected: r,
+                ..Default::default()
+            },
+        );
+        s.insert(
+            left,
+            UiButton {
+                on_click: vec![EventCall {
+                    target: c,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        let refs = |data: &SceneData| {
+            let id = |n: &str| data.entities.iter().find(|e| e.name == n).map(|e| e.id);
+            let mut found = vec![None; 4];
+            for e in &data.entities {
+                for c in &e.components {
+                    match c {
+                        ComponentData::AntiRollBar(b) => {
+                            found[0] = Some(b.left);
+                            found[1] = Some(b.right);
+                        }
+                        ComponentData::Joint(j) => found[2] = Some(j.connected),
+                        ComponentData::UiButton(b) => found[3] = Some(b.on_click[0].target),
+                        _ => {}
+                    }
+                }
+            }
+            let want: Vec<Option<EntityId>> = ["Wheel L", "Wheel R", "Wheel R", "Car"]
+                .iter()
+                .map(|n| id(n))
+                .collect();
+            assert_eq!(found, want);
+        };
+        let (data, _) = make(&s, car);
+        refs(&data);
+        let by_path = ids_by_path(data.clone());
+        refs(&by_path);
+        let p = Prefab::new("car-guid", by_path);
+        let mut level = Scene::new("level");
+        let root = instance(&mut level, &p, Vec3::ZERO);
+        let kids = level.children(root);
+        assert_eq!(
+            level.get::<AntiRollBar>(root).map(|b| (b.left, b.right)),
+            Some((level.id(kids[0]), level.id(kids[1])))
+        );
+        assert_eq!(
+            level.get::<UiButton>(kids[0]).map(|b| b.on_click[0].target),
+            Some(level.id(root))
+        );
     }
 
     /// Ids by path: made again with a node added in front and the others moved round (a

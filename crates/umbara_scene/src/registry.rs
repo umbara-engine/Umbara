@@ -3,17 +3,17 @@
 //! hecs stores components by Rust type; this table is what turns "the components of entity E"
 //! into something the inspector and the scene files can walk without knowing the types.
 
-use bevy_reflect::Reflect;
+use bevy_reflect::{PartialReflect, Reflect, ReflectMut, ReflectRef};
 use hecs::{Entity, World};
 use serde::{Deserialize, Serialize};
 
 use crate::components::{
     Animation, Animator, AudioListener, AudioSource, BlendShapes, Camera, CameraTarget, Canvas,
-    CharacterController, Collider, ComponentOrder, Joint, Light, LightProbeGroup, LodGroup,
-    MeshRenderer, OcclusionArea, PlanarReflection, PrefabLink, RealtimeGiVolume, ReflectionProbe,
-    ReverbZone, RigidBody, Scripts, Skin, Terrain, Text3D, Transform, UiButton, UiDropdown,
-    UiEffects, UiGroup, UiImage, UiInputField, UiLayout, UiLine, UiMask, UiRect, UiScroll,
-    UiSlider, UiText, UiToggle, Volume, WindZone,
+    CharacterController, Collider, ComponentOrder, EntityId, Joint, Light, LightProbeGroup,
+    LodGroup, MeshRenderer, OcclusionArea, PlanarReflection, PrefabLink, RealtimeGiVolume,
+    ReflectionProbe, ReverbZone, RigidBody, Scripts, Skin, Terrain, Text3D, Transform, UiButton,
+    UiDropdown, UiEffects, UiGroup, UiImage, UiInputField, UiLayout, UiLine, UiMask, UiRect,
+    UiScroll, UiSlider, UiText, UiToggle, Volume, WindZone,
 };
 use crate::decal::Decal;
 use crate::deform::{Cloth, SurfaceAttachment, VertexCache};
@@ -92,6 +92,81 @@ pub enum ComponentData {
 }
 
 impl ComponentData {
+    /// The component, as reflection data.
+    pub fn as_reflect_mut(&mut self) -> &mut dyn Reflect {
+        match self {
+            ComponentData::Transform(c) => c,
+            ComponentData::Camera(c) => c,
+            ComponentData::Light(c) => c,
+            ComponentData::MeshRenderer(c) => c,
+            ComponentData::Scripts(c) => c,
+            ComponentData::PrefabLink(c) => c,
+            ComponentData::CameraTarget(c) => c,
+            ComponentData::Volume(c) => c,
+            ComponentData::ReflectionProbe(c) => c,
+            ComponentData::OcclusionArea(c) => c,
+            ComponentData::RealtimeGiVolume(c) => c,
+            ComponentData::LightProbeGroup(c) => c,
+            ComponentData::PlanarReflection(c) => c,
+            ComponentData::LodGroup(c) => c,
+            ComponentData::RigidBody(c) => c,
+            ComponentData::Collider(c) => c,
+            ComponentData::CharacterController(c) => c,
+            ComponentData::Joint(c) => c,
+            ComponentData::ComponentOrder(c) => c,
+            ComponentData::AudioSource(c) => c,
+            ComponentData::AudioListener(c) => c,
+            ComponentData::ReverbZone(c) => c,
+            ComponentData::Canvas(c) => c,
+            ComponentData::UiRect(c) => c,
+            ComponentData::UiText(c) => c,
+            ComponentData::UiImage(c) => c,
+            ComponentData::UiEffects(c) => c,
+            ComponentData::Text3D(c) => c,
+            ComponentData::UiButton(c) => c,
+            ComponentData::Animation(c) => c,
+            ComponentData::Skin(c) => c,
+            ComponentData::BlendShapes(c) => c,
+            ComponentData::VertexCache(c) => c,
+            ComponentData::SurfaceAttachment(c) => c,
+            ComponentData::Cloth(c) => &mut **c,
+            ComponentData::Animator(c) => c,
+            ComponentData::UiToggle(c) => c,
+            ComponentData::UiSlider(c) => c,
+            ComponentData::UiInputField(c) => c,
+            ComponentData::UiLayout(c) => c,
+            ComponentData::UiScroll(c) => c,
+            ComponentData::UiMask(c) => c,
+            ComponentData::UiLine(c) => &mut **c,
+            ComponentData::Terrain(c) => c,
+            ComponentData::UiGroup(c) => c,
+            ComponentData::UiDropdown(c) => &mut **c,
+            ComponentData::ParticleSystem(c) => &mut **c,
+            ComponentData::Decal(c) => c,
+            ComponentData::LineRenderer(c) => &mut **c,
+            ComponentData::WheelCollider(c) => c,
+            ComponentData::NavAgent(c) => c,
+            ComponentData::NavArea(c) => c,
+            ComponentData::NavLink(c) => c,
+            ComponentData::NavObstacle(c) => c,
+            ComponentData::AntiRollBar(c) => c,
+            ComponentData::Spline(c) => &mut **c,
+            ComponentData::SplineMesh(c) => &mut **c,
+            ComponentData::TrailRenderer(c) => &mut **c,
+            ComponentData::TwoBoneIk(c) => c,
+            ComponentData::LookAt(c) => c,
+            ComponentData::WindZone(c) => c,
+        }
+    }
+
+    /// Calls `f` on every reference to another entity it holds (see [`entity_refs_mut`]); a
+    /// prefab link's ids are the prefab's own, and left alone.
+    pub fn entity_refs_mut(&mut self, f: &mut dyn FnMut(&mut EntityId)) {
+        if !matches!(self, ComponentData::PrefabLink(_)) {
+            entity_refs_mut(self.as_reflect_mut().as_partial_reflect_mut(), f);
+        }
+    }
+
     /// Adds (or replaces) the component on `e`.
     pub fn insert(self, world: &mut World, e: Entity) {
         let _ = match self {
@@ -616,6 +691,82 @@ pub fn component_named(name: &str) -> Option<&'static ComponentInfo> {
             .iter()
             .find(|c| plain(c.name) == want || plain(c.type_name) == want)
     })
+}
+
+/// Calls `f` on every reference to an entity inside `value` (its fields, their fields, lists,
+/// options and script values, however deep): what has to follow entities given new ids, as
+/// copies, prefabs and their instances are. Every component's are found this way, so a new
+/// one holding an `EntityId` needs nothing of its own. Lists of plain values (a terrain's
+/// heights) are skipped whole.
+pub fn entity_refs_mut(value: &mut dyn PartialReflect, f: &mut dyn FnMut(&mut EntityId)) {
+    if let Some(id) = value.try_downcast_mut::<EntityId>() {
+        f(id);
+        return;
+    }
+    let plain = |v: Option<&dyn PartialReflect>| {
+        v.is_some_and(|v| matches!(v.reflect_ref(), ReflectRef::Opaque(_)))
+    };
+    match value.reflect_mut() {
+        ReflectMut::Struct(s) => {
+            for i in 0..s.field_len() {
+                if let Some(v) = s.field_at_mut(i) {
+                    entity_refs_mut(v, f);
+                }
+            }
+        }
+        ReflectMut::TupleStruct(s) => {
+            for i in 0..s.field_len() {
+                if let Some(v) = s.field_mut(i) {
+                    entity_refs_mut(v, f);
+                }
+            }
+        }
+        ReflectMut::Tuple(t) => {
+            for i in 0..t.field_len() {
+                if let Some(v) = t.field_mut(i) {
+                    entity_refs_mut(v, f);
+                }
+            }
+        }
+        ReflectMut::List(l) => {
+            if !plain(l.get(0)) {
+                for i in 0..l.len() {
+                    if let Some(v) = l.get_mut(i) {
+                        entity_refs_mut(v, f);
+                    }
+                }
+            }
+        }
+        ReflectMut::Array(a) => {
+            if !plain(a.get(0)) {
+                for i in 0..a.len() {
+                    if let Some(v) = a.get_mut(i) {
+                        entity_refs_mut(v, f);
+                    }
+                }
+            }
+        }
+        ReflectMut::Enum(e) => {
+            for i in 0..e.field_len() {
+                if let Some(v) = e.field_at_mut(i) {
+                    entity_refs_mut(v, f);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Calls `f` on every reference to another entity the components of `e` hold (see
+/// [`entity_refs_mut`]); prefab links' ids are their prefab's own, and left alone.
+pub fn entity_refs_in(world: &World, e: Entity, f: &mut dyn FnMut(&mut EntityId)) {
+    for info in components() {
+        if info.type_name != "PrefabLink" {
+            info.edit(world, e, &mut |c| {
+                entity_refs_mut(c.as_partial_reflect_mut(), f)
+            });
+        }
+    }
 }
 
 /// The paths of the leaf fields that differ between two values of a type (`position.x`),

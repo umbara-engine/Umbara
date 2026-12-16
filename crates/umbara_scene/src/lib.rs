@@ -72,8 +72,7 @@ use hecs::World;
 use serde::{Deserialize, Serialize};
 
 use components::{
-    Camera, Inactive, Layer, Light, LightKind, MeshRenderer, Name, Scripts, Tag, Transform,
-    UNTAGGED,
+    Camera, Inactive, Layer, Light, LightKind, MeshRenderer, Name, Tag, Transform, UNTAGGED,
 };
 use history::EntityState;
 use registry::ComponentData;
@@ -485,40 +484,17 @@ impl Scene {
         (tops, new_ids)
     }
 
-    /// In the scripts of `entities` (and the calls their interface events make, the bodies
-    /// their joints tie them to and their renderers' probe anchors), points references to `map`'s keys at its values:
+    /// In the components of `entities` (their scripts' fields, the calls their interface
+    /// events make, the bodies their joints tie them to, their probe anchors, rigs' targets,
+    /// whatever holds another entity's id), points references to `map`'s keys at its values:
     /// copies refer to each other.
     pub fn remap_refs(&mut self, map: &HashMap<EntityId, EntityId>, entities: &[Entity]) {
         for &e in entities {
-            if let Ok(mut j) = self.world.get::<&mut components::Joint>(e)
-                && let Some(new) = map.get(&j.connected)
-            {
-                j.connected = *new;
-            }
-            if let Ok(mut r) = self.world.get::<&mut MeshRenderer>(e)
-                && let Some(new) = map.get(&r.probe_anchor)
-            {
-                r.probe_anchor = *new;
-            }
-            // The functions interface events call: on the copies' scripts.
-            components::event_lists_mut(&mut self.world, e, &mut |calls| {
-                for c in calls {
-                    if let Some(new) = map.get(&c.target) {
-                        c.target = *new;
-                    }
+            registry::entity_refs_in(&self.world, e, &mut |id| {
+                if let Some(new) = map.get(id) {
+                    *id = *new;
                 }
             });
-            if let Ok(mut scripts) = self.world.get::<&mut Scripts>(e) {
-                for slot in &mut scripts.slots {
-                    for field in &mut slot.fields {
-                        field.value.entities_mut(&mut |id| {
-                            if let Some(new) = map.get(id) {
-                                *id = *new;
-                            }
-                        });
-                    }
-                }
-            }
         }
     }
 
@@ -1296,6 +1272,99 @@ pub fn data_to_ron(data: &SceneData) -> Result<String, String> {
 mod tests {
     use super::*;
 
+    /// A car (anti-roll bar between its wheels, a joint, a rig reaching for a handle, a head
+    /// looking at it, a badge stuck to its body, a button calling a script on it): its copy's
+    /// components all point at the copy's own entities; what's outside stays as it was.
+    #[test]
+    fn copies_follow_every_reference_they_hold() {
+        use components::{EventCall, Joint, UiButton};
+        use deform::SurfaceAttachment;
+        use rig::{LookAt, TwoBoneIk};
+        use wheel::AntiRollBar;
+        let mut s = Scene::new("t");
+        let car = s.spawn("Car", None);
+        let left = s.spawn("Wheel L", Some(car));
+        let right = s.spawn("Wheel R", Some(car));
+        let badge = s.spawn("Badge", Some(car));
+        let outside = s.spawn("Garage", None);
+        let (l, r, c, o) = (s.id(left), s.id(right), s.id(car), s.id(outside));
+        s.insert(
+            car,
+            AntiRollBar {
+                left: l,
+                right: r,
+                ..Default::default()
+            },
+        );
+        s.insert(
+            car,
+            Joint {
+                connected: l,
+                ..Default::default()
+            },
+        );
+        s.insert(
+            car,
+            TwoBoneIk {
+                target: r,
+                hint: o,
+                ..Default::default()
+            },
+        );
+        s.insert(
+            left,
+            LookAt {
+                target: c,
+                ..Default::default()
+            },
+        );
+        s.insert(
+            badge,
+            SurfaceAttachment {
+                target: c,
+                ..Default::default()
+            },
+        );
+        s.insert(
+            right,
+            UiButton {
+                on_click: vec![EventCall {
+                    target: c,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        let Some(dup) = s.duplicate(car) else {
+            unreachable!("the car exists");
+        };
+        let kids = s.children(dup);
+        let (l2, r2, c2) = (s.id(kids[0]), s.id(kids[1]), s.id(dup));
+        assert_eq!(
+            s.get::<AntiRollBar>(dup).map(|b| (b.left, b.right)),
+            Some((l2, r2))
+        );
+        assert_eq!(s.get::<Joint>(dup).map(|j| j.connected), Some(l2));
+        assert_eq!(
+            s.get::<TwoBoneIk>(dup).map(|k| (k.target, k.hint)),
+            Some((r2, o))
+        );
+        assert_eq!(s.get::<LookAt>(kids[0]).map(|k| k.target), Some(c2));
+        assert_eq!(
+            s.get::<SurfaceAttachment>(kids[2]).map(|a| a.target),
+            Some(c2)
+        );
+        assert_eq!(
+            s.get::<UiButton>(kids[1]).map(|b| b.on_click[0].target),
+            Some(c2)
+        );
+        // The original keeps its own.
+        assert_eq!(
+            s.get::<AntiRollBar>(car).map(|b| (b.left, b.right)),
+            Some((l, r))
+        );
+    }
+
     /// Put under a parent squashed to a zero scale, an entity keeps a finite place, turn and
     /// size (the parent's own can't be undone): no NaN reaches what's drawn or simulated.
     #[test]
@@ -1945,7 +2014,7 @@ mod tests {
 
     #[test]
     fn copies_refer_to_each_other() {
-        use components::{ScriptField, ScriptSlot, ScriptValue};
+        use components::{ScriptField, ScriptSlot, ScriptValue, Scripts};
         let mut s = Scene::new("t");
         let a = s.spawn("a", None);
         let target = s.spawn("target", Some(a));
