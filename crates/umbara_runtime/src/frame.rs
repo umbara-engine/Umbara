@@ -350,6 +350,15 @@ impl FrameState {
         self.attachments.clear();
         self.renderers.clear();
         self.probes_given.clear();
+        // Kept by an asset's address or key: the last scene's, kept alive by these (its
+        // meshes' joint boxes and lightmap unwraps, ribbons' tinted materials, materials as
+        // resolved) for the rest of the session otherwise.
+        self.joint_bounds.clear();
+        self.cache_maps.clear();
+        self.tinted_ribbons.clear();
+        self.unwrapped.clear();
+        self.materials.clear();
+        self.resolved.clear();
     }
 
     /// The particle systems drawn as they were `seconds` ago (their births spread evenly over
@@ -4124,6 +4133,30 @@ mod tests {
     use umbara_scene::components::Transform;
 
     /// Realtime GI's mode reaches the renderer: probes by default, per pixel when asked.
+    /// A scene change lets go of what the last scene's assets made: no mesh or material of
+    /// it is kept alive for the rest of the session.
+    #[test]
+    fn a_scene_change_lets_go_of_the_last_ones_assets() {
+        let mut state = FrameState::default();
+        let mesh = Arc::new(MeshData::default());
+        let material = Arc::new(Material::default());
+        state.unwrapped.insert(
+            1,
+            (
+                umbara_assets::identity::Same::of(&mesh),
+                mesh.clone(),
+                "m".into(),
+            ),
+        );
+        state
+            .tinted_ribbons
+            .insert(2, (material.clone(), material.clone()));
+        state.materials.insert(3, material.clone());
+        state.reset();
+        assert_eq!(Arc::strong_count(&mesh), 1);
+        assert_eq!(Arc::strong_count(&material), 1);
+    }
+
     #[test]
     fn realtime_gi_is_per_pixel_when_asked() {
         let mut scene = Scene::new("t");
