@@ -166,3 +166,44 @@ fn occlusion_muffles_and_clear_sounds_pass_untouched() {
     assert!(half > 1000.0 && half < 8000.0, "{half}");
     assert!((occlusion_gain(1.0) - 0.251).abs() < 0.01);
 }
+
+/// Directions come back as they were set (to well under a degree), and whole: one changing
+/// while the audio thread reads it is never read half old, half new.
+#[test]
+fn directions_are_read_whole() {
+    let control = SpatialControl::new();
+    for d in [
+        Vec3::X,
+        Vec3::NEG_X,
+        Vec3::Y,
+        Vec3::NEG_Y,
+        Vec3::Z,
+        Vec3::NEG_Z,
+        Vec3::new(0.3, -0.5, 0.8),
+        Vec3::new(-0.7, 0.1, -0.2),
+        Vec3::new(1.0, 1.0, -1.0),
+    ] {
+        control.set_direction(d);
+        let got = control.direction();
+        assert!(got.dot(d.normalize()) > 0.99999, "{d} -> {got}");
+    }
+    control.set_direction(Vec3::ZERO);
+    assert!(control.direction().dot(Vec3::NEG_Z) > 0.99999);
+    let writer = {
+        let control = control.clone();
+        std::thread::spawn(move || {
+            for i in 0..200_000 {
+                control.set_direction(if i % 2 == 0 { Vec3::X } else { Vec3::NEG_Z });
+            }
+        })
+    };
+    let mut torn = 0;
+    while !writer.is_finished() {
+        let d = control.direction();
+        if d.dot(Vec3::X) < 0.9999 && d.dot(Vec3::NEG_Z) < 0.9999 {
+            torn += 1;
+        }
+    }
+    let _ = writer.join();
+    assert_eq!(torn, 0, "read half of one direction and half of another");
+}

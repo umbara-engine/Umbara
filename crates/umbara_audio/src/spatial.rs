@@ -71,13 +71,38 @@ fn store(a: &AtomicU32, v: f32) {
     a.store(v.to_bits(), Ordering::Relaxed);
 }
 
+/// A unit direction in 32 bits: its octahedral map (the sphere folded onto a square), 16 bits
+/// a side (to about a hundredth of a degree).
+fn pack_direction(d: Vec3) -> u32 {
+    let d = d / (d.x.abs() + d.y.abs() + d.z.abs()).max(1e-20);
+    let (mut x, mut y) = (d.x, d.y);
+    if d.z < 0.0 {
+        // The lower half folded over the upper's corners.
+        let sign = |v: f32| if v >= 0.0 { 1.0 } else { -1.0 };
+        (x, y) = ((1.0 - d.y.abs()) * sign(d.x), (1.0 - d.x.abs()) * sign(d.y));
+    }
+    let q = |v: f32| ((v.clamp(-1.0, 1.0) * 0.5 + 0.5) * 65535.0).round() as u32;
+    q(x) | (q(y) << 16)
+}
+
+fn unpack_direction(bits: u32) -> Vec3 {
+    let f = |q: u32| (q & 0xFFFF) as f32 / 65535.0 * 2.0 - 1.0;
+    let (x, y) = (f(bits), f(bits >> 16));
+    let z = 1.0 - x.abs() - y.abs();
+    let t = (-z).max(0.0);
+    let x = x + if x >= 0.0 { -t } else { t };
+    let y = y + if y >= 0.0 { -t } else { t };
+    Vec3::new(x, y, z).normalize_or(Vec3::NEG_Z)
+}
+
 /// What the game sets on a spatial source's effect, read by the audio thread once a block.
 #[derive(Debug)]
 pub struct SpatialControl {
     hrtf: AtomicBool,
     /// Where the source is from the listener, in the listener's space (+X right, +Y up, -Z
-    /// ahead), of unit length.
-    direction: [AtomicU32; 3],
+    /// ahead), of unit length: in one number ([`pack_direction`]), so the audio thread never
+    /// reads half of one direction and half of the next.
+    direction: AtomicU32,
     /// How muffled it is: 0 (clear) to 1.
     occlusion: AtomicU32,
 }
@@ -87,11 +112,7 @@ impl SpatialControl {
     pub fn new() -> Arc<SpatialControl> {
         Arc::new(SpatialControl {
             hrtf: AtomicBool::new(false),
-            direction: [
-                AtomicU32::new(0f32.to_bits()),
-                AtomicU32::new(0f32.to_bits()),
-                AtomicU32::new((-1f32).to_bits()),
-            ],
+            direction: AtomicU32::new(pack_direction(Vec3::NEG_Z)),
             occlusion: AtomicU32::new(0f32.to_bits()),
         })
     }
@@ -114,17 +135,11 @@ impl SpatialControl {
         } else {
             d
         };
-        for (a, v) in self.direction.iter().zip(d.to_array()) {
-            store(a, v);
-        }
+        self.direction.store(pack_direction(d), Ordering::Relaxed);
     }
 
     pub fn direction(&self) -> Vec3 {
-        Vec3::new(
-            load(&self.direction[0]),
-            load(&self.direction[1]),
-            load(&self.direction[2]),
-        )
+        unpack_direction(self.direction.load(Ordering::Relaxed))
     }
 
     /// How muffled it is, 0 to 1.
