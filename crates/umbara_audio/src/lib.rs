@@ -138,11 +138,9 @@ fn finite(v: f32, or: f32) -> f32 {
     if v.is_finite() { v } else { or }
 }
 
-/// A clip's bytes, shared, as a stream reads them.
-#[cfg(not(target_arch = "wasm32"))]
+/// A clip's bytes, shared, as a stream or the decoder reads them (not copied for it).
 struct Bytes(Arc<Vec<u8>>);
 
-#[cfg(not(target_arch = "wasm32"))]
 impl AsRef<[u8]> for Bytes {
     fn as_ref(&self) -> &[u8] {
         self.0.as_slice()
@@ -695,7 +693,7 @@ where
                 }
             };
         }
-        match StaticSoundData::from_cursor(Cursor::new(bytes.as_ref().clone())) {
+        match StaticSoundData::from_cursor(Cursor::new(Bytes(bytes))) {
             Ok(d) => Some(Clip::Recorded(Box::new(d))),
             Err(e) => {
                 self.warn(format!("An audio clip ({guid}) can't be read: {e}"));
