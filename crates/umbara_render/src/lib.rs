@@ -8217,6 +8217,28 @@ fn surface(in: SurfaceInput) -> Surface { return default_surface(); }
         cubes[1].model = Mat4::from_translation(Vec3::new(0.0, 0.5, -2.0));
         let moved = frame(&mut renderer, &mut target, &view, &cubes);
         assert_eq!(moved.objects_written, 1, "{moved:?}");
+        // Two realtime probes captured every frame (each face a view of its own, seeing none
+        // of the cubes): the cubes keep their records from one frame to the next.
+        for n in 1..5 {
+            view.probes = (0..2)
+                .map(|i| Probe {
+                    image: None,
+                    realtime: Some(n),
+                    blend: 1.0,
+                    key: format!("realtime:{i}"),
+                    center: Vec3::new(0.0, 0.0, -2.0),
+                    half_size: Vec3::splat(5.0),
+                    box_projection: false,
+                    importance: 1.0,
+                    intensity: 1.0,
+                    culling_mask: 0,
+                })
+                .collect();
+            let s = frame(&mut renderer, &mut target, &view, &cubes);
+            if n > 2 {
+                assert_eq!(s.objects_written, 0, "frame {n}: {s:?}");
+            }
+        }
     }
 
     /// Draws sent as multi-draws (arguments in buffers) draw what one draw at a time does,
@@ -12663,8 +12685,8 @@ fn ambient(in: AmbientInput) -> vec3<f32> {
         assert!(open > roofed + 30, "sunlit air {open}, shaded {roofed}");
         // A faint fill light with no shadows listed before the sun: the sun's cascades are
         // still the ones its shadow is read from.
-        let sun = view.lights[0].clone();
-        let mut fill = sun.clone();
+        let sun = view.lights[0];
+        let mut fill = sun;
         fill.shadow = None;
         fill.color = Vec3::splat(0.01);
         view.lights = vec![fill, sun];

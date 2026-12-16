@@ -13,8 +13,11 @@ pub(crate) const OBJECT_FLOATS: usize = 108;
 /// culling on the GPU.
 pub(crate) const BOX_FLOATS: usize = 100;
 
-/// See [`ObjectTable::forget_unseen`].
-const KEPT_FRAMES: u64 = 8;
+/// See [`ObjectTable::forget_unseen`]. Counted in the renderer's frames, which are its views
+/// (a realtime reflection probe's capture is six of them; a frame with a few such probes,
+/// mirrors and the editor's views is dozens): too few, and what the main view draws loses
+/// its slot to the captures between two of its frames, its record written again each time.
+const KEPT_FRAMES: u64 = 128;
 
 pub(crate) type Record = [f32; OBJECT_FLOATS];
 
