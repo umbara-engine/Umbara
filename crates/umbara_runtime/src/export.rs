@@ -245,13 +245,37 @@ pub fn used_assets_of(
         .map(|(g, _, _)| g.clone())
         .collect();
     todo.extend(roots.iter().filter(|r| !r.is_empty()).cloned());
+    // Assets by GUID; GUIDs as the database makes them (32 hex digits) are found in a file
+    // by looking up each such stretch of it, any others by searching for each.
+    let by_guid: std::collections::HashMap<&str, (AssetKind, &Path)> = all
+        .iter()
+        .map(|(g, k, p)| (g.as_str(), (*k, p.as_path())))
+        .collect();
+    let odd: Vec<&str> = all
+        .iter()
+        .map(|(g, _, _)| g.as_str())
+        .filter(|g| !is_plain_guid(g))
+        .collect();
+    // Each script's name as another script would quote it (`add_component("Inventory")`).
+    let quoted_scripts: Vec<(&str, [String; 3])> = script_paths
+        .iter()
+        .map(|(g, rel)| {
+            let file = rel.rsplit('/').next().unwrap_or(rel);
+            let name = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
+            (
+                g.as_str(),
+                ['"', '\'', '`'].map(|q| format!("{q}{name}{q}")),
+            )
+        })
+        .collect();
     while let Some(g) = todo.pop() {
         if !used.insert(g.clone()) {
             continue;
         }
-        let Some((_, kind, path)) = all.iter().find(|(x, _, _)| *x == g) else {
+        let Some(&(kind, path)) = by_guid.get(g.as_str()) else {
             continue;
         };
+        let kind = &kind;
         // A model: the materials its import settings put in place of its own.
         if *kind == AssetKind::Model
             && let Some(a) = db.get(&g)
@@ -286,9 +310,14 @@ pub fn used_assets_of(
                 Ok(code) if *kind == AssetKind::Script => String::from_utf8(code).unwrap_or(text),
                 _ => text,
             };
-            for (other, _, _) in &all {
-                if !used.contains(other) && text.contains(other.as_str()) {
-                    todo.push(other.clone());
+            guid_windows(&text, &mut |w| {
+                if by_guid.contains_key(w) && !used.contains(w) {
+                    todo.push(w.to_owned());
+                }
+            });
+            for other in &odd {
+                if !used.contains(*other) && text.contains(other) {
+                    todo.push((*other).to_owned());
                 }
             }
             if *kind == AssetKind::Script {
@@ -312,23 +341,45 @@ pub fn used_assets_of(
                 }
                 // And the scripts it adds by name (`add_component("Inventory")`): any whose
                 // name it writes as a string.
-                for (g, rel) in &script_paths {
-                    if used.contains(g) {
-                        continue;
-                    }
-                    let file = rel.rsplit('/').next().unwrap_or(rel);
-                    let name = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
-                    if ['"', '\'', '`']
-                        .iter()
-                        .any(|q| text.contains(&format!("{q}{name}{q}")))
-                    {
-                        todo.push(g.clone());
+                for (g, quoted) in &quoted_scripts {
+                    if !used.contains(*g) && quoted.iter().any(|q| text.contains(q.as_str())) {
+                        todo.push((*g).to_owned());
                     }
                 }
             }
         }
     }
     used
+}
+
+/// Whether `g` is a GUID as the asset database makes them: 32 lowercase hex digits.
+fn is_plain_guid(g: &str) -> bool {
+    g.len() == 32
+        && g.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Calls `f` with every stretch of 32 lowercase hex digits in `text` (each place a GUID could
+/// be, overlapping ones in a longer run included): one pass over the text, whatever the
+/// number of assets.
+fn guid_windows(text: &str, f: &mut dyn FnMut(&str)) {
+    let bytes = text.as_bytes();
+    let hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+    let mut i = 0;
+    while i < bytes.len() {
+        if !hex(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && hex(bytes[i]) {
+            i += 1;
+        }
+        // ASCII throughout, so every index here is a character's start.
+        for s in start..(i + 1).saturating_sub(32).max(start) {
+            f(&text[s..s + 32]);
+        }
+    }
 }
 
 /// How far a build has got, and whether it was cancelled (shared with the thread running it).
@@ -1173,4 +1224,30 @@ fn info_plist(name: &str, version: &str) -> String {
 </plist>
 "#
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every place a GUID could be is looked up: alone, quoted, inside a longer run of hex
+    /// digits; nothing shorter, and no capitals (GUIDs are made lowercase).
+    #[test]
+    fn guid_windows_find_every_place_a_guid_could_be() {
+        let g = "0123456789abcdef0123456789abcdef";
+        let mut found = Vec::new();
+        let text = format!(
+            "base_map: \"{g}\", short: \"abc\", upper: \"{}\", run: \"f{g}\"",
+            g.to_uppercase()
+        );
+        guid_windows(&text, &mut |w| found.push(w.to_owned()));
+        assert_eq!(found.iter().filter(|w| *w == g).count(), 2, "{found:?}");
+        assert_eq!(
+            found.len(),
+            3,
+            "the run's two windows and the first: {found:?}"
+        );
+        assert!(is_plain_guid(g));
+        assert!(!is_plain_guid("builtin:cube"));
+    }
 }
