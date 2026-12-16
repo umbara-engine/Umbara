@@ -10398,7 +10398,8 @@ fn surface(in: SurfaceInput) -> Surface {{ return default_surface(); }}
             (renderer, img)
         };
         // Glass: a white square drawn see-through (whole), lit by the cache round it.
-        let at = Vec3::new(1.0, 0.6, 0.8);
+        let glass_at = Vec3::new(1.0, 0.6, 0.8);
+        let at = glass_at;
         let glass = square(
             at,
             3,
@@ -10409,7 +10410,7 @@ fn surface(in: SurfaceInput) -> Surface {{ return default_surface(); }}
                 ..Default::default()
             },
         );
-        let scene = [floor.clone(), wall.clone(), glass];
+        let scene = [floor.clone(), wall.clone(), glass.clone()];
         let (_, img) = run(&view, &scene);
         let dark = middle(&img, at).iter().sum::<u32>();
         let mut lit = view.clone();
@@ -10457,6 +10458,32 @@ fn surface(in: SurfaceInput) -> Surface {{ return default_surface(); }}
         assert!(glass_lit > dark + 200, "glass: {dark} -> {glass_lit}");
         assert!(reflected > plain + 80, "mirror: {plain} -> {reflected}");
         assert!(captured > unlit + 0.06, "probe: {unlit} -> {captured}");
+        // A second, smaller view starting its own per-pixel GI long after the first (a game
+        // view opened beside the scene's), the two drawn in turn: they add to the cache, not
+        // empty it for each other (cells' ages counted in the cache's frames, not each
+        // view's): the glass stays lit.
+        let mut renderer = Renderer::new(&device, &queue);
+        renderer.build_rays_at_once(true);
+        let mut big = Target::new(&device, [size as u32, size as u32]);
+        let mut small = Target::new(&device, [size as u32 / 2, size as u32 / 2]);
+        let scene = [floor.clone(), wall.clone(), glass.clone()];
+        for _ in 0..130 {
+            renderer.render(&mut big, &lit, &scene);
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        }
+        for _ in 0..6 {
+            renderer.render(&mut small, &lit, &scene);
+            renderer.render(&mut big, &lit, &scene);
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        }
+        let Some(img) = renderer.read_pixels(&big) else {
+            unreachable!()
+        };
+        let shared = middle(&img, glass_at).iter().sum::<u32>();
+        assert!(
+            shared > dark + 200,
+            "glass beside a new view: {dark} -> {shared}"
+        );
     }
 
     /// Subsurface: light wraps past where a surface turns away, in its colour (a floor lit

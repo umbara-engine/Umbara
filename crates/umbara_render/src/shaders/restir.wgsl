@@ -35,7 +35,9 @@ struct GiParams {
     // xyz: the eye, w: whether the frames before are kept (1) or not (a cut, a new size).
     eye: vec4<f32>,
     // x: the most samples a reservoir counts from the frames before, y: the most frames the
-    // light adds up, z: unused, w: the cache's cells that send rays this frame: one in so many.
+    // light adds up, z: the cache's frame (a u32's bits: the renderer's, the same for every
+    // view, which cells' ages are counted in), w: the cache's cells that send rays this frame:
+    // one in so many.
     q: vec4<f32>,
     // x: orthographic (1), y: the neighbours' reach (GI pixels), z: the brightest a sample's
     // light (luminance) counts, w: unused.
@@ -97,7 +99,7 @@ struct CacheCell {
 // (rgb) and depth from the eye (0: none).
 @group(0) @binding(30) var<storage, read_write> gi_out: array<vec4<f32>>;
 
-// Frames a cell lives without being asked for.
+// The cache's frames a cell lives without being asked for.
 const CELL_LIFE: u32 = 120u;
 const LUMA: vec3<f32> = vec3<f32>(0.2126, 0.7152, 0.0722);
 
@@ -109,7 +111,7 @@ const LUMA: vec3<f32> = vec3<f32>(0.2126, 0.7152, 0.0722);
 // asked for this frame: cells only other cells' rays ask for die out.
 fn cache_cell(p: vec3<f32>, n: vec3<f32>, make: bool, coarser: u32) -> i32 {
     let k = gi_cell_key(p, n, params.cache.xyz, coarser);
-    let frame = u32(params.p.w);
+    let frame = bitcast<u32>(params.q.z);
     for (var i = 0u; i < 8u; i++) {
         let slot = (k.x + i) % GI_CELLS;
         let key = atomicLoad(&cache_keys[slot * 2u]);
@@ -120,7 +122,11 @@ fn cache_cell(p: vec3<f32>, n: vec3<f32>, make: bool, coarser: u32) -> i32 {
             return i32(slot);
         }
         if (key == 0u && make) {
-            let r = atomicCompareExchangeWeak(&cache_keys[slot * 2u], 0u, k.y);
+            var r = atomicCompareExchangeWeak(&cache_keys[slot * 2u], 0u, k.y);
+            // A weak exchange may fail with the slot still free: tried again.
+            for (var t = 0u; t < 4u && !r.exchanged && r.old_value == 0u; t++) {
+                r = atomicCompareExchangeWeak(&cache_keys[slot * 2u], 0u, k.y);
+            }
             if (r.exchanged) {
                 cache_cells[slot].at = vec4<f32>(p, f32(coarser));
                 cache_cells[slot].n = vec4<f32>(n, 0.0);
@@ -213,9 +219,12 @@ fn cs_cache(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (atomicLoad(&cache_keys[slot * 2u]) == 0u) {
         return;
     }
-    let frame = u32(params.p.w);
+    let frame = bitcast<u32>(params.q.z);
     let asked = atomicLoad(&cache_keys[slot * 2u + 1u]);
     if (frame - asked > CELL_LIFE) {
+        // Freed with no samples: a cell made in its place before its maker clears it reads as
+        // empty, not as this one's light.
+        cache_cells[slot].n.w = 0.0;
         atomicStore(&cache_keys[slot * 2u], 0u);
         return;
     }

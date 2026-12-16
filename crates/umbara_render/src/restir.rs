@@ -36,6 +36,10 @@ pub(crate) struct GiCache {
     /// That view's pixels, and how many runs of other views since it last ran.
     owner: u64,
     since: u32,
+    /// The cache's frames: one each time the view measuring the cells runs (every view's
+    /// passes count the cells' age in these, not in their own frames, which start again with
+    /// a view and run at their own pace).
+    frame: u32,
     /// What a view with no per-pixel GI of its own binds in the probes' grid's place.
     grid: wgpu::Buffer,
 }
@@ -48,6 +52,7 @@ impl GiCache {
             eye: Vec3::ZERO,
             owner: 0,
             since: 0,
+            frame: 0,
             grid: util::uniform(device, "gi cache grid", 32),
         }
     }
@@ -244,6 +249,9 @@ impl RestirPipelines {
         t.kept = true;
         let eye = view.eye;
         let owner = cache.claim(u64::from(t.size[0]) * u64::from(t.size[1]), eye);
+        if owner {
+            cache.frame = cache.frame.wrapping_add(1);
+        }
         let at = cache.eye;
         let mut d: Vec<f32> = Vec::with_capacity(80);
         d.extend_from_slice(&view.proj.inverse().to_cols_array());
@@ -258,7 +266,14 @@ impl RestirPipelines {
             (t.frame % (1 << 24)) as f32,
         ]);
         d.extend_from_slice(&[eye.x, eye.y, eye.z, if keep { 1.0 } else { 0.0 }]);
-        d.extend_from_slice(&[20.0, 24.0, 0.0, if input.hardware { 1.0 } else { 4.0 }]);
+        // The cache's frame, its bits as they are (the shader reads them back as a whole u32).
+        let cache_frame = f32::from_bits(cache.frame);
+        d.extend_from_slice(&[
+            20.0,
+            24.0,
+            cache_frame,
+            if input.hardware { 1.0 } else { 4.0 },
+        ]);
         d.extend_from_slice(&[if view.orthographic { 1.0 } else { 0.0 }, 12.0, 40.0, 0.0]);
         d.extend_from_slice(&[at.x, at.y, at.z, 0.0]);
         queue.write_buffer(&t.params, 0, util::f32s(&d));
