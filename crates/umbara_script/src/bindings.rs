@@ -1449,6 +1449,18 @@ pub(crate) fn register(lua: &Lua, engine: &Table, slot: &FrameSlot) -> mlua::Res
                     })),
                     _ => None,
                 };
+                // NaN and infinities are no material's value (one blacks out what it draws).
+                let finite = match &value {
+                    Some(ShaderValue::Number(n)) => n.is_finite(),
+                    Some(ShaderValue::Color(c) | ShaderValue::Vector(c)) => {
+                        c.iter().all(|x| x.is_finite())
+                    }
+                    _ => true,
+                };
+                if !finite {
+                    f.warn_once(not_finite(&format!("material \"{name}\"")));
+                    return Ok(mlua::MultiValue::new());
+                }
                 // An entity's through the world as it is: the hierarchy doesn't change (what's
                 // found by path stays found).
                 let mut own;
@@ -1575,6 +1587,17 @@ pub(crate) fn register(lua: &Lua, engine: &Table, slot: &FrameSlot) -> mlua::Res
                                 None => return Ok(Value::Nil),
                             },
                         };
+                        // NaN and infinities are no setting's value (an exposure of one
+                        // blacks out the screen).
+                        let finite = match &value {
+                            PostValue::Number(n) => n.is_finite(),
+                            PostValue::Vector(v) => v.iter().all(|x| x.is_finite()),
+                            _ => true,
+                        };
+                        if !finite {
+                            f.warn_once(not_finite(&format!("Volume {path}")));
+                            return Ok(Value::Nil);
+                        }
                         volume.overrides.retain(|o| o.path != path);
                         volume.overrides.push(PostOverride { path, value });
                         s.insert(e, volume);

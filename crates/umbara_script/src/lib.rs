@@ -7004,6 +7004,53 @@ return P
 
     /// A renderer's own material values, and every material's, as scripts set them (the
     /// hierarchy left as it is).
+    /// NaN and infinities from scripts reach no material and no volume: each said once, the
+    /// value left as it was.
+    #[test]
+    fn materials_and_volumes_take_no_values_that_arent_finite() {
+        use umbara_scene::MaterialOverrides;
+        use umbara_scene::components::Volume;
+        let (mut scene, e, mut rt) = probe(
+            "notfinite",
+            r#"--!strict
+local P = GameScript()
+function P:start()
+    local r = self.renderer
+    r:set_float("smoothness", 0/0)
+    r:set_color("base_color", vector.create(math.huge, 0, 0), 1)
+    r:set_float("glow", 1)
+    self.post_volume.bloom.intensity = math.huge
+end
+return P
+"#,
+        );
+        scene.insert(e, MeshRenderer::default());
+        scene.insert(e, Volume::default());
+        rt.update(&mut scene, 0.1, &Input::default());
+        let said = texts(&mut rt);
+        for what in [
+            "material \"smoothness\"",
+            "material \"base_color\"",
+            "Volume bloom.intensity",
+        ] {
+            assert!(
+                said.iter()
+                    .any(|t| t.starts_with(what) && t.contains("finite")),
+                "{what} said: {said:?}"
+            );
+        }
+        let Some(o) = scene.get_ref::<MaterialOverrides>(e).map(|o| o.0.clone()) else {
+            unreachable!("the renderer has its own values");
+        };
+        assert_eq!(o.get("smoothness"), None);
+        assert_eq!(o.get("base_color"), None);
+        assert!(o.get("glow").is_some(), "a finite one still set");
+        let Some(v) = scene.get::<Volume>(e) else {
+            unreachable!("added");
+        };
+        assert!(v.overrides.is_empty(), "{:?}", v.overrides);
+    }
+
     #[test]
     fn scripts_set_material_properties_on_a_renderer_and_for_all() {
         use umbara_scene::{MaterialOverrides, ShaderValue};
