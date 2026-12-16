@@ -81,12 +81,13 @@ fn pack_direction(d: Vec3) -> u32 {
         let sign = |v: f32| if v >= 0.0 { 1.0 } else { -1.0 };
         (x, y) = ((1.0 - d.y.abs()) * sign(d.x), (1.0 - d.x.abs()) * sign(d.y));
     }
-    let q = |v: f32| ((v.clamp(-1.0, 1.0) * 0.5 + 0.5) * 65535.0).round() as u32;
+    // An even number of steps, so 0 and the axes come back exactly.
+    let q = |v: f32| ((v.clamp(-1.0, 1.0) * 0.5 + 0.5) * 65534.0).round() as u32;
     q(x) | (q(y) << 16)
 }
 
 fn unpack_direction(bits: u32) -> Vec3 {
-    let f = |q: u32| (q & 0xFFFF) as f32 / 65535.0 * 2.0 - 1.0;
+    let f = |q: u32| (q & 0xFFFF).min(65534) as f32 / 65534.0 * 2.0 - 1.0;
     let (x, y) = (f(bits), f(bits >> 16));
     let z = 1.0 - x.abs() - y.abs();
     let t = (-z).max(0.0);
