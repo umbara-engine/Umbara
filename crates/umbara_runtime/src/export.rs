@@ -276,27 +276,9 @@ pub fn used_assets_of(
                 }
             }
         }
-        // Scenes, prefabs, settings, clips (a sprite flipbook's textures), graphs and
-        // scripts name what they use by GUID.
-        let family = *kind == AssetKind::Font
-            && path
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("ufont"));
-        if (family
-            || matches!(
-                kind,
-                AssetKind::Scene
-                    | AssetKind::Prefab
-                    | AssetKind::Material
-                    | AssetKind::PostProfile
-                    | AssetKind::GraphicsSettings
-                    | AssetKind::PhysicsSettings
-                    | AssetKind::Animator
-                    | AssetKind::AnimationClip
-                    | AssetKind::ShaderGraph
-                    | AssetKind::Script
-                    | AssetKind::TextStyle
-            ))
+        // Scenes, prefabs, settings, clips (a sprite flipbook's textures), graphs, scripts,
+        // font families and synthesizers (their samples) name what they use by GUID.
+        if umbara_assets::names_assets(*kind, path)
             && let Ok(text) = std::fs::read_to_string(path)
         {
             // A visual script requires what its Luau does.

@@ -601,3 +601,36 @@ fn occlusion_bakes_run_beside_the_editor() {
     assert!(!occ(&h).is_empty(), "the scene points at the bake");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// What uses an asset includes terrains (their layers' pictures, in the data's binary
+/// header) and the open scene's settings (its sky's picture), saved or not: deleting it asks
+/// first.
+#[test]
+fn references_include_terrain_layers_and_the_open_scenes_sky() {
+    use umbara_scene::components::TextureRef;
+    use umbara_scene::terrain::{TerrainData, TerrainLayer};
+    let (mut h, dir) = editor("refs");
+    let assets = dir.join("Test/Assets");
+    let (ground, sky) = (assets.join("Ground.png"), assets.join("Sky.png"));
+    let _ = std::fs::write(&ground, b"not really");
+    let _ = std::fs::write(&sky, b"not really");
+    h.state_mut().refresh_assets_now(false);
+    let guid = |h: &H, p: &Path| h.state().db.guid(p).unwrap_or_default().to_owned();
+    let (ground_guid, sky_guid) = (guid(&h, &ground), guid(&h, &sky));
+    let mut terrain = TerrainData::new(17, Vec3::splat(10.0), 16);
+    terrain.layers.push(TerrainLayer {
+        texture: TextureRef::new(ground_guid),
+        ..TerrainLayer::default()
+    });
+    let field = assets.join("Field.uterrain");
+    let _ = std::fs::write(&field, terrain.to_bytes());
+    h.state_mut().refresh_assets_now(false);
+    h.state_mut().scene.settings.lighting.hdri = TextureRef::new(sky_guid);
+    let found = h.state().find_references(&ground, true);
+    assert_eq!(found.assets, [field]);
+    let found = h.state().find_references(&sky, true);
+    let scene = h.state().scene_path.clone();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(scene.is_some());
+    assert_eq!(found.assets, scene.into_iter().collect::<Vec<_>>());
+}

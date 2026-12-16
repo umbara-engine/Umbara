@@ -1741,3 +1741,28 @@ fn builds_cook_a_model_again_when_its_pictures_change() {
     assert_ne!(second, first, "cooked again with its new picture");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A synthesizer's recorded samples travel with it: a build that takes the synthesizer
+/// takes the clips its Sample nodes play.
+#[test]
+fn builds_take_the_clips_synthesizers_play() {
+    let dir = temp("synth");
+    let assets = dir.join("Assets");
+    let _ = std::fs::create_dir_all(assets.join("Scripts"));
+    let _ = std::fs::write(assets.join("Beep.wav"), b"not really");
+    let (db, _) = project(&dir, SPINNER);
+    let guid = |db: &umbara_assets::AssetDb, p: &str| {
+        db.guid(&assets.join(p)).unwrap_or_default().to_owned()
+    };
+    let beep = guid(&db, "Beep.wav");
+    let _ = std::fs::write(
+        assets.join("Engine.usynth"),
+        format!("(units: [Sample(clip: \"{beep}\")])"),
+    );
+    let (db, _) = project(&dir, SPINNER);
+    let engine = guid(&db, "Engine.usynth");
+    let used = export::used_assets(&db, std::slice::from_ref(&engine));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!beep.is_empty() && !engine.is_empty());
+    assert!(used.contains(&beep), "the synthesizer's sample");
+}

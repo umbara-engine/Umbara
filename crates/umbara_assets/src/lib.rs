@@ -159,6 +159,32 @@ pub fn is_synth(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("usynth"))
 }
 
+/// Whether the file of an asset of `kind` at `path` names the assets it uses by GUID in its
+/// text: scenes, prefabs, materials, profiles, settings, animators, clips (a flipbook's
+/// textures), graphs, scripts, text styles, font families and synthesizers (their samples).
+/// What a build reads to find what it packs, and what finding an asset's users reads.
+pub fn names_assets(kind: AssetKind, path: &Path) -> bool {
+    matches!(
+        kind,
+        AssetKind::Scene
+            | AssetKind::Prefab
+            | AssetKind::Material
+            | AssetKind::PostProfile
+            | AssetKind::GraphicsSettings
+            | AssetKind::PhysicsSettings
+            | AssetKind::PhysicsMaterial
+            | AssetKind::Animator
+            | AssetKind::AnimationClip
+            | AssetKind::ShaderGraph
+            | AssetKind::Script
+            | AssetKind::TextStyle
+    ) || is_synth(path)
+        || (kind == AssetKind::Font
+            && path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("ufont")))
+}
+
 #[derive(Clone, Debug)]
 pub struct AssetInfo {
     pub guid: String,
@@ -818,9 +844,12 @@ impl AssetDb {
         self.by_guid.get(guid).and_then(|&i| self.assets.get(i))
     }
 
-    /// The assets that refer to any of `guids`, by path: scenes, prefabs, materials, profiles,
-    /// settings, animators and clips naming them by GUID, scripts naming them by GUID or (data
-    /// files) by their path. The assets in `guids` themselves aren't listed.
+    /// The assets that refer to any of `guids`, by path: those naming them by GUID (see
+    /// [`names_assets`]), scripts naming them by GUID, (data files) by their path or (other
+    /// scripts) by their name, and models whose import puts them in place of their own
+    /// materials. A terrain's data names its layers' pictures in a binary header, which this
+    /// crate doesn't read: callers look there themselves. The assets in `guids` themselves
+    /// aren't listed.
     pub fn references(&self, guids: &[String]) -> Vec<PathBuf> {
         let wanted: std::collections::HashSet<&str> = guids.iter().map(String::as_str).collect();
         let data_paths: Vec<String> = self
@@ -830,33 +859,42 @@ impl AssetDb {
             .filter_map(|a| a.path.strip_prefix(&self.root).ok())
             .map(|p| p.to_string_lossy().replace('\\', "/"))
             .collect();
+        // Scripts other scripts name: by their name, quoted (`add_component("Inventory")`,
+        // `require("./Inventory")`).
+        let script_names: Vec<String> = self
+            .assets
+            .iter()
+            .filter(|a| a.kind == AssetKind::Script && wanted.contains(a.guid.as_str()))
+            .filter_map(|a| a.path.file_stem())
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        let names_script = |text: &str| {
+            script_names.iter().any(|name| {
+                ['"', '\'', '`'].iter().any(|q| {
+                    text.contains(&format!("{q}{name}{q}")) || text.contains(&format!("/{name}{q}"))
+                })
+            })
+        };
         let mut out: Vec<PathBuf> = self
             .assets
             .iter()
             .filter(|a| !wanted.contains(a.guid.as_str()))
             .filter(|a| {
-                matches!(
-                    a.kind,
-                    AssetKind::Scene
-                        | AssetKind::Prefab
-                        | AssetKind::Material
-                        | AssetKind::PostProfile
-                        | AssetKind::GraphicsSettings
-                        | AssetKind::PhysicsSettings
-                        | AssetKind::PhysicsMaterial
-                        | AssetKind::Animator
-                        | AssetKind::AnimationClip
-                        | AssetKind::ShaderGraph
-                        | AssetKind::Script
-                ) || is_synth(&a.path)
-            })
-            .filter(|a| {
+                if a.kind == AssetKind::Model
+                    && a.model.remap.values().any(|g| wanted.contains(g.as_str()))
+                {
+                    return true;
+                }
+                if !names_assets(a.kind, &a.path) {
+                    return false;
+                }
                 let Ok(text) = std::fs::read_to_string(&a.path) else {
                     return false;
                 };
                 wanted.iter().any(|g| !g.is_empty() && text.contains(g))
                     || (a.kind == AssetKind::Script
-                        && data_paths.iter().any(|p| text.contains(p.as_str())))
+                        && (data_paths.iter().any(|p| text.contains(p.as_str()))
+                            || names_script(&text)))
             })
             .map(|a| a.path.clone())
             .collect();
@@ -2462,10 +2500,40 @@ Connections:  {
             ["Loader.luau"],
             "by its path"
         );
+        // A text style and a font family name theirs by GUID too; a model's import, the
+        // materials it puts in place of its own; scripts, the scripts they add or require
+        // by name.
+        let _ = std::fs::write(dir.join("Title.utextstyle"), format!("(fill: \"{rock}\")"));
+        let _ = std::fs::write(dir.join("Sans.ufont"), format!("(regular: \"{rock}\")"));
+        let _ = std::fs::write(dir.join("Crate.obj"), "v 0 0 0\n");
+        let _ = std::fs::write(dir.join("Inventory.luau"), "return {}");
+        let _ = std::fs::write(
+            dir.join("Player.luau"),
+            "local inv = self.entity:add_component(\"Inventory\")",
+        );
+        let (mut db, _) = AssetDb::open(&dir);
+        let material = guid("Rock.umat");
+        let crate_ = db
+            .guid(&dir.join("Crate.obj"))
+            .unwrap_or_default()
+            .to_owned();
+        let mut import = ModelImport::default();
+        import.remap.insert("Wood".into(), material.clone());
+        let _ = db.set_model_import(&crate_, import);
+        let mut found = rel(db.references(std::slice::from_ref(&rock)));
+        found.sort();
+        assert_eq!(found, ["Rock.umat", "Sans.ufont", "Title.utextstyle"]);
+        assert_eq!(
+            rel(db.references(std::slice::from_ref(&material))),
+            ["Crate.obj"]
+        );
+        let inventory = db
+            .guid(&dir.join("Inventory.luau"))
+            .unwrap_or_default()
+            .to_owned();
+        assert_eq!(rel(db.references(&[inventory])), ["Player.luau"]);
         // A folder: the assets in it.
         assert_eq!(db.guids_under(&dir.join("Levels")), [one]);
-        let material = guid("Rock.umat");
-        assert!(db.references(&[material]).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

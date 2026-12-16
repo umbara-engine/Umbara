@@ -3683,7 +3683,27 @@ impl App {
     /// of the open scene (as it is now, saved or not).
     fn find_references(&self, path: &Path, deleting: bool) -> References {
         let guids = self.db.guids_under(path);
-        let assets = self.db.references(&guids);
+        let mut assets = self.db.references(&guids);
+        // Terrains' data, naming their layers' pictures in its (binary) header.
+        for a in self.db.of_kind(umbara_assets::AssetKind::TerrainData) {
+            let uses = std::fs::read(&a.path)
+                .ok()
+                .and_then(|b| umbara_scene::terrain::TerrainData::from_bytes(&b).ok())
+                .is_some_and(|t| t.layers.iter().any(|l| guids.contains(&l.texture.0)));
+            if uses && !guids.contains(&a.guid) {
+                assets.push(a.path.clone());
+            }
+        }
+        // The open scene's settings (its sky, sun cookie, lightmap), saved or not.
+        let settings = ron::to_string(&self.scene.settings).unwrap_or_default();
+        if let Some(scene) = &self.scene_path
+            && guids
+                .iter()
+                .any(|g| !g.is_empty() && settings.contains(g.as_str()))
+            && !assets.contains(scene)
+        {
+            assets.push(scene.clone());
+        }
         let data = self.scene.to_data();
         let entities = data
             .entities
